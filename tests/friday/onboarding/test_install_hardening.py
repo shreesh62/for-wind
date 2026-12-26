@@ -195,7 +195,9 @@ def test_archive_corrupt_member_repaired(tmp_path):
     with zipfile.ZipFile(buf, "w") as zf:
         zf.writestr("Release/tool.exe", b"EXE-BYTES")
     blob = buf.getvalue()
-    s = spec(filename="bin.zip", approx_bytes=len(blob),
+    s = spec(filename="bin.zip",
+                 url="https://example.invalid/bin.zip",
+                 approx_bytes=len(blob),
              exact_bytes=len(blob),
              sha256=hashlib.sha256(blob).hexdigest(),
              extract_to="tool", required_member="tool/Release/tool.exe")

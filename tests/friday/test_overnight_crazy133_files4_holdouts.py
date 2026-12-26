@@ -172,7 +172,8 @@ def test_no_overwrite_constraint_preserved_not_dest(text, action,
     "Create folder Projects and Reports in Documents",
     "Create a file notes.txt in Documents",
     "Documents madhe notes.txt file banav",
-    "दस्तावेज़ में Projects फ़ोल्डर बनाओ",
+    # Devanagari mkdir planned since crazy162 (was an
+    # absent-lane decline here).
     "report.pdf हटव",
 ])
 def test_contradictory_deferred_multi_absent_decline(text):

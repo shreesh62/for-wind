@@ -410,12 +410,14 @@ def test_doctor_voice_hash_unverified_warns():
     check = _doctor_check(
         "voice_models",
         voice_models=[{"id": "m", "status": "installed",
+                       "bytes_present": 10, "total_bytes": 10,
                        "checksum_failed": True}])
     assert check["status"] == "warn"
     # hash_verified=False alone = not hashed this pass.
     check = _doctor_check(
         "voice_models",
         voice_models=[{"id": "m", "status": "installed",
+                       "bytes_present": 10, "total_bytes": 10,
                        "hash_verified": False}])
     assert check["status"] == "ok"
 

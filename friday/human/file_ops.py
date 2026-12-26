@@ -48,14 +48,17 @@ import re
 import shutil
 import stat as stat_mod
 import time
+import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Optional
 
 from friday.exc_note import exc_note
 from friday.human.file_mutation import (
-    FileMutationError, _cleanup_created, _confined,
+    FileMutationError, _UNICODE_SPACES,
+    _cleanup_created, _confined,
     _denied_name, _display, _fold_name, _identity,
+    _sibling_fold,
     _known_folder, _rename_noreplace, _resolve_dest,
     _resolve_source, _scan_tree_for_copy, _validate_spelling,
     windows_recycle)
@@ -242,6 +245,16 @@ def _member_parts(name) -> Optional[list]:
         if part == "..":
             raise FileOpsError(
                 f"refusing traversing archive member {name!r}")
+        # Home/env spellings (crazy273) claim a location
+        # outside the destination ("~/evil.txt",
+        # "%USERPROFILE%/evil.txt", "$HOME/evil.txt");
+        # extracting them into a literal "~" folder is a
+        # different object than the member name claims.
+        if part == "~" or re.fullmatch(
+                r"%[A-Za-z_][A-Za-z0-9_]*%|\$[A-Za-z_]"
+                r"[A-Za-z0-9_]*|\$\{[^}]+\}", part):
+            raise FileOpsError(
+                f"refusing home/env archive member {name!r}")
         _wrap(lambda p=part: _validate_spelling(p, "member"))
         parts.append(part)
     if not parts:
@@ -348,6 +361,8 @@ def extract_archive(source, dest, *, home=None,
     import tarfile
     import zipfile
     home = _home(home)
+    if not isinstance(dest, str) or not dest.strip():
+        raise FileOpsError("extract dest must be text")
     max_members = _check_cap(max_members, "max_members")
     max_total_bytes = _check_cap(max_total_bytes,
                                  "max_total_bytes")
@@ -690,6 +705,13 @@ def preview_bulk_rename(root, *, home=None, prefix="",
             raise FileOpsError(
                 "template cannot combine with prefix/suffix/"
                 "find-replace; pick one pattern")
+        if template.count("{") != template.count("}") \
+                or re.search(r"\{[^}]*\{|\}[^{]*\}", template):
+            # An unbalanced template silently became a
+            # literal name (crazy162), not the numbering
+            # pattern it spelled.
+            raise FileOpsError(
+                "template braces are unbalanced")
         for field in re.findall(r"\{([^{}]*)\}", template):
             if not re.fullmatch(r"(name|ext|n(:0\d+d)?)",
                                 field):
@@ -811,7 +833,7 @@ def preview_bulk_rename(root, *, home=None, prefix="",
     participant_srcs = {e.src for e in entries}
     seen_targets = {}
     for e in entries:
-        key = (str(e.dst.parent), _fold_name(e.dst.name))
+        key = (str(e.dst.parent), _sibling_fold(e.dst.name))
         if key in seen_targets:
             raise FileOpsError(
                 f"pattern sends two files to {e.dst.name!r}; "
@@ -827,7 +849,7 @@ def preview_bulk_rename(root, *, home=None, prefix="",
             if sibling.name == e.dst.name \
                     or sibling in participant_srcs:
                 continue
-            if _fold_name(sibling.name) == _fold_name(e.dst.name):
+            if _sibling_fold(sibling.name) == _sibling_fold(e.dst.name):
                 raise FileOpsError(
                     f"target {e.dst.name!r} collides with "
                     f"existing {sibling.name!r} "
@@ -886,7 +908,7 @@ def apply_bulk_rename(plan, *, confirmed=False,
             raise FileOpsError(
                 f"bulk rename plan would create "
                 f"executable-named {e.dst.name!r}; refusing")
-        key = (str(e.dst.parent), _fold_name(e.dst.name))
+        key = (str(e.dst.parent), _sibling_fold(e.dst.name))
         if key in seen_targets:
             raise FileOpsError(
                 "bulk rename plan sends two files to one "
@@ -900,7 +922,7 @@ def apply_bulk_rename(plan, *, confirmed=False,
             if sibling.name == e.dst.name \
                     or sibling in participant_srcs:
                 continue
-            if _fold_name(sibling.name) == _fold_name(
+            if _sibling_fold(sibling.name) == _sibling_fold(
                     e.dst.name):
                 raise FileOpsError(
                     f"target {e.dst.name!r} collides with "
@@ -980,6 +1002,15 @@ def apply_bulk_rename(plan, *, confirmed=False,
 
 # -- file search ------------------------------------------------------
 
+def _exact_fold(name: str) -> str:
+    """Exact-name identity fold (crazy234): NFC, unicode
+    spaces and lower-casing only -- never casefold's
+    ß->ss / ligature expansions, which name different
+    files."""
+    return unicodedata.normalize(
+        "NFC", name).translate(_UNICODE_SPACES).lower()
+
+
 def search_files(root, query, *, home=None, mode="name",
                  limit=100,
                  max_content_bytes=MAX_CONTENT_BYTES,
@@ -995,9 +1026,9 @@ def search_files(root, query, *, home=None, mode="name",
     # Surrounding space is dictation padding, not part of the
     # searched identity (crazy133).
     query = query.strip()
-    if mode not in ("name", "content", "both"):
+    if mode not in ("name", "content", "both", "exact"):
         raise FileOpsError(
-            "search mode must be name, content or both")
+            "search mode must be name, content, both or exact")
     limit = _check_cap(limit, "limit")
     max_content_bytes = _check_cap(max_content_bytes,
                                    "max_content_bytes")
@@ -1006,7 +1037,10 @@ def search_files(root, query, *, home=None, mode="name",
     files, skipped, truncated = _walk_files(folder, max_entries)
     skipped.update({"binary": 0, "too_large": 0,
                     "undecodable": 0})
-    needle = query.casefold()
+    # Unicode identity (crazy214): an NFC query is the same
+    # name/content as its NFD spelling on disk, exactly as
+    # sibling-twin identity already folds both.
+    needle = _fold_name(query)
     # An extension-shaped name query (".pdf", "*.pdf") is a
     # suffix identity: report.pdf.bak and report.pdfx are not
     # PDFs, and "*.pdf" is not a literal file name.
@@ -1024,9 +1058,19 @@ def search_files(root, query, *, home=None, mode="name",
         examined += 1
         _folded_name = _name_fold_cache.get(path.name)
         if _folded_name is None:
-            _folded_name = path.name.casefold()
+            _folded_name = _fold_name(path.name)
             _name_fold_cache[path.name] = _folded_name
-        if mode in ("name", "both") and is_ext:
+        if mode == "exact":
+            # Full-name identity (crazy162): report.pdf is
+            # not myreport.pdf or report.pdf.bak. Case is
+            # folded, as name search; case-sensitive search
+            # is a different, unowned shape. Exact folds
+            # with lower(), not casefold() (crazy234):
+            # casefold maps ß->ss, conflating straße.txt
+            # with the different file STRASSE.txt.
+            name_hit = _exact_fold(path.name) == _exact_fold(
+                query)
+        elif mode in ("name", "both") and is_ext:
             name_hit = _folded_name.endswith(ext_needle)
         else:
             name_hit = mode in ("name", "both") \
@@ -1070,7 +1114,8 @@ def search_files(root, query, *, home=None, mode="name",
                                 all_lines = [
                                     i + 1 for i, line in
                                     enumerate(text.splitlines())
-                                    if needle in line.casefold()]
+                                    if needle in
+                                    _fold_name(line)]
                                 lines = all_lines[:20]
                                 # A capped line list is named,
                                 # never silently complete.
@@ -1093,12 +1138,33 @@ def search_files(root, query, *, home=None, mode="name",
                     for part in path.relative_to(
                         folder).parts),
             })
-            if len(matches) >= limit:
+            if len(matches) >= limit and mode != "exact":
                 # Truncated only when unexamined files remain;
                 # limit == exact total is a complete scan, and
                 # scanned counts only files actually examined.
+                # Exact mode scans on (crazy250): the exact
+                # spelling twin may sit past the limit, and
+                # stopping early would return its folded twin.
                 truncated = truncated or examined < len(files)
                 break
+    if mode == "exact" and matches:
+        # Exact identity prefers the exact spelling
+        # (crazy250): NFC/NFD and NBSP/space twins fold
+        # together for a lone file, but when both
+        # spellings exist the query names one of them, not
+        # both. Case stays folded (crazy162: REPORT.PDF
+        # and report.pdf are both exact matches), so the
+        # preference compares lower-cased spellings, which
+        # still distinguishes normalisation and spaces.
+        # No exact spelling = the folded matches.
+        exact = [m for m in matches
+                 if m["path"].rsplit("/", 1)[-1].lower()
+                 == query.lower()]
+        if exact:
+            matches = exact
+        if len(matches) > limit:
+            matches = matches[:limit]
+            truncated = True
     # Excluded entries (secret/link/special/binary/oversize/
     # undecodable/unreadable) could have matched: complete is
     # claimed only over what was actually examined.
@@ -1260,12 +1326,22 @@ def disk_space(path="home", *, home=None,
             raise FileOpsError(
                 f"disk space backend returned an invalid "
                 f"{name} figure; refusing to report it")
+    # Real backends (overlayfs, some Windows volumes) can
+    # report used+free a hair over total: used is derived
+    # from free blocks while free is what an unprivileged
+    # user may allocate, and block accounting rounds.  A
+    # small excess (<=0.5% of total) is normalised by
+    # clamping the derived used figure so the reported
+    # identity used+free+reserved == total stays exact;
+    # gross inconsistency is still refused, never fudged.
     if total == 0 or used > total or free > total \
-            or used + free > total:
+            or used + free - total > max(1 << 20, total // 200):
         raise FileOpsError(
             "disk space figures are inconsistent "
             f"(total={total}, used={used}, free={free}); "
             "refusing to report them")
+    if used + free > total:
+        used = total - free
     reserved = total - used - free
     return {
         "path": _display(folder, home),
@@ -1496,6 +1572,10 @@ def compress_archive(source, dest="", *, home=None,
                                  "max_total_bytes")
     max_file_bytes = _check_cap(max_file_bytes,
                                 "max_file_bytes")
+    if not isinstance(dest, str):
+        # dest=None silently meant the default archive
+        # (crazy162); a non-text dest is a caller error.
+        raise FileOpsError("compress dest must be text")
     src = _resolve_any_source(source, home)
     if src.is_symlink() or not (src.is_file() or src.is_dir()):
         raise FileOpsError(
@@ -1892,7 +1972,7 @@ def apply_empty_cleanup(plan, *, confirmed=False,
                 f"empty-folder cleanup stopped after "
                 f"{len(recycled)} of {len(plan.entries)} "
                 f"folders recycled ({e.display} refused: "
-                f"{exc}); the rest were left in place"
+                f"{exc_note(exc)}); the rest were left in place"
             ) from exc
         if e.path.exists() or e.path.is_symlink():
             raise FileOpsError(

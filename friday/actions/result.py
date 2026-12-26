@@ -153,6 +153,8 @@ def failure_evidence_text(value) -> bool:
         r"unsuccessful|unverified|undelivered|incomplete|"
         r"blocked|skipped|exception|"
         r"pending|queued|draft|scheduled|processing|"
+        r"status posted|story published|poll created|"
+        r"voice note recorded|(?:message\s+)?will be sent|"
         r"not\s|no evidence|no change|nothing\s|did not|"
         r"could not|cannot|can't|unable\b)")
     for segment in re.split(r"[;|.]", low):
@@ -192,7 +194,22 @@ def failure_evidence_text(value) -> bool:
         r"assumed|presumed|maybe|possibly|"
         r"appears to have|not attempted|not really|"
         r"wrong (?:person|recipient|file|window|target|"
-        r"account|button|tab|app|document|folder)|"
+        r"account|button|tab|app|document|folder|chat|"
+        r"thread|conversation)|"
+        # A login wall / human check / expired session is a
+        # human lane, never verified delivery evidence.
+        r"login required|(?:login|sign[- ]in|"
+        r"auth(?:entication)?) wall|"
+        r"sign in (?:required|to continue)|"
+        r"log in (?:required|again|to continue)|"
+        r"session expired|logged out|captcha|"
+        r"verify you are human|human verification|"
+        r"verify your identity|identity verification|"
+        r"account (?:restricted|suspended|disabled|locked)|"
+        r"paywall|subscription required|"
+        r"composer still (?:holds|shows|contains)|"
+        r"(?:draft|message) still in (?:the )?composer|"
+        r"two-factor|2fa required|otp required|"
         r"still (?:open|showing|visible) (?:after|despite))\b",
         low))
 

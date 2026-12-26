@@ -115,7 +115,8 @@ def test_existing_window_shapes_carry_expect(command, action):
     "unminimize the window",
     "make this window fullscreen",
     "window full screen karo",
-    "exit fullscreen",
+    # "exit fullscreen" superseded by crazy108 media
+    # round: it is the proven fullscreen_off state step.
     # Ambiguous side / named non-foreground target / taskbar
     # and virtual-desktop surgery have no identity proof here.
     "aadhi screen karo",

@@ -110,7 +110,9 @@ _MEDIA4_ACTIONS = frozenset((
     "episode_to",
     # Media round 6 (crazy130).
     "skip_ad", "playlist_play", "queue_move_bottom",
-    "watch_later_remove", "unlike"))
+    "watch_later_remove", "unlike",
+    # Media round 7 (crazy148).
+    "undislike", "queue_move_up", "queue_move_down"))
 
 _PATTERN_IFACES = {
     "invoke": "iface_invoke",
@@ -15547,7 +15549,7 @@ class DesktopSurface:
         if action in ("set_speed", "speed_up", "speed_down"):
             return self._media_speed_control(action, text)
         if action == "download":
-            return self._media_download_control()
+            return self._media_download_control(audio, text)
         if action in _MEDIA4_ACTIONS:
             return self._media4_control(audio, action, text)
         return self._media_chapter_control(audio, action)
@@ -15730,7 +15732,20 @@ class DesktopSurface:
             f"{fmt(now) if now else 'unreadable'}); "
             "not claimed")
 
-    def _media_download_control(self):
+    def _media_download_control(self, audio=None, text=""):
+        # Named offline download (crazy168): the download
+        # control acts on the current item, so a named item
+        # that is not current is refused, never downloaded
+        # by neighbour; evidence carries the exact identity.
+        want = self._norm_join(text)
+        identity = ""
+        if want:
+            _media, identity = self._media4_current(audio)
+            if self._norm_join(identity) != want:
+                raise SurfaceUnavailable(
+                    "named download item is not the current "
+                    f"item ({identity!r}); neighbour not "
+                    "downloaded, not claimed")
         clicked = False
         for _attempt in range(6):
             state, ctrl = None, None
@@ -15751,6 +15766,10 @@ class DesktopSurface:
                         "failed" in words and state is None:
                     state, ctrl = "failed", cand
             if state == "downloaded":
+                if identity:
+                    return ("evidence: downloaded for "
+                            f"offline: {identity} "
+                            "(read-back)")
                 return ("evidence: downloaded (read-back "
                         "download badge/control)")
             if state == "failed":
@@ -15868,12 +15887,13 @@ class DesktopSurface:
                       # Media round 6 (crazy130).
                       "skip_ad", "playlist_play",
                       "queue_move_bottom",
-                      "watch_later_remove"):
+                      "watch_later_remove",
+                      "queue_move_up", "queue_move_down"):
             return self._media5_control(audio, action, text)
         if action == "seek_percent":
             return self._media5_seek_percent(audio, text)
         if action in ("like", "dislike", "save_library",
-                      "unlike"):
+                      "unlike", "undislike"):
             return self._media4_mark(audio, action, text)
         if action in ("queue_add", "queue_next"):
             return self._media4_queue(audio, action, text)
@@ -15888,10 +15908,10 @@ class DesktopSurface:
         if action == "cast_stop":
             return self._media4_cast_stop()
         if action == "resume_position":
-            return self._media4_resume(audio)
+            return self._media4_resume(audio, text)
         if action == "live_edge":
             return self._media4_live_edge()
-        return self._media4_premiere_notify()
+        return self._media4_premiere_notify(text)
 
     _MEDIA4_TOGGLES = {
         "autoplay": (("autoplay",), "autoplay", "on", "off"),
@@ -15961,6 +15981,19 @@ class DesktopSurface:
         return ctrl, name, state, secs
 
     def _media4_toggle(self, action, text):
+        if action == "lyrics_show" and str(text or "").strip():
+            # Language-named lyrics (crazy168): only an
+            # exact readable "lyrics: <language>" state
+            # proves it; a bare Show lyrics button does not.
+            lang = self._norm_join(text)
+            for _ctrl, name in self._media4_elements():
+                if self._norm_join(name) in (
+                        f"lyrics {lang}", f"{lang} lyrics"):
+                    return (f"evidence: lyrics: "
+                            f"{str(text).strip()} (read-back)")
+            raise SurfaceUnavailable(
+                f"lyrics language {text!r} not readable; "
+                "lyrics_show not claimed")
         family = action.rsplit("_", 1)[0]
         _phrases, label, on_word, off_word = \
             self._MEDIA4_TOGGLES[family]
@@ -16035,6 +16068,12 @@ class DesktopSurface:
             "dislike": (("undislike", "disliked",
                          "remove dislike"), ("dislike",),
                         "disliked"),
+            # Undislike (crazy148): Dislike offered is the
+            # settled not-disliked state.
+            "undislike": (("dislike",),
+                          ("undislike", "disliked",
+                           "remove dislike"),
+                          "undisliked; not disliked"),
             "save_library": (
                 ("saved to library", "saved to your library",
                  "in your library", "remove from library",
@@ -16210,6 +16249,19 @@ class DesktopSurface:
         return ""
 
     def _media4_choice(self, audio, action, text):
+        if action == "playlist_add" and "|" in str(text):
+            # Named-track add (crazy148): only that exact
+            # current item may be added; adding whatever is
+            # playing instead would be a neighbour add.
+            playlist, _sep, song = str(text).partition("|")
+            _media, identity = self._media4_current(audio)
+            if self._norm_join(identity) != \
+                    self._norm_join(song):
+                raise SurfaceUnavailable(
+                    f"current item {identity!r} is not the "
+                    f"named {song!r}; playlist_add not "
+                    "claimed")
+            text = playlist
         if not text:
             raise SurfaceUnavailable(
                 f"{action} needs an exact named choice; "
@@ -16435,6 +16487,14 @@ class DesktopSurface:
                         norm[len(prefix):].strip() == want:
                     return (f"evidence: removed from "
                             f"watch later: {want_display}")
+            elif action in ("queue_move_up",
+                            "queue_move_down"):
+                direction = action.rsplit("_", 1)[1]
+                prefix = f"moved {direction} in queue"
+                if norm.startswith(prefix + " ") and \
+                        norm[len(prefix):].strip() == want:
+                    return (f"evidence: moved {direction} "
+                            f"in queue: {want_display}")
             return ""
 
         def button_for(ctrl, name):
@@ -16489,6 +16549,12 @@ class DesktopSurface:
                 base = "remove from watch later"
                 return norm == base + " " + want or (
                     not text and norm == base)
+            if action in ("queue_move_up",
+                          "queue_move_down"):
+                direction = action.rsplit("_", 1)[1]
+                return norm in (
+                    f"move {direction} in queue " + want,
+                    f"move {want} {direction} in queue")
             return False
 
         clicked = False
@@ -16544,6 +16610,11 @@ class DesktopSurface:
             found = re.search(
                 r"\bepisode\s+(\d+)\b", str(title or ""),
                 re.IGNORECASE)
+            if found:
+                return (0, int(found.group(1)))
+            found = re.fullmatch(
+                r"e(\d{1,3})", str(title or "").strip(),
+                re.IGNORECASE)
             return (0, int(found.group(1))) if found else None
 
         media, identity = self._media4_current(audio)
@@ -16551,7 +16622,13 @@ class DesktopSurface:
         if action == "episode_to":
             code, _sep, show = text.partition("|")
             code = code.strip().upper()
-            if code_of(before_title) == code_of(code) and (
+            _before_code = code_of(before_title)
+            _want_code = code_of(code)
+            if _before_code is not None and \
+                    _want_code is not None and \
+                    _before_code[1] == _want_code[1] and \
+                    (code.startswith("E") or
+                     _before_code[0] == _want_code[0]) and (
                     not show or self._norm_join(show)
                     in self._norm_join(before_title)):
                 return (f"evidence: episode: {code}: "
@@ -16559,7 +16636,19 @@ class DesktopSurface:
             row = None
             for ctrl, name in self._media4_elements():
                 norm = self._norm_join(name)
-                if code.lower() in norm.split() and (
+                words = norm.split()
+                if code.startswith("E"):
+                    ep_num = int(code[1:])
+                    code_hit = (
+                        code.lower() in words
+                        or f"episode {ep_num}" in norm
+                        or any(
+                            re.fullmatch(
+                                r"s\d{1,2}e0*" + str(ep_num),
+                                w) for w in words))
+                else:
+                    code_hit = code.lower() in words
+                if code_hit and (
                         not show or self._norm_join(show)
                         in norm):
                     row = ctrl
@@ -16575,7 +16664,15 @@ class DesktopSurface:
                     "not claimed")
             after, _identity = self._media4_current(audio)
             after_title = getattr(after, "title", "") or ""
-            if code_of(after_title) != code_of(code) or (
+            _after_code = code_of(after_title)
+            _want_code = code_of(code)
+            _code_ok = (
+                _after_code is not None
+                and _want_code is not None
+                and _after_code[1] == _want_code[1]
+                and (code.startswith("E")
+                     or _after_code[0] == _want_code[0]))
+            if not _code_ok or (
                     show and self._norm_join(show) not in
                     self._norm_join(after_title)):
                 raise SurfaceUnavailable(
@@ -16729,8 +16826,14 @@ class DesktopSurface:
             "casting did not read back as stopped; "
             "not claimed")
 
-    def _media4_resume(self, audio):
+    def _media4_resume(self, audio, text=""):
         media, identity = self._media4_current(audio)
+        if text and self._norm_join(text) not in \
+                self._norm_join(identity):
+            raise SurfaceUnavailable(
+                f"current item {identity!r} is not the "
+                f"named {text!r}; resume_position not "
+                "claimed")
         position = self._finite_number(
             getattr(media, "position_s", None))
         if position is None or position <= 5 or not identity:
@@ -16800,20 +16903,27 @@ class DesktopSurface:
         raise SurfaceUnavailable(
             "live edge did not read back; not claimed")
 
-    def _media4_premiere_notify(self):
+    def _media4_premiere_notify(self, text=""):
+        want = self._norm_join(text)
         for _attempt in range(3):
             elements = self._media4_elements()
             if any(self._norm_join(n).startswith(
                     ("reminder set", "notifications on",
                      "notification on"))
+                    and (not want or want in
+                         self._norm_join(n))
                    for _c, n in elements):
                 return ("evidence: reminder set for "
-                        "premiere (read-back)")
+                        + (f"{text} " if text else "")
+                        + "premiere (read-back)")
             notify = next(
                 (c for c, n in elements
                  if self._norm_join(n) in (
                      "notify me", "set reminder",
-                     "remind me")), None)
+                     "remind me")
+                 or (want and self._norm_join(n) in (
+                     "notify me " + want,
+                     "set reminder " + want))), None)
             if notify is None:
                 raise SurfaceUnavailable(
                     "no premiere reminder control readable; "
@@ -17503,7 +17613,7 @@ class DesktopSurface:
         "pitch shifted", "orchestral", "reimagined",
         "stripped", "radio version", "from the vault",
         "vault version", "spedup", "lyrics", "lyric video",
-        "official video", "music video", "shorts",
+        "official video", "music video", "shorts", "part",
     )
     # Qualifier words that still denote the same recording.
     _BENIGN_QUALIFIERS = frozenset((
@@ -17608,6 +17718,14 @@ class DesktopSurface:
         # name is a card label, not part of the track title.
         phrases = sorted(
             [tuple(p.split()) for p in cls._VARIANT_PHRASES]
+            # "<variant> version" written flat (crazy223):
+            # a requested "acoustic version" is the same
+            # qualifier as a candidate "(acoustic)"; the
+            # word version itself is benign, the variant
+            # word is the wanted identity.
+            + [tuple(p.split()) + ("version",)
+               for p in cls._VARIANT_PHRASES
+               if not p.endswith("version")]
             + [(w,) for w in (
                 "remaster", "remastered", "mono", "stereo",
                 "explicit")],
@@ -19106,7 +19224,7 @@ class DesktopSurface:
         # failed row is a fallback, never above the plain
         # exact row, and the badge is never playback proof.
         "downloaded", "available offline", "downloading",
-        "download failed", "not downloaded",
+        "download failed", "not downloaded", "download",
         # Liked/library/subtitle/live badges (crazy82):
         # state on the row, never above the plain exact
         # row and never playback proof.
@@ -21802,6 +21920,7 @@ class DesktopSurface:
         ("ctrl", "z"), ("ctrl", "y"), ("ctrl", "s"), ("ctrl", "n"),
         ("ctrl", "t"), ("ctrl", "w"), ("ctrl", "l"), ("ctrl", "k"),
         ("ctrl", "f"), ("ctrl", "o"), ("ctrl", "p"),
+        ("ctrl", "g"),   # go-to-line (crazy142)
         # CapCut editing chords (split/import/export/ripple
         # delete); still a closed list, not "any chord".
         ("ctrl", "b"), ("ctrl", "i"), ("ctrl", "e"),
@@ -23091,13 +23210,17 @@ class OcrFallback:
                 img.verify()
         except ImportError:
             return ""
-        except Exception:
+        except Exception as exc:
+            _record_error(self, "last_error",
+                          "OCR frame verify", exc)
             return "corrupt"
         try:
             from friday.human.vision_loop import assess_blank
             return "blank" if assess_blank(
                 str(image_path)) is True else ""
-        except Exception:
+        except Exception as exc:
+            _record_error(self, "last_error",
+                          "OCR blank-frame assess", exc)
             return ""
 
     def read(self, image_path: str) -> Observation:

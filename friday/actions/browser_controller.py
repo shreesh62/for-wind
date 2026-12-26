@@ -111,6 +111,14 @@ def _landed_failure(error, **extra):
     the exception, so a blind retry could duplicate it."""
     out = {"ok": False, "error": error,
            "landed_unknown": True, "do_not_retry": True}
+    # Named executor failures (DNS/TLS/redirects/crash,
+    # crazy169) keep their identity; certificate is human.
+    _kind = _failure_kind(error) \
+        if isinstance(error, str) else None
+    if _kind:
+        out["failure_kind"] = _kind
+        if _kind == "certificate":
+            out["human_required"] = True
     out.update(extra)
     return out
 
@@ -219,11 +227,150 @@ _SECRET_QUERY_KEYS = frozenset((
     "api_key", "apikey", "session", "session_id", "sid",
     "code", "otp", "cvv", "pin", "signature", "sig", "key",
     "email", "phone", "mobile", "telephone", "aadhaar",
-    "aadhar", "ssn", "iban"))
+    "aadhar", "ssn", "iban", "bearer", "jwt", "csrf",
+    "xsrf", "client_id", "sessionid", "phpsessid",
+    "jsessionid", "account_number", "dob", "date_of_birth",
+    "refresh", "pan", "upi", "totp", "mfa", "credential",
+    "credentials",
+    # crazy233: seed/mpin/biometric/health/financial query
+    # values are credentials/PII like otp/pan above.
+    "seed", "mpin", "biometric", "face_template",
+    "credit_score", "bank_balance", "medical_record",
+    "location_history", "keystore",
+    # crazy241: signed-URL access ids, OAuth state/nonce,
+    # magic links, tracking ids and identity/financial PII
+    # are credentials/PII like token/pan above; identity
+    # params (q/page/v/user_id) stay readable.
+    "aws_access_key_id", "google_access_id", "access_key_id",
+    "magic_link", "login_hint", "state", "nonce",
+    "fingerprint", "device_id", "cvv2", "card_expiry",
+    "expiry", "passport", "voter_id", "driving_license",
+    "driving_licence", "salary", "income",
+    # crazy249: recovery/backup/home-location/gstin values
+    # are credentials/PII like seed/salary above.
+    "recovery_phrase", "backup_codes", "home_location",
+    "gstin", "imei", "criminal_record",
+    # crazy259: wallet/seed-phrase synonyms, bank routing,
+    # home address, security-answer, health and precise
+    # geo values are credentials/PII like the above;
+    # order/tracking ids stay readable identity.
+    "mnemonic", "swift", "bic", "routing_number",
+    "wallet_address", "home_address", "residential_address",
+    "maiden_name", "security_answer", "security_question",
+    "blood_group", "diagnosis", "prescription",
+    "latitude", "longitude", "gps_location",
+    "current_location", "pincode", "insurance_number",
+    "policy_number",
+    # crazy280: voter/credit/sensitive-attribute/biometric
+    # values are PII like the above; q/sort/category stay.
+    "epic", "epic_number", "cibil", "cibil_score",
+    "credit_limit", "loan_balance", "loan_amount",
+    "religion", "caste", "sexual_orientation",
+    "political_party", "hiv_status", "pregnancy",
+    "voice_print", "voiceprint", "retina_scan",
+    "dna_profile",
+    # crazy297: family/medical/biometric/device/vehicle/
+    # cookie/saml values are PII like the above; engine/q/
+    # category stay readable identity.
+    "vpa", "beneficiary", "nominee", "guardian_name",
+    "mother_name", "father_name", "spouse_name",
+    "emergency_contact", "blood_type", "medical_history",
+    "therapy_notes", "touch_id", "iris_scan", "palm_print",
+    "gait", "advertising_id", "idfa", "gaid", "imsi",
+    "vin", "chassis_number", "engine_number",
+    "registration_number", "tax_id", "tin", "ssn_last4",
+    "anniversary", "wedding_date", "refresh_cookie",
+    "saml_response",
+    # crazy314: expiry/geo/finance/health/gender values
+    # are PII like the above; size/brand/price stay.
+    "expiry_date", "coordinates", "net_worth", "emi",
+    "heart_rate", "weight", "height", "gender_identity",
+    # crazy350: broad-word amount/bill/room/seat/ticket/
+    # branch/job/company values are PII by exact key;
+    # order/tracking ids and colour/size stay readable.
+    "step_count", "water_intake", "lab_report",
+    "water_bill", "room_number", "seat_number",
+    "ticket_number", "order_amount", "payment_amount",
+    "transaction_amount", "refund_amount", "branch_name",
+    "job_title", "company_name"))
 _SECRET_QUERY_PARTS = frozenset((
     "token", "password", "passwd", "pwd", "passphrase",
-    "passcode", "secret", "otp", "cvv", "session", "auth",
-    "signature", "aadhaar", "aadhar"))
+    "passcode", "secret", "otp", "totp", "mfa", "cvv",
+    "session", "auth", "signature", "credential",
+    "credentials", "aadhaar", "aadhar", "bearer", "csrf",
+    "xsrf", "email", "phone", "mobile", "dob", "birth",
+    "account", "seed", "mpin", "biometric", "keystore",
+    "magic", "nonce", "fingerprint", "passport", "voter",
+    "salary", "income", "cvv2", "recovery", "backup",
+    "gstin", "imei", "criminal", "menstrual",
+    "disability",
+    # crazy267: face/live-location/upi/health/bank/mac/gps
+    # query and path-segment values are PII like the above.
+    "face", "live", "upi", "health", "bank", "mac", "gps",
+    # crazy272: ifsc/wallet/ration/dl/pan/customer/serial/
+    # sim query and path-segment values are PII like above.
+    "ifsc", "wallet", "ration", "dl", "pan", "customer",
+    "serial", "sim",
+    # crazy280 sensitive-attribute/financial parts.
+    "epic", "cibil", "religion", "caste", "hiv",
+    "pregnancy", "pregnant", "voiceprint", "retina",
+    "dna", "sexual", "political", "credit", "loan",
+    # crazy288: bare location/card/address query values
+    # are PII like live-location/home-address above.
+    "location", "card", "address",
+    # crazy297 PII parts (exact split parts only).
+    "vpa", "beneficiary", "nominee", "guardian", "mother",
+    "father", "spouse", "emergency", "blood", "medical",
+    "therapy", "iris", "palm", "gait", "advertising",
+    "idfa", "gaid", "imsi", "vin", "chassis", "ssn",
+    "anniversary", "wedding", "cookie", "saml",
+    # crazy305 PII parts (exact split parts only):
+    # pnr/employee/student/roll/uan/demat/folio/cheque/
+    # passbook/history/marksheet query values are PII.
+    "pnr", "employee", "student", "roll", "uan",
+    "demat", "folio", "cheque", "passbook", "history",
+    "marksheet",
+    # crazy314 PII parts (exact split parts only).
+    "expiry", "coordinates", "worth", "heart", "weight",
+    "height", "gender",
+    # crazy323 PII parts (exact split parts only):
+    # ctc/offer/flat/payroll/contacts/exam/bill/claim/
+    # hra/transcript/school/college/hostel/redis/esim/
+    # train/amazon/gas/bsb/timesheet/leave/gratuity/
+    # rent/fir/farmer query values are PII like above.
+    "ctc", "offer", "flat", "payroll", "contacts",
+    "exam", "electricity", "insurance", "claim", "hra",
+    "transcript", "school", "college", "hostel", "redis",
+    "esim", "train", "amazon", "gas", "bsb", "timesheet",
+    "leave", "gratuity", "rent", "fir", "farmer",
+    # crazy332 PII parts (exact split parts only):
+    # geo/health/family/status/finance query values.
+    "latitude", "longitude", "cholesterol", "glucose",
+    "medication", "allergy", "marital", "tax", "mortgage",
+    "private", "diary", "hometown", "nationality", "visa",
+    "religious", "fertility", "bmi", "insulin",
+    "vaccination", "child", "bonus", "equity", "pf",
+    "arrest", "immigration", "citizenship", "employer",
+    # crazy341 PII parts (exact split parts only):
+    # fee/scholarship/pmjay/eshram/digilocker/hotel/
+    # fastag/spo2/ultrasound/netbanking/premium/gst/
+    # udyam/wife/signal/apple/native/resignation/
+    # form16/puc/meter query values are PII like above.
+    "fee", "receipt", "scholarship", "pmjay", "eshram",
+    "digilocker", "hotel", "booking", "fastag", "spo2",
+    "ultrasound", "netbanking", "premium", "gst", "udyam",
+    "wife", "signal", "apple", "native", "resignation",
+    "form16", "puc", "meter",
+    # crazy350 PII parts (exact split parts only):
+    # health/mood/doctor/hospital/prescription/lab-image/
+    # emi/licence/land/survey/plot/sibling/grade/
+    # attendance/occupation/shift query values are PII.
+    "sleep", "calorie", "calories", "protein", "mood",
+    "stress", "anxiety", "depression", "doctor",
+    "hospital", "prescription", "xray", "mri", "emi",
+    "licence", "license", "land", "survey", "plot",
+    "sibling", "grade", "attendance", "occupation",
+    "shift"))
 
 
 def _secret_query_key(key) -> bool:
@@ -237,7 +384,14 @@ def _secret_query_key(key) -> bool:
     if not isinstance(key, str) or not key:
         return False
     try:
-        decoded = unquote_plus(key)
+        decoded = key
+        # Double-encoded keys (%2574oken) decode to the same
+        # credential name a server would read (crazy149).
+        for _ in range(3):
+            nxt = unquote_plus(decoded)
+            if nxt == decoded:
+                break
+            decoded = nxt
     except Exception:
         decoded = key
     decoded = decoded.strip().rstrip("[]")
@@ -249,7 +403,8 @@ def _secret_query_key(key) -> bool:
     parts = [part for part in norm.split("_") if part]
     if any(part in _SECRET_QUERY_PARTS for part in parts):
         return True
-    return norm.endswith(("_key", "_code", "_pass"))
+    return norm.endswith(("_key", "_code", "_pass",
+                          "_access_id", "_key_id"))
 
 
 def _redact_url(url):
@@ -266,21 +421,41 @@ def _redact_url(url):
             # Rewrite only secret values so every other param
             # keeps its exact encoding.  The key is judged
             # decoded: "%74oken=" is the token param.
-            from urllib.parse import unquote_plus
+            import re as _re2
             kept = []
-            for pair in raw.split("&"):
+            # ";" is a query separator too (?a=1;token=x).
+            for pair in _re2.split(r"([&;])", raw):
+                if pair in ("&", ";"):
+                    kept.append(pair)
+                    continue
                 key, eq, _value = pair.partition("=")
                 if eq and _secret_query_key(key):
                     pair = key + "=[redacted]"
                 kept.append(pair)
-            return "&".join(kept)
+            return "".join(kept)
 
         def _scrub_path(path):
             # Matrix params (";token=...") carry credentials
             # exactly like query params (crazy129).
             out = []
+            _prev_secret = False
             for segment in path.split("/"):
                 head, sep, matrix = segment.partition(";")
+                # /token/<value>, /api-key/<value>: the segment
+                # after a secret-named segment IS the credential.
+                if _prev_secret and head:
+                    head = "[redacted]"
+                    segment = head + (sep + matrix if sep else "")
+                # /reset/<token>, /verify/<token>: a one-time
+                # link's next segment is the credential even
+                # though the segment name is a verb (crazy177).
+                _prev_secret = _secret_query_key(head) or \
+                    head.lower() in (
+                        "reset", "verify", "confirm", "activate",
+                        "magic", "invite", "recovery",
+                        # Auth/callback/login path segment
+                        # (crazy297) carries the credential.
+                        "auth", "callback", "login")
                 if sep:
                     kept = []
                     for pair in matrix.split(";"):
@@ -303,12 +478,43 @@ def _redact_url(url):
         # id=7); benign components pass byte-identical.
         from friday.secrets_text import redact as _redact
 
+        def _nested(value):
+            # Nested redirect target (crazy280):
+            # ?next=/reset/<key> carries the one-time
+            # credential in its path segment, exactly like
+            # a top-level /reset/<key> path.
+            import re as _re3
+            value = _re3.sub(
+                r"/(reset|verify|confirm|activate|magic|"
+                r"invite|recovery|token|auth|callback|"
+                r"login)/[^/&\s]+",
+                r"/\1/[redacted]", value)
+            # Percent-encoded nested path (crazy297):
+            # %2Freset%2F<key> is the same redirect target.
+            return _re3.sub(
+                r"(%2[fF](?:reset|verify|confirm|activate|"
+                r"magic|invite|recovery|token|auth|callback|"
+                r"login)%2[fF])[^/&%\s]+",
+                r"\1[redacted]", value)
+
         def _redact_pairs(raw):
             out = []
             for pair in raw.split("&"):
                 key, eq, value = pair.partition("=")
                 if eq and value != "[redacted]":
-                    pair = key + "=" + _redact(value)
+                    pair = key + "=" + _redact(_nested(value))
+                elif not eq:
+                    # Fragment-path / colon / double-encoded
+                    # forms ("#/reset/<key>", "#token:<key>",
+                    # "?token%3D<key>") carry the secret with
+                    # no "=" to split on (crazy161): judge
+                    # the whole segment as text, and a
+                    # secret-named colon key by its name.
+                    ckey, colon, cvalue = pair.partition(":")
+                    if colon and _secret_query_key(ckey):
+                        pair = ckey + ":[redacted]"
+                    else:
+                        pair = _redact(_nested(pair))
                 out.append(pair)
             return "&".join(out)
 
@@ -354,6 +560,24 @@ def _wall_kind(url, title="", text=""):
                            type(exc).__name__)
             segments = [s.lower().split(".")[0].split("?")[0]
                         for s in url.split("/") if s]
+    # Email/phone verification identity (crazy332): the
+    # generic verification-wall check named these captcha;
+    # the channel is the read-back the human needs.
+    if _re.search(r"^email verification required\.?$", hay):
+        return "email verification"
+    if _re.search(
+            r"^phone verification required\.?$|"
+            r"^verify your phone\.?$", hay):
+        return "phone verification"
+    # Age/identity verification identity (crazy350): the
+    # generic verification-wall check named these captcha;
+    # the gate kind is the read-back the human needs.
+    if _re.search(r"^age verification required\.?$", hay):
+        return "age gate"
+    if _re.search(
+            r"^(?:identity|document) verification "
+            r"required\.?$", hay):
+        return "identity verification"
     try:
         from friday.capabilities.verification_wall import (
             _WALL_TEXT_RE, _url_is_wall)
@@ -366,25 +590,823 @@ def _wall_kind(url, title="", text=""):
         logger.warning("captcha wall check failed (%s)",
                        type(exc).__name__)
         return "captcha"
+    # Article-shaped title (crazy314): a guide/explained/
+    # how-to title is content about a wall, not the wall;
+    # body text still judges as a wall surface below.
+    _title_low = " ".join(
+        str(title or "").replace("\u2019", "'").split()).lower()
+    if _title_low and not str(text or "").strip() and (
+            _re.match(r"(?:how to|guide to)\b", _title_low) or
+            # How-it-works / examples / false-positives
+            # article shapes (crazy350) are content about
+            # a wall, not the wall itself.
+            _re.match(r"how\b.*\bworks?$", _title_low) or
+            _re.search(
+                r"\b(?:guide|explained|patterns|tutorial|"
+                r"appeal process|strategy|recipes|enjoy|"
+                r"design|ux|examples|false positives)\b",
+                _title_low)):
+        return None
+    if _re.search(
+            r"connection is not private|err_cert|"
+            r"certificate (error|invalid|expired)|"
+            r"your connection is not secure", hay):
+        return "certificate"
+    # Executor failure surfaces (crazy169): an error page is
+    # not the requested content, whatever title it wears.
+    if _re.search(
+            r"err_name_not_resolved|dns_probe|"
+            r"server ip address could not be found|"
+            r"this site can't be reached|"
+            r"this site can’t be reached", hay):
+        return "dns failure"
+    if _re.search(
+            r"err_too_many_redirects|too many redirects",
+            hay):
+        return "too many redirects"
+    if _re.search(
+            r"aw, snap|page crashed|tab crashed|"
+            r"err_connection_refused|"
+            r"connection (was )?refused", hay):
+        return "page crashed" if "snap" in hay or \
+            "crashed" in hay else "connection refused"
+    if _re.search(
+            r"checking your browser(?! history| guide)|"
+            r"verify you are human|"
+            r"are you a robot", hay):
+        return "captcha"
+    # Executor/transport surfaces (crazy187): TLS, timeout,
+    # reset, offline, proxy and empty-response error pages
+    # are not the requested content; challenge-shaped
+    # evidence only, so articles about TLS/offline/rate
+    # limits stay content.
+    if _re.search(
+            r"err_ssl|ssl protocol error|"
+            r"your clock is (ahead|behind)", hay):
+        return "certificate"
+    if _re.search(
+            r"err_connection_timed_out|"
+            r"connection timed out", hay):
+        return "connection timed out"
+    if _re.search(r"err_connection_reset|"
+                  r"connection was reset", hay):
+        return "connection reset"
+    if _re.search(
+            r"err_internet_disconnected|you are offline|"
+            r"you're offline|currently offline|"
+            r"^no internet\b|no internet connection", hay):
+        return "offline"
+    if _re.search(
+            r"err_tunnel_connection_failed|"
+            r"err_proxy_connection_failed|"
+            r"proxy (server )?(connection )?failed", hay):
+        return "proxy failure"
+    if _re.search(r"err_empty_response|"
+                  r"sent no data", hay):
+        return "empty response"
+    if _re.search(r"err_address_unreachable|"
+                  r"address is unreachable", hay):
+        return "address unreachable"
+    if _re.search(r"this page isn't working|"
+                  r"this page isn’t working", hay):
+        return "page error"
+    if _re.search(
+            r"too many requests"
+            r"(?!\s*:?\s*(?:how|guide|explained|"
+            r"error\s+(?:guide|explained)))|"
+            r"rate limit exceeded"
+            r"(?!\s+(?:error\s+)?(?:explained|guide|"
+            r"history))|err_too_many_requests|"
+            r"^rate limited\.?$|"
+            r"you have been rate limited", hay):
+        return "rate limit"
+    if _re.search(
+            r"two-factor authentication required|"
+            r"two factor authentication required|"
+            r"enter the code we sent|"
+            r"verification code (was )?sent|"
+            r"check your (email|phone) for a "
+            r"verification code", hay):
+        return "verification code"
+    if _re.search(
+            r"this (video|content|post) is private|"
+            r"private content", hay):
+        return "private content"
+    if _re.search(
+            r"^access denied\b|"
+            r"403 forbidden(?! city| guide| history)|"
+            r"err_blocked_by_client", hay):
+        return "access denied"
+    # Challenge/account/browser-capability/error surfaces
+    # (crazy205): anchored challenge shapes only, so
+    # articles about CAPTCHAs, queues, maintenance or
+    # identity stay content, not walls.
+    if _re.search(
+            r"^just a moment(?:\.\.\.|\.|$)|"
+            r"attention required.*cloudflare|"
+            r"cloudflare.*attention required|"
+            r"bot (was )?detected|automated (traffic|access)|"
+            r"ddos protection|checking if the site connection "
+            r"is secure", hay):
+        return "captcha"
+    if _re.search(
+            r"(?:^|please )enable javascript"
+            r"(?!\s+(?:tutorial|guide|explained))|"
+            r"javascript is disabled|"
+            r"javascript (is )?required|please turn on "
+            r"javascript", hay):
+        return "javascript disabled"
+    if _re.search(
+            r"enable cookies|cookies are disabled|"
+            r"cookies (are )?required|please turn on cookies",
+            hay):
+        return "cookies disabled"
+    if _re.search(
+            r"unsupported browser|browser not supported"
+            r"(?!\s+(?:message|guide|history|explained))|"
+            r"browser is not supported|update your browser|"
+            r"your browser is out of date", hay):
+        return "unsupported browser"
+    if _re.search(r"account (has been )?suspended|"
+                  r"your account is suspended", hay):
+        return "account suspended"
+    if _re.search(r"account (has been )?locked|"
+                  r"your account is locked", hay):
+        return "account locked"
+    if _re.search(r"too many (login )?attempts", hay):
+        return "rate limit"
+    if _re.search(
+            r"unusual activity|verify your identity|"
+            r"confirm your identity|"
+            r"^security check\b(?! explained)|"
+            r"security check required", hay):
+        return "security check"
+    if _re.search(
+            r"^waiting room\b|you are in (a|the) queue|"
+            r"queue-it|your place in line", hay):
+        return "queue"
+    if _re.search(
+            r"server maintenance|under maintenance|"
+            r"scheduled maintenance|down for maintenance",
+            hay):
+        return "maintenance"
+    if _re.search(
+            r"^(500|502|503|504)\b|internal server error|"
+            r"bad gateway|service unavailable|"
+            r"gateway time-?out", hay):
+        return "server error"
+    if _re.search(r"^404\b|404 not found|"
+                  r"^page not found\b", hay):
+        return "not found"
+    if _re.search(
+            r"domain (is )?for sale|"
+            r"parked domain(?! investing| guide| history)|"
+            r"(?:this )?domain is parked\.?$|"
+            r"^domain parked\.?$|"
+            r"domain has expired|this domain.*expired", hay):
+        return "parked domain"
+    if _re.search(
+            r"mixed content (was )?blocked|"
+            r"^insecure connection\b|"
+            r"connection is not secure", hay):
+        return "insecure content"
+    if _re.search(
+            r"deceptive site|dangerous site|malware "
+            r"(warning|ahead|detected)|phishing "
+            r"(detected|warning|site)|site ahead contains "
+            r"(malware|harmful)", hay):
+        return "dangerous site"
+    if _re.search(r"^download blocked\b|"
+                  r"download was blocked", hay):
+        return "download blocked"
+    # Gate/error surfaces (crazy224): anchored challenge
+    # shapes only, so articles about ad blockers, VPNs,
+    # consent forms or construction stay content.
+    if _re.search(r"^401\b|401 unauthorized", hay):
+        return "login"
+    if _re.search(r"^410\b|410 gone", hay):
+        return "not found"
+    if _re.search(
+            r"^region restricted\b(?! content policy)|"
+            r"content (is )?restricted in your "
+            r"(country|region)", hay):
+        return "region block"
+    if _re.search(
+            r"^vpn (detected|blocked)\b(?! in )|"
+            r"disable your vpn to continue|"
+            r"vpn use is not allowed", hay):
+        return "vpn blocked"
+    if _re.search(
+            r"ad ?blocker (detected|is on)"
+            r"(?!\s*:?\s*(?:what|guide|design|explained|"
+            r"message))|"
+            r"(disable|turn off) (your )?ad ?block(er)?"
+            r"( to continue)?\b|"
+            r"please (disable|turn off) your ad ?blocker",
+            hay):
+        return "ad blocker"
+    if _re.search(
+            r"prove you('re| are) not a (robot|bot)|"
+            r"^human verification"
+            r"(?!\s+(?:captcha\s+)?(?:history|guide|"
+            r"explained))\b|"
+            r"^robot check(\b required)?\.?$|"
+            r"^attention required\.?$", hay):
+        return "captcha"
+    if _re.search(r"^request blocked\b|"
+                  r"your request (was|has been) blocked",
+                  hay):
+        return "access denied"
+    if _re.search(r"^temporarily unavailable\b|"
+                  r"service (is )?temporarily unavailable",
+                  hay):
+        return "server error"
+    if _re.search(
+            r"^under construction\.?$|"
+            r"(site|page|website) is under construction",
+            hay):
+        return "under construction"
+    if _re.search(
+            r"^consent required\b|"
+            r"cookie consent (is )?required|"
+            r"accept cookies to continue", hay):
+        return "cookie consent"
+    if _re.search(r"^verify to continue\b|"
+                  r"^one more step\.?$", hay):
+        return "security check"
+    if _re.search(r"^premium content\.?$|"
+                  r"this content is for premium", hay):
+        return "paywall"
+    if _re.search(r"^site can't be reached\b", hay):
+        return "dns failure"
+    # Expired/closed/queue/sold/private/copyright/DRM/
+    # challenge surfaces (crazy241): anchored shapes only,
+    # so articles about expired links, sold-out tickets,
+    # private-video editing or DRM stay content.
+    if _re.search(
+            r"^(?:this )?(?:link|invite|token) (?:has )?"
+            r"expired\.?$|^expired link\.?$", hay):
+        return "link expired"
+    if _re.search(r"^registration (?:is )?closed\.?$",
+                  hay):
+        return "registration closed"
+    if _re.search(r"^(?:form|survey) (?:is )?closed\.?$",
+                  hay):
+        return "form closed"
+    if _re.search(r"^you are in (?:a |the )?queue\b|"
+                  r"^in queue\.?$", hay):
+        return "queue"
+    if _re.search(r"^sold out\.?$", hay):
+        return "sold out"
+    if _re.search(r"^private (?:video|content|post)\.?$",
+                  hay):
+        return "private content"
+    if _re.search(r"^members[- ]only content\.?$", hay):
+        return "paywall"
+    if _re.search(
+            r"^copyright blocked\.?$|"
+            r"blocked on copyright grounds", hay):
+        return "copyright blocked"
+    if _re.search(r"^drm protected\.?$|"
+                  r"drm protection required", hay):
+        return "drm protected"
+    if _re.search(r"^(?:licen[cs]e) (?:has )?expired\.?$",
+                  hay):
+        return "license expired"
+    if _re.search(r"^read[- ]only mode\.?$", hay):
+        return "read-only"
+    if _re.search(r"^degraded (?:performance|service)\.?$",
+                  hay):
+        return "degraded"
+    if _re.search(
+            r"^(?:cloudflare|turnstile|hcaptcha) "
+            r"(?:challenge|verification)\.?$|"
+            r"^please wait while we verify\b", hay):
+        return "captcha" if "verify" not in hay else \
+            "security check"
+    if _re.search(
+            r"^access to this (?:page|site|content) is "
+            r"restricted\.?$", hay):
+        return "access denied"
+    if _re.search(
+            r"account (?:has been )?disabled"
+            r"(?! recovery| guide| explained)|"
+            r"your account is disabled", hay):
+        return "account disabled"
+    if _re.search(r"^email not verified\.?$|"
+                  r"verify your email to continue", hay):
+        return "email verification"
+    if _re.search(r"^passkey required\.?$", hay):
+        return "verification code"
+    if _re.search(r"he's dead, jim|^page unresponsive\.?$",
+                  hay):
+        return "page crashed" if "dead" in hay else \
+            "page unresponsive"
+    if _re.search(r"^offline\.?$", hay):
+        return "offline"
+    # HTTP/status and gate surfaces (crazy259): anchored
+    # shapes only, so articles about timeouts, waitlists,
+    # suspended hosting or 2FA stay content, not walls.
+    if _re.search(r"^402 payment required\.?$|"
+                  r"^payment required\.?$", hay):
+        return "paywall"
+    if _re.search(r"^408\b|408 request timeout|"
+                  r"^request timeout\.?$", hay):
+        return "connection timed out"
+    if _re.search(r"^413\b|413 payload too large|"
+                  r"^payload too large\.?$", hay):
+        return "payload too large"
+    if _re.search(r"^423\b|423 locked|^locked\.?$", hay):
+        return "locked"
+    if _re.search(r"^426\b|426 upgrade required|"
+                  r"^upgrade required\.?$", hay):
+        return "upgrade required"
+    if _re.search(r"^451\b|451 unavailable for legal|"
+                  r"^unavailable for legal reasons\.?$", hay):
+        return "legal block"
+    if _re.search(r"^coming soon\.?$", hay):
+        return "coming soon"
+    if _re.search(r"^join the waitlist\.?$|^waitlist\.?$",
+                  hay):
+        return "waitlist"
+    if _re.search(r"^invite only\.?$", hay):
+        return "invite only"
+    if _re.search(r"^18\+ only\.?$|^21\+ only\.?$", hay):
+        return "age gate"
+    if _re.search(r"^site suspended\.?$|"
+                  r"this site has been suspended", hay):
+        return "site suspended"
+    if _re.search(r"^security verification\.?$", hay):
+        return "security check"
+    if _re.search(r"^two-factor authentication\.?$|"
+                  r"^two factor authentication\.?$|"
+                  r"^enter verification code\.?$", hay):
+        return "verification code"
+    if _re.search(r"^check your email to verify\.?$|"
+                  r"^confirm your email\.?$", hay):
+        return "email verification"
+    # Session/banned/queue/maintenance/KYC gates
+    # (crazy280): anchored challenge shapes only, so
+    # articles about bans, queues or KYC stay content.
+    if _re.search(
+            r"^(?:your )?session (?:has )?timed out\.?$|"
+            r"^you have been logged out\.?$|"
+            r"^logged out(?: successfully)?\.?$|"
+            r"^login to view\.?$|"
+            r"^register to continue\.?$", hay):
+        return "login"
+    if _re.search(
+            r"^(?:your )?account (?:is |has been )?banned\.?$|"
+            r"^account banned\.?$", hay):
+        return "account banned"
+    if _re.search(
+            r"^ip (?:address )?banned\.?$|"
+            r"^your ip has been blocked\.?$", hay):
+        return "ip blocked"
+    if _re.search(
+            r"^you are in a virtual queue\.?$|"
+            r"^virtual queue\.?$|"
+            r"^queue position:?\s*\d+\.?$", hay):
+        return "queue"
+    if _re.search(
+            r"^(?:site is in )?maintenance mode\.?$|"
+            r"^maintenance in progress\.?$", hay):
+        return "maintenance"
+    if _re.search(
+            r"^kyc (?:verification )?required\.?$|"
+            r"^complete (?:your )?kyc\.?$|"
+            r"^identity documents required\.?$|"
+            r"^document verification required\.?$", hay):
+        return "identity verification"
+    if _re.search(
+            r"^subscriber only\.?$|^paid content\.?$", hay):
+        return "paywall"
+    # Paywall/region/device/payment/phone/identity/
+    # password/terms/quota/discontinued/invite/IP/bot/
+    # human-check gates (crazy297): anchored shapes only,
+    # so articles about payments, devices or quotas stay
+    # content, not walls.
+    if _re.search(
+            r"^pay to continue reading\.?$|"
+            r"^unlock this article\.?$", hay):
+        return "paywall"
+    if _re.search(
+            r"^geographic restriction\.?$|"
+            r"^region not supported\.?$", hay):
+        return "region block"
+    if _re.search(
+            r"^too many devices\.?$|"
+            r"^device limit reached\.?$|"
+            r"^concurrent streams? limit\.?$", hay):
+        return "device limit"
+    if _re.search(r"^account on hold\.?$", hay):
+        return "account on hold"
+    if _re.search(
+            r"^payment failed\.?$|^billing problem\.?$|"
+            r"^update payment method\.?$", hay):
+        return "payment failed"
+    if _re.search(
+            r"^verify your phone number\.?$|"
+            r"^phone verification\.?$", hay):
+        return "phone verification"
+    if _re.search(
+            r"^identity check required\.?$|"
+            r"^document verification\.?$|"
+            r"^liveness check\.?$", hay):
+        return "identity verification"
+    if _re.search(
+            r"^suspicious login attempt\.?$|"
+            r"^new device login\.?$|"
+            r"^unrecognized device\.?$", hay):
+        return "security check"
+    if _re.search(r"^password expired\.?$", hay):
+        return "password expired"
+    if _re.search(
+            r"^password reset required\.?$|"
+            r"^change your password\.?$", hay):
+        return "password reset"
+    if _re.search(
+            r"^accept updated terms\.?$|"
+            r"^terms update\.?$", hay):
+        return "terms update"
+    if _re.search(
+            r"^cookie preferences\.?$|"
+            r"^manage cookies\.?$|"
+            r"^we value your privacy\.?$", hay):
+        return "cookie consent"
+    if _re.search(
+            r"^quota exceeded\.?$|"
+            r"^data limit exceeded\.?$|"
+            r"^bandwidth limit\.?$", hay):
+        return "quota exceeded"
+    if _re.search(r"^storage full\.?$", hay):
+        return "storage full"
+    if _re.search(
+            r"^(?:service|product) discontinued\.?$|"
+            r"^app deprecated\.?$", hay):
+        return "discontinued"
+    if _re.search(
+            r"^(?:beta|early) access only\.?$|"
+            r"^(?:whitelist|allowlist) only\.?$", hay):
+        return "invite only"
+    if _re.search(r"^ip address blocked\.?$", hay):
+        return "ip blocked"
+    if _re.search(
+            r"^access from your location is blocked\.?$",
+            hay):
+        return "access denied"
+    if _re.search(
+            r"^bot traffic detected\.?$|"
+            r"^human check\.?$|^are you human\??$|"
+            r"^confirm you are human\.?$|"
+            r"^verifying your browser\.?$", hay):
+        return "captcha"
+    if _re.search(
+            r"^security challenge\.?$|"
+            r"^checking your connection\.?$", hay):
+        return "security check"
+    if _re.search(r"^redirecting to login\.?$", hay):
+        return "login"
+    # Robot/rate/account/membership/unavailable/parked/
+    # email/code/session/certificate/dangerous/payment/
+    # stock/licence gates (crazy314): anchored shapes
+    # only, so articles about them stay content.
+    if _re.search(
+            r"^verify you(?:'re| are) not a robot\.?$|"
+            r"^verify you are not a bot\.?$", hay):
+        return "captcha"
+    if _re.search(r"^slow down\.?$", hay):
+        return "rate limit"
+    if _re.search(r"^try again later\.?$", hay):
+        return "server error"
+    if _re.search(r"^account restricted\.?$", hay):
+        return "account restricted"
+    if _re.search(r"^account terminated\.?$", hay):
+        return "account terminated"
+    if _re.search(r"^channel terminated\.?$", hay):
+        return "channel terminated"
+    if _re.search(
+            r"^membership required\.?$|^premium only\.?$|"
+            r"^members[- ]only video\.?$", hay):
+        return "paywall"
+    if _re.search(r"^adult content warning\.?$", hay):
+        return "age gate"
+    if _re.search(
+            r"^(?:content|video) unavailable\.?$|"
+            r"^currently unavailable\.?$", hay):
+        return "content unavailable"
+    if _re.search(
+            r"^stream offline\.?$|"
+            r"^live stream ended\.?$", hay):
+        return "stream offline"
+    if _re.search(r"^premiere soon\.?$", hay):
+        return "coming soon"
+    if _re.search(
+            r"^site parked\.?$|^expired domain\.?$", hay):
+        return "parked domain"
+    if _re.search(r"^verify your email\.?$", hay):
+        return "email verification"
+    if _re.search(
+            r"^enter the code\.?$|^one-time code\.?$|"
+            r"^security code required\.?$|"
+            r"^otp required\.?$", hay):
+        return "verification code"
+    if _re.search(r"^session timeout\.?$", hay):
+        return "login"
+    if _re.search(r"^connection not private\.?$", hay):
+        return "certificate"
+    if _re.search(r"^this file is dangerous\.?$", hay):
+        return "download blocked"
+    if _re.search(r"^virus detected\.?$", hay):
+        return "dangerous site"
+    if _re.search(
+            r"^insufficient funds\.?$|"
+            r"^balance too low\.?$|"
+            r"^(?:card|payment) declined\.?$", hay):
+        return "payment failed"
+    if _re.search(r"^out of stock\.?$", hay):
+        return "sold out"
+    if _re.search(r"^licen[cs]e required\.?$", hay):
+        return "license required"
+    # Subscription/private/removed/credential/not-found/
+    # server/network gates (crazy332): anchored shapes
+    # only, so articles about them stay content.
+    if _re.search(r"^login to download\.?$", hay):
+        return "login"
+    if _re.search(
+            r"^(?:subscription|trial) expired\.?$|"
+            r"^free trial ended\.?$", hay):
+        return "subscription expired"
+    if _re.search(r"^account deactivated\.?$", hay):
+        return "account deactivated"
+    if _re.search(r"^account closed\.?$", hay):
+        return "account closed"
+    if _re.search(
+            r"^profile private\.?$|"
+            r"^this account is private\.?$", hay):
+        return "private content"
+    if _re.search(
+            r"^(?:post|page) deleted\.?$|"
+            r"^(?:video|content) removed\.?$", hay):
+        return "content removed"
+    if _re.search(r"^copyright claim\.?$", hay):
+        return "copyright blocked"
+    if _re.search(r"^blocked in your country\.?$", hay):
+        return "region block"
+    if _re.search(
+            r"^too many downloads\.?$|"
+            r"^download limit reached\.?$", hay):
+        return "download limit"
+    if _re.search(
+            r"^(?:bandwidth|storage quota) exceeded\.?$",
+            hay):
+        return "quota exceeded"
+    if _re.search(
+            r"^security alert\.?$|"
+            r"^suspicious activity detected\.?$|"
+            r"^unusual sign-in activity\.?$", hay):
+        return "security check"
+    if _re.search(
+            r"^(?:password incorrect|incorrect password|"
+            r"invalid credentials)\.?$", hay):
+        return "invalid credentials"
+    if _re.search(
+            r"^(?:account|user|channel|video) not found\.?$",
+            hay):
+        return "not found"
+    if _re.search(
+            r"^server (?:busy|overloaded)\.?$|"
+            r"^database error\.?$", hay):
+        return "server error"
+    if _re.search(
+            r"^(?:connection|network) error\.?$", hay):
+        return "network error"
+    if _re.search(
+            r"^offline mode\.?$|^no connection\.?$", hay):
+        return "offline"
+    if _re.search(r"^dns error\.?$", hay):
+        return "dns failure"
+    if _re.search(r"^ssl error\.?$", hay):
+        return "certificate"
+    # Premium/expired/locked/blocked/OTP/forbidden gates
+    # (crazy350): anchored shapes only, so articles about
+    # them stay content, not walls.
+    if _re.search(
+            r"^premium required\.?$|"
+            r"^upgrade to premium\.?$", hay):
+        return "paywall"
+    if _re.search(
+            r"^(?:plan|membership) expired\.?$", hay):
+        return "subscription expired"
+    if _re.search(r"^profile locked\.?$", hay):
+        return "private content"
+    if _re.search(
+            r"^this video is unavailable\.?$", hay):
+        return "content unavailable"
+    if _re.search(r"^enter otp\.?$", hay):
+        return "verification code"
+    if _re.search(r"^login expired\.?$", hay):
+        return "login"
+    if _re.search(
+            r"^forbidden\.?$|^permission denied\.?$", hay):
+        return "access denied"
+    if _re.search(
+            r"^bandwidth limit exceeded\.?$", hay):
+        return "quota exceeded"
+    if _re.search(r"^connection reset\.?$", hay):
+        return "connection reset"
+    if _re.search(r"^host unreachable\.?$", hay):
+        return "address unreachable"
+    if _re.search(r"^name not resolved\.?$", hay):
+        return "dns failure"
+    if _re.search(r"^privacy error\.?$", hay):
+        return "certificate"
+    if _re.search(
+            r"^(?:video|content) blocked\.?$", hay):
+        return "content blocked"
+    if _re.search(r"^download expired\.?$", hay):
+        return "link expired"
+    if _re.search(r"^reset your password\.?$", hay):
+        return "password reset"
     if any(s in ("age-check", "age-gate", "age-verification",
                  "verify-age") for s in segments) or _re.search(
             r"are you (18|21) or older|verify your age|"
-            r"age verification|confirm your age", hay):
+            r"age verification"
+            r"(?!\s+(laws|history|guide|explained|news))|"
+            r"confirm your age|"
+            r"age[- ]restricted|"
+            r"must be (18|21)( or older|\+)?\b", hay):
         return "age gate"
     if _re.search(
             r"not available in your (country|region|market|"
-            r"area)|unavailable in your (country|region)", hay):
+            r"area)|unavailable in your (country|region)|"
+            r"not available in (india|the us|usa|the uk|"
+            r"europe|canada|australia|your area)\b|"
+            r"geo[- ]blocked|"
+            r"content (is )?blocked in your", hay):
         return "region block"
-    if any(s in ("paywall",) for s in segments) or _re.search(
+    if any(s in ("paywall", "subscribe", "members-only",
+                 "membership") for s in segments) or _re.search(
             r"subscribe to (continue|read|keep reading)|"
-            r"subscription required|paywall|"
-            r"this article is for subscribers", hay):
+            r"subscribe for (unlimited|full) access|"
+            r"subscription required|"
+            r"paywall(?!\s+(economics|news|guide|history|"
+            r"explained))|"
+            r"members only(?!\s+(club|history|guide))|"
+            r"reached your (free )?(article|story) limit|"
+            r"free articles? (remaining|left):?\s*0\b|"
+            r"this article is for subscribers|"
+            r"subscribe to unlock|only for premium members|"
+            r"premium members only|"
+            r"upgrade to (pro|premium) to continue|"
+            r"create (a free )?account to (continue|read)", hay):
         return "paywall"
     if any(s in ("login", "signin", "sign-in", "log-in",
                  "sign_in") for s in segments) or _re.search(
-            r"^(sign in|log in)\b|sign in to continue|"
-            r"log in to continue|login required", hay):
+            r"^(sign in|log in)\b|sign in to (continue|view|read)|"
+            r"log in to (continue|view|read)|login required|"
+            r"(this site|sign in|login) requires? (login|"
+            r"sign in)|sign in required|"
+            r"session (has )?expired"
+            r"(?! cookies| recipe| guide| explained|:|"
+            r"\s+ux)|"
+            r"sign in again|"
+            r"please (sign|log) in\b", hay):
         return "login"
+    return None
+
+
+def _failure_kind(error) -> Optional[str]:
+    """Executor failure identity from a browser error string
+    (crazy169): DNS/TLS/redirects/refused/crash are distinct
+    read-backs, not one landed-unknown blob. Certificate is
+    the human lane; the rest are honest failures."""
+    if not isinstance(error, str) or not error:
+        return None
+    low = error.lower()
+    for needle, kind in (
+            ("err_cert", "certificate"),
+            ("err_ssl", "certificate"),
+            ("certificate", "certificate"),
+            ("err_name_not_resolved", "dns failure"),
+            ("err_name_resolution_failed", "dns failure"),
+            ("dns_probe", "dns failure"),
+            ("err_connection_timed_out",
+             "connection timed out"),
+            ("err_timed_out", "connection timed out"),
+            ("err_aborted", "aborted"),
+            ("navigation timeout", "connection timed out"),
+            ("err_connection_reset", "connection reset"),
+            ("err_internet_disconnected", "offline"),
+            ("err_tunnel_connection_failed",
+             "proxy failure"),
+            ("err_proxy_connection_failed",
+             "proxy failure"),
+            ("err_empty_response", "empty response"),
+            ("err_address_unreachable",
+             "address unreachable"),
+            ("browser has been closed", "browser closed"),
+            ("context or browser has been closed",
+             "browser closed"),
+            ("err_blocked_by_client", "blocked by client"),
+            ("err_too_many_redirects", "too many redirects"),
+            ("too many redirects", "too many redirects"),
+            ("err_connection_refused", "connection refused"),
+            ("connection refused", "connection refused"),
+            ("target crashed", "page crashed"),
+            ("page crashed", "page crashed"),
+            ("aw, snap", "page crashed"),
+            # Executor error identity (crazy314): closed/
+            # changed/loop/blocked/denied/oversize/truncated/
+            # cache/file/scheme/port/url/protocol/timeout/
+            # proxy are distinct read-backs, never one blob.
+            ("err_connection_closed", "connection closed"),
+            ("err_network_changed", "network changed"),
+            ("err_redirect_loop", "too many redirects"),
+            ("err_blocked_by_response",
+             "blocked by response"),
+            ("err_access_denied", "access denied"),
+            ("err_response_headers_too_big",
+             "response too big"),
+            ("err_content_length_mismatch",
+             "content length mismatch"),
+            ("err_incomplete_chunked_encoding",
+             "incomplete response"),
+            ("err_cache_miss", "cache miss"),
+            ("err_file_not_found", "file not found"),
+            ("err_unknown_url_scheme", "unknown scheme"),
+            ("err_unsafe_port", "unsafe port"),
+            ("err_invalid_url", "invalid url"),
+            ("err_http2_protocol_error", "protocol error"),
+            ("err_quic_protocol_error", "protocol error"),
+            ("err_spdy_protocol_error", "protocol error"),
+            # Executor error identity (crazy332): DNS/
+            # socket/network/address/blocked/redirect/
+            # response/decode/protocol/resource/file/proxy/
+            # malware are distinct read-backs, never a blob.
+            ("err_http2_inadequate_transport_security",
+             "certificate"),
+            ("err_dns", "dns failure"),
+            ("err_connection_aborted", "connection aborted"),
+            ("err_connection_failed", "connection failed"),
+            ("err_socket_not_connected",
+             "socket not connected"),
+            ("err_network_io_suspended", "network suspended"),
+            ("err_address_invalid", "invalid address"),
+            ("err_blocked_by_administrator",
+             "blocked by administrator"),
+            ("err_unsafe_redirect", "unsafe redirect"),
+            ("err_too_many_retries", "too many retries"),
+            ("err_invalid_response", "invalid response"),
+            ("err_response_headers_multiple",
+             "invalid response"),
+            ("err_invalid_chunked_encoding",
+             "incomplete response"),
+            ("err_content_decoding_failed",
+             "content decoding failed"),
+            ("err_http2_ping_failed", "protocol error"),
+            ("err_quic_handshake_failed", "protocol error"),
+            ("err_insufficient_resources",
+             "insufficient resources"),
+            ("err_out_of_memory", "out of memory"),
+            ("err_file_too_big", "file too big"),
+            ("err_file_virus_infected", "virus infected"),
+            ("err_file_access_denied", "access denied"),
+            ("err_upload_file_changed",
+             "upload file changed"),
+            ("err_proxy_auth_requested",
+             "proxy authentication"),
+            ("err_mandatory_proxy", "proxy failure"),
+            ("err_malware_detected", "dangerous site"),
+            ("err_phishing_detected", "dangerous site"),
+            ("err_not_implemented", "not implemented"),
+            ("err_unexpected", "unexpected error"),
+            ("err_failed", "request failed"),
+            # Executor error identity (crazy350): http2/
+            # quic/ws protocol, http/name/throttle/socket/
+            # cert/pending/cache are distinct read-backs.
+            # Cache precedes the generic timeout needle so
+            # ERR_CACHE_LOCK_TIMEOUT is a cache error.
+            ("err_http2_stream", "protocol error"),
+            ("err_http2_frame", "protocol error"),
+            ("err_http2_compression", "protocol error"),
+            ("err_quic_too_many_rtos", "protocol error"),
+            ("err_ws_protocol", "protocol error"),
+            ("err_http_response_code_failure",
+             "http error"),
+            ("err_non_unique_name", "name conflict"),
+            ("err_ws_throttle", "websocket throttle"),
+            ("err_preconnect_max_socket", "socket limit"),
+            ("err_client_auth_cert", "certificate"),
+            ("err_origin_bound_cert", "certificate"),
+            ("err_ws_upgrade", "websocket upgrade"),
+            ("err_read_pending", "pending"),
+            ("err_write_pending", "pending"),
+            ("err_cache", "cache error"),
+            ("timeout", "connection timed out"),
+            ("err_no_supported_proxies", "proxy failure")):
+        if needle in low:
+            return kind
     return None
 
 
@@ -396,9 +1418,17 @@ def _pii_query(query) -> bool:
         return False
     if _re.search(r"[\w.+-]+@[\w-]+\.[\w.-]+", query):
         return True
-    digits = _re.sub(r"[\s-]", "", query)
+    # UPI handle (name@bank, no dot) and PAN are PII too.
+    if _re.search(r"[\w.+-]{2,}@[a-z]{3,}\b", query) or \
+            _re.search(r"\b[A-Z]{5}\d{4}[A-Z]\b", query):
+        return True
+    digits = _re.sub(r"[\s\-().]", "", query)
+    if _re.search(r"(?<!\d)(?:\+?91)?[6-9]\d{9}(?!\d)", digits):
+        return True
+    # Grouped Aadhaar (4-4-4) / card (4-4-4-4) shapes.
     return bool(_re.search(
-        r"(?<!\d)(?:\+?91)?[6-9]\d{9}(?!\d)", digits))
+        r"(?<!\d)\d{4}[\s-]\d{4}[\s-]\d{4}"
+        r"(?:[\s-]\d{4})?(?!\d)", query))
 
 
 def _private_host(host) -> bool:
@@ -406,16 +1436,53 @@ def _private_host(host) -> bool:
     if not isinstance(host, str) or not host:
         return False
     host = host.strip().lower().rstrip(".")
-    if host == "localhost" or host.endswith(".local"):
+    if host.startswith("[") and host.endswith("]"):
+        host = host[1:-1]
+    if host in ("localhost", "metadata.google.internal") \
+            or host.endswith((".local", ".localhost",
+                              ".internal")):
         return True
     import ipaddress
+
+    def _bad(ip):
+        return bool(ip.is_private or ip.is_loopback
+                    or ip.is_link_local or ip.is_reserved
+                    or ip.is_unspecified or ip.is_multicast
+                    or ip in ipaddress.ip_network(
+                        "100.64.0.0/10"))
     try:
-        ip = ipaddress.ip_address(host)
+        return _bad(ipaddress.ip_address(host))
     except ValueError:
+        pass
+    # inet_aton spellings browsers resolve: 2130706433,
+    # 0x7f.0.0.1, 0177.0.0.1, 127.1 (crazy149).
+    def _num(part):
+        try:
+            if part.startswith("0x"):
+                return int(part, 16)
+            if len(part) > 1 and part.startswith("0") \
+                    and part.isdigit():
+                return int(part, 8)
+            return int(part) if part.isdigit() else None
+        except ValueError:
+            return None
+    parts = host.split(".")
+    nums = [_num(p) for p in parts]
+    if not nums or any(n is None for n in nums) \
+            or len(nums) > 4:
         return False
-    return bool(ip.is_private or ip.is_loopback
-                or ip.is_link_local or ip.is_reserved
-                or ip.is_unspecified)
+    if len(nums) == 1:
+        return nums[0] <= 0xFFFFFFFF and _bad(
+            ipaddress.ip_address(nums[0]))
+    head, last = nums[:-1], nums[-1]
+    if any(not 0 <= n <= 255 for n in head) or \
+            not 0 <= last <= (1 << (8 * (5 - len(nums)))) - 1:
+        return False
+    value = 0
+    for n in head:
+        value = (value << 8) | n
+    value = (value << (8 * (5 - len(nums)))) | last
+    return _bad(ipaddress.ip_address(value))
 
 
 def _sponsored_text(text) -> bool:
@@ -428,9 +1495,14 @@ def _sponsored_text(text) -> bool:
     low = " ".join(text.strip().lower().split())
     return low.startswith((
         "sponsored", "ad ·", "ad -", "ad:", "ad ",
-        "[ad]", "(ad)", "promoted", "advertisement")) \
+        "[ad]", "(ad)", "promoted", "advertisement",
+        "paid partnership", "affiliate", "partner content",
+        "विज्ञापन")) \
         or low.endswith(("- sponsored", "· sponsored",
-                         "(sponsored)", "[sponsored]"))
+                         "(sponsored)", "[sponsored]",
+                         "- advertisement", "· advertisement",
+                         "(advertisement)", " advertisement",
+                         "- paid partnership"))
 
 
 def _viewport_wh(page):
@@ -465,6 +1537,32 @@ async def _locator_count(base):
     first = getattr(base, "first", base)
     count = await first.count()
     return first, count
+
+
+def _internal_url(url) -> bool:
+    """Internal/extension tab identity (crazy350): any
+    about:* page (about:blank stays a plain own tab) and
+    any *-extension:// page is a browser surface, not a
+    web page, whichever browser minted the scheme."""
+    if not isinstance(url, str):
+        return False
+    u = url.strip().lower()
+    if u == "about:blank":
+        return False
+    scheme = u.split(":", 1)[0] if ":" in u else ""
+    if scheme == "about" or scheme == "extension" or \
+            scheme.endswith("-extension"):
+        return True
+    return u.startswith((
+        "chrome://", "chrome-extension://", "devtools://",
+        "chrome-untrusted://", "edge://", "brave://",
+        "moz-extension://", "view-source:", "opera://",
+        "vivaldi://", "arc://", "isolated-app://",
+        "webui://", "file://", "data:", "blob:",
+        "chrome-search://", "safari://", "firefox://",
+        "tor://", "waterfox://", "librewolf://",
+        "floorp://", "zen://", "dia://", "filesystem:",
+        "jar:", "resource:", "javascript:"))
 
 
 class BrowserController:
@@ -1048,12 +2146,7 @@ class BrowserController:
             return url if isinstance(url, str) else ""
 
         def _is_internal(url):
-            u = url.strip().lower()
-            return u.startswith((
-                "chrome://", "chrome-extension://", "devtools://",
-                "chrome-untrusted://", "view-source:", "about:",
-                "data:", "javascript:", "file:")) \
-                and u != "about:blank"
+            return _internal_url(url)
 
         real = [pg for pg in pages
                 if _page_url(pg) and _page_url(pg) != "about:blank"
@@ -1670,6 +2763,26 @@ class BrowserController:
                         result["perception_error"] = (
                             "redirected to a different origin: "
                             f"{_land.hostname or 'unknown'}")
+                _req_parts = _split(url)
+                if _req_parts.username or _req_parts.password:
+                    # youtube.com@evil.example: the visible
+                    # name is userinfo, the host is another
+                    # site; identity spoof, human lane.
+                    result["partial"] = True
+                    result["human_required"] = True
+                    result["perception_error"] = (
+                        "url carries userinfo before the "
+                        "host; the named site may be a spoof")
+                _host = (_split(landed_url).hostname or "")
+                if "xn--" in _host:
+                    # Punycode/homoglyph host: warn, never
+                    # present it as the look-alike brand.
+                    result["partial"] = True
+                    result["punycode_host"] = True
+                    result.setdefault(
+                        "perception_error",
+                        "punycode host; verify it is not a "
+                        "homoglyph look-alike")
                 if _split(landed_url).path.lower().endswith(
                         ".pdf"):
                     # PDF viewer tab: content is not DOM;
@@ -1705,6 +2818,24 @@ class BrowserController:
                                result.get("title", ""))
             if _wall:
                 result["wall"] = _wall
+                if _wall in ("captcha", "verification code",
+                             "security check",
+                             "dangerous site"):
+                    # A challenge landing is the human's
+                    # lane even when it is exactly where
+                    # asked (crazy205); never solved or
+                    # claimed as reached content.
+                    result["human_required"] = True
+                if _wall in ("dns failure", "page crashed",
+                             "too many redirects",
+                             "connection refused",
+                             "certificate"):
+                    # Landed on an error surface: partial
+                    # failure read-back, never clean content.
+                    result["failure_kind"] = _wall
+                    result["partial"] = True
+                    if _wall == "certificate":
+                        result["human_required"] = True
                 if result.get("redirected") and \
                         _wall_kind(url) != _wall:
                     result["partial"] = True
@@ -1835,6 +2966,14 @@ class BrowserController:
                     except Exception:
                         href = ""
                         text_truncated += 1
+                    if href.strip().lower().startswith((
+                            "javascript:", "data:", "file:",
+                            "vbscript:", "chrome:",
+                            "chrome-extension:", "view-source:")):
+                        # A script/internal href is not a
+                        # navigable result identity.
+                        href = ""
+                        text_truncated += 1
                     _link = {
                         "text": entry["text"][:200],
                         "href": _redact_url(href)}
@@ -1952,6 +3091,13 @@ class BrowserController:
                     not isinstance(selector, str) or len(selector) > 1000)):
             self._error = "type text/selector missing or too long"
             return {"typed": "", "ok": False, "error": self._error}
+        from friday.secrets_text import contains_secret
+        if contains_secret(text):
+            self._error = ("type refused: secret-labelled "
+                           "value is the user's lane")
+            return {"typed": "", "typed_len": 0, "ok": False,
+                    "human_required": True,
+                    "error": self._error}
         async def _type():
             try:
                 _cur = self._page.url
@@ -2783,7 +3929,122 @@ class BrowserController:
                 for p in files):
             self._error = "upload paths missing or too many"
             return {"ok": False, "error": self._error}
+        if len({_os.path.abspath(p) for p in files}) != len(files):
+            self._error = "upload paths duplicate the same file"
+            return {"ok": False, "error": self._error}
         for p in files:
+            _base = p.replace("\\", "/").rsplit("/", 1)[-1].lower()
+            # Credential-store identity (crazy280): ssh key
+            # variants, browser credential stores, vaults,
+            # wallet/seed/password files and VPN/remote
+            # configs; a .pub public key stays clean.
+            _full = p.replace("\\", "/").lower()
+            if not _base.endswith(".pub") and (
+                    _base.startswith((
+                        ".env", "id_rsa", "id_ed25519",
+                        "id_ecdsa", "id_dsa", "credentials",
+                        ".npmrc", ".netrc", ".htpasswd",
+                        "auth.json", "wallet.", "mnemonic",
+                        "passwords.", "private_key",
+                        "seed.", "recovery_codes",
+                        # Cloud/browser-store/wallet identity
+                        # (crazy297): service-account and
+                        # token/session/cookie stores, seed
+                        # phrases and backup/2FA codes.
+                        ".pypirc", ".git-credentials",
+                        "service-account", "firebase-adminsdk",
+                        "google-credentials", "oauth_token",
+                        "refresh_token", "session.",
+                        "cookies.", "localstorage.",
+                        "history.", "places.", "logins.",
+                        "key4.", "cert9.", "secring",
+                        "keystore.", "utc--",
+                        "metamask", "seed_phrase",
+                        "backup_codes", "2fa_codes",
+                        "authenticator",
+                        # ssh/aws/token/keychain/browser-
+                        # store/identity-document identity
+                        # (crazy314): leaving the machine
+                        # is the user's grant decision.
+                        "known_hosts", "authorized_keys",
+                        "token.", "tokens.", "keystore",
+                        "keychain", "login.keychain",
+                        "passwd", "shadow",
+                        ".bash_history", ".zsh_history",
+                        "bookmarks.", "aadhaar",
+                        "pan_card", "passport.",
+                        "voter_id", "bank_statement",
+                        "salary_slip", "tax_return",
+                        "medical_report",
+                        "prescription",
+                        # Session-store/identity-document
+                        # identity (crazy332): licence/voter/
+                        # aadhar/pan/passport/passbook/cheque/
+                        # certificate/marksheet/transcript/
+                        # offer/payslip/tax/deed/agreement/
+                        # visa/insurance documents leaving
+                        # the machine are the user's grant.
+                        "sessionstore", "driving_licence",
+                        "driving_license", "voter_card",
+                        "aadhar", "pan.", "passport",
+                        "bank_passbook", "cheque",
+                        "income_certificate",
+                        "caste_certificate",
+                        "medical_certificate",
+                        "birth_certificate",
+                        "marriage_certificate", "marksheet",
+                        "transcript", "offer_letter",
+                        "payslip", "form16", "itr.",
+                        "property_deed", "rent_agreement",
+                        "visa_copy", "insurance_policy",
+                        "health_insurance",
+                        # Certificate/id-card/cheque/card
+                        # identity (crazy350): ration/
+                        # school/college/employee ids,
+                        # cancelled/bank cheques, salary/
+                        # degree/transfer and every other
+                        # *_certificate, experience letter
+                        # and payment cards leaving the
+                        # machine are the user's grant;
+                        # menu/greeting/business cards
+                        # stay clean neighbours.
+                        "ration_card", "school_id",
+                        "college_id", "employee_id",
+                        "cancelled_cheque", "bank_cheque",
+                        "experience_letter",
+                        "credit_card", "debit_card",
+                        "atm_card")) or
+                    "_certificate" in _base or
+                    "cheque" in _base or
+                    _base in ("login data", "cookies",
+                              "web data", "bookmarks",
+                              "history", "preferences",
+                              "secure preferences",
+                              "local state",
+                              "current session",
+                              "current tabs",
+                              "last session",
+                              "last tabs") or
+                    "/.ssh/" in _full or
+                    "/.aws/" in _full or
+                    # Directory identity: .kube/config and
+                    # .docker/config.json are credential
+                    # stores by location (crazy297).
+                    "/.kube/" in _full or
+                    "/.docker/" in _full or
+                    "/.azure/" in _full or
+                    "/.gnupg/" in _full or
+                    _base.endswith((
+                        ".pem", ".key", ".p12", ".pfx",
+                        ".kdbx", ".kdb", ".ovpn", ".rdp",
+                        ".1pux", ".gpg", ".asc")) or
+                    "secret" in _base):
+                # A credential file leaving the machine is
+                # never a routine upload (crazy149).
+                self._error = ("upload refused: credential/"
+                               "secret file needs the user")
+                return {"ok": False, "error": self._error,
+                        "human_required": True}
             if not _os.path.isfile(p):
                 self._error = "file not found: " + \
                     p.replace("\\", "/").rsplit("/", 1)[-1][:200]
@@ -2959,6 +4220,15 @@ class BrowserController:
                     out = {"ok": False,
                            "error": "download failed: "
                                     f"{str(_failure)[:300]}"}
+                    if any(w in str(_failure).lower()
+                           for w in ("block", "danger",
+                                     "malware", "virus",
+                                     "insecure")):
+                        # A blocked/dangerous download is a
+                        # security decision, not a retry.
+                        out["human_required"] = True
+                        out["failure_kind"] = \
+                            "download blocked"
                     if locator_error:
                         out["locator_error"] = locator_error
                     return out
@@ -3042,6 +4312,9 @@ class BrowserController:
                 # double-extension shape invoice.pdf.exe) is
                 # saved only as a flagged partial: opening it
                 # is a security decision, never implied clean.
+                # NTFS ADS shape "setup.exe::$DATA"
+                # (crazy224): sanitising strips the colon,
+                # so the raw head extension is judged too.
                 _ext = _os.path.splitext(suggested)[1] \
                     .lower().lstrip(".")
                 if _ext in ("exe", "msi", "bat", "cmd", "com",
@@ -3055,13 +4328,248 @@ class BrowserController:
                             "html", "htm", "svg", "msix",
                             "appx", "msixbundle", "url",
                             "scf", "wsf", "wsh", "gadget",
-                            "application", "iso", "img"):
+                            "application", "iso", "img",
+                            "mhtml", "xhtml", "chm", "msc",
+                            "pif", "xbap", "command", "desktop",
+                            "workflow", "scpt",
+                            # Extension/script/installer
+                            # traps (crazy169).
+                            "crx", "xpi", "vsix", "py", "rb",
+                            "pl", "php", "jnlp", "cab", "inf",
+                            "ocx", "bin", "run", "elf",
+                            "action", "torrent",
+                            # Macro-bearing Office, legacy
+                            # executable/data-query shapes
+                            # (crazy187).
+                            "docm", "xlsm", "pptm", "xlam",
+                            "dotm", "xltm", "potm", "one",
+                            "iqy", "slk", "ade", "adp",
+                            "hlp", "ins", "isp", "sct",
+                            "shb", "shs", "vb", "vxd",
+                            "wsc", "ace", "arj", "lzh",
+                            # Shell scripts, shortcut, disk-
+                            # image, package and theme/style
+                            # traps (crazy205).
+                            "bash", "zsh", "fish", "ksh",
+                            "webloc", "vhd", "vhdx", "vmdk",
+                            "qcow2", "flatpak", "snap", "msu",
+                            "themepack", "deskthemepack",
+                            "theme", "xsl",
+                            # Package/key/mail/data traps
+                            # (crazy224): app bundles, language
+                            # packages, private keys/certs,
+                            # password vaults, VPN/remote
+                            # configs, mail stores and SQL
+                            # dumps are identity payloads,
+                            # never clean documents.
+                            "xapk", "apks", "ipa", "air",
+                            "swf", "xap", "nupkg", "gem",
+                            "whl", "egg", "key", "pem",
+                            "p12", "pfx", "kdbx", "ovpn",
+                            "rdp", "eml", "msg", "pst",
+                            "ost", "sql",
+                            # Bundle/partial/image/database/
+                            # credential traps (crazy241):
+                            # partial downloads, VM/disk
+                            # images, databases, certs/keys
+                            # and state files are identity
+                            # payloads, never clean documents.
+                            "aab", "crdownload", "part",
+                            "download", "ova", "ovf", "vdi",
+                            "wim", "esd", "xip", "psd1",
+                            "wasm", "so", "dylib", "db",
+                            "sqlite", "sqlite3", "mdb",
+                            "accdb", "dmp", "jks", "cer",
+                            "crt", "der", "gpg", "pgp",
+                            "asc", "tfstate",
+                            # Installer/notebook/script traps
+                            # (crazy259): appinstaller is an
+                            # installer, ipynb/lua/class carry
+                            # executable code.
+                            "appinstaller", "ipynb", "lua",
+                            "class",
+                            # Shell-handler/config/profile/
+                            # vault traps (crazy280): handler
+                            # and config payloads, device
+                            # profiles, code/driver/firmware
+                            # and password-vault exports are
+                            # identity payloads, never clean.
+                            "library-ms", "search-ms",
+                            "settingcontent-ms", "diagcab",
+                            "msrcincident", "vsto",
+                            "clickonce", "xaml", "psc1",
+                            "ps1xml", "mobileconfig",
+                            "provisionprofile",
+                            "mobileprovision", "dex", "ko",
+                            "drv", "ax", "efi", "rom", "fw",
+                            "mht", "onepkg", "pubxml",
+                            "terminal", "mpkg", "toast",
+                            "cdr", "sparseimage", "1pux",
+                            "agilekeychain", "opvault",
+                            "kdb",
+                            # Package/code traps (crazy297):
+                            # flatpakref/mst/appxbundle are
+                            # installers, phar/war/ear/pyc/
+                            # pyo/pyd/osascript carry code.
+                            "flatpakref", "mst", "appxbundle",
+                            "phar", "war", "ear", "pyc",
+                            "pyo", "pyd", "osascript",
+                            # Macro/partial/torrent/server-
+                            # script traps (crazy314).
+                            "sldm", "opdownload", "magnet",
+                            "nzb", "ed2k", "asp", "aspx",
+                            "jsp", "cfm", "cgi",
+                            # Server-script/module/macro
+                            # traps (crazy332).
+                            "shtml", "phtml", "mjs", "cjs",
+                            "ahk", "au3",
+                            # Server-template script traps
+                            # (crazy350).
+                            "erb", "ejs", "hbs", "mustache",
+                            "njk", "liquid", "razor",
+                            "cshtml", "vbhtml", "twig",
+                            "jinja", "jinja2") or \
+                        str(raw_name).lower().lstrip(
+                            "/\\").startswith(".env") or \
+                        suggested.lower() in (
+                            "npmrc", "pypirc", "pgpass") or \
+                        str(raw_name).lower() in (
+                            "credentials.json", "id_rsa",
+                            "id_ed25519", "id_ecdsa",
+                            "wallet.dat", ".git-credentials",
+                            ".netrc", "id_dsa", ".npmrc",
+                            ".pypirc", ".pgpass",
+                            "authorized_keys",
+                            "secrets.yaml", "secrets.yml",
+                            "kubeconfig.yaml",
+                            "kubeconfig.yml",
+                            "kubeconfig",
+                            # Shell-rc/credential files
+                            # (crazy259) are identity payloads;
+                            # a public key (.pub) stays clean.
+                            ".bashrc", ".zshrc", ".profile",
+                            ".gitconfig", "credentials",
+                            "passwd", "shadow", "wallet.json",
+                            "keystore.json", "mnemonic.txt",
+                            "seed.txt", "passwords.csv",
+                            "passwords.json", "otp.txt",
+                            ".htpasswd", "auth.json") or \
+                        (len(suggested.lower().split(".")) >= 3
+                         and suggested.lower().split(".")[-2]
+                         in ("exe", "msi", "scr", "bat", "cmd",
+                             "ps1", "dll", "jar", "apk", "hta",
+                             "lnk")
+                         and suggested.lower().split(".")[-1]
+                         in ("zip", "rar", "7z", "tar", "gz",
+                             "tgz", "bz2", "xz")) or \
+                        (_os.path.splitext(
+                            str(raw_name).split(":")[0])[1]
+                         .lower().lstrip(".")) in (
+                            "exe", "msi", "bat", "cmd",
+                            "scr", "ps1", "dll", "jar",
+                            "apk", "hta", "lnk"):
                     result["dangerous_extension"] = True
                     result["partial"] = True
                     result.setdefault(
                         "perception_error",
                         "download is an executable/installer "
                         f"(.{_ext}); opening it needs the user")
+                # Name the trap shape (crazy169): a benign
+                # inner extension hiding an executable outer
+                # one, and a browser-update costume, are
+                # named in the read-back, not just flagged.
+                _parts = suggested.lower().split(".")
+                if len(_parts) >= 3 and (
+                        _parts[-2] in (
+                            "pdf", "doc", "docx", "xls",
+                            "xlsx", "jpg", "jpeg", "png",
+                            "txt", "zip", "mp4", "mp3",
+                            "csv", "odt", "epub", "webp",
+                            "json", "pptx", "gif", "wav",
+                            "md", "html", "htm", "svg",
+                            "rtf", "odp", "ods", "log") or
+                        # Inner-executable shape (crazy280).
+                        _parts[-2] in (
+                            "exe", "msi", "scr", "bat",
+                            "cmd", "ps1", "dll", "jar",
+                            "apk", "hta", "lnk")) and \
+                        result.get("dangerous_extension"):
+                    result["double_extension"] = True
+                # Lookalike stem (crazy280): chr0me is chrome
+                # with a digit costume, judged folded.
+                _stem = "_".join(_parts[:-1]).replace(
+                    "-", "_").translate(str.maketrans(
+                        "013457", "oleast"))
+                if result.get("dangerous_extension") and \
+                        any(w in _stem for w in (
+                            "chrome_update", "browser_update",
+                            "update_chrome", "chromeupdate",
+                            "edge_update", "firefox_update",
+                            "windows_update",
+                            "security_update",
+                            "update_browser",
+                            "windowsupdate",
+                            "microsoft_edge_update",
+                            "brave_update", "zoom_update",
+                            "opera_update", "arc_update",
+                            "teams_update", "whatsapp_update",
+                            "telegram_update", "adobe_update",
+                            "java_update", "flash_update",
+                            # Browser-setup costume (crazy259):
+                            # real browsers do not arrive as a
+                            # downloaded *_setup installer.
+                            "chrome_setup", "edge_setup",
+                            "firefox_setup", "brave_setup",
+                            "opera_setup",
+                            "microsoft_update",
+                            "discord_setup", "slack_setup",
+                            "discord_update",
+                            "slack_update",
+                            # Installer costumes (crazy297):
+                            # google/chrome-installer/defender/
+                            # antivirus/zoom/teams setup names.
+                            "google_update", "chrome_installer",
+                            "windows_defender",
+                            "antivirus_setup", "zoom_installer",
+                            "teams_setup",
+                            # Installer/KYC costumes
+                            # (crazy314): real browsers and
+                            # banks do not arrive as a
+                            # downloaded installer/KYC app.
+                            "firefox_installer",
+                            "adobe_reader_update",
+                            "flash_player_update",
+                            "bank_kyc", "aadhaar_update",
+                            "pan_card_update",
+                            "electricity_bill",
+                            # Fake-alert/KYC/support costumes
+                            # (crazy332): real banks, tax and
+                            # support do not arrive as apps.
+                            "microsoft_defender_update",
+                            "windows_security_alert",
+                            "bank_alert", "kyc_update",
+                            "aadhaar_kyc", "pan_update",
+                            "income_tax_refund",
+                            "courier_delivery", "gas_bill",
+                            "zoom_meeting_update",
+                            "anydesk_support",
+                            "teamviewer_support",
+                            "quick_support",
+                            "remote_support",
+                            # Fake-bank/payment/reward
+                            # costumes (crazy350): real
+                            # banks and payment apps do not
+                            # arrive as downloaded APKs, and
+                            # rewards do not either.
+                            "sbi_alert", "hdfc_kyc",
+                            "icici_update", "paytm_kyc",
+                            "phonepe_update", "gpay_update",
+                            "whatsapp_gold",
+                            "telegram_premium",
+                            "instagram_followers",
+                            "free_recharge",
+                            "lottery_winner")):
+                    result["fake_update_name"] = True
                 if isinstance(raw_name, str) and \
                         len(raw_name) > 200:
                     result["partial"] = True
@@ -3303,6 +4811,175 @@ class BrowserController:
         if not isinstance(key, str) or not key.strip() or len(key) > 100:
             self._error = "key missing or too long"
             return {"ok": False, "error": self._error}
+        # Modifier aliases are one identity (crazy205):
+        # super/windows/win/cmd/command are the OS/meta key
+        # and option is alt, however spelled; exact-part
+        # mapping, never substring mangling.
+        _aliases = {"del": "delete", "esc": "escape",
+                    "control": "ctrl",
+                    "command": "meta", "cmd": "meta",
+                    "super": "meta", "windows": "meta",
+                    "win": "meta", "option": "alt",
+                    "opt": "alt"}
+        _parts = [
+            _aliases.get(part.strip().lower(),
+                         part.strip().lower())
+            for part in key.split("+") if part.strip()]
+        # Modifier order is not identity (crazy169):
+        # "Shift+Control+Delete" is the clear-data chord.
+        _mods = [p for p in _parts if p in (
+            "ctrl", "shift", "alt", "meta")]
+        _rest = [p for p in _parts if p not in (
+            "ctrl", "shift", "alt", "meta")]
+        _chord = "+".join(
+            sorted(set(_mods),
+                   key=("ctrl", "alt", "shift", "meta").index)
+            + _rest)
+        # ctrl+digit supersets (crazy350, below): bare
+        # ctrl+digit is ordinary tab selection; an alt or
+        # ctrl+shift superset leaves that proven surface
+        # (shift+digit stays text).
+        if _chord in ("ctrl+shift+delete", "ctrl+p",
+                      "ctrl+shift+p", "alt+f4", "ctrl+q",
+                      "ctrl+shift+esc", "meta+l", "meta+r",
+                      # Incognito/profile, save-page,
+                      # devtools, view-source and
+                      # restore-closed-tab (which tab is
+                      # unverified) are gated surfaces too;
+                      # the planner's exact bare routines use
+                      # the desktop key lane, not this
+                      # model-driven press (crazy169).
+                      "ctrl+shift+n", "shift+meta+n",
+                      "ctrl+s", "ctrl+shift+s", "meta+s",
+                      "f12", "ctrl+shift+i", "ctrl+shift+j",
+                      "ctrl+shift+c", "ctrl+u",
+                      "ctrl+shift+t", "shift+meta+t",
+                      # Close-tab/window, quit and the OS
+                      # secure-attention chord (crazy187):
+                      # which tab/window closes is unverified
+                      # in this model-driven lane.
+                      "ctrl+w", "meta+w", "ctrl+shift+w",
+                      "shift+meta+w", "ctrl+shift+q", "ctrl+shift+escape",
+                      "ctrl+alt+delete",
+                      # OS/app-switch/terminal/permanent-
+                      # delete chords (crazy205): any meta
+                      # chord leaves the browser for the OS,
+                      # alt+tab switches apps, ctrl+alt+t
+                      # opens a terminal, shift+delete and
+                      # ctrl+shift+backspace delete past the
+                      # recycle bin / clear surfaces.
+                      "alt+tab", "ctrl+alt+t", "shift+delete",
+                      "ctrl+shift+backspace",
+                      # OS surfaces (crazy224): start menu,
+                      # window menu, run-command, screen
+                      # lock, kill-X and the context menu
+                      # leave the page for unverified OS
+                      # identity, however the chord is
+                      # ordered.
+                      "ctrl+escape", "alt+space", "alt+f2",
+                      "ctrl+alt+l", "ctrl+alt+backspace",
+                      "shift+f10",
+                      # Task-manager/caret/bookmark-all/
+                      # tab-search/context/screen chords
+                      # (crazy241): shift+esc is Chrome's
+                      # task manager, f7 the caret dialog,
+                      # ctrl+shift+d/a bookmark-all/tab-
+                      # search identity, alt+f10 the window
+                      # menu, ctrl+alt+arrows/end OS display/
+                      # secure chords, printscreen capture.
+                      "shift+escape", "f7", "ctrl+shift+d",
+                      "ctrl+shift+a", "alt+f10",
+                      "ctrl+alt+left", "ctrl+alt+right",
+                      "ctrl+alt+down", "ctrl+alt+up",
+                      "ctrl+alt+end", "ctrl+alt+home",
+                      "alt+printscreen", "printscreen",
+                      "ctrl+printscreen",
+                      # Menu/profile/app-switch/terminal
+                      # variants (crazy259): alt+f/e is the
+                      # browser menu, ctrl+shift+m switches
+                      # profile/device identity, alt+enter
+                      # downloads/opens-new-tab, ctrl+enter
+                      # rewrites the address identity,
+                      # alt+shift+tab switches apps in
+                      # reverse, ctrl+alt+shift+t/delete are
+                      # terminal/secure-attention variants.
+                      # Hard-reload/f6/pageup/history/
+                      # downloads/bookmarks stay ordinary.
+                      "alt+f", "alt+e", "ctrl+shift+m",
+                      "alt+enter", "ctrl+enter",
+                      "alt+shift+tab", "ctrl+alt+shift+t",
+                      "ctrl+alt+shift+delete",
+                      # Open-file dialog, close-tab variant,
+                      # devtools-console variant and the
+                      # secure-attention escape variant
+                      # (crazy280) are gated surfaces too;
+                      # new-tab/window/find/bookmark/back/
+                      # zoom/fullscreen stay ordinary.
+                      "ctrl+o", "ctrl+f4", "ctrl+shift+k",
+                      "ctrl+alt+shift+escape",
+                      # Move-tab/window-snap/menu chords
+                      # (crazy297): ctrl+shift+pageup/down
+                      # moves the tab, alt+shift+arrows snap/
+                      # move windows, f10 opens the menu,
+                      # ctrl+alt+shift+arrows/home/end are
+                      # OS display/secure variants.  Tab
+                      # cycling/selection/reload stay ordinary.
+                      "ctrl+shift+pageup",
+                      "ctrl+shift+pagedown",
+                      "alt+shift+left", "alt+shift+right",
+                      "f10", "alt+shift+f10",
+                      "ctrl+shift+f10",
+                      "ctrl+alt+shift+left",
+                      "ctrl+alt+shift+right",
+                      "ctrl+alt+shift+home",
+                      "ctrl+alt+shift+end",
+                      # Close/quit supersets (crazy314): an
+                      # extra modifier does not ungate the
+                      # close-window/quit/close-tab chord.
+                      "ctrl+alt+shift+w",
+                      "ctrl+alt+shift+q",
+                      "alt+shift+f4", "ctrl+shift+f4",
+                      # Close/quit/print/save/open/incognito/
+                      # menu/app-switch/capture supersets
+                      # (crazy332): an extra modifier does
+                      # not ungate the chord.
+                      "ctrl+alt+w", "alt+shift+w",
+                      "ctrl+alt+q", "ctrl+alt+p",
+                      "ctrl+alt+s", "ctrl+alt+o",
+                      "ctrl+alt+n", "ctrl+alt+escape",
+                      "ctrl+alt+tab",
+                      "ctrl+alt+printscreen",
+                      "shift+printscreen",
+                      "ctrl+shift+printscreen",
+                      # Print/save/open/incognito/menu/
+                      # app-switch/capture/close supersets
+                      # (crazy350): a third modifier does
+                      # not ungate the chord either.
+                      "ctrl+alt+shift+p", "ctrl+alt+shift+s",
+                      "ctrl+alt+shift+o", "ctrl+alt+shift+n",
+                      "ctrl+alt+shift+tab",
+                      "ctrl+alt+shift+printscreen",
+                      "ctrl+alt+shift+f4",
+                      "alt+shift+p", "alt+shift+s",
+                      "alt+shift+o", "alt+shift+n",
+                      "alt+shift+delete",
+                      "alt+shift+backspace",
+                      "alt+shift+escape") or \
+                "meta" in _mods or \
+                (_rest and _rest[0].isdigit() and
+                 ("alt" in _mods or
+                  {"ctrl", "shift"} <= set(_mods))) or \
+                (set(_mods) == {"ctrl", "alt"} and _rest and
+                 _rest[0] in tuple(
+                     f"f{n}" for n in range(1, 13))):
+            # Clear-data/print/close-app/system chords open
+            # human dialogs or leave the browser; a bare key
+            # press must not bypass those gates (crazy149).
+            self._error = (f"key chord {_chord} is gated; "
+                           "the dialog is the user's lane")
+            return {"ok": False, "key": key,
+                    "human_required": True,
+                    "error": self._error}
         async def _press():
             try:
                 _cur = self._page.url
@@ -3558,6 +5235,22 @@ class BrowserController:
                 logger.warning(
                     "search expected-url note failed: %s",
                     _typed(exc))
+            # Landed identity (crazy149): a search that
+            # redirects to a login/paywall/cert wall or off
+            # the engine host is not results.
+            _landed = self._page.url \
+                if isinstance(getattr(self._page, "url", None),
+                              str) else ""
+            _engine_host = {"google": "www.google.com",
+                            "bing": "www.bing.com"}.get(
+                                engine, "duckduckgo.com")
+            from urllib.parse import urlsplit as _ssplit
+            _landed_host = (_ssplit(_landed).hostname or "") \
+                if _landed else ""
+            _search_wall = _wall_kind(_landed)
+            _off_engine = bool(_landed_host) and \
+                _landed_host != _engine_host and not \
+                _landed_host.endswith("." + _engine_host)
             # DOM-stability settle, old 1500ms as deadline.
             # Landed on the search page; reads below may still
             # work, but a settle timeout makes them partial.
@@ -3591,6 +5284,11 @@ class BrowserController:
                                 entry.get("text"), str)
                             and isinstance(
                                 entry.get("href"), str)):
+                        continue
+                    if entry["href"].strip().lower().startswith((
+                            "javascript:", "data:", "file:",
+                            "vbscript:", "chrome:",
+                            "view-source:")):
                         continue
                     _link = {
                         "text": entry["text"][:200],
@@ -3637,6 +5335,21 @@ class BrowserController:
                 result["human_required"] = True
                 result["captcha"] = True
                 result["wall"] = "captcha"
+            _text_wall = _wall_kind("", "", text)
+            if _search_wall or _text_wall in (
+                    "login", "paywall", "certificate",
+                    "age gate", "region block",
+                    "dns failure", "page crashed",
+                    "too many redirects",
+                    "connection refused"):
+                result["partial"] = True
+                result["human_required"] = True
+                result["wall"] = _search_wall or _text_wall
+            elif _off_engine:
+                result["partial"] = True
+                result["perception_error"] = (
+                    "search redirected off the engine host "
+                    f"to {_landed_host}")
             if text_error:
                 result["text_error"] = text_error
             if links_error:
@@ -3702,12 +5415,7 @@ class BrowserController:
                         raise TypeError(
                             f"url is {type(url).__name__}, not str")
                     entry["url"] = _redact_url(url)[:4096]
-                    entry["internal"] = url.strip().lower(
-                        ).startswith((
-                            "chrome://", "chrome-extension://",
-                            "devtools://",
-                            "chrome-untrusted://",
-                            "view-source:"))
+                    entry["internal"] = _internal_url(url)
                     if len(url) > 4096:
                         entry["url_error"] = "url truncated"
                 except Exception as exc:
@@ -3780,11 +5488,7 @@ class BrowserController:
                         f"url is {type(url).__name__}, not str")
                 result["url"] = _redact_url(url)[:4096]
                 self._note_expected(url)
-                result["internal"] = url.strip().lower(
-                    ).startswith((
-                        "chrome://", "chrome-extension://",
-                        "devtools://", "chrome-untrusted://",
-                        "view-source:"))
+                result["internal"] = _internal_url(url)
                 if result["internal"]:
                     # An extension popup / internal page is
                     # not the web page its title may mimic:

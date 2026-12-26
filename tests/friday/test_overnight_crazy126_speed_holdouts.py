@@ -408,7 +408,7 @@ def test_recent_files_tied_mtimes_exact_order(tmp_path):
         folder.mkdir()
         for f in range(20):
             path = folder / f"file_{f:02d}.txt"
-            path.write_text("x")
+            path.write_text("x", encoding="utf-8")
             # Three mtime buckets: heavy ties at the limit
             # boundary exercise the selection path.
             stamp = 1_700_000_000 + (f % 3) * 100
@@ -443,8 +443,8 @@ def test_search_and_denied_names_unchanged(tmp_path):
     for d in range(3):
         folder = home / f"dir{d}"
         folder.mkdir()
-        (folder / "Report.PDF").write_text("hello")
-        (folder / "notes.txt").write_text("needle here")
+        (folder / "Report.PDF").write_text("hello", encoding="utf-8")
+        (folder / "notes.txt").write_text("needle here", encoding="utf-8")
     got = search_files(str(home), ".pdf", home=str(home))
     assert len(got["matches"]) == 3
     got = search_files(str(home), "needle", home=str(home),

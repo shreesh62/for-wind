@@ -334,6 +334,57 @@ def classify_error(status: int, headers: Optional[Dict[str, str]] = None,
     if status == 404:
         return ErrorClass("not_served", "quarantine_and_probe",
                           sunset_at=sunset, successor=successor)
+    if status in (400, 403, 429) and any(
+            phrase in _canon(detail_text) for phrase in (
+                # Card/payment-method/deposit gates and
+                # plan-exclusion wording are the 402 fact
+                # with another status: quarantine, never
+                # key-invalid, strip-retry or cooldown.
+                "card_required", "payment_method",
+                "insufficient_funds", "enterprise_plan",
+                "billing_not_enabled", "prepaid_balance",
+                "wallet_balance", "deposit_required",
+                "card_on_file", "does_not_include",
+                "add_a_payment", "wallet_required",
+                "balance_required", "add_credits",
+                "upgrade_required", "subscription_expired",
+                "not_included_in_free",
+                "free_plan_does_not", "paid_access",
+                "nonpayment", "non_payment",
+                "invoice_overdue", "outstanding_balance",
+                "premium_model", "paid_subscription",
+                "requires_a_paid", "credits_depleted",
+                "balance_depleted", "funds_depleted",
+                "wallet_empty", "payment_declined",
+                "card_declined", "free_access_ended",
+                "trial_ended", "credits_drained",
+                "balance_drained", "funds_exhausted",
+                "wallet_drained", "account_empty",
+                "payment_rejected", "card_rejected",
+                "transaction_declined", "billing_declined",
+                "free_quota_ended", "free_tier_ended",
+                "trial_finished", "credits_finished",
+                "balance_finished", "quota_drained",
+                "credits_used_up", "balance_used_up",
+                "funds_used_up", "wallet_used_up",
+                "quota_used_up", "payment_failed",
+                "card_failed", "transaction_failed",
+                "billing_failed", "free_access_finished",
+                "free_quota_finished", "trial_used_up")):
+        return ErrorClass("not_served", "quarantine_and_probe",
+                          sunset_at=sunset, successor=successor)
+    if status == 429 and any(
+            phrase in _canon(detail_text) for phrase in (
+                "insufficient_credits", "payment_required",
+                "insufficient_balance", "out_of_credits",
+                "billing_required", "no_credits",
+                "trial_expired", "credits_expired",
+                "paid_account", "non_payment")):
+        # A 429 naming an empty wallet is the 402 fact, not
+        # a cooldown: retrying after Retry-After re-hits the
+        # same paywall. Quarantine like payment required.
+        return ErrorClass("not_served", "quarantine_and_probe",
+                          sunset_at=sunset, successor=successor)
     if status == 429:
         return ErrorClass("rate_limited", "cooldown",
                           retry_after_s=parsed["retry_after_s"],
@@ -343,6 +394,92 @@ def classify_error(status: int, headers: Optional[Dict[str, str]] = None,
         # 400 DEGRADED function cannot be invoked. Not a param
         # quirk; breaker + fallback, never strip-and-retry.
         return ErrorClass("degraded", "breaker_and_fallback",
+                          sunset_at=sunset, successor=successor)
+    if status == 413:
+        # Payload too large is request-shaped like a context
+        # overflow: fall back, never strip-retry or blame
+        # the breaker's health.
+        return ErrorClass("context_too_long",
+                          "breaker_and_fallback",
+                          sunset_at=sunset, successor=successor)
+    if status == 400 and any(
+            phrase in _canon(detail_text) for phrase in (
+                "insufficient_credits", "payment_required",
+                "insufficient_quota", "quota_exceeded",
+                "billing_required", "insufficient_balance",
+                "balance_too_low", "add_funds", "top_up",
+                "out_of_credits", "no_credits",
+                "free_tier", "free_quota",
+                "requires_subscription",
+                "subscription_required", "paid_plan",
+                "upgrade_to", "upgrade_your", "trial_expired",
+                "trial_has_expired", "free_trial",
+                "credits_expired", "paid_account",
+                "non_payment")):
+        # Credits/payment refusal in a 400 is the 402 fact
+        # with another status: quarantine, never strip a
+        # parameter and resend into the same paywall.
+        return ErrorClass("not_served", "quarantine_and_probe",
+                          sunset_at=sunset, successor=successor)
+    if status in (400, 403) and any(
+            phrase in _canon(detail_text) for phrase in (
+                # A dead model named in the detail is the
+                # retired fact with another status; a
+                # deprecated *parameter* stays a quirk below.
+                "model_is_deprecated", "model_deprecated",
+                "deprecated_model", "model_has_been_retired",
+                "model_retired", "retired_model",
+                "model_end_of_life", "end_of_life",
+                "model_discontinued", "discontinued_model",
+                "model_sunset", "sunset_model",
+                "model_no_longer",
+                "no_longer_available", "model_is_obsolete",
+                "model_obsolete", "obsolete_model",
+                "model_withdrawn", "withdrawn_model",
+                "model_decommissioned",
+                "decommissioned_model", "model_was_removed",
+                "model_has_been_removed", "model_removed",
+                "removed_model", "model_is_gone",
+                "model_is_dead", "model_dead", "dead_model",
+                "model_killed", "killed_model",
+                "model_terminated", "terminated_model",
+                "model_revoked", "revoked_model",
+                "model_shut_down", "model_shutdown",
+                "model_phased_out", "phased_out_model",
+                "support_ended_for", "model_mothballed",
+                "mothballed_model", "model_shelved",
+                "shelved_model", "model_scrapped",
+                "scrapped_model", "model_sunsetted",
+                "model_archived", "archived_model",
+                "model_delisted", "delisted_model",
+                "support_withdrawn_for")):
+        return ErrorClass(
+            "retired", "blacklist_and_forced_migration",
+            sunset_at=sunset, successor=successor)
+    if status == 400 and any(
+            phrase in _canon(detail_text) for phrase in (
+                "unknown_model", "model_not_supported",
+                "unsupported_model", "model_not_found",
+                "credits_exhausted", "quota_exhausted",
+                "free_credits", "not_served_by",
+                "model_not_served", "no_providers_available",
+                "no_such_model", "model_unknown",
+                "unrecognized_model",
+                "model_not_recognized",
+                "endpoint_not_found",
+                "deployment_not_found",
+                "no_provider_available",
+                "no_provider_serves", "invalid_model",
+                "model_does_not_exist",
+                "does_not_exist", "model_unavailable",
+                "unavailable_model", "model_missing",
+                "missing_model", "no_such_endpoint",
+                "endpoint_unknown", "unknown_endpoint",
+                "route_not_found", "deployment_unknown",
+                "route_unknown", "unknown_route",
+                "no_deployment_serves",
+                "deployment_missing")):
+        return ErrorClass("not_served", "quarantine_and_probe",
                           sunset_at=sunset, successor=successor)
     if status == 400 and any(
             phrase in _canon(detail_text) for phrase in (
@@ -378,7 +515,17 @@ def classify_error(status: int, headers: Optional[Dict[str, str]] = None,
                 "subscription", "upgrade_your", "for_this_model",
                 "access_to_this_model", "insufficient_credits",
                 "insufficient_quota", "quota_exceeded",
-                "quota_exhausted", "billing")):
+                "quota_exhausted", "billing",
+                "payment_required", "upgrade_to",
+                "paid_plan", "pro_plan",
+                "insufficient_balance", "balance_too_low",
+                "add_funds", "top_up", "out_of_credits",
+                "no_credits", "free_tier", "free_quota",
+                "requires_subscription",
+                "subscription_required", "trial_expired",
+                "trial_has_expired", "free_trial",
+                "credits_expired", "paid_account",
+                "non_payment")):
         # Per-model entitlement 403: the key may serve other
         # models fine. Quarantine this model, do not disable
         # the route as key-invalid until key replacement.

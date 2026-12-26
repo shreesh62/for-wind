@@ -202,12 +202,29 @@ class StandingRule:
     expires_at: Optional[str] = None   # ISO-8601, optional
     note: str = ""
     id: str = field(default_factory=lambda: uuid.uuid4().hex[:12])
+    # Exact target/detail the approval was for (crazy195):
+    # "always" for one recipient must not allow the same
+    # action text to a different recipient named only in the
+    # approval detail. Empty = no separate target was bound.
+    target: str = ""
 
     def to_dict(self) -> Dict[str, Any]:
         # Re-typed vs post-construction mutation: a corrupt
         # cap/expiry/note must not serialise as a live rule.
         def _text(value, limit):
-            return value[:limit] if isinstance(value, str) else ""
+            if not isinstance(value, str):
+                return ""
+            # Serialisation boundary: a secret-shaped
+            # action/note/id must not reach the panel,
+            # export or profile.toml verbatim.
+            from friday.secrets_text import contains_secret
+            if contains_secret(value):
+                try:
+                    from friday.escalation.core import redact
+                    value = redact(value)
+                except Exception:  # noqa: BLE001
+                    value = "[redacted]"
+            return value[:limit]
         d: Dict[str, Any] = {
             "id": _text(self.id, 128),
             "toggle": _text(self.toggle, 64),
@@ -227,7 +244,9 @@ class StandingRule:
                 and not _expiry_problem(self.expires_at):
             d["expires_at"] = self.expires_at
         if isinstance(self.note, str) and self.note:
-            d["note"] = self.note[:500]
+            d["note"] = _text(self.note, 500)
+        if isinstance(self.target, str) and self.target:
+            d["target"] = _text(self.target, 2000)
         return d
 
     @classmethod
@@ -270,6 +289,11 @@ class StandingRule:
         note = _strict_str(d.get("note", ""),
                            "standing rule note")
         rule_id = _strict_str(d.get("id"), "standing rule id")
+        target = d.get("target", "")
+        if not isinstance(target, str) or len(target) > 2000:
+            raise ValueError(
+                "standing rule target must be a string "
+                "of at most 2000 chars")
         if len(note) > 500 or len(rule_id) > 128:
             raise ValueError("standing rule text field too long")
         return cls(
@@ -279,6 +303,7 @@ class StandingRule:
             expires_at=expires,
             note=note,
             id=rule_id or uuid.uuid4().hex[:12],
+            target=target,
         )
 
 
@@ -321,6 +346,102 @@ def _settings_value_problem(value: Any, *, depth: int) -> str:
         "cannot be stored in a profile"
 
 
+_IDENTITY_TEMPLATE_SEGMENTS = {
+    "your", "insert", "enter", "add", "put", "replace",
+    "name", "here", "unknown", "pending", "tbd", "tba",
+    "tbc", "not", "configured", "awaiting", "placeholder",
+    "change", "me", "unconfigured", "provided",
+    # crazy246: fixme/nil/void/absent/in-progress are
+    # the same not-yet-set identity as unknown.
+    "fixme", "nil", "void", "absent", "in", "progress",
+    # crazy264: not-applicable and secretkey likewise.
+    "applicable", "secretkey",
+    # crazy285: changethis/not-given/unspecified/omitted/
+    # censored/concealed/zero are the same filler identity.
+    "changethis", "given", "unspecified", "omitted",
+    "censored", "concealed", "zero",
+    # crazy302: incomplete/unfilled likewise.
+    "incomplete", "unfilled",
+    # crazy338: not-available/unavailable/to-be-decided
+    # and obscured/withheld/suppressed/blacked-out are
+    # the same filler identity.
+    "available", "unavailable", "to", "be", "decided",
+    "obscured", "withheld", "suppressed", "blacked",
+    "out",
+    # crazy356: not-known/not-disclosed/undisclosed/
+    # removed are the same filler identity.
+    "known", "disclosed", "undisclosed", "removed",
+}
+
+
+def _placeholder_identity(value) -> bool:
+    """Template/not-yet-set words are not an identity
+    (crazy230): "unknown", "not configured", "your name
+    here" and a punctuation-only name slug into a folder
+    and backup identity exactly like change-me did.
+    Segment-anchored, so Penny/Pendington stay names."""
+    import re as _re
+    text = value.strip().lower()
+    if not text:
+        return False
+    if not any(c.isalnum() for c in text):
+        return True
+    segments = [seg for seg in _re.split(r"[-_./ ]+", text)
+                if seg]
+    if len(segments) >= 3 and segments[0] in (
+            "your", "insert", "enter") and \
+            segments[-1] == "here":
+        return True
+    # Numbered weak-password templates (crazy264):
+    # pass123 as a wake phrase is a placeholder, not
+    # an identity.
+    if _re.fullmatch(
+            r"(?:pass|passwd|pwd|password|secret|admin|"
+            # crazy285: world/computer/internet/baseball/
+            # killer/donald/temporary numbered weak
+            # passwords are the same placeholder identity.
+            r"world|computer|internet|baseball|killer|"
+            r"donald|temporary|mykey|"
+            # crazy302: change/harley/ranger/buster/
+            # soccer/hockey/george/tigger/andrew/joshua/
+            # nicole/anthony/justin/andrea/pokemon/
+            # naruto/lol/private numbered weak passwords
+            # are the same placeholder identity.
+            r"change|harley|ranger|buster|soccer|hockey|"
+            r"george|tigger|andrew|joshua|nicole|anthony|"
+            r"justin|andrea|pokemon|naruto|lol|private|"
+            # crazy320: michelle/matthew/ginger/diamond/
+            # golden/silver/season/weekday/place/cricket
+            # numbered weak passwords likewise.
+            r"michelle|matthew|ginger|diamond|golden|"
+            r"silver|summer|winter|autumn|spring|monday|"
+            r"tuesday|wednesday|thursday|friday|saturday|"
+            r"sunday|india|mumbai|delhi|cricket|sachin|"
+            r"virat|dhoni|"
+            # crazy338: robert/james/john/mary, sports,
+            # places, animals, colours and foods numbered
+            # weak passwords likewise.
+            r"robert|james|john|mary|tennis|golf|"
+            r"kabaddi|pune|nashik|chennai|kolkata|"
+            r"bangalore|kerala|tiger|panda|purple|"
+            r"orange|pizza|coffee|chocolate|"
+            # crazy356: sarah/ashley, badminton/
+            # volleyball, more places, green/yellow,
+            # brands and months likewise.
+            r"sarah|ashley|taylor|badminton|volleyball|"
+            r"ahmedabad|lucknow|surat|indore|bhopal|"
+            r"patna|rabbit|green|yellow|samsung|iphone|"
+            r"android|windows|google|yahoo|hotmail|"
+            r"gmail|january|february|march|april|june|"
+            r"july|august|september|october|november|"
+            r"december)"
+            r"\d+", text):
+        return True
+    return bool(segments) and all(
+        seg in _IDENTITY_TEMPLATE_SEGMENTS
+        for seg in segments)
+
+
 @dataclass
 class Profile:
     """Everything personal about one user's JARVIS. Pure data, no secrets.
@@ -354,7 +475,7 @@ class Profile:
 
     def level(self, toggle: str) -> AutonomyLevel:
         if not isinstance(toggle, str) or toggle not in TOGGLES:
-            raise KeyError(f"unknown toggle: {toggle!r}")
+            raise KeyError("unknown toggle")  # caller data: never echo it (crazy246)
         levels = self.toggle_levels
         if isinstance(levels, dict) and toggle in levels:
             raw = levels[toggle]
@@ -382,14 +503,14 @@ class Profile:
         before the user opts in through the panel/chat toggle.
         """
         if not isinstance(toggle, str) or toggle not in TOGGLES:
-            raise KeyError(f"unknown toggle: {toggle!r}")
+            raise KeyError("unknown toggle")  # caller data: never echo it (crazy246)
         levels = self.toggle_levels
         return isinstance(levels, dict) and toggle in levels and \
             self.level(toggle) > AutonomyLevel.OFF
 
     def set_level(self, toggle: str, level: AutonomyLevel) -> None:
         if not isinstance(toggle, str) or toggle not in TOGGLES:
-            raise KeyError(f"unknown toggle: {toggle!r}")
+            raise KeyError("unknown toggle")  # caller data: never echo it (crazy246)
         # bool is an int subclass: True must not become ASK, and
         # a float 2.9 must not truncate to NOTIFY.
         if isinstance(level, bool) or not isinstance(level, int):
@@ -409,7 +530,7 @@ class Profile:
             raise ValueError("enabled must be a boolean")
         if enabled:
             if not isinstance(toggle, str) or toggle not in TOGGLES:
-                raise KeyError(f"unknown toggle: {toggle!r}")
+                raise KeyError("unknown toggle")  # caller data: never echo it (crazy246)
             if not isinstance(self.toggle_levels, dict):
                 self.toggle_levels = {}
             lvl = self._preset()[toggle]
@@ -420,7 +541,7 @@ class Profile:
 
     def apply_preset(self, preset: str) -> None:
         if not isinstance(preset, str) or preset not in PRESETS:
-            raise ValueError(f"unknown preset: {preset!r}")
+            raise ValueError("unknown preset")  # caller data: never echo it (crazy246)
         self.autonomy_preset = preset
         # A preset neither grants nor revokes mic consent: an
         # explicit voice_listening choice (on or off) survives a
@@ -563,6 +684,25 @@ class Profile:
                for c in (self.assistant_name + self.wake_phrase)):
             problems.append("assistant_name/wake_phrase contains "
                             "control characters")
+        # A secret pasted as a name would leak through the
+        # profile folder slug, backup manifest identity and
+        # every profile view: names are labels, not values.
+        from friday.secrets_text import contains_secret
+        from friday.placeholder_keys import is_redacted_marker
+        for field_name in ("user_name", "assistant_name",
+                           "wake_phrase"):
+            value = getattr(self, field_name)
+            if contains_secret(value):
+                problems.append(
+                    f"{field_name} carries a secret value")
+            elif is_redacted_marker(value) or \
+                    _placeholder_identity(value):
+                # A display marker / template placeholder is
+                # not an identity (crazy210): it would slug
+                # into a folder and backup identity.
+                problems.append(
+                    f"{field_name} is a placeholder, "
+                    "not a name")
         if len(self.user_name) > 80 or len(self.assistant_name) > 80 \
                 or len(self.wake_phrase) > 80:
             problems.append("names and wake phrase must be <= 80 chars")

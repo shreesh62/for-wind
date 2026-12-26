@@ -28,3 +28,4 @@ comtypes==1.5; platform_system == "Windows"
 # whisper.cpp v1.9.6 is a release binary + GGML model,
 # downloaded in onboarding, not a pip pin.
 # llama.cpp v1.2 local server, loopback only.
+tzdata==2025.2; platform_system == "Windows"

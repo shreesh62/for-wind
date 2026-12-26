@@ -25,6 +25,7 @@ unbounded shell. Rules:
 """
 from __future__ import annotations
 
+import hashlib
 import logging
 import math
 import os
@@ -79,10 +80,73 @@ _CHAIN_TOKENS = {";", "&&", "||", "|", ">", ">>", "<", "<<", "&",
 # git subcommands that only read.
 _GIT_READ = {"status", "log", "diff", "branch", "show", "rev-parse",
              "ls-files", "remote", "describe", "blame", "shortlog",
-             "stash", "tag", "config"}
+             "stash", "tag", "config",
+             # Pure reads (crazy184): refused outright while
+             # their write forms (reflog expire/delete, grep
+             # pager, cat-file --batch) gate below.
+             "rev-list", "ls-tree", "cat-file", "grep", "reflog",
+             "name-rev", "for-each-ref", "count-objects",
+             "merge-base", "show-ref", "diff-tree",
+             # Next pure reads (crazy253).
+             "check-ignore", "check-attr",
+             "check-ref-format",
+             # Next pure reads (crazy271): read forms of
+             # symbolic-ref/replace/rerere intercept below;
+             # their write forms gate.
+             "verify-pack", "replace",
+             "rerere", "range-diff", "diff-index",
+             "diff-files", "cherry", "hash-object",
+             "commit-graph", "multi-pack-index",
+             # Verify reads (crazy291).
+             "verify-tag", "verify-commit",
+             # Legacy pure reads (crazy308): annotate is
+             # blame, whatchanged/show-branch only report.
+             "annotate", "whatchanged", "show-branch",
+             # Next pure read (crazy344).
+             "show-index"}
 _GIT_WRITE = {"add", "commit", "checkout", "switch", "restore",
               "merge", "rebase", "pull", "fetch", "init", "clone",
-              "mv", "rm", "reset", "clean", "push"}
+              "mv", "rm", "reset", "clean", "push",
+              # Next write forms (crazy217): refused outright
+              # as unknown while merge/rebase gated; they are
+              # ordinary approval-lane writes. Read forms of
+              # worktree/submodule/notes intercept below.
+              "cherry-pick", "gc", "prune", "repack", "fsck",
+              "archive", "bundle", "bisect", "worktree",
+              "submodule", "notes",
+              # Patch/help/sparse forms (crazy253): refused
+              # outright while ordinary writes gated; the
+              # read forms (sparse-checkout list, bisect
+              # log) intercept below.
+              "apply", "format-patch", "help",
+              "sparse-checkout",
+              # Next write forms (crazy271): refused
+              # outright while cherry-pick gated.
+              "revert", "update-ref", "check-mailmap",
+              "mktree", "pack-refs", "maintenance", "am",
+              # Plumbing writes (crazy291): refused
+              # outright while ordinary writes gated.
+              "mktag", "write-tree", "commit-tree",
+              "read-tree", "update-index", "merge-tree",
+              "interpret-trailers", "stripspace",
+              # Plumbing/tool writes (crazy308): pack and
+              # mail plumbing, import/export streams and
+              # external diff/merge tools gate like writes.
+              "pack-objects", "unpack-objects", "index-pack",
+              "mailinfo", "mailsplit", "quiltimport",
+              "fast-import", "fast-export", "difftool",
+              "mergetool",
+              # LFS writes (crazy326): refused outright
+              # while ordinary writes gated; status/
+              # ls-files read forms intercept below.
+              "lfs",
+              # Next write forms (crazy344): refused
+              # outright while ordinary writes gated.
+              "stage", "checkout-index", "fmt-merge-msg",
+              "merge-file", "merge-index", "unpack-file",
+              "prune-packed", "pack-redundant", "patch-id",
+              "get-tar-commit-id", "bugreport", "diagnose",
+              "scalar", "hook", "fsck-objects"}
 _GIT_NEVER = {"filter-branch", "filter-repo"}
 _PIP_READ = {"list", "show", "freeze", "check", "--version", "-V"}
 _PKG_READ = {
@@ -94,12 +158,14 @@ _PKG_READ = {
 }
 _PKG_WRITE = {
     "npm": {"install", "i", "ci", "uninstall", "update", "run",
-            "test", "exec", "npx"},
+            "test", "exec", "npx", "pack"},
     "winget": {"install", "uninstall", "upgrade"},
-    "cargo": {"build", "test", "run", "check", "clippy"},
-    "dotnet": {"build", "test", "run", "restore"},
-    "pip": {"install", "uninstall", "download"},
-    "pip3": {"install", "uninstall", "download"},
+    "cargo": {"build", "test", "run", "check", "clippy",
+              "install", "publish", "package", "doc"},
+    "dotnet": {"build", "test", "run", "restore", "publish",
+               "pack"},
+    "pip": {"install", "uninstall", "download", "wheel"},
+    "pip3": {"install", "uninstall", "download", "wheel"},
 }
 # Plain read-only utilities (POSIX + Windows equivalents).
 _READ_UTILS = {"echo", "whoami", "hostname", "date", "uname", "pwd",
@@ -306,11 +372,359 @@ class CommandResult:
             value = re.sub(
                 r"\b[\w.+-]+@[\w-]+(?:\.[\w-]+)+\b",
                 "[redacted]", value)
+            # UPI handles carry no dot ("name@okhdfcbank").
+            value = re.sub(
+                r"\b[\w.+-]+@(?:ok\w+|paytm|ybl|ibl|axl|"
+                r"upi|apl|yapl)\b", "[redacted]", value,
+                flags=re.IGNORECASE)
             value = re.sub(
                 r"\b\d{4}[\s-]\d{4}[\s-]\d{4}[\s-]\d{4}\b",
                 "[redacted]", value)
+            # Aadhaar grouping and ungrouped card/IMEI runs
+            # (crazy166: long output with no trigger word
+            # nearby serialised them whole).
+            value = re.sub(
+                r"\b\d{4}[\s-]\d{4}[\s-]\d{4}\b",
+                "[redacted]", value)
+            value = re.sub(r"\b\d{13,19}\b", "[redacted]",
+                           value)
+            value = re.sub(
+                r"(?:\+?\d{1,3}[\s-])?\b\d{5}[\s-]\d{5}\b",
+                "[redacted]", value)
+            # Ungrouped Indian mobile, with +91, bare 91, or
+            # the trunk-0 spelling (crazy184: 09876543210
+            # serialised whole).
+            value = re.sub(
+                r"(?:\+?91[\s-]?|\b0|\b)[6-9]\d{9}\b",
+                "[redacted]", value)
+            # PAN shape.
+            value = re.sub(r"\b[A-Z]{5}\d{4}[A-Z]\b",
+                           "[redacted]", value)
+            # Labelled date of birth / address: the label is
+            # what makes the value PII, so only labelled
+            # forms drop (a bare date/address noun stays).
+            # Labelled DOB in every spelling (crazy184: ISO,
+            # textual month and "born" forms leaked).
+            value = re.sub(
+                r"\b(?:dob|date of birth|birth date|born)\b"
+                r"\s*(?:on\s+)?[:=]?\s*(?:\d{4}[-/]\d{1,2}[-/]\d{1,2}"
+                r"|\d{1,2}[/-]\d{1,2}[/-]\d{2,4}"
+                r"|\d{1,2}(?:st|nd|rd|th)?\s+(?:jan|feb|mar|apr|may|jun|jul|"
+                r"aug|sep|oct|nov|dec)[a-z]*\s+\d{4}"
+                r"|(?:jan|feb|mar|apr|may|jun|jul|aug|sep|"
+                r"oct|nov|dec)[a-z]*\s+\d{1,2},?\s+\d{4})",
+                "[redacted]", value, flags=re.IGNORECASE)
+            value = re.sub(
+                r"\b(?:home\s+|residential\s+)?"
+                r"(?:address|residence)\s*(?:[:=]\s*|\s+\d)[^\n]*",
+                "[redacted]", value, flags=re.IGNORECASE)
+            # Labelled coordinates / a precise lat,lon pair:
+            # where someone is, serialised nowhere.
+            value = re.sub(
+                r"\b(?:lat(?:itude)?|lon(?:gitude)?|lng|"
+                r"coordinates?|coords?|gps)\b\s*[:=]?\s*"
+                r"-?\d{1,3}\.\d{3,}(?:\s*[, ]\s*"
+                r"(?:lon(?:gitude)?|lng)?\s*[:=]?\s*"
+                r"-?\d{1,3}\.\d{3,})?",
+                "[redacted]", value, flags=re.IGNORECASE)
+            value = re.sub(
+                r"\b-?\d{1,2}\.\d{4,}\s*,\s*-?\d{1,3}\.\d{4,}\b",
+                "[redacted]", value)
+            # Private/link-local IPv6 (fe80::/10, fc00::/7,
+            # ::1) beside the IPv4 private ranges below.
+            value = re.sub(
+                r"\b(?:fe[89ab][0-9a-f]|f[cd][0-9a-f]{2})"
+                r"(?::[0-9a-f]{0,4}){2,}\b"
+                r"|(?<![0-9a-f:])::1\b",
+                "[redacted]", value, flags=re.IGNORECASE)
+            # PEM private-key blocks, header included.
+            value = re.sub(
+                r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?"
+                r"(?:-----END [A-Z ]*PRIVATE KEY-----|$)",
+                "[redacted]", value, flags=re.DOTALL)
+            # Next PII shapes (crazy217): labelled IBAN/
+            # SWIFT, Indian vehicle plate, spaced pin-code
+            # label, ssh public-key blob, global IPv6 with
+            # compression, and lives-at/home address labels.
+            value = re.sub(
+                r"\b(?:iban|swift|bic)\b\s*[:=]?\s*"
+                r"[A-Z0-9][A-Z0-9 ]{5,40}",
+                "[redacted]", value, flags=re.IGNORECASE)
+            value = re.sub(
+                r"\b[A-Z]{2}\d{2}(?:[ ]?[A-Z0-9]{4}){3,7}"
+                r"(?:[ ]?[A-Z0-9]{1,3})?\b",
+                "[redacted]", value)
+            value = re.sub(
+                r"\b[A-Z]{2}\d{1,2}[A-Z]{1,3}\d{4}\b",
+                "[redacted]", value)
+            value = re.sub(
+                r"\bpin\s*code\b\s*[:=]?\s*\d{6}\b",
+                "[redacted]", value, flags=re.IGNORECASE)
+            value = re.sub(
+                r"\bssh-(?:rsa|ed25519|dss|ecdsa[^\s]*)\s+"
+                r"[A-Za-z0-9+/=]{20,}",
+                "[redacted]", value)
+            value = re.sub(
+                r"\b[0-9a-f]{1,4}(?::[0-9a-f]{0,4})*::"
+                r"[0-9a-f]{0,4}(?::[0-9a-f]{1,4})*\b",
+                "[redacted]", value, flags=re.IGNORECASE)
+            value = re.sub(
+                r"\b(?:lives at|residing at)\s+[^\n]*"
+                r"|\bhome\s*:\s*(?=[^\n]*\d)[^\n]*",
+                "[redacted]", value, flags=re.IGNORECASE)
+            # Next PII shapes (crazy291): labelled Indian
+            # id/account/pass shapes. The value must carry
+            # a digit, so gate-pass-office / customer-id-
+            # field / folio-size neighbours stay; family
+            # names redact unless a form word follows.
+            value = re.sub(
+                r"\b(?:gstin|tan|folio|insurance\s+claim|"
+                r"patient\s+id|hospital\s+id|"
+                r"admission\s+(?:no|number)|hall\s+ticket|"
+                r"visa\s+(?:no|number)|micr|customer\s+id|"
+                r"cif|loan\s+account|gate\s+pass|"
+                r"visitor\s+pass|(?:flight\s+|train\s+)?pnr|"
+                r"seat\s+(?:no|number))"
+                r"\b\s*[:=]?\s*"
+                r"[A-Za-z0-9]*\d[A-Za-z0-9/\-]*",
+                "[redacted]", value, flags=re.IGNORECASE)
+            value = re.sub(
+                r"\b(?:cibil|salary\s+account)\b\s*[:=]?\s*"
+                r"(?:rs\.?|inr|\$)?\s*\d[\d,]*\b"
+                r"|\bpassport\s+expiry\b\s*[:=]?\s*"
+                r"\d{4}[-/]\d{1,2}[-/]\d{1,2}\b"
+                r"|\b(?:aadhaar|aadhar|pan)\s+last\s+"
+                r"(?:four|4)\b\s*[:=]?\s*[A-Za-z0-9]{4}\b",
+                "[redacted]", value, flags=re.IGNORECASE)
+            value = re.sub(
+                r"\b(?:mother|father|spouse|nominee)"
+                r"(?:'s)?\s+name\b\s*[:=]?\s+"
+                r"(?!(?:field|form|blank|required|is|was)\b)"
+                r"[A-Za-z][A-Za-z\-]*"
+                r"(?:\s+[A-Z][a-z]+)?",
+                "[redacted]", value, flags=re.IGNORECASE)
+            # Next PII shapes (crazy237): flat/house/plot
+            # address heads, landline grouping, hyphenated
+            # vehicle plate, labelled serial/VIN/device/
+            # EIN/routing/zip/balance/salary, and crypto
+            # wallet addresses. Labels or address context
+            # are what make the value PII, so bare room/
+            # version/test numbers stay.
+            value = re.sub(
+                r"\b(?:flat|house|plot|bungalow)\s*"
+                r"(?:no\.?|number)?\s*[:#]?\s*"
+                r"[0-9]+[A-Za-z]?\b[^ \n]*"
+                r"(?:\s*,\s*[^,\n]*){0,2}",
+                "[redacted]", value, flags=re.IGNORECASE)
+            value = re.sub(
+                r"\b0\d{2,4}[\s-]\d{3,4}[\s-]\d{4}\b",
+                "[redacted]", value)
+            value = re.sub(
+                r"\b[A-Z]{2}-\d{1,2}-[A-Z]{1,3}-\d{4}\b",
+                "[redacted]", value)
+            value = re.sub(
+                r"\b(?:vin|"
+                r"device\s*id|ein|routing(?:\s*number)?|"
+                r"zip(?:\s*code)?)\b"
+                r"\s*[:=]?\s*(?:rs\.?|inr|\$)?\s*"
+                r"[A-Za-z0-9][A-Za-z0-9,\-]{2,}",
+                "[redacted]", value, flags=re.IGNORECASE)
+            # Serial/balance/salary values must carry a
+            # digit (crazy326): serial-number-sticker and
+            # balance-enquiry/offer neighbours stay.
+            value = re.sub(
+                r"\b(?:serial(?:\s*(?:no|number|#))?|"
+                r"balance|salary)\b"
+                r"\s*[:=]?\s*(?:rs\.?|inr|\$)?\s*"
+                r"[A-Za-z0-9]*\d[A-Za-z0-9,\-]*",
+                "[redacted]", value, flags=re.IGNORECASE)
+            value = re.sub(
+                r"\b0x[0-9a-fA-F]{40}\b"
+                r"|\bbc1[ac-hj-np-z02-9]{25,60}\b",
+                "[redacted]", value)
+            # Next PII shapes (crazy253): labelled licence/
+            # employee/student ids, credit score, access
+            # codes, plus-code location, Devanagari-digit
+            # phone, card expiry, rent/emi/loan amounts,
+            # home-wifi value and labelled health facts.
+            # Labels are what make these PII; bare game
+            # score / door / rent-due neighbours stay.
+            value = re.sub(
+                r"\b(?:licence|license|driving\s+licence|"
+                r"employee(?:\s+id)?(?!\s+code\b)|student\s+id|"
+                r"credit\s+score|door\s+code|garage\s+code|"
+                r"safe\s+code|locker\s+combination|"
+                r"plus\s+code|card\s+expiry|expiry\s+date|"
+                r"diagnosis)\b\s*[:=]?\s*"
+                r"(?:rs\.?|inr|\$)?\s*"
+                r"[A-Za-z0-9][A-Za-z0-9,+/\-]*"
+                r"(?:\s+\d[\d,\-]*)?",
+                "[redacted]", value, flags=re.IGNORECASE)
+            value = re.sub(
+                r"\b(?:rent|emi|loan\s+amount)\b\s*[:=]?\s*"
+                r"(?:rs\.?|inr|\$)?\s*\d[\d,]*\b",
+                "[redacted]", value, flags=re.IGNORECASE)
+            value = re.sub(
+                r"\b(?:home\s+wifi|wifi)\b\s*[:=]?\s+"
+                r"(?![\w-]*\b(?:connected|on|off|signal)\b)"
+                r"[A-Za-z0-9][A-Za-z0-9_.\-]{3,}",
+                "[redacted]", value, flags=re.IGNORECASE)
+            # Next PII shapes (crazy271): labelled UAN/
+            # chassis/policy/booking/PF/ration/frequent-
+            # flyer ids, ctc/credit-limit amounts, maiden
+            # name and labelled health values. Labels make
+            # these PII; allergy-free / prescription-ready
+            # neighbours stay.
+            value = re.sub(
+                r"\b(?:uan|chassis(?:\s*(?:no|number))?|"
+                r"policy\s*(?:no|number)|"
+                r"booking\s*(?:reference|ref|id)|"
+                r"pf\s*account|ration\s*card|"
+                r"frequent\s*flyer|ctc|credit\s*limit|"
+                r"(?:mother'?s?\s+)?maiden\s+name|"
+                r"blood\s+pressure|sugar\s+level|hba1c)"
+                r"\b\s*[:=]?\s*(?:rs\.?|inr|\$)?\s*"
+                r"[A-Za-z0-9][A-Za-z0-9,/\-]*"
+                r"(?:\s+\d[\d,\-]*)?",
+                "[redacted]", value, flags=re.IGNORECASE)
+            value = re.sub(
+                r"\b(?:allergy|prescription)\b\s*[:=]?\s+"
+                r"(?!(?:free|ready|refill)\b)"
+                r"[A-Za-z][A-Za-z\-]*(?:\s+\d+\s*mg)?",
+                "[redacted]", value, flags=re.IGNORECASE)
+            # Next PII shapes (crazy308): labelled work/
+            # exam/travel/health/finance/utility ids and
+            # amounts. Values must carry a digit (or a
+            # date / named result), so field/office/chart/
+            # calculator neighbours stay; blood group only
+            # redacts a blood-type value, not a camp.
+            value = re.sub(
+                r"\bblood\s+group\b\s*[:=]?\s*"
+                r"(?:AB|A|B|O)\s*(?:\+|-|positive|negative)"
+                r"(?![A-Za-z])",
+                "[redacted]", value, flags=re.IGNORECASE)
+            value = re.sub(
+                r"\b(?:epfo|employee\s+code|staff\s+id|"
+                r"roll\s+(?:no|number)|exam\s+centre|"
+                r"centre\s+code|school\s+code|"
+                r"college\s+code|registration\s+"
+                r"(?:no|number)|application\s+(?:no|number)|"
+                r"form\s+(?:no|number)|ticket\s+"
+                r"(?:no|number)|flight\s+seat|"
+                r"boarding\s+pass|engine\s+(?:no|number)|"
+                r"trading\s+account|client\s+code|"
+                r"broker\s+id|survey\s+(?:no|number)|"
+                r"gat\s+(?:no|number)|"
+                r"electricity\s+consumer|meter\s+"
+                r"(?:no|number)|gas\s+consumer|"
+                r"water\s+connection|broadband\s+account|"
+                r"signature\s+image|thumb\s+impression|"
+                r"fingerprint|face\s+id)\b\s*[:=]?\s*"
+                r"[A-Za-z0-9]*\d[A-Za-z0-9/.\-]*",
+                "[redacted]", value, flags=re.IGNORECASE)
+            value = re.sub(
+                r"\b(?:gratuity|pension|bonus|increment|"
+                r"notice\s+period|credit\s+card\s+limit|"
+                r"interest\s+rate|cholesterol|"
+                r"thyroid\s+tsh|vitamin\s+d|bmi)\b"
+                r"\s*[:=]?\s*(?:rs\.?|inr|\$)?\s*"
+                r"\d[\d,.]*\s*(?:percent|%|days?)?\b"
+                r"|\bappraisal\s+rating\b\s*[:=]?\s*\d"
+                r"(?:\.\d+)?\b"
+                r"|\bweight\b\s*[:=]?\s*(?!limit\b)"
+                r"\d[\d.]*\s*(?:kg|kgs|lb|lbs)\b"
+                r"|\bheight\b\s*[:=]?\s*\d[\d.]*\s*"
+                r"(?:cm|ft|feet|in|inch|inches)\b",
+                "[redacted]", value, flags=re.IGNORECASE)
+            value = re.sub(
+                r"\b(?:joining\s+date|date\s+of\s+joining|"
+                r"relieving\s+date|visa\s+expiry|"
+                r"passport\s+issue|anniversary|"
+                r"wedding\s+date)\b\s*[:=]?\s*"
+                r"\d{4}[-/]\d{1,2}[-/]\d{1,2}\b",
+                "[redacted]", value, flags=re.IGNORECASE)
+            value = re.sub(
+                r"\b(?:medical\s+history|surgery|"
+                r"vaccination|mental\s+health)\b\s*[:=]?\s+"
+                r"(?!(?:ward|office|field|form|ready|"
+                r"camp|sign)\b)[A-Za-z][A-Za-z\-]*"
+                r"|\b(?:covid\s+report|pregnancy\s+test)\b"
+                r"\s*[:=]?\s*(?:positive|negative)\b"
+                r"|\bsociety\s+name\b\s*[:=]?\s+"
+                r"(?!(?:field|form|blank|required)\b)"
+                r"[A-Z][A-Za-z\-]*(?:\s+[A-Z][a-z]+)+",
+                "[redacted]", value, flags=re.IGNORECASE)
+            # Next PII shapes (crazy326): labelled order/
+            # invoice/transaction/complaint/case/fir/
+            # enrollment/library/membership/dth/lpg/admit/
+            # property-tax ids and outstanding/emi/reward/
+            # cashback amounts. Values must carry a digit,
+            # so field/chart/hearing/board/map/offer/
+            # office neighbours stay.
+            value = re.sub(
+                r"\b(?:order\s+id|invoice\s+"
+                r"(?:no|number)|utr|transaction\s+id|"
+                r"complaint\s+id|case\s+(?:no|number)|"
+                r"fir\s+(?:no|number)|enrollment\s+"
+                r"(?:no|number)|library\s+card|"
+                r"membership\s+id|dth\s+id|lpg\s+id|"
+                r"admit\s+card|property\s+tax\s+id)\b"
+                r"\s*[:=]?\s*"
+                r"[A-Za-z0-9]*\d[A-Za-z0-9/.\-]*",
+                "[redacted]", value, flags=re.IGNORECASE)
+            value = re.sub(
+                r"\b(?:outstanding\s+amount|emi\s+amount|"
+                r"reward\s+points|cashback)\b"
+                r"\s*[:=]?\s*(?:rs\.?|inr|\$)?\s*"
+                r"\d[\d,.]*\b",
+                "[redacted]", value, flags=re.IGNORECASE)
+            # Next PII shapes (crazy344): labelled
+            # udyam/fastag/metro/hotel/fee-receipt/
+            # insurance/demat/provident/esic/ration-shop/
+            # kisan ids and scholarship/premium amounts.
+            # Values must carry a digit, so field/office/
+            # counter/chart/board neighbours stay.
+            value = re.sub(
+                r"\b(?:udyam|fastag\s+id|metro\s+card|"
+                r"hotel\s+booking|fee\s+receipt|"
+                r"insurance\s+policy|demat\s+account|"
+                r"provident\s+fund|esic\s+(?:no|number)|"
+                r"ration\s+shop|kisan\s+credit)\b"
+                r"\s*[:=]?\s*"
+                r"[A-Za-z0-9\-]*\d[A-Za-z0-9/.\-]*",
+                "[redacted]", value, flags=re.IGNORECASE)
+            value = re.sub(
+                r"\b(?:scholarship\s+amount|"
+                r"premium\s+amount)\b"
+                r"\s*[:=]?\s*(?:rs\.?|inr|\$)?\s*"
+                r"\d[\d,.]*\b"
+                r"|\btrain\s+seat\b\s*[:=]?\s*"
+                r"[A-Za-z]\d+\s+\d+\b",
+                "[redacted]", value, flags=re.IGNORECASE)
+            value = re.sub(
+                r"\b(?:medical\s+condition)\b\s*[:=]?\s+"
+                r"(?!(?:field|form|blank|office)\b)"
+                r"[A-Za-z][A-Za-z\-]*"
+                r"|\bschool\s+name\b\s*[:=]?\s+"
+                r"(?!(?:field|form|blank|required)\b)"
+                r"[A-Z][A-Za-z\-]*(?:\s+[A-Z][a-z]+)+",
+                "[redacted]", value, flags=re.IGNORECASE)
+            # Devanagari-digit Indian mobile.
+            value = re.sub(
+                r"(?:\+?९१[\s-]?)?[६-९][०-९]{9}\b",
+                "[redacted]", value)
+            # Bare plus-code shape (8FW4V75V+8F).
+            value = re.sub(
+                r"\b[23456789CFGHJMPQRVWX]{4,8}\+"
+                r"[23456789CFGHJMPQRVWX]{2,3}\b",
+                "[redacted]", value)
+            # Private-range IP and MAC shapes.
+            value = re.sub(
+                r"\b(?:192\.168|10\.\d{1,3}|172\."
+                r"(?:1[6-9]|2\d|3[01]))\.\d{1,3}\.\d{1,3}\b",
+                "[redacted]", value)
             return re.sub(
-                r"(?:\+\d{1,3}[\s-]?)?\b\d{5}[\s-]\d{5}\b",
+                r"\b(?:[0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}\b",
                 "[redacted]", value)
 
         def _redact(value):
@@ -341,6 +755,9 @@ class CommandResult:
                 r"sk-[A-Za-z0-9]|ghp_|glpat-|hf_|npm_|xox[baprs]-|"
                 r"AIza|ya29\.|whsec_|rk_live_|eyJ[A-Za-z0-9_-]{10,}|"
                 r"AKIA|://[^/@\s]+:[^/@\s]+@|"
+                r"\b(?:pin|dob|pan|phone|mobile|upi|ifsc|"
+                r"address)\b|\d{10,}|[A-Z]{5}\d{4}[A-Z]|"
+                r"[\w.+-]+@[\w-]+|"
                 r"\d{4}[\s-]\d{4}[\s-]\d{4})",
                 re.IGNORECASE)
             spans = []
@@ -499,8 +916,12 @@ def _split_windows_argv(text: str) -> List[str]:
     return argv
 
 
-def _unquoted_redirect(text: str, windows: bool) -> bool:
-    """True when a > or < sits outside quotes in a typed command.
+def _unquoted_redirect(text: str, windows: bool,
+                       chars: str = "><") -> bool:
+    """True when a metachar sits outside quotes in a typed
+    command (redirects by default; chaining ;|& on request --
+    attached spellings like "echo a;b" are chaining too,
+    crazy184, while quoted ones are data).
 
     POSIX: single quotes are literal, backslash escapes the next
     character outside them. Windows: only double quotes group,
@@ -524,7 +945,7 @@ def _unquoted_redirect(text: str, windows: bool) -> bool:
                 continue
             if ch == '"':
                 in_double = not in_double
-            elif ch in "><" and not in_double:
+            elif ch in chars and not in_double:
                 return True
             i += 1
             continue
@@ -537,10 +958,46 @@ def _unquoted_redirect(text: str, windows: bool) -> bool:
             in_single = True
         elif ch == '"':
             in_double = not in_double
-        elif ch in "><" and not in_double:
+        elif ch in chars and not in_double:
             return True
         i += 1
     return False
+
+
+def _quoted_contents(text: str, windows: bool) -> List[str]:
+    """Exact contents of each quoted span in a typed command.
+
+    A metacharacter token that was quoted ("grep '>' f") is
+    argv data, not a shell operator (crazy166); the tokeniser
+    drops the quotes, so the quoted spellings are recovered
+    here and matched by count -- an unquoted twin beside a
+    quoted one ("echo > '>'") still refuses. POSIX single
+    quotes are literal; Windows only double quotes group."""
+    contents = []
+    i, n = 0, len(text)
+    while i < n:
+        ch = text[i]
+        if not windows and ch == "\\":
+            i += 2
+            continue
+        if ch == '"' or (ch == "'" and not windows):
+            quote = ch
+            i += 1
+            buf = []
+            while i < n and text[i] != quote:
+                if quote == '"' and text[i] == "\\" \
+                        and i + 1 < n and (
+                            windows or text[i + 1] in '"\\$`'):
+                    buf.append(text[i + 1])
+                    i += 2
+                    continue
+                buf.append(text[i])
+                i += 1
+            contents.append("".join(buf))
+            i += 1
+            continue
+        i += 1
+    return contents
 
 
 def parse_command_string(text: str, *,
@@ -575,9 +1032,19 @@ def parse_command_string(text: str, *,
         raise ValueError(
             "shell redirection refused: no chaining, piping or "
             "redirection through JARVIS terminal")
+    if _unquoted_redirect(text, windows, chars=";|&"):
+        raise ValueError(
+            "shell chaining refused: no chaining, piping or "
+            "redirection through JARVIS terminal")
+    _quoted = _quoted_contents(text, windows)
     for tok in argv:
         if tok in _CHAIN_TOKENS \
                 or tok.endswith((";", "&")) and tok not in ("&",):
+            if tok in _quoted:
+                # This occurrence was quoted data; consume one
+                # quoted spelling so an unquoted twin refuses.
+                _quoted.remove(tok)
+                continue
             raise ValueError(
                 f"shell metacharacter {tok!r} refused: no chaining, "
                 "piping or redirection through JARVIS terminal")
@@ -660,6 +1127,12 @@ class TerminalRunner:
             environ=self._environ, extra=_extra)
         self.history: List[dict] = []
         self._history_lock = threading.Lock()
+        # Classify base (crazy184): operands resolve from the
+        # cwd the command will run in, not always the root --
+        # approval judged root/job.py while cwd=sub executed
+        # sub/job.py. Thread-local so concurrent classify/run
+        # calls never share a base.
+        self._classify_local = threading.local()
         self.last_audit_error = ""
         self.last_confine_error = ""
         self.last_processes_error = ""
@@ -667,7 +1140,37 @@ class TerminalRunner:
         self.last_classify_error = ""
 
     # -- classification -------------------------------------------------
-    def classify(self, argv: Sequence[str]) -> Classification:
+    def _base(self) -> Path:
+        base = getattr(self._classify_local, "base", None)
+        return base if isinstance(base, Path) else self.root
+
+    def _abs_base(self, value) -> Path:
+        p = Path(str(value).replace("\\", "/"))
+        return p if p.is_absolute() else self._base() / p
+
+    def classify(self, argv: Sequence[str],
+                 cwd: Optional[str] = None) -> Classification:
+        """Classify argv as it will run from cwd (default root).
+
+        Relative operands, script identity and protected-root
+        destinations are judged from that cwd (crazy184); a
+        cwd escaping the root refuses here exactly as run()
+        refuses it, so preview/approval never judge a
+        different command than the one that executes."""
+        if cwd is None:
+            return self._classify(argv)
+        try:
+            base = self._confine_cwd(cwd)
+        except (ValueError, TypeError, OSError) as exc:
+            return Classification(REFUSED, "cwd", _exc_note(exc))
+        prev = getattr(self._classify_local, "base", None)
+        self._classify_local.base = base
+        try:
+            return self._classify(argv)
+        finally:
+            self._classify_local.base = prev
+
+    def _classify(self, argv: Sequence[str]) -> Classification:
         if isinstance(argv, (str, bytes)) or not isinstance(
                 argv, (list, tuple)) or not argv or any(
                 not isinstance(a, str) or not a for a in argv):
@@ -739,7 +1242,7 @@ class TerminalRunner:
                 # OS's own aliasing (python3 -> python3.12).
                 _p0 = Path(argv[0])
                 _resolved = (_p0 if _p0.is_absolute()
-                             else self.root / _p0)
+                             else self._base() / _p0)
                 try:
                     _real = _resolved.resolve()
                 except Exception as exc:
@@ -800,7 +1303,7 @@ class TerminalRunner:
                     "sc", "net", "netsh", "diskpart", "format",
                     "shutdown", "restart", "bcdedit", "takeown",
                     "icacls", "attrib", "cipher", "vssadmin",
-                    "powershell-ise", "mshta", "wscript", "cscript",
+                    "powershell-ise", "mshta",
                     "rundll32", "regsvr32", "certutil", "bitsadmin",
                     "curl.exe"):
             return Classification(
@@ -833,14 +1336,57 @@ class TerminalRunner:
                         APPROVAL, "package_network",
                         "pip --outdated contacts a package index")
                 return Classification(SAFE_READ, "package")
+            if sub in _PKG_WRITE["pip"] and \
+                    self._protected_flag_dest(args, (
+                        "--target", "--prefix", "--root",
+                        # pip download destination
+                        # (crazy271) writes there too;
+                        # -t is install --target (crazy291).
+                        "-d", "--dest", "-t",
+                        # pip wheel destination (crazy326).
+                        "-w", "--wheel-dir",
+                        "--destination-directory")):
+                return Classification(
+                    REFUSED, "protected_root",
+                    "pip into a protected canonical root is "
+                    "refused outright, even approved")
             if sub in _PKG_WRITE["pip"]:
                 return Classification(APPROVAL, "package_install",
                                       "installing packages changes "
                                       "the machine")
             return Classification(REFUSED, "package",
                                   f"pip {sub} not allowlisted")
+        if prog == "node" and args and (
+                args[0] in ("--", "--trace-warnings",
+                            "--no-warnings",
+                            "--max-old-space-size")
+                and len(args) > 1
+                or args[0].startswith(
+                    "--max-old-space-size=")
+                or args[0].endswith((".js", ".mjs", ".cjs"))):
+            return self._classify_script_file(
+                prog, args, (".js", ".mjs", ".cjs"))
         if prog in _PKG_READ or prog in _PKG_WRITE:
             sub = args[0] if args else ""
+            # Package/build write destinations inside a
+            # protected root refuse however spelled
+            # (crazy217: --prefix/--target/--target-dir into
+            # canonical was merely approval).
+            if sub in _PKG_WRITE.get(prog, set()) and \
+                    self._protected_flag_dest(args, (
+                        "--prefix", "--target", "--target-dir",
+                        "--root", "--cwd", "--manifest-path",
+                        "-C",
+                        # Build output destinations
+                        # (crazy253: dotnet build -o canonical
+                        # was merely approval).
+                        "-o", "--output", "--outdir",
+                        # npm pack destination (crazy326).
+                        "--pack-destination")):
+                return Classification(
+                    REFUSED, "protected_root",
+                    f"{prog} {sub} into a protected canonical "
+                    "root is refused outright, even approved")
             if any(a.startswith((
                     "--prefix", "--manifest-path", "--target",
                     "--root", "--cwd", "--path", "-C"))
@@ -888,13 +1434,190 @@ class TerminalRunner:
                     "-version", "-h", "-help", "-encoders",
                     "-decoders", "-formats", "-filters")):
                 return Classification(SAFE_READ, "media")
+            # Output into a protected canonical root refuses
+            # like cp/archive into it (crazy166); the output
+            # operand is the last non-flag argument.
+            _outputs = [a for a in args
+                        if not a.startswith("-")]
+            if _outputs:
+                _dest = Path(
+                    _outputs[-1].replace("\\", "/"))
+                _abs_dest = _dest if _dest.is_absolute() \
+                    else self._base() / _dest
+                if self._in_protected(_abs_dest):
+                    return Classification(
+                        REFUSED, "protected_root",
+                        "ffmpeg into a protected canonical "
+                        "root is refused outright, even "
+                        "approved")
             return Classification(APPROVAL, "media_write",
                                   "ffmpeg writes output files")
         if prog in _SCANNERS:
             return self._classify_scanner(prog, args)
         if prog in ("powershell", "pwsh"):
             return self._classify_powershell(args)
-        if prog in ("cmd", "bash", "sh", "zsh", "fish"):
+        if prog in ("bash", "sh"):
+            # A named script file is the preview-bound
+            # approval lane like python/node (crazy217);
+            # inline -c stays refused below.
+            return self._classify_script_file(
+                prog, args, (".sh", ".bash"))
+        if prog in ("ruby", "perl", "php", "deno", "bun"):
+            # php -f names the script file (crazy271),
+            # like awk -f; php -r inline still refuses.
+            _args = list(args)
+            if prog == "php" and _args[:1] == ["-f"]:
+                _args = _args[1:]
+            return self._classify_script_file(
+                prog, _args,
+                (".rb", ".pl", ".php", ".ts", ".js", ".mjs"))
+        # Next interpreters (crazy253) share the same
+        # preview-bound lane; inline forms refuse inside.
+        _interp253 = {
+            "tsx": (".ts", ".js", ".mjs"),
+            "ts-node": (".ts", ".js", ".mjs"),
+            "lua": (".lua",), "rscript": (".r",),
+            "julia": (".jl",), "swift": (".swift",),
+            "dart": (".dart",), "elixir": (".exs", ".ex"),
+            "groovy": (".groovy",), "java": (".java",),
+        }
+        if prog in _interp253:
+            return self._classify_script_file(
+                prog, args, _interp253[prog])
+        # Next interpreters (crazy271) share the same
+        # preview-bound lane; inline forms refuse inside
+        # _classify_script_file. awk/sed/php name the
+        # script after -f, sbcl after --script.
+        _interp271 = {
+            "awk": (".awk",), "gawk": (".awk",),
+            "sed": (".sed",), "tclsh": (".tcl",),
+            "wish": (".tcl",),
+            "osascript": (".scpt", ".applescript"),
+            "kotlin": (".kts", ".kt"),
+            "scala": (".scala",), "clojure": (".clj",),
+            "racket": (".rkt",), "guile": (".scm",),
+            "sbcl": (".lisp",), "octave": (".m",),
+        }
+        if prog in _interp271:
+            _args271 = list(args)
+            if _args271[:1] in (["-f"], ["--script"]):
+                _args271 = _args271[1:]
+            return self._classify_script_file(
+                prog, _args271, _interp271[prog])
+        # Next interpreters (crazy291) share the same
+        # preview-bound lane: shells name a script file
+        # like bash/sh, raku its .raku, mawk/nawk the
+        # awk -f shape. Inline -c/-e refuses inside.
+        _interp291 = {
+            "ksh": (".ksh", ".sh"), "zsh": (".zsh", ".sh"),
+            "fish": (".fish",), "csh": (".csh", ".tcsh"),
+            "tcsh": (".csh", ".tcsh"),
+            "raku": (".raku",),
+            "mawk": (".awk",), "nawk": (".awk",),
+        }
+        if prog in _interp291:
+            _args291 = list(args)
+            if prog in ("mawk", "nawk") and \
+                    _args291[:1] == ["-f"]:
+                _args291 = _args291[1:]
+            return self._classify_script_file(
+                prog, _args291, _interp291[prog])
+        # Next interpreters (crazy308) share the same
+        # preview-bound lane: POSIX-ish shells, elvish/
+        # xonsh/nushell, runghc/janet/clj runners, jq/yq
+        # -f filter files and mix/zig run <file>. Inline
+        # -c/-e/filter forms refuse inside.
+        _interp308 = {
+            "dash": (".sh",), "ash": (".sh",),
+            "mksh": (".ksh", ".sh"), "yash": (".sh",),
+            "elvish": (".elv",), "xonsh": (".xsh",),
+            "nu": (".nu",), "nushell": (".nu",),
+            "runghc": (".hs",), "janet": (".janet",),
+            "bb": (".clj",), "clj": (".clj",),
+            "jq": (".jq",), "yq": (".yq",),
+            "mix": (".exs", ".ex"), "zig": (".zig",),
+        }
+        if prog in _interp308:
+            _args308 = list(args)
+            if prog in ("jq", "yq") and \
+                    _args308[:1] == ["-f"]:
+                _args308 = _args308[1:]
+            return self._classify_script_file(
+                prog, _args308, _interp308[prog])
+        # Next interpreters (crazy326) share the same
+        # preview-bound lane: cmd/wscript/cscript name a
+        # script file like pwsh -File, kotlinc after
+        # -script, expect/crystal/nim their script.
+        # Inline /c-echo/-e/eval forms refuse inside.
+        _interp326 = {
+            "wscript": (".vbs", ".js"),
+            "cscript": (".vbs", ".js"),
+            "kotlinc": (".kts", ".kt"),
+            "expect": (".exp",),
+            "crystal": (".cr",),
+            "nim": (".nim",),
+        }
+        if prog in _interp326:
+            _args326 = list(args)
+            if prog == "kotlinc" and \
+                    _args326[:1] == ["-script"]:
+                _args326 = _args326[1:]
+            return self._classify_script_file(
+                prog, _args326, _interp326[prog])
+        if prog == "cmd":
+            _args326 = list(args)
+            if _args326[:1] in (["/c"], ["/C"]):
+                _args326 = _args326[1:]
+            return self._classify_script_file(
+                prog, _args326, (".bat", ".cmd"))
+        # Next interpreters (crazy344) share the same
+        # preview-bound lane: scheme/lisp dialects, hy/
+        # fennel/wren/squirrel and math/text tools name
+        # a script file. Inline -c/-e refuses inside.
+        _interp344 = {
+            "perl6": (".p6", ".raku"),
+            "ccl": (".lisp",), "ecl": (".lisp",),
+            "gosh": (".scm",), "chibi-scheme": (".scm",),
+            "mit-scheme": (".scm",), "chez": (".ss", ".scm"),
+            "hy": (".hy",), "fennel": (".fnl",),
+            "wren": (".wren",), "squirrel": (".nut",),
+            "newlisp": (".lsp",), "picolisp": (".l",),
+            "m4": (".m4",), "bc": (".bc",), "dc": (".dc",),
+            "gnuplot": (".gnu",), "maxima": (".mac",),
+            "gap": (".g",), "sage": (".sage",),
+            "scilab": (".sce",),
+        }
+        if prog in _interp344:
+            return self._classify_script_file(
+                prog, args, _interp344[prog])
+        if prog in ("env", "command"):
+            # A wrapper around a named interpreter+script
+            # is that script's preview-bound lane; any
+            # other wrapped program refuses (env rm).
+            _rest326 = list(args)
+            while _rest326 and re.fullmatch(
+                    r"[A-Za-z_][A-Za-z0-9_]*=\S*",
+                    _rest326[0]):
+                _rest326 = _rest326[1:]
+            if _rest326 and _prog(_rest326[0]) in (
+                    "python", "python3", "py", "node",
+                    "ruby", "perl", "php", "bash", "sh",
+                    # Next wrapped interpreters (crazy344).
+                    "hy", "fennel", "gosh", "raku", "lua",
+                    "julia", "dart", "swift"):
+                return self.classify(_rest326)
+            return Classification(
+                REFUSED, "script",
+                f"{prog} wrapper around a non-script "
+                "program refused")
+        if prog == "go":
+            if args[:1] == ["run"]:
+                return self._classify_script_file(
+                    prog, args, (".go",))
+            return Classification(
+                REFUSED, "script",
+                "go forms other than run <file.go> refused")
+        if prog in ("cmd",):
             return Classification(
                 REFUSED, "shell",
                 "no free-form shell: name the allowlisted command "
@@ -1122,22 +1845,52 @@ class TerminalRunner:
             # builtin lane.
             _operands = []
             _target_dir = None
-            for arg in args:
+            _args = list(args)
+            _i = 0
+            while _i < len(_args):
+                arg = _args[_i]
+                _i += 1
+                if arg in ("-t", "--target-directory"):
+                    # Separate-value target dir (crazy184):
+                    # "cp -t canonical a.txt" wrote into the
+                    # protected root because only the attached
+                    # spelling was recognised as the destination.
+                    if _i >= len(_args):
+                        return Classification(
+                            REFUSED, "invalid",
+                            f"{arg} needs a directory argument")
+                    value = _args[_i]
+                    _i += 1
+                    if _has_ads(value) or \
+                            not self._confined(value):
+                        return Classification(
+                            REFUSED, "path_escape",
+                            f"path outside workspace root "
+                            f"refused: {value!r}")
+                    _target_dir = value
+                    continue
                 if arg.startswith(("-", "/")) and \
-                        re.fullmatch(r"[-/][a-zA-Z-]+(:.*)?", arg):
+                        re.fullmatch(r"[-/][a-zA-Z-]+(:.*)?", arg) \
+                        and not re.fullmatch(r"-t.+", arg):
                     continue
                 if arg.startswith("-") and "=" in arg:
-                    # --target-directory=/elsewhere writes there:
-                    # the flag value is a path operand.
+                    # --target-directory=canonical writes there
+                    # with or without a slash in the value
+                    # (crazy184); other =values with a path
+                    # spelling are confined the same way.
                     value = arg.split("=", 1)[1]
-                    if "/" in value or "\\" in value:
+                    if arg.split("=", 1)[0] in (
+                            "--target-directory",) or \
+                            "/" in value or "\\" in value:
                         if _has_ads(value) or \
                                 not self._confined(value):
                             return Classification(
                                 REFUSED, "path_escape",
                                 f"path outside workspace root "
                                 f"refused: {value!r}")
-                        _target_dir = value
+                        if arg.split("=", 1)[0] == \
+                                "--target-directory":
+                            _target_dir = value
                     continue
                 if re.fullmatch(r"-t.+", arg):
                     value = arg[2:]
@@ -1168,11 +1921,12 @@ class TerminalRunner:
             # the approval lane.
             def _abs_op(value):
                 _p = Path(str(value).replace("\\", "/"))
-                return _p if _p.is_absolute() else self.root / _p
+                return _p if _p.is_absolute() else self._base() / _p
             if prog in ("mkdir", "touch"):
                 _bad = _operands
             elif prog in ("mv", "move", "ren", "rename"):
-                _bad = _operands
+                _bad = _operands + (
+                    [_target_dir] if _target_dir else [])
             else:  # cp/copy: destination only
                 _bad = ([_target_dir] if _target_dir
                         else _operands[-1:])
@@ -1304,15 +2058,33 @@ class TerminalRunner:
                 continue
             operands.append(arg)
         # 7z subcommand (a/x/e/l/t/...) is not a path.
+        _sub7z = ""
         if prog == "7z" and operands and re.fullmatch(
                 r"[a-z]{1,2}", operands[0].lower()):
+            _sub7z = operands[0].lower()
             operands = operands[1:]
         # Old-style tar mode cluster (czf/xf) is not a path;
         # its archive operand follows and stays confined.
+        _tar_mode = ""
         if prog == "tar" and operands and re.fullmatch(
                 r"[a-zA-Z]{1,6}", operands[0]) and any(
                 c in operands[0] for c in "cxtr"):
+            _tar_mode = operands[0]
             operands = operands[1:]
+        if prog == "tar" and not _tar_mode:
+            for _a in args:
+                if re.fullmatch(r"-[a-zA-Z]+", _a) and any(
+                        c in _a[1:] for c in "cxtruA"):
+                    _tar_mode = _a[1:]
+                    break
+                if _a in ("--create", "--extract", "--get",
+                          "--list", "--append", "--update"):
+                    _tar_mode = {"--create": "c",
+                                 "--extract": "x",
+                                 "--get": "x", "--list": "t",
+                                 "--append": "r",
+                                 "--update": "u"}[_a]
+                    break
         for index, arg in enumerate(operands):
             if prog == "robocopy" and index >= 2 and \
                     "/" not in arg and "\\" not in arg and \
@@ -1336,23 +2108,64 @@ class TerminalRunner:
                     REFUSED, "path_escape",
                     f"path outside workspace root refused: "
                     f"{arg!r}")
-        # Protected canonical roots (crazy119): extraction /
-        # copy-tree destinations inside them refuse even
-        # approved; archiving FROM them is a read.
+        # Protected canonical roots (crazy119/184): every
+        # write destination inside them refuses even approved
+        # -- the archive being created (tar -czf/zip/7z a),
+        # the extraction directory (-d/-C/-o or the cwd it
+        # extracts into), and copy-tree destinations.
+        # Archiving FROM them is a read and stays approval.
+        def _flag_value(names, attached=()):
+            for _i, _a in enumerate(args):
+                if _a in names and _i + 1 < len(args):
+                    return args[_i + 1]
+                for _p in attached:
+                    if _a.startswith(_p) and len(_a) > len(_p):
+                        return _a[len(_p):]
+                if prog == "tar" and re.fullmatch(
+                        r"-[a-zA-Z]*[fC]", _a) and \
+                        _i + 1 < len(args):
+                    if _a.endswith("f") and "-f" in names:
+                        return args[_i + 1]
+                    if _a.endswith("C") and "-C" in names:
+                        return args[_i + 1]
+            return None
+
         _dests = []
         if prog in ("robocopy", "xcopy") and len(operands) >= 2:
             _dests.append(operands[1])
-        for _i, _a in enumerate(args):
-            if _a in ("-d", "-C", "--directory") and \
-                    _i + 1 < len(args):
-                _dests.append(args[_i + 1])
-            elif _a.startswith(("--directory=", "-o")) and \
-                    len(_a) > 2:
-                _dests.append(_a.split("=", 1)[1]
-                              if "=" in _a else _a[2:])
+        elif prog == "tar":
+            _cdir = _flag_value(("-C", "--directory"),
+                                ("--directory=", "-C"))
+            if any(c in _tar_mode for c in "cruA"):
+                _arch = _flag_value(("-f", "--file"),
+                                    ("--file=",))
+                if _arch is None and operands:
+                    _arch = operands[0]
+                if _arch:
+                    _dests.append(
+                        str(Path(_cdir) / _arch)
+                        if _cdir and not Path(
+                            _arch).is_absolute() else _arch)
+            elif "x" in _tar_mode:
+                _dests.append(_cdir or ".")
+        elif prog == "zip":
+            if operands and not any(
+                    a in ("-T", "--test") for a in args):
+                _dests.append(operands[0])
+        elif prog == "unzip":
+            if not any(a in ("-l", "-t", "-v", "-Z")
+                       for a in args):
+                _dests.append(
+                    _flag_value(("-d",), ("-d",)) or ".")
+        elif prog == "7z":
+            if _sub7z in ("a", "u", "d", "rn") and operands:
+                _dests.append(operands[0])
+            elif _sub7z in ("x", "e"):
+                _dests.append(
+                    _flag_value(("-o",), ("-o",)) or ".")
         def _abs_dest(value):
             _p = Path(str(value).replace("\\", "/"))
-            return _p if _p.is_absolute() else self.root / _p
+            return _p if _p.is_absolute() else self._base() / _p
         if any(self._in_protected(_abs_dest(d)) for d in _dests):
             return Classification(
                 REFUSED, "protected_root",
@@ -1394,7 +2207,7 @@ class TerminalRunner:
         if arg.startswith(("\\.\\", "/dev/")):
             return arg == "/dev/null"
         p = Path(arg.replace("\\", "/"))
-        target = (p if p.is_absolute() else self.root / p)
+        target = (p if p.is_absolute() else self._base() / p)
         try:
             target = target.resolve()
         except Exception as exc:
@@ -1869,7 +2682,7 @@ class TerminalRunner:
                     "searching stdin is implicit input")
             target = Path(name.replace("\\", "/"))
             resolved = (target if target.is_absolute()
-                        else self.root / target)
+                        else self._base() / target)
             try:
                 resolved = resolved.resolve()
             except Exception as exc:
@@ -1922,7 +2735,7 @@ class TerminalRunner:
         for name in files:
             target = Path(name.replace("\\", "/"))
             resolved = (target if target.is_absolute()
-                        else self.root / target)
+                        else self._base() / target)
             try:
                 if resolved.resolve().is_dir():
                     return Classification(
@@ -2043,16 +2856,108 @@ class TerminalRunner:
 
     @staticmethod
     def _protected_destructive_git(sub: str, rest) -> bool:
-        if sub in ("checkout", "switch", "restore", "reset",
-                   "clean"):
+        """Any git write in the effective tree, not only the
+        discard shapes (crazy166): merge/rebase/pull/commit/
+        add/rm/mv/tag/branch-create/config-write in a
+        protected canonical root were merely approval, while
+        cp into the same root refused outright. Reads keep
+        their safe forms; every other subcommand is a write
+        or unknown, and neither touches the canonical tree."""
+        rest = list(rest or [])
+        if any(a == "--output" or a.startswith("--output=")
+               or a in ("--ext-diff", "--textconv", "-O",
+                        "--open-files-in-pager")
+               or a.startswith("--open-files-in-pager=")
+               for a in rest):
             return True
+        if sub in ("status", "log", "diff", "show", "blame",
+                   "describe", "shortlog", "ls-files",
+                   "rev-parse", "--version", "-v", "--help",
+                   "rev-list", "ls-tree", "cat-file", "grep",
+                   "name-rev", "for-each-ref", "count-objects",
+                   "merge-base", "show-ref", "diff-tree",
+                   "check-ignore", "check-attr",
+                   "check-ref-format",
+                   "verify-pack", "range-diff",
+                   "diff-index", "diff-files", "cherry",
+                   "verify-tag", "verify-commit",
+                   "annotate", "whatchanged", "show-branch",
+                   "show-index"):
+            return False
+        if sub == "symbolic-ref":
+            # One ref argument reads; a second writes it.
+            return len([a for a in rest
+                        if not a.startswith("-")]) > 1
+        if sub == "replace":
+            return not (rest and rest[0] in (
+                "--list", "-l"))
+        if sub == "rerere":
+            return not (rest and rest[0] in (
+                "status", "diff", "remaining"))
+        if sub in ("commit-graph", "multi-pack-index"):
+            return not (rest and rest[0] == "verify")
+        if sub == "hash-object":
+            return any(a == "-w" or a.startswith("--literally")
+                       for a in rest)
+        if sub == "sparse-checkout":
+            return not (rest and rest[0] == "list")
+        # Bundle/LFS read forms (crazy326) touch nothing.
+        if sub == "bundle":
+            return not (rest and rest[0] in (
+                "verify", "list-heads"))
+        if sub == "lfs":
+            return not (rest and rest[0] in (
+                "status", "ls-files"))
+        if sub == "bisect":
+            return not (rest and rest[0] == "log")
+        if sub == "reflog":
+            return bool(rest) and rest[0] not in ("show",)
+        if sub in ("version",):
+            return False
+        if sub == "worktree":
+            return not (rest and rest[0] == "list")
+        if sub == "submodule":
+            return not (rest and rest[0] == "status")
+        if sub == "notes":
+            return not (rest and rest[0] in ("list", "show"))
+        if sub in ("branch", "tag"):
+            # Separate-arg --contains/--points-at refs and
+            # a list pattern are reads (crazy253).
+            _ok = ("-a", "-l", "--list", "--all", "-r",
+                   "--remotes", "-v", "-vv", "--verbose",
+                   "--show-current", "--merged",
+                   "--no-merged", "--contains",
+                   "--points-at") if sub == "branch" else (
+                   "-l", "--list", "--contains",
+                   "--points-at")
+            _prev = ""
+            for a in rest:
+                if _prev in ("--contains", "--points-at"):
+                    _prev = a
+                    continue
+                if a in _ok or a.startswith(
+                        ("--contains=", "--points-at=",
+                         "--format=")) or any(
+                        x in ("-l", "--list") for x in rest):
+                    _prev = a
+                    continue
+                return True
+            return False
         if sub == "stash":
             return not (rest and rest[0] in ("list", "show"))
-        if sub == "branch":
-            return any(a in ("-d", "-D", "--delete")
-                       or a.startswith("--delete=")
-                       for a in rest)
-        return False
+        if sub == "remote":
+            return bool(rest)
+        if sub == "config":
+            benign = {"user.name", "init.defaultbranch",
+                      "pull.rebase", "core.autocrlf",
+                      "core.eol", "core.filemode",
+                      "fetch.prune", "branch.autosetupmerge"}
+            keys = [a for a in rest if not a.startswith("-")]
+            read_form = len(keys) == 1 and keys[0].lower() \
+                in benign and (len(rest) == 1 or rest[0] in (
+                    "--get", "--get-all"))
+            return not read_form
+        return True
 
     def _classify_git(self, args: List[str]) -> Classification:
         if not args or args[0] in ("--version", "-v", "--help"):
@@ -2132,7 +3037,7 @@ class TerminalRunner:
             # file from outside it.
             def _abs(value):
                 p = Path(str(value).replace("\\", "/"))
-                return p if p.is_absolute() else self.root / p
+                return p if p.is_absolute() else self._base() / p
             _effective = self.root
             for _kind, _value in _git_targets:
                 if _kind in ("-C", "--work-tree"):
@@ -2199,7 +3104,12 @@ class TerminalRunner:
                                   "creating a branch")
         if sub == "tag" and rest and (
                 any(not a.startswith("-") for a in rest)
-                and not any(a in ("--list", "-l") for a in rest)
+                and not any(a in ("--list", "-l", "--contains",
+                                  "--points-at")
+                            or a.startswith(
+                                ("--contains=",
+                                 "--points-at="))
+                            for a in rest)
                 or any(a in ("-d", "--delete", "-a", "-s", "-f")
                        or a.startswith(("--delete=", "-d"))
                        and len(a) > 2
@@ -2257,6 +3167,93 @@ class TerminalRunner:
         if sub == "remote" and rest and rest[0] in (
                 "add", "remove", "set-url", "rename"):
             return Classification(APPROVAL, "git_write")
+        if sub == "reflog" and rest and rest[0] not in ("show",):
+            return Classification(
+                APPROVAL, "git_write",
+                "git reflog expire/delete rewrites reflogs")
+        if sub == "cat-file" and any(
+                a.startswith("--batch") for a in rest):
+            return Classification(
+                APPROVAL, "git_write",
+                "git cat-file --batch is a stdin protocol, "
+                "not a bounded read")
+        if sub == "ls-remote":
+            return Classification(
+                APPROVAL, "git_network",
+                "git ls-remote contacts the remote")
+        if sub == "var":
+            return Classification(
+                APPROVAL, "git_config",
+                "git var can reveal config/identity settings")
+        # Next pure reads (crazy217): only the named read
+        # form is safe; every other form of these subcommands
+        # is in _GIT_WRITE and gates below.
+        # Identity-bearing read forms gate (crazy253):
+        # author/committer placeholders, shortlog -e and
+        # blame porcelain name people/emails.
+        if any(re.search(r"%(?:a|c)[enEN]", a) for a in rest) \
+                or (sub == "shortlog" and any(
+                    re.fullmatch(r"-[a-z]*e[a-z]*", a)
+                    for a in rest)) or (
+                sub == "blame" and any(
+                    a in ("--line-porcelain", "--porcelain")
+                    for a in rest)):
+            return Classification(
+                APPROVAL, "git_identity",
+                "git identity-bearing form can reveal "
+                "author names/emails; needs approval")
+        if sub == "version" or (
+                # Bundle/LFS read forms (crazy326).
+                sub == "bundle" and rest
+                and rest[0] in ("verify", "list-heads")) or (
+                sub == "lfs" and rest
+                and rest[0] in ("status", "ls-files")) or (
+                sub == "worktree" and rest
+                and rest[0] == "list") or (
+                sub == "submodule" and rest
+                and rest[0] == "status") or (
+                sub == "notes" and rest
+                and rest[0] in ("list", "show")) or (
+                sub == "sparse-checkout" and rest
+                and rest[0] == "list") or (
+                sub == "bisect" and rest
+                and rest[0] == "log"):
+            bad = self._git_read_paths_ok(sub, rest)
+            if bad:
+                return bad
+            return Classification(SAFE_READ, "git")
+        # Next read/write forms (crazy271): only the named
+        # read form is safe; identity (check-mailmap) and
+        # write forms gate in _GIT_WRITE / below.
+        if sub == "symbolic-ref":
+            # Read form stays refused (crazy138 pin,
+            # stricter never loosened); the write form
+            # gates like update-ref (crazy271).
+            if len([a for a in rest
+                    if not a.startswith("-")]) > 1:
+                return Classification(
+                    APPROVAL, "git_write",
+                    "git symbolic-ref writes a ref")
+            return Classification(
+                REFUSED, "git",
+                "git symbolic-ref not allowlisted")
+        if sub == "replace" and not (
+                rest and rest[0] in ("--list", "-l")):
+            return Classification(APPROVAL, "git_write",
+                                  "git replace rewrites refs")
+        if sub == "rerere" and not (
+                rest and rest[0] in (
+                    "status", "diff", "remaining")):
+            return Classification(APPROVAL, "git_write",
+                                  "git rerere mutation")
+        if sub in ("commit-graph", "multi-pack-index") \
+                and not (rest and rest[0] == "verify"):
+            return Classification(APPROVAL, "git_write",
+                                  f"git {sub} writes an index")
+        if sub == "hash-object" and any(
+                a == "-w" for a in rest):
+            return Classification(APPROVAL, "git_write",
+                                  "git hash-object -w writes")
         if sub in _GIT_READ:
             bad = self._git_read_paths_ok(sub, rest)
             if bad:
@@ -2338,20 +3335,20 @@ class TerminalRunner:
             elif arg == "-C" and i + 1 < len(args):
                 target = Path(args[i + 1].replace("\\", "/"))
                 start = (target if target.is_absolute()
-                         else self.root / target).resolve()
+                         else workdir / target).resolve()
                 i += 2
                 continue
             elif arg.startswith("-C") and len(arg) > 2:
                 target = Path(arg[2:].replace("\\", "/"))
                 start = (target if target.is_absolute()
-                         else self.root / target).resolve()
+                         else workdir / target).resolve()
             i += 1
         candidates = []
         if git_dir:
             target = Path(git_dir.replace("\\", "/"))
             candidates.append(
                 (target if target.is_absolute()
-                 else self.root / target).resolve())
+                 else workdir / target).resolve())
         else:
             current = start
             while True:
@@ -2427,6 +3424,108 @@ class TerminalRunner:
                         "or included config")
         return ""
 
+    def _protected_flag_dest(self, args, names) -> bool:
+        """A path-valued destination flag (separate, =value
+        or attached short form) naming a protected root."""
+        for i, arg in enumerate(args):
+            value = None
+            if arg in names and i + 1 < len(args):
+                value = args[i + 1]
+            else:
+                for name in names:
+                    if name.startswith("--") and \
+                            arg.startswith(name + "="):
+                        value = arg[len(name) + 1:]
+                    elif len(name) == 2 and \
+                            arg.startswith(name) and \
+                            len(arg) > 2:
+                        # -o=canonical attached spelling.
+                        value = arg[2:].lstrip("=")
+            if value and self._in_protected(
+                    self._abs_base(value)):
+                return True
+        return False
+
+    def _classify_script_file(self, prog, args, exts):
+        """Interpreter + named workspace script file: the
+        preview-bound approval lane (crazy217). Inline code
+        flags and scripts outside the root refuse, exactly
+        like python -c / an outside .py."""
+        rest = list(args)
+        # deno/bun name the script after their run
+        # subcommand (crazy237: "deno run main.ts" refused
+        # whole while "deno main.ts" was approval; any
+        # permission flag after run still refuses below).
+        if prog in ("deno", "bun", "go", "mix", "zig",
+                    "crystal") and \
+                rest[:1] == ["run"]:
+            rest = rest[1:]
+        if prog == "nim" and rest[:1] in (["r"], ["run"]):
+            rest = rest[1:]
+        # Benign interpreter flags name the same
+        # preview-bound script (crazy237: node
+        # --trace-warnings / bash -x / sh -e refused whole
+        # like inline code); any other flag refuses.
+        _benign = {
+            "node": ("--trace-warnings", "--no-warnings"),
+            "ruby": ("-w",), "perl": ("-w",),
+            "php": ("-n",),
+            "bash": ("--noprofile", "--norc", "-l",
+                     "--login"),
+            "sh": ("-l", "--login"),
+        }.get(prog, ())
+        while rest:
+            if rest[0] in _benign or (
+                    prog in ("bash", "sh")
+                    and re.fullmatch(r"-[xeul]+", rest[0])):
+                rest = rest[1:]
+                continue
+            # Benign flag values (crazy253): node memory
+            # cap, bash -o pipefail, php -d key=value name
+            # the same preview-bound script.
+            if prog == "node" and re.fullmatch(
+                    r"--max-old-space-size=\d+", rest[0]):
+                rest = rest[1:]
+                continue
+            if prog == "node" and rest[0] == \
+                    "--max-old-space-size" and len(rest) > 1 \
+                    and rest[1].isdigit():
+                rest = rest[2:]
+                continue
+            if prog in ("bash", "sh") and rest[0] == "-o" \
+                    and len(rest) > 1 and rest[1] in (
+                        "pipefail", "errexit", "nounset",
+                        "xtrace"):
+                rest = rest[2:]
+                continue
+            if prog == "php" and rest[0] == "-d" \
+                    and len(rest) > 1 and re.fullmatch(
+                        r"[A-Za-z0-9_.]+=[A-Za-z0-9_.-]*",
+                        rest[1]):
+                rest = rest[2:]
+                continue
+            break
+        if rest and rest[0] == "--":
+            rest = rest[1:]
+        if not rest or rest[0].startswith("-"):
+            return Classification(
+                REFUSED, "script",
+                f"{prog} inline/flag forms refused: name a "
+                "workspace script file (auditable)")
+        script = self._abs_base(rest[0]).resolve()
+        if self.root not in script.parents and \
+                script != self.root:
+            return Classification(
+                REFUSED, "script",
+                "script outside workspace root refused")
+        if not rest[0].lower().endswith(exts):
+            return Classification(
+                REFUSED, "script",
+                f"{prog} script must be a {'/'.join(exts)} "
+                "file in the workspace")
+        return Classification(APPROVAL, "script",
+                              "running a script executes code")
+
     def _classify_python(self, args: List[str]) -> Classification:
         if not args or args[0] in ("-V", "--version", "-h", "--help"):
             return Classification(SAFE_READ, "python")
@@ -2443,22 +3542,203 @@ class TerminalRunner:
                 return Classification(APPROVAL, "test_run",
                                       "tests execute project code")
             if mod in ("json.tool", "platform", "sysconfig",
-                       "compileall"):
+                       "compileall", "build"):
                 if mod == "json.tool":
                     bad = self._path_args_ok("cat", args[2:])
                     if bad:
                         return bad
+                    # A second operand is an output file
+                    # (crazy291): writing it is approval,
+                    # into a protected root refused; the
+                    # one-operand read stays safe.
+                    _ops291 = []
+                    _skip291 = False
+                    for _a291 in args[2:]:
+                        if _skip291:
+                            _skip291 = False
+                            continue
+                        if _a291 == "--indent":
+                            _skip291 = True
+                            continue
+                        if not _a291.startswith("-"):
+                            _ops291.append(_a291)
+                    if len(_ops291) >= 2:
+                        if self._in_protected(
+                                self._abs_base(_ops291[1])):
+                            return Classification(
+                                REFUSED, "protected_root",
+                                "python -m json.tool into a "
+                                "protected canonical root "
+                                "is refused outright, "
+                                "even approved")
+                        return Classification(
+                            APPROVAL, "python",
+                            "json.tool writes its output "
+                            "operand")
+                # Build/compile destinations into a
+                # protected root refuse (crazy253:
+                # -m build --outdir canonical / -m
+                # compileall canonical were approval).
+                if mod in ("compileall", "build") and (
+                        self._protected_flag_dest(
+                            args[2:], ("--outdir", "-o",
+                                       "--output"))
+                        or any(
+                            not a.startswith("-")
+                            and self._in_protected(
+                                self._abs_base(a))
+                            for a in args[2:])):
+                    return Classification(
+                        REFUSED, "protected_root",
+                        f"python -m {mod} into a protected "
+                        "canonical root is refused outright, "
+                        "even approved")
                 return Classification(
-                    SAFE_READ if mod != "compileall" else APPROVAL,
+                    SAFE_READ if mod not in (
+                        "compileall", "build") else APPROVAL,
                     "python")
+            # py_compile writes __pycache__ beside each
+            # named source (crazy291): approval generally,
+            # a protected source refused outright.
+            if mod == "py_compile":
+                if any(not a.startswith("-") and
+                       self._in_protected(self._abs_base(a))
+                       for a in args[2:]):
+                    return Classification(
+                        REFUSED, "protected_root",
+                        "python -m py_compile into a "
+                        "protected canonical root is "
+                        "refused outright, even approved")
+                return Classification(
+                    APPROVAL, "python_module",
+                    "py_compile writes bytecode beside "
+                    "the source")
+            # zipapp/ensurepip write to their named
+            # destination (crazy291) like venv does.
+            if mod in ("zipapp", "ensurepip"):
+                if self._protected_flag_dest(
+                        args[2:], ("-o", "--output",
+                                   "--root")):
+                    return Classification(
+                        REFUSED, "protected_root",
+                        f"python -m {mod} into a protected "
+                        "canonical root is refused "
+                        "outright, even approved")
+                return Classification(
+                    APPROVAL, "python_module",
+                    f"python -m {mod} writes its "
+                    "destination")
+            # pydoc -w writes <name>.html beside its
+            # operand and base64's second operand is its
+            # output file (crazy308): into a protected
+            # root refused, elsewhere approval; the
+            # one-operand/read forms keep approval.
+            if mod in ("pydoc", "base64"):
+                _ops308 = [a for a in args[2:]
+                           if not a.startswith("-")]
+                _dest308 = None
+                if mod == "pydoc" and "-w" in args[2:] \
+                        and _ops308:
+                    _dest308 = _ops308[0]
+                elif mod == "base64" and len(_ops308) >= 2:
+                    _dest308 = _ops308[1]
+                if _dest308 and self._in_protected(
+                        self._abs_base(_dest308)):
+                    return Classification(
+                        REFUSED, "protected_root",
+                        f"python -m {mod} into a protected "
+                        "canonical root is refused outright, "
+                        "even approved")
+                return Classification(
+                    APPROVAL, "python_module",
+                    f"python -m {mod} executes code")
+            # gzip compresses beside each named operand
+            # (crazy326): a protected operand refuses,
+            # elsewhere approval like py_compile.
+            if mod == "gzip":
+                if any(not a.startswith("-") and
+                       self._in_protected(self._abs_base(a))
+                       for a in args[2:]):
+                    return Classification(
+                        REFUSED, "protected_root",
+                        "python -m gzip into a protected "
+                        "canonical root is refused outright, "
+                        "even approved")
+                return Classification(
+                    APPROVAL, "python_module",
+                    "gzip writes beside its operand")
+            # Archive/venv modules write to their named
+            # destination (crazy271): -m zipfile -c/-e,
+            # -m tarfile -c/-e and -m venv into a protected
+            # root refuse like cp into it; -l listing and
+            # elsewhere destinations keep approval.
+            if mod in ("zipfile", "tarfile", "venv"):
+                _rest = [a for a in args[2:]
+                         if not a.startswith("-")]
+                _write = mod == "venv" or any(
+                    a in ("-c", "-e", "--create", "--extract")
+                    for a in args[2:])
+                # Destination only: -c writes its first
+                # operand, -e extracts into its last, venv
+                # creates its first; archiving FROM a
+                # protected root is a read.
+                _dest = None
+                if _write and _rest:
+                    if mod == "venv" or any(
+                            a in ("-c", "--create")
+                            for a in args[2:]):
+                        _dest = _rest[0]
+                    else:
+                        _dest = _rest[-1]
+                if _dest and self._in_protected(
+                        self._abs_base(_dest)):
+                    return Classification(
+                        REFUSED, "protected_root",
+                        f"python -m {mod} into a protected "
+                        "canonical root is refused outright, "
+                        "even approved")
             return Classification(APPROVAL, "python_module",
                                   f"python -m {mod} executes code")
-        if args[0].startswith("-"):
+        # Benign interpreter flags (crazy217: -u/-B/-s/-E/-I
+        # and clusters, then an optional --) name the same
+        # preview-bound script; any other flag refuses.
+        _i = 0
+        while _i < len(args) and re.fullmatch(
+                r"-[uBsEI]+", args[_i]):
+            _i += 1
+        # -W <action> only tunes warnings (crazy237:
+        # "python -W ignore job.py" refused whole).
+        if _i + 1 < len(args) and args[_i] == "-W" and \
+                re.fullmatch(r"(?:ignore|default|all|"
+                             r"module|once|error)",
+                             args[_i + 1]):
+            _i += 2
+            while _i < len(args) and re.fullmatch(
+                    r"-[uBsEI]+", args[_i]):
+                _i += 1
+        # -X <opt> dev-mode tuning (crazy253: -X dev /
+        # -Xdev refused whole like inline code).
+        if _i < len(args) and (
+                re.fullmatch(r"-X(?:dev|utf8|faulthandler|"
+                             r"tracemalloc)", args[_i])
+                or (args[_i] == "-X" and _i + 1 < len(args)
+                    and args[_i + 1] in (
+                        "dev", "utf8", "faulthandler",
+                        "tracemalloc"))):
+            _i += 1 if args[_i] != "-X" else 2
+            while _i < len(args) and re.fullmatch(
+                    r"-[uBsEI]+", args[_i]):
+                _i += 1
+        if _i < len(args) and args[_i] == "--":
+            _i += 1
+        if _i >= len(args) or args[_i].startswith("-"):
             return Classification(REFUSED, "python",
-                                  f"python flag {args[0]} not "
-                                  "allowlisted")
+                                  "python flag "
+                                  f"{args[_i] if _i < len(args) else ''} "
+                                  "not allowlisted")
+        args = args[_i:]
         # Script path: must live inside the workspace root.
-        script = (self.root / args[0]).resolve() \
+        script = (self._base() / args[0]).resolve() \
             if not Path(args[0]).is_absolute() \
             else Path(args[0]).resolve()
         if self.root not in script.parents and script != self.root:
@@ -2483,8 +3763,23 @@ class TerminalRunner:
             script = " ".join(args[idx + 1:])
             return self._classify_ps_script(script)
         if "-file" in low:
+            idx = low.index("-file")
+            if idx + 1 >= len(args):
+                return Classification(
+                    REFUSED, "powershell",
+                    "-File needs a script path")
+            script = self._abs_base(args[idx + 1]).resolve()
+            if self.root not in script.parents and \
+                    script != self.root:
+                return Classification(
+                    REFUSED, "powershell",
+                    "script outside workspace root refused")
             return Classification(APPROVAL, "powershell_script",
                                   "running a .ps1 executes code")
+        if args and args[0].lower().endswith(".ps1"):
+            # Bare script path is the -File lane (crazy217).
+            return self._classify_script_file(
+                "powershell", args, (".ps1",))
         if not args or args[0] in ("-Version", "--version", "-h"):
             return Classification(SAFE_READ, "powershell")
         return Classification(REFUSED, "powershell",
@@ -2804,15 +4099,29 @@ class TerminalRunner:
             {"o", "c", "b", "D", "T"} if prog == "curl"
             else {"O", "P", "o", "a"})
         _file_values = []
+        _write_values = []
         _download = False
+        _long_write_opts = {
+            "output", "output-document", "output-dir",
+            "output-file", "append-output", "cookie-jar",
+            "dump-header", "trace", "trace-ascii", "etag-save",
+            "alt-svc", "hsts", "libcurl", "directory-prefix",
+            "save-cookies"}
+        _short_write_opts = (
+            {"o", "c", "D"} if prog == "curl"
+            else {"O", "P", "o", "a"})
         for _i, _a in enumerate(args):
             _value = None
             _is_file_opt = False
+            _is_write = False
             if _a.startswith("--"):
                 _name = _a[2:].split("=", 1)[0]
                 if _name in _long_file_opts or _is_long_abbrev(
                         _a, _long_file_opts):
                     _is_file_opt = True
+                    _is_write = _name in _long_write_opts or \
+                        _is_long_abbrev(
+                            _a, tuple(_long_write_opts))
                     _value = (_a.split("=", 1)[1] if "=" in _a
                               else args[_i + 1]
                               if _i + 1 < len(args) else None)
@@ -2820,6 +4129,7 @@ class TerminalRunner:
                 for _j, _ch in enumerate(_a[1:], start=1):
                     if _ch in _short_file_opts:
                         _is_file_opt = True
+                        _is_write = _ch in _short_write_opts
                         _value = (_a[_j + 1:] or (
                             args[_i + 1]
                             if _i + 1 < len(args) else None))
@@ -2828,6 +4138,8 @@ class TerminalRunner:
                 _download = True
                 if _value:
                     _file_values.append(_value)
+                    if _is_write:
+                        _write_values.append(_value)
         for _value in _file_values:
             if _value == "-" or ("=" in _value
                                  and "/" not in _value
@@ -2838,6 +4150,32 @@ class TerminalRunner:
                     REFUSED, "path_escape",
                     f"fetch file path outside workspace root "
                     f"refused: {_value!r}")
+        # Protected canonical roots (crazy184): a download
+        # destination inside them refuses even approved, and
+        # an implicit download (curl -O, bare wget) into a
+        # protected cwd is the same write with no operand.
+        for _value in _write_values:
+            if _value != "-" and self._in_protected(
+                    self._abs_base(_value)):
+                return Classification(
+                    REFUSED, "protected_root",
+                    f"{prog} into a protected canonical root "
+                    "is refused outright, even approved")
+        _implicit = (
+            prog == "curl" and any(
+                a in ("-O", "--remote-name",
+                      "--remote-name-all")
+                or _is_long_abbrev(a, ("remote-name",))
+                for a in args)) or (
+            prog == "wget" and not any(
+                a in ("-O-", "--output-document=-")
+                or a.startswith("--output-document=-")
+                for a in args) and not _write_values)
+        if _implicit and self._in_protected(self._base()):
+            return Classification(
+                REFUSED, "protected_root",
+                f"{prog} into a protected canonical root "
+                "is refused outright, even approved")
         if upload:
             return Classification(APPROVAL, "network_upload",
                                   "uploading data leaves the machine")
@@ -2913,17 +4251,411 @@ class TerminalRunner:
                 f"{len(text) - cap} chars]...\n"
                 + (text[-tail:] if tail else "")), True
 
+    def preview(self, argv: Sequence[str],
+                cwd: Optional[str] = None) -> dict:
+        """Approval preview bound to the exact command.
+
+        Crazy138 pinned the absence: approval showed only the
+        command string, so a script swapped between approval
+        and execution ran unpreviewed, and cwd made the same
+        argv name a different file than the one judged. The
+        preview names the script that will run from this cwd
+        (path, sha256, bounded redacted content) and a digest
+        over argv+cwd+classification+script hash; run() with
+        approved_preview=<digest> refuses if anything changed.
+        A preview is not approval: approval-class commands
+        still need approved=True."""
+        argv_list = list(argv) if isinstance(
+            argv, (list, tuple)) else []
+        try:
+            workdir = self._confine_cwd(cwd)
+        except (ValueError, TypeError, OSError) as exc:
+            cls = Classification(REFUSED, "cwd", _exc_note(exc))
+            workdir = self.root
+        else:
+            cls = self.classify(argv_list, cwd=cwd)
+        script = None
+        script_path = self._script_operand(argv_list, workdir)
+        if script_path is not None:
+            try:
+                digest = hashlib.sha256()
+                size = 0
+                head = b""
+                with script_path.open("rb") as handle:
+                    while True:
+                        chunk = handle.read(65536)
+                        if not chunk:
+                            break
+                        size += len(chunk)
+                        digest.update(chunk)
+                        if len(head) < 8192:
+                            head += chunk[:8192 - len(head)]
+                text = head.decode("utf-8", errors="replace")
+                redacted = CommandResult(
+                    argv_list, stdout=text).to_dict()["stdout"]
+                script = {
+                    "path": str(script_path),
+                    "sha256": digest.hexdigest(),
+                    "size": size,
+                    "preview": redacted[:2000],
+                    "truncated": size > len(head),
+                }
+            except OSError as exc:
+                script = {"path": str(script_path),
+                          "sha256": "", "size": 0,
+                          "preview": "",
+                          "error": _exc_note(exc)}
+        # A local ``python -m pkg.mod`` also executes every
+        # package __init__ on the way in (crazy308):
+        # swapping one after approval is unpreviewed code
+        # exactly like swapping __main__, so their hashes
+        # ride in the digest material too.
+        _bound308 = []
+        # Crazy356: a previewed script's local imports are
+        # code that will run too; swapping an imported
+        # helper after approval is unpreviewed code exactly
+        # like swapping the script, so their hashes ride
+        # in the digest material as well.
+        _bound_files356 = list(self._module_bound_files(
+            argv_list, workdir))
+        if script_path is not None and _prog(
+                argv_list[0] if argv_list else "") in (
+                "python", "python3", "py"):
+            for _extra356 in self._local_import_bound_files(
+                    script_path, workdir):
+                if _extra356 not in _bound_files356:
+                    _bound_files356.append(_extra356)
+        for _extra308 in _bound_files356:
+            try:
+                _h308 = hashlib.sha256(
+                    _extra308.read_bytes()).hexdigest()
+            except OSError:
+                _h308 = ""
+            _bound308.append(
+                {"path": str(_extra308), "sha256": _h308})
+        if script is not None and _bound308:
+            script["also_bound"] = _bound308
+        material = "\x00".join(
+            [str(a) for a in argv_list]
+            + [str(workdir), cls.level,
+               script["sha256"] if script else ""]
+            + [b["path"] + "=" + b["sha256"]
+               for b in _bound308])
+        return {
+            "argv": argv_list,
+            "cwd": str(workdir),
+            "classification": cls.level,
+            "category": cls.category,
+            "reason": cls.reason,
+            "script": script,
+            "digest": hashlib.sha256(
+                material.encode("utf-8", "surrogatepass")
+            ).hexdigest(),
+        }
+
+    def _module_bound_files(self, argv, workdir):
+        """Package __init__ files a local ``python -m``
+        will execute importing the named module (crazy308),
+        confined to the workspace root like the script."""
+        if not argv or not all(
+                isinstance(a, str) for a in argv):
+            return []
+        if _prog(argv[0]) not in ("python", "python3", "py"):
+            return []
+        if "-m" not in argv:
+            return []
+        idx = argv.index("-m")
+        if idx + 1 >= len(argv):
+            return []
+        parts = argv[idx + 1].split(".")
+        if not all(p.isidentifier() for p in parts):
+            return []
+        out = []
+        for depth in range(1, len(parts) + 1):
+            cand = workdir.joinpath(
+                *parts[:depth]) / "__init__.py"
+            try:
+                resolved = cand.resolve()
+            except OSError:
+                continue
+            if resolved.is_file() and (
+                    resolved == self.root
+                    or self.root in resolved.parents):
+                out.append(resolved)
+        return out
+
+    def _local_import_bound_files(self, script_path, workdir):
+        """Local modules a previewed Python script imports
+        (crazy356), confined to the workspace root like
+        the script. Stdlib/site imports have no local
+        file and are not bound; the walk is bounded and
+        cycle-safe, and a parse failure binds nothing
+        extra (the script itself is already bound)."""
+        import ast as _ast356
+        out = []
+        seen = set()
+        try:
+            seen.add(script_path.resolve())
+        except OSError:
+            return out
+        queue = [script_path]
+        while queue and len(out) < 64:
+            current = queue.pop(0)
+            try:
+                tree = _ast356.parse(
+                    current.read_bytes().decode(
+                        "utf-8", errors="replace"))
+            except (OSError, SyntaxError, ValueError):
+                continue
+            names = []
+            for node in _ast356.walk(tree):
+                if isinstance(node, _ast356.Import):
+                    names.extend(
+                        (alias.name, 0, ())
+                        for alias in node.names)
+                elif isinstance(node, _ast356.ImportFrom):
+                    names.append((
+                        node.module or "", node.level,
+                        tuple(alias.name
+                              for alias in node.names)))
+            for dotted, level, subs in names:
+                parts = [p for p in dotted.split(".") if p]
+                if not all(p.isidentifier() for p in parts):
+                    continue
+                if level:
+                    bases = [current.parent]
+                    for _ in range(level - 1):
+                        bases = [b.parent for b in bases]
+                else:
+                    bases = [current.parent, workdir,
+                             self.root]
+                candidates = []
+                for base in bases:
+                    if parts:
+                        target = base.joinpath(*parts)
+                        candidates.extend((
+                            target.with_suffix(".py"),
+                            target / "__init__.py"))
+                        for sub in subs:
+                            if sub.isidentifier():
+                                candidates.extend((
+                                    target / (sub + ".py"),
+                                    target / sub
+                                    / "__init__.py"))
+                    else:
+                        for sub in subs:
+                            if sub.isidentifier():
+                                candidates.extend((
+                                    base / (sub + ".py"),
+                                    base / sub
+                                    / "__init__.py"))
+                for cand in candidates:
+                    try:
+                        resolved = cand.resolve()
+                    except OSError:
+                        continue
+                    if resolved in seen:
+                        continue
+                    if resolved.is_file() and (
+                            resolved == self.root
+                            or self.root in resolved.parents):
+                        seen.add(resolved)
+                        out.append(resolved)
+                        queue.append(resolved)
+                        if len(out) >= 64:
+                            break
+        return out
+
+    def _script_operand(self, argv, workdir) -> Optional[Path]:
+        if not argv or not all(isinstance(a, str) for a in argv):
+            return None
+        prog = _prog(argv[0])
+        candidate = None
+        if prog in ("python", "python3", "py", "node", "ruby",
+                    "perl", "php", "deno", "bun", "bash", "sh",
+                    # Next interpreters (crazy253).
+                    "tsx", "ts-node", "lua", "rscript",
+                    "julia", "swift", "dart", "elixir",
+                    "groovy", "java", "go",
+                    # Next interpreters (crazy271).
+                    "awk", "gawk", "sed", "tclsh", "wish",
+                    "osascript", "kotlin", "scala",
+                    "clojure", "racket", "guile", "sbcl",
+                    "octave",
+                    # Next interpreters (crazy291).
+                    "ksh", "zsh", "fish", "csh", "tcsh",
+                    "raku", "mawk", "nawk",
+                    # Next interpreters (crazy308).
+                    "dash", "ash", "mksh", "yash", "elvish",
+                    "xonsh", "nu", "nushell", "runghc",
+                    "janet", "bb", "clj", "jq", "yq", "mix",
+                    "zig",
+                    # Next interpreters (crazy326).
+                    "cmd", "wscript", "cscript", "kotlinc",
+                    "expect", "crystal", "nim", "env",
+                    "command",
+                    # Next interpreters (crazy344).
+                    "perl6", "ccl", "ecl", "gosh",
+                    "chibi-scheme", "mit-scheme", "chez",
+                    "hy", "fennel", "wren", "squirrel",
+                    "newlisp", "picolisp", "m4", "bc", "dc",
+                    "gnuplot", "maxima", "gap", "sage",
+                    "scilab"):
+            _skip_next = False
+            for arg in argv[1:]:
+                if _skip_next:
+                    _skip_next = False
+                    continue
+                # Inline-code flags are per-interpreter
+                # (crazy237: sh -e is errexit, not inline
+                # code, and its preview lost the script).
+                if arg == "-m" and prog in (
+                        "python", "python3", "py"):
+                    # A local module is the script that
+                    # will run (crazy291): bind its file
+                    # (or package __main__) in the preview
+                    # so a swap after approval refuses.
+                    # Stdlib modules have no local file.
+                    _idx291 = argv.index(arg)
+                    if _idx291 + 1 >= len(argv):
+                        return None
+                    _parts291 = argv[_idx291 + 1].split(".")
+                    if not all(_p291.isidentifier()
+                               for _p291 in _parts291):
+                        return None
+                    _base291 = workdir.joinpath(*_parts291)
+                    for _cand291 in (
+                            _base291.with_suffix(".py"),
+                            _base291 / "__main__.py"):
+                        try:
+                            _res291 = _cand291.resolve()
+                        except OSError:
+                            continue
+                        if _res291.is_file() and (
+                                _res291 == self.root or
+                                self.root in _res291.parents):
+                            return _res291
+                    return None
+                if arg == "-c" and prog in (
+                        "python", "python3", "py",
+                        "bash", "sh", "ksh", "zsh", "fish",
+                        "csh", "tcsh", "dash", "ash", "mksh",
+                        "yash", "elvish", "xonsh", "nu",
+                        "nushell"):
+                    return None
+                if arg == "-e" and prog in (
+                        "node", "ruby", "perl", "lua",
+                        "tsx", "ts-node", "julia",
+                        "osascript", "kotlin", "scala",
+                        "clojure", "racket", "raku", "runghc",
+                        "janet", "bb", "clj", "mix", "zig",
+                        "perl6", "ccl", "ecl", "gosh",
+                        "chibi-scheme", "mit-scheme", "chez",
+                        "fennel", "wren", "squirrel",
+                        "newlisp", "bc", "gnuplot"):
+                    return None
+                if arg == "-c" and prog in ("hy",):
+                    return None
+                if arg in ("-f", "--script") and prog in (
+                        "awk", "gawk", "sed", "php", "sbcl",
+                        "mawk", "nawk", "jq", "yq", "kotlinc"):
+                    continue
+                # Wrapper/subcommand tokens are not the
+                # script (crazy326): cmd /c, crystal run,
+                # nim r, env VAR=1 python, command python.
+                if arg in ("/c", "/C") and prog == "cmd":
+                    continue
+                if arg == "run" and prog == "crystal":
+                    continue
+                if arg in ("r", "run") and prog == "nim":
+                    continue
+                if prog in ("env", "command") and (
+                        re.fullmatch(
+                            r"[A-Za-z_][A-Za-z0-9_]*=\S*",
+                            arg)
+                        or _prog(arg) in (
+                            "python", "python3", "py",
+                            "node", "ruby", "perl", "php",
+                            "bash", "sh", "hy", "fennel",
+                            "gosh", "raku", "lua", "julia",
+                            "dart", "swift")):
+                    continue
+                if arg in ("-e", "-c", "eval") and prog in (
+                        "wscript", "cscript", "kotlinc",
+                        "expect", "crystal", "nim"):
+                    return None
+                if arg in ("--eval", "-c") and prog in (
+                        "sbcl", "octave", "guile"):
+                    return None
+                if arg == "-r" and prog == "php":
+                    return None
+                # Flag values are not the script (crazy237:
+                # python -W ignore previewed "ignore"), and
+                # deno/bun's run subcommand is not either.
+                if arg in ("-W", "-X") or (
+                        arg == "-d" and prog == "php") or (
+                        arg == "-o" and prog in (
+                            "bash", "sh")) or (
+                        arg == "--max-old-space-size"
+                        and prog == "node"):
+                    _skip_next = True
+                    continue
+                if arg == "run" and prog in (
+                        "deno", "bun", "go", "mix", "zig"):
+                    continue
+                if not arg.startswith("-"):
+                    candidate = arg
+                    break
+        elif prog in ("powershell", "pwsh"):
+            low = [a.lower() for a in argv]
+            if "-file" in low:
+                idx = low.index("-file")
+                if idx + 1 < len(argv):
+                    candidate = argv[idx + 1]
+            elif len(argv) > 1 and \
+                    argv[1].lower().endswith(".ps1"):
+                candidate = argv[1]
+        elif "/" in argv[0] or "\\" in argv[0]:
+            candidate = argv[0]
+        if not candidate:
+            return None
+        path = Path(candidate.replace("\\", "/"))
+        resolved = (path if path.is_absolute()
+                    else workdir / path)
+        try:
+            resolved = resolved.resolve()
+        except OSError:
+            return None
+        if resolved != self.root and \
+                self.root not in resolved.parents:
+            return None
+        return resolved if resolved.is_file() else None
+
     def run(self, argv: Sequence[str], *, approved: bool = False,
             timeout_s: Optional[float] = None,
             cwd: Optional[str] = None,
-            stdin_text: str = "") -> CommandResult:
+            stdin_text: str = "",
+            approved_preview: Optional[str] = None
+            ) -> CommandResult:
         # Only an exact True is approval: "false"/1/objects
         # from a corrupt gate must never execute approval work.
         approved = approved is True
         argv = list(argv) if isinstance(argv, (list, tuple)) else []
         started = time.time()
+        # Cwd first (crazy184): classification, protected
+        # destinations and script identity are judged from
+        # the directory the command will actually run in.
         try:
-            cls = self.classify(argv)
+            workdir = self._confine_cwd(cwd)
+        except (ValueError, TypeError, OSError) as exc:
+            result = CommandResult(
+                argv, False, None, classification=REFUSED,
+                category="cwd", detail=_exc_note(exc),
+                cwd=str(self.root))
+            self._record(result)
+            return result
+        try:
+            cls = self.classify(argv, cwd=cwd)
         except Exception as exc:
             self.last_classify_error = _exc_note(exc)
             result = CommandResult(
@@ -2931,7 +4663,7 @@ class TerminalRunner:
                 category="classify_error",
                 detail=("classification failed, command not "
                         f"run: {_exc_note(exc)}"),
-                cwd=str(self.root))
+                cwd=str(workdir))
             self._record(result)
             return result
         if getattr(cls, "level", None) not in (
@@ -2942,23 +4674,39 @@ class TerminalRunner:
                 category="classify_error",
                 detail="classification level unknown; command "
                        "not run",
-                cwd=str(self.root))
+                cwd=str(workdir))
             self._record(result)
             return result
         if cls.level == REFUSED:
             result = CommandResult(
                 argv, False, None, classification=REFUSED,
                 category=cls.category, detail=cls.reason,
-                cwd=str(self.root))
+                cwd=str(workdir))
             self._record(result)
             return result
+        if approved_preview is not None:
+            # Preview-bound approval (crazy184): the digest
+            # the approver saw must still describe this exact
+            # argv+cwd+script content, or nothing runs.
+            _now = self.preview(argv, cwd=cwd)
+            if not isinstance(approved_preview, str) or \
+                    approved_preview != _now["digest"]:
+                result = CommandResult(
+                    argv, False, None, classification=REFUSED,
+                    category="preview_changed",
+                    detail=("approved preview changed since "
+                            "approval; command not run, "
+                            "re-approve the current preview"),
+                    cwd=str(workdir))
+                self._record(result)
+                return result
         if cls.level == APPROVAL and not approved:
             result = CommandResult(
                 argv, False, None, classification=APPROVAL,
                 category=cls.category,
                 detail="needs approval: " + (cls.reason or
                                              cls.category),
-                cwd=str(self.root))
+                cwd=str(workdir))
             self._record(result)
             return result
         if self._kill_tripped():
@@ -2968,16 +4716,7 @@ class TerminalRunner:
                 detail=("kill switch tripped"
                         + (f" ({self.last_kill_error})"
                            if self.last_kill_error else "")),
-                cwd=str(self.root))
-            self._record(result)
-            return result
-        try:
-            workdir = self._confine_cwd(cwd)
-        except (ValueError, TypeError, OSError) as exc:
-            result = CommandResult(
-                argv, False, None, classification=REFUSED,
-                category="cwd", detail=_exc_note(exc),
-                cwd=str(self.root))
+                cwd=str(workdir))
             self._record(result)
             return result
         # Protected canonical root via cwd (crazy116): classify
@@ -3769,19 +5508,33 @@ class TerminalRunner:
             # to_dict: a contradictory ok/returncode/timed_out
             # must not fabricate success in the record.
             _clean = result.to_dict()
+            if not isinstance(_clean, dict):
+                _clean = {}
+            _argv = _clean.get("argv")
+            if not isinstance(_argv, list):
+                # A result-like object whose serialisation
+                # omits argv must still record (serialised
+                # append is the invariant), with argv
+                # redacted here rather than dropped or raw.
+                _raw_argv = getattr(result, "argv", [])
+                _argv = [redact(str(a))[:500]
+                         for a in _raw_argv[:64]] \
+                    if isinstance(_raw_argv, (list, tuple)) \
+                    else []
             entry = {
-                "argv": [redact(a[:5000])[:500]
-                         if isinstance(a, str)
-                         else "[invalid]" for a in result.argv[:256]]
-                if isinstance(result.argv, (list, tuple)) else [],
-                "ok": _clean["ok"],
-                "returncode": _clean["returncode"],
-                "classification": _clean["classification"],
+                # PII-redacted argv, same as serialisation
+                # (crazy253: history kept door-code/employee
+                # argv whole while to_dict redacted it).
+                "argv": _argv,
+                "ok": _clean.get("ok") is True,
+                "returncode": _clean.get("returncode"),
+                "classification": _clean.get(
+                    "classification", REFUSED),
                 "category": result.category,
                 "detail": result.detail,
-                "duration_s": _clean["duration_s"],
-                "timed_out": _clean["timed_out"],
-                "truncated": _clean["truncated"],
+                "duration_s": _clean.get("duration_s", 0.0),
+                "timed_out": _clean.get("timed_out") is True,
+                "truncated": _clean.get("truncated") is True,
                 "ts": time.time()}
         except Exception as exc:
             self.last_audit_error = (

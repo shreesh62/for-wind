@@ -174,9 +174,11 @@ def test_symlinked_member_is_not_installed(tmp_path):
     data = b"archive-bytes"
     spec = _spec(data)
     spec = dataclasses.replace(
-        spec, extract_to="whisper.cpp",
+        spec, role="stt_binary", filename="m.zip",
+        url="https://example.invalid/m.zip",
+        extract_to="whisper.cpp",
         required_member="whisper.cpp/Release/whisper-cli.exe")
-    (tmp_path / "m.bin").write_bytes(data)
+    (tmp_path / "m.zip").write_bytes(data)
     member = tmp_path / spec.required_member
     member.parent.mkdir(parents=True)
     outside = tmp_path / "outside.exe"

@@ -33,7 +33,8 @@ from pathlib import Path
 from typing import Any, Callable, Dict, Optional
 
 from friday.daemon.lock import SingleInstanceLock
-from friday.daemon.logs import redact, setup_daemon_logging
+from friday.daemon.logs import (
+    close_daemon_logging, redact, setup_daemon_logging)
 from friday.daemon.supervisor import LoopSupervisor, RestartPolicy
 from friday.exc_note import exc_note
 
@@ -437,6 +438,7 @@ class JarvisDaemon:
             except Exception as exc:  # noqa: BLE001
                 self._note_error("lock release", exc)
             self._log("daemon stopped")
+            close_daemon_logging()
             return self.status()
 
     def _stop_voice_bounded(self, timeout_s: float = 2.0) -> None:
@@ -581,6 +583,20 @@ class JarvisDaemon:
 
     def resume(self, *, source: str = "api") -> dict:
         with self._lifecycle_lock:
+            if self._kill_tripped() is not False:
+                # Resume is not a kill reset: clearing the
+                # pause under a tripped/unknown kill meant a
+                # later reset-kill silently resumed work the
+                # user had paused before killing. The pause
+                # stands until reset-kill, then resume.
+                self._note_error(
+                    "resume while killed",
+                    RuntimeError(
+                        "kill switch tripped or unknown; "
+                        "reset it before resuming"))
+                self._event("resume_failed", source)
+                self._heartbeat_tick()
+                return self.status()
             if self._stop_failed is True and self.running:
                 # Hung loops are not a resumable daemon.
                 self._event("resume_failed", source)
@@ -655,11 +671,21 @@ class JarvisDaemon:
             tasks = []
         for task in tasks:
             try:
-                if task.status not in ("queued", "running",
-                                       "waiting_approval"):
-                    continue
-                task.status = "killed"
-                task.result = "kill switch tripped"
+                # Same transition lock the panel claim uses:
+                # a finishing executor must not overwrite
+                # killed, nor be overwritten after terminal.
+                _lock = getattr(self.panel, "_inbox_lock",
+                                None)
+                _ctx = _lock if _lock is not None else \
+                    __import__("contextlib").nullcontext()
+                with _ctx:
+                    if task.status not in (
+                            "queued", "running",
+                            "waiting_approval", "paused",
+                            "blocked", "cancelling"):
+                        continue
+                    task.status = "killed"
+                    task.result = "kill switch tripped"
             except Exception as exc:  # noqa: BLE001
                 self._note_error("kill task", exc)
                 continue
@@ -680,6 +706,15 @@ class JarvisDaemon:
                         state="killed")
             except Exception as exc:  # noqa: BLE001
                 self._note_error("kill progress state", exc)
+        try:
+            progress = getattr(self.panel, "progress", None)
+            kill_all = getattr(progress, "kill_all_active",
+                               None)
+            if callable(kill_all):
+                # Progress-only cards are active work too.
+                kill_all()
+        except Exception as exc:  # noqa: BLE001
+            self._note_error("kill progress cards", exc)
         try:
             # Killed tasks must stay killed across a restart:
             # without persisting, the inbox reload resurrects
@@ -1642,7 +1677,8 @@ class JarvisDaemon:
         try:
             active_tasks = _count(
                 panel.tasks,
-                ("queued", "running", "waiting_approval"))
+                ("queued", "running", "waiting_approval",
+                 "paused", "blocked", "cancelling"))
             if active_tasks is None:
                 degraded.append(
                     "task status unknown: too many tasks to count")
@@ -1652,9 +1688,19 @@ class JarvisDaemon:
                 f"task status unknown: "
                 f"{type(exc).__name__}: {exc}"))
         try:
-            # Panel approvals are uncapped by design.
-            pending_approvals = _count(panel.approvals,
-                                       ("pending",), cap=None)
+            # Panel approvals are uncapped by design. The
+            # snapshot expires past-due cards first: an
+            # expired approval is not a decision still owed,
+            # however long the raw orb state lingered.
+            _snapshot = getattr(panel, "_approvals_snapshot",
+                                None)
+            if callable(_snapshot):
+                pending_approvals = sum(
+                    1 for a in _snapshot()
+                    if getattr(a, "status", None) == "pending")
+            else:
+                pending_approvals = _count(
+                    panel.approvals, ("pending",), cap=None)
         except Exception as exc:  # noqa: BLE001
             pending_approvals = None
             degraded.append(_safe_text(
@@ -1749,29 +1795,96 @@ class JarvisDaemon:
             if isinstance(progress, dict) else None
         if progress_orb not in _orb_states:
             progress_orb = "unknown"
+        # Panel lane: running/queued/waiting panel tasks are
+        # work even with no progress card (tray read idle).
+        # Corrupt lane entries are unknown, mirroring the
+        # panel aggregate exactly (one orb truth).
+        _lane = set()
+        _lane_corrupt = False
+        try:
+            _tasks = getattr(panel, "tasks", None)
+            if _tasks is not None and not isinstance(
+                    _tasks, dict):
+                _lane_corrupt = True
+            elif isinstance(_tasks, dict):
+                _lane = {getattr(t, "status", None)
+                         for t in list(_tasks.values())}
+                if _lane - {"queued", "running",
+                            "waiting_approval", "paused",
+                            "blocked", "cancelling", "done",
+                            "error", "denied", "killed",
+                            "unverified"}:
+                    _lane_corrupt = True
+            _approvals = getattr(panel, "approvals", None)
+            if _approvals is not None and not isinstance(
+                    _approvals, dict):
+                _lane_corrupt = True
+            elif isinstance(_approvals, dict):
+                _astatuses = {
+                    getattr(a, "status", None)
+                    for a in list(_approvals.values())}
+                if _astatuses - {"pending", "approved",
+                                 "always", "denied",
+                                 "expired"}:
+                    _lane_corrupt = True
+        except Exception:  # noqa: BLE001
+            _lane_corrupt = True
+        # Background lane, same strict busy reading as panel.
+        _background_busy = False
+        _background_corrupt = False
+        _background = getattr(panel, "background", None)
+        if _background is not None:
+            try:
+                _view = _background.status()
+                if not isinstance(_view, dict) or type(
+                        _view.get("busy")) is not bool:
+                    _background_corrupt = True
+                else:
+                    _background_busy = _view["busy"]
+            except Exception:  # noqa: BLE001
+                _background_corrupt = True
+        _waiting_lane = bool(
+            progress_orb == "waiting" or pending_approvals
+            or _lane & {"waiting_approval", "blocked"})
+        if orb == "waiting" and not _waiting_lane \
+                and isinstance(getattr(panel, "approvals", None),
+                               dict):
+            # Stale raw waiting after expiry/decide.
+            orb = "idle"
         # One orb truth on tray/heartbeat and panel alike:
         # kill > waiting (progress or pending approvals) >
-        # progress acting > background > paused > raw state.
-        # Unreadable kill/pause is unknown, never idle.
+        # unknown lanes > acting > background > paused >
+        # queued > raw state. Unreadable kill/pause is
+        # unknown, never idle.
         if killed is True:
             orb = "killed"
         elif killed is None or paused is None:
             orb = "unknown"
-        elif progress_orb == "waiting" or orb == "waiting" \
-                or pending_approvals:
+        elif _waiting_lane or orb == "waiting":
             orb = "waiting"
-        elif progress_orb == "acting":
+        elif progress_orb == "unknown" or _lane_corrupt \
+                or _background_corrupt \
+                or pending_approvals is None \
+                or active_tasks is None:
+            orb = "unknown"
+        elif progress_orb == "acting" or (
+                _lane & {"running", "cancelling"}
+                and paused is not True):
             orb = "acting"
-        elif progress_orb == "background_busy":
+        elif progress_orb == "background_busy" \
+                or _background_busy:
             orb = "background_busy" if orb in (
                 "idle", "background_busy", "unknown") else orb
-        elif progress_orb == "paused" or paused is True:
+        elif progress_orb == "paused" or paused is True \
+                or "paused" in _lane:
             orb = "paused"
-        elif progress_orb == "thinking" and orb in (
-                "idle", "unknown"):
+        elif orb == "acting" or _lane & {
+                "running", "cancelling"}:
+            orb = "acting"
+        elif (progress_orb == "thinking"
+              or "queued" in _lane) and orb in (
+                "idle", "unknown", "thinking"):
             orb = "thinking"
-        elif progress_orb == "unknown" and orb == "idle":
-            orb = "unknown"
         try:
             lock_held = _strict_bool(self.lock.held)
             if lock_held is None:

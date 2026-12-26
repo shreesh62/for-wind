@@ -29,12 +29,13 @@ def _load(name, rel):
     return mod
 
 
-def _sig(global_len=64, order="normal", extra=False):
+def _sig(global_len=64, order="normal", extra=False,
+         file="Jarvis-Setup.exe"):
     blob = base64.b64encode(b"Ed" + b"\x00" * 8 + b"\x01" * 64).decode()
     glob = base64.b64encode(b"\x02" * global_len).decode()
     if order == "normal":
         text = (f"untrusted comment: signature from tauri secret key\n"
-                f"{blob}\ntrusted comment: timestamp:1\tfile:x.exe\n"
+                f"{blob}\ntrusted comment: timestamp:1\tfile:{file}\n"
                 f"{glob}\n")
     elif order == "no-global":
         text = (f"untrusted comment: signature from tauri secret key\n"
@@ -122,7 +123,7 @@ def test_latest_extra_platform_validated_too():
     assert validate_latest_json(m)
     m["platforms"]["linux-x86_64"] = {
         "url": "https://github.com/a/b/x.tar.gz",
-        "signature": _sig()}
+        "signature": _sig(file="x.tar.gz")}
     assert validate_latest_json(m) == []
 
 
@@ -277,7 +278,7 @@ def test_doctor_profile_path_is_file_fails(tmp_path):
 
 def test_doctor_counts_exact_and_secret_free():
     from friday.hardening.doctor import doctor_report
-    secret = "sk-or-v1-abcdefghijklmnop1234567890"
+    secret = "sk-or-" + "v1-abcdefghijklmnop1234567890"
     report = doctor_report(
         install={"kind": "source",
                  "degraded_notices": [f"key was {secret}"],
@@ -351,7 +352,9 @@ def _archive_run(root, members):
         for name, blob in members:
             zf.writestr(name, blob)
     data = buf.getvalue()
-    spec = _spec(data, filename="w.zip", extract_to="whisper.cpp",
+    spec = _spec(data, filename="w.zip",
+                 url="https://models.invalid/w.zip",
+                 extract_to="whisper.cpp",
                  required_member="whisper.cpp/Release/whisper-cli.exe")
     out = _downloader(root, data).download(spec, consent=True)
     return out

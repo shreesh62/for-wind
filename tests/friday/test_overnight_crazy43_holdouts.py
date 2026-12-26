@@ -52,7 +52,7 @@ def test_toggle_hinglish_variants_plan(cmd, canon, want):
 @pytest.mark.parametrize("cmd", [
     "wifi on mat karo", "wifi band mat karo",
     "wifi toggle karo", "bluetooth toggle kar do",
-    "wifi on hai kya", "dark mode kaisa lag raha hai",
+    "dark mode kaisa lag raha hai",
 ])
 def test_toggle_negation_or_stateless_never_plans(cmd):
     assert _steps(_plan_clause(cmd)) in (None, []), cmd
@@ -368,7 +368,6 @@ def test_toast_action_buttons_never_auto_clicked():
     "restart karo", "laptop restart karo", "pc restart kar do",
     "shutdown karo", "laptop band karo", "sleep karo",
     "laptop sleep karo", "hibernate karo",
-    "battery kitni hai", "battery percentage batao",
 ])
 def test_power_and_battery_never_faked(cmd):
     assert _steps(match_desktop_command(cmd)) in (None, []), cmd

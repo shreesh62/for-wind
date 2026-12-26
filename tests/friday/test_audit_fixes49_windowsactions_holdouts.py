@@ -427,9 +427,10 @@ def test_shell_overcap_and_window_url_spellings():
         bad = copy.deepcopy(conf)
         bad["app"]["windows"][0]["url"] = url
         problems = validate_tauri_config(bad)
-        assert problems[0] == (
+        assert (
             "window orb url is remote/non-local: shell "
-            "windows load only the bundled frontend"), url
+            "windows load only the bundled frontend"
+            in problems), url
     caps = {"x.json": {"identifier": "x",
                        "windows": ["panel"] * 101,
                        "permissions": []}}

@@ -242,8 +242,155 @@ _BUILTIN: List[tuple] = [
     (r"^what(?:'s| is) the time$", "tell_time"),
     (r"^what time is it$", "tell_time"),
     (r"^what(?:'s| is) (?:the )?date(?: today)?$", "tell_date"),
-    (r"^what(?:'s| is) today'?s date$", "tell_date"),
+    (r"^what(?:'s| is) today'?s date(?: and day)?$",
+     "tell_date"),
     (r"^what day is it(?: today)?$", "tell_date"),
+    # Local date/time under its everyday spellings, Hinglish
+    # included; another city / yesterday / tomorrow are not
+    # the local deterministic answer and stay unhandled.
+    (r"^(?:what(?:'s| is) the time now|tell me the time|"
+     r"(?:abhi )?time kya hai|samay kya hai|time batao|"
+     r"current time)$", "tell_time"),
+    (r"^(?:what day is today|which day is it(?: today)?|"
+     r"tell me the date|aaj ki date kya hai|"
+     r"aaj tarikh kya hai|aaj ki tarikh kya hai|"
+     r"aaj tarikh kay ahe|aajchi tarikh|tarikh batao|"
+     r"aaj kaun sa din hai|date batao|current date|"
+     r"aaj tarikh kiti ahe|aajcha divas konta|"
+     r"aajcha divas kay ahe|aaj kya tarikh hai|"
+     r"tarikh kya hai aaj ki|date batao aaj ki|"
+     r"din batao aaj ka|aaj ka din batao|"
+     r"today date please|आजची तारीख|"
+     r"आजची तारीख काय आहे|आज की तारीख क्या है|"
+     r"आज का दिन)$",
+     "tell_date"),
+    (r"^(?:aajchi tarikh kay ahe|aaj konta divas ahe|"
+     r"aaj divas konta ahe|aaj ki tarikh batao|"
+     r"tarikh batao aaj|din kya hai aaj|"
+     r"aaj kaun sa din|what date is it today|"
+     r"todays date|date today|aaj date kya hai|"
+     r"आज का दिन क्या है|आज तारीख क्या है)$",
+     "tell_date"),
+    # Compositional today-date: today-word + date noun +
+    # optional ask word, in English/Hinglish/Marathi/
+    # Devanagari orderings, instead of enumerating every
+    # phrasing. Anchored whole-command, so another day
+    # (kal/parso/tomorrow), another place (tokyo me ...)
+    # or a named weekday (next monday date) never matches.
+    (r"^(?:"
+     r"(?:what(?:'s|s| is)?|which)(?: is)? (?:the )?"
+     r"(?:today'?s |todays )?(?:day|date)(?: today| is it)?|"
+     r"today'?s? (?:day|date)|todays (?:day|date)|"
+     r"(?:aaj|aajchi|aajcha|aajche|ajchi|ajcha|ajche)"
+     r"(?: (?:ka|ki|ke|cha|chi|che))?"
+     r" (?:din|divas|tarikh|tareekh|date)"
+     r"(?: (?:batao|bata|dikhao|kya hai|kay ahe|kay|konta|"
+     r"kaun sa hai|kaun sa|kiti ahe|hai|ahe))?"
+     r")$",
+     "tell_date"),
+    (r"^(?:(?:tarikh|tareekh|date|din) "
+     r"(?:kya hai|kay ahe|batao|bata)|"
+     r"आज(?:ची|चा|चे| का| की| के)? (?:दिन|तारीख|तारिख)"
+     r"(?: (?:कौन सा है|कौन सा|क्या है|काय आहे|काय|बताओ|बता))?"
+     r")$",
+     "tell_date"),
+    # Round11 date shapes, same compositional idea: var
+    # (weekday) noun, konsa/konta question-first order,
+    # sanga (tell) and aahe spellings, din-aur-tarikh
+    # conjunction, noun-first aaj suffix, please/current/
+    # abhi forms. Anchored, so kal/udya/exam-date/weather
+    # and offset dates never match.
+    (r"^(?:aaj|aajchi|aajcha|aajche|ajchi|ajcha|ajche)"
+     r"(?: (?:ka|ki|ke|cha|chi|che))?"
+     r"(?: (?:konsa|kaun sa|konta))?"
+     r" (?:din|divas|tarikh|tareekh|date|var)"
+     r"(?: (?:aur|and) (?:din|divas|tarikh|tareekh|date|var))?"
+     r"(?: (?:batao|bata|sanga|dikhao|kya hai|kay aahe|"
+     r"kay ahe|kay|konta|konsa|kaun sa hai|kaun sa|"
+     r"kiti aahe|kiti ahe|hai|aahe|ahe))?$",
+     "tell_date"),
+    (r"^(?:(?:date|tarikh|tareekh|din|var|day)"
+     r"(?: (?:kya hai|kay aahe|kay ahe|batao|bata|sanga))? aaj|"
+     r"(?:day and date|date and day|date|day) today"
+     r"(?: please)?|today'?s? (?:date|day) please|"
+     r"todays (?:date|day) please|"
+     r"current (?:date|day)"
+     r"(?: (?:batao|bata|please|kya hai))?|"
+     r"abhi(?: ki| ka| ke)? (?:date|tarikh|tareekh|din)"
+     r"(?: (?:kya hai|batao|bata|please))?)$",
+     "tell_date"),
+    (r"^आज(?:चा|ची|चे| का| की| के)?"
+     r"(?: (?:कोणता|कोणती|कौन सा|कौन सी))?"
+     r" (?:वार|दिन|तारीख|तारिख)"
+     r"(?: (?:आहे|काय आहे|क्या है|सांगा|बताओ))?$",
+     "tell_date"),
+    # Round12 date shapes: na/bhai particles, tell/batao/
+    # sanga-first order, noun-first aaj-ki suffix, day-and-
+    # date conjunction, Marathi divas-konta and Devanagari
+    # divas noun. Anchored, so kal/udya/exam/weather and
+    # offset dates never match.
+    (r"^(?:(?:please )?(?:tell me|tell) (?:the )?"
+     r"(?:today'?s |todays )?(?:date|day)"
+     r"(?: and (?:date|day))?(?: today)?|"
+     r"today'?s? (?:day|date) and (?:date|day)|"
+     r"todays (?:day|date) and (?:date|day))$",
+     "tell_date"),
+    (r"^(?:(?:batao|bata|sanga) aaj(?:chi|cha|che| ki| ka| ke)?"
+     r" (?:tarikh|tareekh|date|din|divas|var)|"
+     r"(?:tarikh|tareekh|date|din|divas|var)"
+     r" (?:batao|bata|sanga|kya hai|kay aahe)(?: na)?"
+     r" aaj(?: ki| ka| ke| chi| cha)?)$",
+     "tell_date"),
+    (r"^(?:aaj|aajchi|aajcha|aajche)"
+     r"(?: (?:ka|ki|ke|cha|chi|che))?"
+     r" (?:din|divas|tarikh|tareekh|date|var)"
+     r"(?: (?:batao|bata|sanga|kya hai|kay aahe|kay|"
+     r"konta|konsa)(?: (?:aahe|ahe|hai))?)?"
+     r"(?: (?:na|bhai))?$",
+     "tell_date"),
+    (r"^आज(?:चा|ची|चे| का| की)?"
+     r" (?:दिवस|वार|दिन|तारीख|तारिख)"
+     r"(?: (?:कोणता|कोणती|काय|आहे|काय आहे))?$",
+     "tell_date"),
+    # Round13 date shapes: bata-do/dijiye polite forms,
+    # please-first, konta-aahe-sanga order, noun-first aaj
+    # suffix, din-tarikh conjunction/dono, which-day-is-
+    # today, Devanagari sanga-final. Anchored, so kal/udya/
+    # exam/mausam/next-monday never match.
+    (r"^(?:(?:please )?(?:batao|bata do|sanga|sanga na) "
+     r"aaj(?:chi|cha|che| ki| ka| ke)? "
+     r"(?:tarikh|tareekh|date|din|divas|var)|"
+     r"(?:tarikh|tareekh|date|din|divas|var) bata do"
+     r"(?: na)?(?: aaj(?: ki| ka| ke| chi| cha)?)?|"
+     r"aaj(?: ki| ka| ke| chi| cha)? "
+     r"(?:tarikh|tareekh|date|din|divas|var) "
+     r"(?:bata do|bata dijiye|batao dijiye))$",
+     "tell_date"),
+    (r"^(?:aaj konta (?:divas|din|var) aahe sanga|"
+     r"(?:divas|din|var) konta aahe aaj(?:cha|chi)?|"
+     r"which day is today|"
+     r"(?:date and day|day and date) "
+     r"(?:batao|bata do|bata)|"
+     r"din aur tarikh (?:bata do|batao|bata)|"
+     r"aaj din tarikh dono (?:batao|bata do|bata))$",
+     "tell_date"),
+    (r"^(?:आज कोणता (?:दिवस|वार|दिन) आहे सांगा|"
+     r"(?:तारीख|तारिख|दिवस|वार) सांगा आज(?:ची|चा|चे)?)$",
+     "tell_date"),
+    # Round14 date shapes: sanga-aajchi noun-first,
+    # var/din sanga, please-sanga, abhi bata-do and
+    # current-tarikh forms. Anchored, so kalchi/udya/
+    # exam/mausam/next-var never match.
+    (r"^(?:(?:tarikh|tareekh|date|din|divas|var) sanga"
+     r"(?: na)? aaj(?:chi|cha|che| ki| ka| ke)?|"
+     r"aaj(?:cha|chi|che)? (?:var|din|divas|tarikh|date)"
+     r" sanga(?: na)?|please sanga aaj(?:chi|cha)?"
+     r" (?:tarikh|date|din|var)|aaj date sanga|"
+     r"abhi(?: ki| ka| ke)? (?:tarikh|tareekh|date|din|var)"
+     r" bata do|current (?:tarikh|tareekh|date|din|var)"
+     r"(?: batao| bata do| bata)?|aaj var konta sanga|"
+     r"var konta sanga aaj(?:cha|chi)?)$",
+     "tell_date"),
     (r"^(?:take a )?screenshot$", "screenshot"),
     (r"^(?P<action>pause|play|resume|next|previous|skip)"
      r"(?: the| this| any| all)? (?:music|song|track|playback|"

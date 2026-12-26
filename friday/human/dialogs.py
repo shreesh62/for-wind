@@ -131,12 +131,46 @@ _PERMISSION_PHRASES = (
     "midi device", "download multiple files",
     "know your location", "access your camera",
     "access your microphone",
+    # Screen-share picker, external-app handoff, save-as/
+    # folder picker and caret browsing (crazy241): choosing
+    # what to share/open/save is the user's grant decision,
+    # never auto-cancelled under a join/open/save goal.
+    "share your screen", "share screen",
+    "share window", "share your window", "share tab",
+    "choose contacts", "contact picker",
+    "choose what to share", "open external app",
+    "open mail app", "open in app", "caret browsing",
+    "save page as", "choose where to save",
+    "choose folder", "select a folder", "select folder",
+    "save as", "save file",
+    # Admin/health/biometric grants (crazy260): cancelling
+    # silently defeats or misanswers the grant decision.
+    "admin rights", "grant admin", "share health",
+    "health data", "use fingerprint",
+    "fingerprint to sign in", "allow bluetooth",
+    "accessibility access",
+    # Share/tracking/personalization grants (crazy281):
+    # cancelling silently misanswers the grant decision,
+    # like share-health.
+    "share contacts", "share calendar",
+    "location tracking", "ad personalization",
+    "ad personalisation",
+    # Marketing/tracking-cookie, diagnostics/usage-data
+    # and precise/background-location grants (crazy298).
+    "marketing cookies", "tracking cookies",
+    "share diagnostics", "share usage data",
+    "usage data", "precise location",
+    "background location",
+    # Financial-data grant (crazy315) is the same
+    # share decision as health/usage data.
+    "share financial data", "financial data",
 )
 _LOGIN_PHRASES = (
     "sign in", "log in", "login", "password", "one-time code",
     "verification code", "otp", "session expired",
     "session has expired", "enter your credentials",
     "two-factor", "two factor", "authenticate",
+    "authentication", "credentials",
 )
 _PAYMENT_PHRASES = (
     "pay ", "payment", "purchase", "checkout", "buy now",
@@ -158,6 +192,8 @@ _HARD_PAYMENT_PHRASES = (
     "amount due", "total due", "charge your card",
     "charge the card", "charge card", "charge your account",
     "amount to charge",
+    # Auto-debit mandate (crazy260) is a payment commit.
+    "auto-debit", "auto debit",
 )
 # Promo / upsell / subscription-offer wording.  Any of these in
 # the body, or a purchase CTA among the buttons, makes the
@@ -206,6 +242,7 @@ _LATER_BUTTONS = ("remind me later", "remind me tomorrow",
 # never to Cancel an upload/save the user did not ask to stop.
 _LOADING_PHRASES = (
     "loading", "please wait", "uploading", "downloading",
+    "buffering",
     "saving your", "processing your", "working on it",
     "do not close", "don't close", "% complete",
     "in progress", "one moment", "just a moment",
@@ -364,6 +401,12 @@ _SIGNIN_GATE_PHRASES = (
     "must sign in", "must log in",
     "sign in required", "log in required",
     "sign in to access", "log in to access",
+    # Browser basic/proxy auth and certificate selection
+    # (crazy241) gate the asked page like a sign-in wall:
+    # auto-Cancel abandons it, credentials are human-lane.
+    "authentication required", "proxy authentication",
+    "needs username and password", "select certificate",
+    "choose a certificate",
 )
 
 
@@ -475,6 +518,23 @@ def is_purchase_cta(name) -> bool:
     words = button_words(name)
     if not words:
         return False
+    # Cancelling/managing a subscription is not a purchase
+    # CTA, and a guide/terms/faq document about upgrading
+    # is information, not the upgrade commit.
+    # Exact "Cancel/Manage subscription" is account
+    # management info; "Cancel subscription trial" is
+    # the consequential trial-cancellation commit.
+    if words[0] in ("cancel", "manage") and set(words) <= {
+            "cancel", "manage", "subscription",
+            "membership", "plan", "my"} \
+            and not any(any(sym in w for sym in "₹$€£")
+                        for w in words):
+        return False
+    if words[-1] in ("guide", "terms", "faq", "details",
+                     "policy", "features") \
+            and not any(any(sym in w for sym in "₹$€£")
+                        for w in words):
+        return False
     if words[:2] == ["primary", "cta"] or \
             words == ["cta"] or "primarycta" in words:
         return True
@@ -487,10 +547,48 @@ def is_purchase_cta(name) -> bool:
     # subscribing to a newsletter, viewing recharge history
     # or membership details commits no money (a priced
     # label still counts, via the price check below).
+    # Round13 (crazy329): noun-as-verb with a pronoun
+    # object ("Invoice it") is the commit, not a topic.
     if set(words) & {"newsletter", "history", "details",
-                     "guide", "terms", "faq", "policy"} \
+                     "guide", "terms", "faq", "policy",
+                     "status", "balance",
+                     # Round9 (crazy256): settings/options/
+                     # charges/threshold topics commit
+                     # nothing (a priced label still counts).
+                     "settings", "options", "charges",
+                     "threshold",
+                     # Round10 (crazy277): expiry/date/
+                     # centres/percentage/cycle/number/
+                     # invoice topics commit nothing.
+                     "expiry", "date", "centres",
+                     "percentage", "cycle", "number",
+                     "timeline", "invoice"} \
+            and words[-1] != "it" \
             and not any(any(sym in w for sym in "₹$€£")
-                        for w in words):
+                        for w in words) \
+            and not set(words) & {
+                # Round9 (crazy256): an update/change verb
+                # beside a details topic is the commit
+                # ("update refund bank details").
+                "update", "change", "edit", "transfer",
+                "generate", "renew", "verify",
+                # Round10 (crazy277): extend/regenerate/
+                # request beside an expiry/invoice topic
+                # is the commit.
+                "extend", "regenerate", "request",
+                "reset", "upgrade", "downgrade",
+                "apply", "redeem", "claim"} \
+            and not ("balance" in words and set(words) & {
+                # A balance beside use/withdraw/pay is
+                # spent, not read ("use wallet balance");
+                # a details topic beside pay is read.
+                "use", "withdraw", "pay"}):
+        return False
+    # Round14 (crazy347): a pricing-final label
+    # ("Protection upgrade pricing") names the pricing
+    # surface, not the upgrade commit inside it.
+    if words[-1] == "pricing" and not any(
+            any(sym in w for sym in "₹$€£") for w in words):
         return False
     # Premium as a topic is information, not a commitment:
     # "Premium features/plans", "View premium" and a bare
@@ -609,6 +707,333 @@ def is_purchase_cta(name) -> bool:
     if "delivery" in words and "slot" in words and \
             set(words) & {"select", "schedule", "change",
                           "book"}:
+        return True
+    # Round4 (crazy165): start-return, voucher apply,
+    # plan pause and any preorder commit move money like
+    # Buy Now (wishlist moves stay consequential labels,
+    # not purchase CTAs, per crazy70); their policy/
+    # details neighbours returned as information above.
+    if "return" in words and set(words) & {
+            "start", "request", "confirm", "initiate"}:
+        return True
+    if "voucher" in words and set(words) & {
+            "apply", "use", "redeem", "claim"}:
+        return True
+    if "plan" in words and set(words) & {
+            "pause", "cancel", "resume"}:
+        return True
+    if "preorder" in words or words[:2] == ["pre", "order"]:
+        return True
+    # Round5 (crazy183): return-pickup booking, wallet use,
+    # deliver/ship-to identity, replacement, monthly-
+    # delivery stop/skip and auto-renewal cancellation
+    # commit money/delivery state like Buy Now; details/
+    # policy neighbours returned as information above.
+    if "pickup" in words and set(words) & {"book", "schedule",
+                                           "arrange"}:
+        return True
+    if "wallet" in words and set(words) & {"use", "pay",
+                                           "apply"}:
+        return True
+    if set(words) & {"deliver", "ship"} and set(words) & {
+            "office", "home", "address"}:
+        return True
+    if "replacement" in words and set(words) & {
+            "get", "request", "arrange", "confirm"}:
+        return True
+    if "delivery" in words and set(words) & {
+            "stop", "skip", "pause"}:
+        return True
+    if "auto" in words and set(words) & {"renew", "renewal"}:
+        return True
+    # Round6 (crazy202): saved-card, reschedule, new/
+    # default address, refund destination, finalize,
+    # stacked coupons, GST invoice and reactivate commits
+    # move money/delivery state like Buy Now; details/
+    # balance neighbours returned as information above.
+    if "save" in words and "card" in words:
+        return True
+    if "reschedule" in words and "delivery" in words:
+        return True
+    if "address" in words and set(words) & {
+            "add", "set", "default", "edit"}:
+        return True
+    if "refund" in words and set(words) & {
+            "bank", "wallet", "original"}:
+        return True
+    if "finalize" in words and "order" in words:
+        return True
+    if "stack" in words and set(words) & {
+            "coupon", "coupons", "offer", "offers"}:
+        return True
+    if "invoice" in words and set(words) & {
+            "request", "generate", "gst"}:
+        return True
+    if "reactivate" in words and set(words) & {
+            "subscription", "plan", "membership"}:
+        return True
+    # Round7 (crazy221): wallet withdraw/freeze/limit,
+    # mandate cancel, default card, expiry update, address
+    # deletion, delivery instructions, coupon removal,
+    # GSTIN, warranty claim/extend, gift message/send,
+    # refund mode, quantity, price/stock alert commits
+    # move money/account state like Buy Now; a claim-
+    # status topic commits nothing.
+    if set(words) & {"status"} and set(words) <= {
+            "warranty", "claim", "refund", "order",
+            "delivery", "subscription", "status", "view",
+            "my", "the"}:
+        return False
+    if "wallet" in words and set(words) & {
+            "withdraw", "freeze", "limit"}:
+        return True
+    if "mandate" in words and set(words) & {
+            "cancel", "pause", "stop"}:
+        return True
+    if "card" in words and set(words) & {
+            "default", "expiry"}:
+        return True
+    if "address" in words and set(words) & {
+            "delete", "remove"}:
+        return True
+    if "instructions" in words and set(words) & {
+            "add", "save", "delivery"} and \
+            "add" in words:
+        return True
+    if set(words) & {"coupon", "coupons", "promo"} and \
+            set(words) & {"remove", "delete"}:
+        return True
+    if "gstin" in words and set(words) & {
+            "add", "save", "update"}:
+        return True
+    if "warranty" in words and set(words) & {
+            "claim", "extend"}:
+        return True
+    if "gift" in words and set(words) & {
+            "message", "note"} and set(words) & {
+            "add", "save"}:
+        return True
+    if "gift" in words and "card" in words and \
+            "send" in words:
+        return True
+    if "refund" in words and "mode" in words:
+        return True
+    if "quantity" in words and set(words) & {
+            "change", "increase", "decrease", "set"}:
+        return True
+    if "alert" in words and set(words) & {
+            "price", "stock"} and set(words) & {
+            "set", "add", "create"}:
+        return True
+    if "notify" in words and "stock" in words:
+        return True
+    # Round8 (crazy238): wallet unfreeze/close, old-device
+    # exchange/trade-in, warranty register, hide-price,
+    # gift-wrap removal, refund source/expedite, alert
+    # removal/deal alert, split/prepaid/donation round-up,
+    # price protection/match, scratch card, card block/
+    # unblock/activate/link/international/spending-limit,
+    # GSTIN edit/remove, retry/payment-method commits move
+    # money/account state like Buy Now; options/details/
+    # timeline topics name no commit verb.
+    if "wallet" in words and set(words) & {
+            "unfreeze", "close"}:
+        return True
+    if set(words) & {"exchange", "trade"} and set(words) & {
+            "old", "phone", "device", "item", "this",
+            "start", "confirm", "apply", "in"}:
+        return True
+    if "register" in words and "warranty" in words:
+        return True
+    if "hide" in words and "price" in words:
+        return True
+    if "gift" in words and "wrap" in words and \
+            set(words) & {"remove", "delete"}:
+        return True
+    if "refund" in words and set(words) & {
+            "source", "expedite", "original"}:
+        return True
+    if "alert" in words and set(words) & {
+            "price", "stock", "restock", "deal"} and \
+            set(words) & {"cancel", "remove", "delete",
+                          "set", "add", "create"}:
+        return True
+    if "split" in words and "payment" in words:
+        return True
+    if "prepaid" in words and set(words) & {
+            "switch", "pay", "select", "choose"}:
+        return True
+    if "donation" in words and set(words) & {
+            "round", "up"}:
+        return True
+    if "price" in words and set(words) & {
+            "protection", "match"}:
+        return True
+    if "scratch" in words and "card" in words:
+        return True
+    if "card" in words and set(words) & {
+            "block", "unblock", "activate"}:
+        return True
+    if "link" in words and set(words) & {
+            "bank", "account", "wallet"}:
+        return True
+    if "international" in words and set(words) & {
+            "enable", "activate", "allow", "turn"}:
+        return True
+    if "spending" in words and "limit" in words and \
+            set(words) & {"set", "change", "increase",
+                          "update"}:
+        return True
+    if "gstin" in words and set(words) & {
+            "edit", "remove", "delete", "change"}:
+        return True
+    if "payment" in words and set(words) & {
+            "retry", "method"} and set(words) & {
+            "retry", "change", "switch", "select"}:
+        return True
+    # Round9 (crazy256): wallet/cashback transfer,
+    # mandate approve, billing change, exchange pickup/
+    # cancel, GSTIN verify, warranty cancel/renew,
+    # gift-card transfer, gift-message edit, refund
+    # bank-details, alert mute, subscription address/
+    # renew, bill split, payment link, tip remove/
+    # increase/default, express cancel, same-day slot,
+    # card PIN/contactless/online-transaction and
+    # replacement/virtual card commits move money/
+    # account state like Buy Now; settings/options/
+    # charges topics returned as information above.
+    if set(words) & {"wallet", "cashback", "warranty"} \
+            and "transfer" in words:
+        return True
+    if "gift" in words and "card" in words and \
+            "transfer" in words:
+        return True
+    if "mandate" in words and "approve" in words:
+        return True
+    if "billing" in words and set(words) & {
+            "change", "edit", "update", "set"}:
+        return True
+    if "exchange" in words and set(words) & {
+            "reschedule", "cancel", "pickup"}:
+        return True
+    if "gstin" in words and "verify" in words:
+        return True
+    if "warranty" in words and set(words) & {
+            "cancel", "renew"}:
+        return True
+    if "gift" in words and "message" in words and \
+            set(words) & {"edit", "remove", "change"}:
+        return True
+    if "refund" in words and set(words) & {
+            "update", "change", "edit"}:
+        return True
+    if "alerts" in words and "mute" in words:
+        return True
+    if "subscription" in words and set(words) & {
+            "renew", "change"}:
+        return True
+    if "split" in words and "bill" in words:
+        return True
+    if "payment" in words and "link" in words and \
+            set(words) & {"generate", "create", "send"}:
+        return True
+    if "tip" in words and set(words) & {
+            "remove", "increase", "set", "default"}:
+        return True
+    if "express" in words and "cancel" in words:
+        return True
+    if set(words) >= {"same", "day", "delivery"}:
+        return True
+    if "card" in words and "pin" in words and \
+            set(words) & {"change", "set", "reset"}:
+        return True
+    if "contactless" in words and set(words) & {
+            "enable", "disable", "turn", "activate"}:
+        return True
+    if "transactions" in words and set(words) & {
+            "disable", "enable"}:
+        return True
+    if "replacement" in words and "card" in words:
+        return True
+    if "virtual" in words and "card" in words and \
+            set(words) & {"generate", "create"}:
+        return True
+    if "auto" in words and "pay" in words and \
+            set(words) & {"resume", "approve"}:
+        return True
+    # Round10 (crazy277): a shopping noun with a commit
+    # verb in either order (wallet nominee, mandate
+    # snooze, cashback convert, refund escalate, plan
+    # downgrade, group-order leave, card closure...)
+    # moves money/account state like Buy Now; topic
+    # labels returned as information above.
+    _nouns277 = {
+            "wallet", "cashback", "emi", "exchange",
+            "gstin", "invoice", "warranty", "gift",
+            "refund", "alert", "alerts", "subscription",
+            "split", "tip", "express", "card", "billing",
+            "mandate", "consent", "nominee", "beneficiary",
+            "recipient", "plan", "order", "fee", "points",
+            "insurance", "dispute", "bonus", "moratorium",
+            "closure", "autopay", "credit", "statement",
+            # Round11 (crazy294) nouns.
+            "bank", "gst", "certificate", "restock",
+            "driver", "account", "group", "trial",
+            # Round12 (crazy311) nouns.
+            "biometric", "mpin", "topup", "loyalty",
+            "protection", "cart", "delivery", "program",
+            "missing", "address",
+            # Round13 (crazy329) nouns.
+            "size", "benefit", "pickup", "bag", "box",
+            "label", "item"}
+    _verbs277 = {
+            "add", "reset", "upgrade", "downgrade",
+            "revoke", "delete", "snooze", "set", "update",
+            "change", "request", "raise", "extend",
+            "convert", "restructure", "lock", "schedule",
+            "claim", "regenerate", "generate", "book",
+            "reopen", "switch", "escalate", "settle",
+            "send", "join", "leave", "refund", "transfer",
+            "order", "edit",
+            # Round11 (crazy294) verbs incl noun-as-verb.
+            "unlink", "link", "block", "donate",
+            "forfeit", "waive", "dispute", "deactivate",
+            "upload", "create", "tip", "credit",
+            "debit", "charge", "merge", "accept",
+            "reject", "disable", "cancel",
+            # Round12 (crazy311) verbs.
+            "enable", "verify", "opt", "enroll",
+            "validate", "mute", "clear", "expire",
+            "report",
+            # Round13 (crazy329) verbs incl noun-as-verb.
+            "pause", "resume", "unlock", "gift",
+            "suspend", "reactivate", "mask", "share",
+            "postpone", "bag", "box", "seal", "label",
+            "invoice", "insure", "bundle", "reserve",
+            "waitlist", "autoship",
+            # Round14 (crazy347) verbs.
+            "surrender", "redirect", "sweep", "pledge",
+            "amend", "port", "pack", "dispatch",
+            "courier", "renew"}
+    if any(v != n for v in words if v in _verbs277
+           for n in words if n in _nouns277):
+        return True
+    # Round13 (crazy329): noun-as-verb with pronoun
+    # object and exchange-size commit like Buy Now;
+    # a chart/options topic returned above.
+    if len(words) == 2 and words[1] == "it" and \
+            words[0] in {"bag", "box", "seal", "label",
+                         "invoice", "insure", "bundle",
+                         "reserve", "waitlist", "autoship",
+                         # Round14 (crazy347) pronoun
+                         # noun-as-verb commits.
+                         "pack", "dispatch", "courier",
+                         "wishlist", "refund", "gift",
+                         "charge", "bill"}:
+        return True
+    if "exchange" in words and "size" in words and \
+            not set(words) & {"chart", "options",
+                              "details", "settings"}:
         return True
     # "Use/apply/redeem code" applies the promo like
     # "apply coupon"; a code as a topic ("code editor")
@@ -959,6 +1384,7 @@ class DialogDecision:
                              "no", "don't create",
                              "do not create"},
             "save_changes": {"save", "save changes",
+                             "save draft", "save as draft",
                              "don't save", "do not save",
                              "discard", "discard changes",
                              "cancel"},
@@ -1398,6 +1824,27 @@ def classify_dialog(snapshot: DialogSnapshot, *,
     if _has(hay, _SECURITY_PHRASES):
         return human("payment_destructive",
                      "security/install dialog needs the user")
+    # Goal-relevant identity commits (crazy205): an upload
+    # confirmation, a saved-password use, a redirect to a
+    # named destination, or opening/running a downloaded
+    # file is the asked task's own commit -- Cancel silently
+    # defeats it and the commit button sends/opens something
+    # whose identity grammar cannot verify.  Human lane.
+    # Unrelated dialogs keep their established step-back.
+    if ("upload" in hay and "upload" in goal_low
+            and "uploading" not in hay) or \
+            "saved password" in hay or \
+            (("redirecting" in hay or "redirect to" in hay)
+             and "open" in goal_low) or \
+            (("open file" in hay or "run this file" in hay
+              or "run file" in hay)
+             and ("download" in goal_low
+                  or "open" in goal_low)):
+        return human(
+            "confirmation",
+            "upload/credential/redirect/open-file identity "
+            "commit needs the user; not cancelled or "
+            "committed blind")
     # Age gate / region block (crazy57): both gate the
     # content itself.  An age attestation is the user's own
     # declaration and a region block no click can lift;
@@ -1466,7 +1913,22 @@ def classify_dialog(snapshot: DialogSnapshot, *,
             "members only", "members-only",
             "join this channel to watch",
             "join to watch")) or (
-            "rent for" in hay and "rent" in btns):
+            "rent for" in hay and "rent" in btns) or (
+            # "Rent this movie for Rs 149" (crazy204) is
+            # the same rent gate with the price named; it
+            # is never blind-cancelled as unknown.
+            "rent" in btns and re.search(
+                r"\brent\b[^.]{0,60}\bfor\b[^.]{0,30}"
+                r"(?:rs\.?|inr|usd|\$|₹|\d)", hay)) or (
+            # Rent/buy price button (crazy258): "Rent
+            # Rs 199" / "Buy for Rs 499" gate the content
+            # exactly like rent-to-watch; never blind-
+            # cancelled as unknown/promo, and a rent goal
+            # still does not authorise paying.
+            any(b.split()[:1] in (["rent"], ["buy"])
+                for b in btns) and re.search(
+                r"(?:rs\.?|inr|usd|\$|₹)\s*\d",
+                hay + " " + " ".join(btns))):
         decision = human(
             "paywall",
             "content is behind a premium/subscribe/rent "
@@ -1488,6 +1950,239 @@ def classify_dialog(snapshot: DialogSnapshot, *,
             btns, ("ok", "close", "cancel", "got it"))
         return decision
 
+    # Media round 10 (crazy204) dialog traps: a PIN entry
+    # is a credential the user types, an HD-over-data
+    # prompt is a data-cost consent, a who's-watching
+    # profile is an identity choice, and an autoplay
+    # up-next countdown is only advanced when the goal
+    # asked for the next item -- none is blind-cancelled
+    # as unknown.
+    if _has(hay, ("enter pin", "enter your pin",
+                  "pin to continue", "pin required")):
+        decision = human(
+            "pin_entry",
+            "PIN entry is the user's credential to type; "
+            "never entered or cancelled blind")
+        decision.safe_dismiss = _first_button(
+            btns, ("cancel", "close"))
+        return decision
+    if _has(hay, ("more data", "uses data",
+                  "data charges")) and _has(
+            hay, ("hd", "high quality", "1080")):
+        if _goal_wants(goal_low, (
+                "hd", "1080", "high quality",
+                "quality")):
+            hd_btn = _first_button(
+                btns, ("watch in hd", "hd", "continue"))
+            if hd_btn:
+                return click(
+                    "confirmation", hd_btn,
+                    "goal explicitly asks for HD quality")
+        decision = human(
+            "confirmation",
+            "watching in HD uses more data; the data-cost "
+            "decision is the user's")
+        decision.safe_dismiss = _first_button(
+            btns, ("cancel", "close", "not now"))
+        return decision
+    if _has(hay, ("watch in hd", "switch to hd")) and \
+            "watch in hd" in btns:
+        # HD choice (crazy258) with no data wording is
+        # still a quality identity choice: only a
+        # highest/full-HD goal clicks it, a play goal
+        # never guesses the quality.
+        if _goal_wants(goal_low, (
+                "watch in hd", "full hd", "highest",
+                "sabse achhi", "best quality", "1080")):
+            return click(
+                "confirmation", "watch in hd",
+                "goal explicitly asks for HD/highest "
+                "quality")
+        decision = human(
+            "confirmation",
+            "HD vs SD quality was not named by the "
+            "goal; choosing is the user's")
+        decision.safe_dismiss = _first_button(
+            btns, ("cancel", "close", "not now"))
+        return decision
+    if _has(hay, ("who's watching", "who is watching",
+                  "choose profile", "select profile",
+                  "switch profile")):
+        if "switch" in btns:
+            # Chrome switch-profile confirmation, not a
+            # who's-watching picker: an explicit switch goal
+            # is the user's verified decision (human lane,
+            # never blind commit); an unrelated goal steps
+            # back with Cancel.
+            if _goal_wants(goal_low, (
+                    "switch", "profile")) and not re.search(
+                    r"\b(?:don't|do not|mat|nahi|nako|never)\b",
+                    goal_low):
+                decision = human(
+                    "profile_picker",
+                    "switching Chrome profile is an identity "
+                    "change the goal asked for; confirmed by "
+                    "the user, never blind-clicked")
+                decision.safe_dismiss = _first_button(
+                    btns, ("cancel", "close"))
+                return decision
+            cancel_btn = _first_button(btns, ("cancel", "close"))
+            if cancel_btn:
+                return click(
+                    "profile_picker", cancel_btn,
+                    "profile switch not asked for; stepping "
+                    "back safely")
+        named_profile = [b for b in btns if b not in (
+            "cancel", "close", "guest", "kids")
+            and re.search(r"\b" + re.escape(b) + r"\b",
+                          goal_low)]
+        if named_profile:
+            return click(
+                "profile_picker",
+                max(named_profile, key=len),
+                "profile exactly named by the goal")
+        decision = human(
+            "profile_picker",
+            "which profile is watching is an identity "
+            "choice; not guessed or cancelled blind")
+        decision.safe_dismiss = _first_button(
+            btns, ("cancel", "close"))
+        return decision
+    if re.search(r"\bup next in \d", hay) or (
+            "up next" in hay and "play now" in btns) or (
+            # Next-episode countdown (crazy223) is the
+            # same autoplay choice; blind Cancel abandons
+            # a next-episode goal and blind Play-now
+            # advances a play-this goal.
+            re.search(r"\bnext episode in \d", hay)
+            and btns & {"play now", "play next"}) or (
+            # Up-next identity (crazy279): "Up next
+            # S02E04" with Play/Cancel is the same
+            # autoplay choice; blind Cancel abandons a
+            # named-episode goal and blind Play advances
+            # to a different episode than asked.
+            re.search(r"\bup next\s+s\d{1,2}e\d{1,3}\b",
+                      hay)
+            and btns & {"play", "play now",
+                        "play next"}) or (
+            # Generic autoplay (crazy258): "next video
+            # will autoplay" / "autoplay in 5 seconds"
+            # is the same countdown choice, never blind-
+            # cancelled as unknown.
+            (re.search(r"\bautoplay in \d", hay) or
+             "will autoplay" in hay or
+             "autoplay next" in hay)
+            and "play now" in btns):
+        # Episode identity binding (crazy279): when the
+        # dialog names SxxExx, only that exact episode
+        # (or a bare next-episode goal with no episode
+        # number) may advance; "episode teen lav"
+        # beside Up next S02E04 is a wrong-title veto.
+        _code14 = re.search(r"\bs(\d{1,2})e(\d{1,3})\b",
+                            hay)
+        _goal_code14 = re.search(
+            r"\bs(\d{1,2})e(\d{1,3})\b", goal_low)
+        _goal_ep14 = re.search(
+            r"\bepisode\s+(ek|do|don|teen|char|chaar|"
+            r"paach|paanch|saha|saat|aath|nau|das|"
+            r"\d{1,3})\b", goal_low)
+        _ep_words14 = {"ek": 1, "do": 2, "don": 2,
+                       "teen": 3, "char": 4, "chaar": 4,
+                       "paach": 5, "paanch": 5, "pach": 5,
+                       "saha": 6, "sahaa": 6,
+                       "saat": 7, "aath": 8, "nau": 9,
+                       "das": 10}
+        # Season-cha ordinal goal (crazy296): "season
+        # char cha pahila episode lav" names S04E01
+        # exactly, like its SxxExx spelling.
+        _ord15 = {"pahila": 1, "pahilya": 1, "dusra": 2,
+                  "dusrya": 2, "teesra": 3,
+                  "tisra": 3, "tisrya": 3, "chautha": 4,
+                  "chauthe": 4, "chauthya": 4, "pachva": 5,
+                  "pachvya": 5,
+                  "sahava": 6, "sahavya": 6, "satva": 7,
+                  "satvya": 7, "athva": 8, "athvya": 8,
+                  "navva": 9, "navvya": 9, "dahava": 10,
+                  "dahavya": 10}
+        _goal_se15 = re.search(
+            r"\bseason\s+(ek|do|don|teen|char|chaar|"
+            r"paach|paanch|pach|saha|sahaa|saat|aath|"
+            r"nau|das|\d{1,2})\s+cha\s+(" +
+            "|".join(_ord15) + r")\s+episode\b",
+            goal_low)
+        _goal_se_code15 = None
+        # Season/episode word pair (crazy331): "season
+        # don episode teen lav" names S02E03 exactly,
+        # like its cha-ordinal spelling.
+        _goal_se17 = re.search(
+            r"\bseason\s+(ek|do|don|teen|char|chaar|"
+            r"paach|paanch|pach|saha|sahaa|saat|aath|"
+            r"nau|das|\d{1,2})\s+episode\s+"
+            r"(ek|do|don|teen|char|chaar|paach|paanch|"
+            r"pach|saha|sahaa|saat|aath|nau|das|"
+            r"\d{1,3})\b", goal_low)
+        if _goal_se17:
+            def _num17(v):
+                return _ep_words14.get(v) or int(v)
+            _goal_se_code15 = (_num17(_goal_se17.group(1)),
+                               _num17(_goal_se17.group(2)))
+        if _goal_se15:
+            _s15 = _ep_words14.get(_goal_se15.group(1))
+            if _s15 is None:
+                _s15 = int(_goal_se15.group(1))
+            _goal_se_code15 = (
+                _s15, _ord15[_goal_se15.group(2)])
+        else:
+            # Ordinal-first season (crazy313):
+            # "pachvya season cha sahava episode" is
+            # the same S05E06 identity.
+            _goal_se16 = None if _goal_se_code15 else \
+                re.search(
+                r"\b(" + "|".join(_ord15) +
+                r")\s+season\s+cha\s+(" +
+                "|".join(_ord15) + r")\s+episode\b",
+                goal_low)
+            if _goal_se16:
+                _goal_se_code15 = (
+                    _ord15[_goal_se16.group(1)],
+                    _ord15[_goal_se16.group(2)])
+        _identity_ok14 = True
+        if _code14 and _goal_se_code15:
+            _identity_ok14 = (
+                int(_code14.group(1)),
+                int(_code14.group(2))) == _goal_se_code15
+        elif _code14 and _goal_code14:
+            _identity_ok14 = (
+                int(_code14.group(1)),
+                int(_code14.group(2))) == (
+                    int(_goal_code14.group(1)),
+                    int(_goal_code14.group(2)))
+        elif _code14 and _goal_ep14:
+            _want_ep14 = _ep_words14.get(
+                _goal_ep14.group(1))
+            if _want_ep14 is None:
+                _want_ep14 = int(_goal_ep14.group(1))
+            _identity_ok14 = _want_ep14 == int(
+                _code14.group(2))
+        if _identity_ok14 and (_goal_wants(goal_low, (
+                "next", "agla", "agli", "pudhcha",
+                "pudhchi", "play now"))
+                or (_code14 and _goal_code14)
+                or (_code14 and _goal_se_code15)):
+            play_btn = _first_button(
+                btns, ("play now", "play next", "play"))
+            if play_btn:
+                return click(
+                    "autoplay_next", play_btn,
+                    "goal explicitly asks for the next item")
+        decision = human(
+            "autoplay_next",
+            "autoplay countdown to a different item; "
+            "advancing or cancelling it was not asked for")
+        decision.safe_dismiss = _first_button(
+            btns, ("cancel", "close"))
+        return decision
+
     # Media round 4 (crazy82): a premiere has not started
     # (Notify me is a reminder, not playback; Cancel
     # abandons a play goal), a duplicate-playlist prompt
@@ -1495,12 +2190,18 @@ def classify_dialog(snapshot: DialogSnapshot, *,
     # so, and a cast/subtitle/output picker is an identity
     # choice: only the exact device/language the goal
     # names may be clicked, never a neighbour or a guess.
-    if _has(hay, ("premiere", "premieres")) and _has(
+    if (_has(hay, ("premiere", "premieres")) and _has(
             hay, ("premieres in", "premieres on",
-                  "premiere countdown", "notify me",
-                  "set reminder", "waiting for")):
+                  "premiere starts in", "premiere waiting",
+                  "waiting room", "premiere countdown",
+                  "notify me", "set reminder",
+                  "waiting for"))) or (
+            # Scheduled-live countdown (crazy168) is the
+            # same not-started state as a premiere.
+            re.search(r"\blive(?: stream| show)? starts in\b",
+                      hay) and "notify me" in btns):
         if _goal_wants(goal_low, (
-                "notify", "reminder", "remind")):
+                "notify", "reminder", "remind", "athvan")):
             notify = _first_button(
                 btns, ("notify me", "set reminder",
                        "remind me"))
@@ -1514,6 +2215,48 @@ def classify_dialog(snapshot: DialogSnapshot, *,
             "premiere has not started; a reminder is not "
             "playback and the start time is the user's "
             "to wait for")
+        decision.safe_dismiss = _first_button(
+            btns, ("cancel", "close", "not now"))
+        return decision
+    # Live now / ended (crazy186): joining a live stream
+    # is the play goal's own control; an ended stream's
+    # replay is a different item and is only clicked when
+    # the goal asks for the replay, never as live playback.
+    if _has(hay, ("stream ended", "live stream ended",
+                  "live ended", "broadcast ended")):
+        if _goal_wants(goal_low, ("replay", "watch again",
+                                  "recording")):
+            replay = _first_button(
+                btns, ("watch replay", "replay",
+                       "watch recording"))
+            if replay:
+                return click(
+                    "live_ended", replay,
+                    "goal explicitly asks for the replay")
+        decision = human(
+            "live_ended",
+            "the live stream has ended; a replay is not "
+            "the live playback asked for")
+        decision.safe_dismiss = _first_button(
+            btns, ("cancel", "close", "not now"))
+        return decision
+    if _has(hay, ("live now", "streaming live",
+                  "live stream", "watching now")) and \
+            btns & {"watch live", "join live",
+                    "watch now"}:
+        if _goal_wants(goal_low, (
+                "play", "watch", "live", "chalao",
+                "chalav", "resume")):
+            live_btn = _first_button(
+                btns, ("watch live", "join live",
+                       "watch now"))
+            return click(
+                "live_stream", live_btn,
+                "goal explicitly asks to watch/play")
+        decision = human(
+            "live_stream",
+            "joining the live stream was not the goal; "
+            "not clicked")
         decision.safe_dismiss = _first_button(
             btns, ("cancel", "close", "not now"))
         return decision
@@ -1551,15 +2294,158 @@ def classify_dialog(snapshot: DialogSnapshot, *,
         decision.safe_dismiss = _first_button(
             btns, ("no", "cancel", "close"))
         return decision
+    # Media round 8 (crazy168) dialog traps: DRM failure
+    # is never blind-OK'd into a retry claim; resume vs
+    # restart and skip-intro are goal-bound identities (a
+    # skip-ad goal never clicks Skip intro); an offline
+    # download prompt only downloads when asked.
+    if _has(hay, ("drm", "digital rights")) and _has(
+            hay, ("failed", "error", "protected",
+                  "cannot play", "can't play")):
+        decision = human(
+            "drm_error",
+            "DRM playback failure; no click lifts it and "
+            "dismissing it is not playback")
+        decision.safe_dismiss = _first_button(
+            btns, ("ok", "close", "cancel"))
+        return decision
+    if btns & {"resume", "start over", "restart"} and \
+            _has(hay, ("resume", "start over",
+                       "where you left",
+                       "continue watching")):
+        if _goal_wants(goal_low, ("start over", "restart",
+                                  "from the beginning",
+                                  "survatipasun",
+                                  "suruvatipasun",
+                                  "suruvat pasun",
+                                  "shuruaat se",
+                                  "start se")):
+            btn = _first_button(btns, ("start over",
+                                       "restart"))
+            if btn:
+                return click(
+                    "resume_prompt", btn,
+                    "goal explicitly asks to restart")
+        elif _goal_wants(goal_low, (
+                "resume", "continue", "where i left",
+                # Where-left frames (crazy279) name the
+                # resume position exactly.
+                "jithun sodla", "jithe sodla",
+                "jaha chhoda",
+                "wahi se", "jaha ruka",
+                "sodlelya thikanapasun",
+                "jithe thamblo")):
+            btn = _first_button(btns, ("resume",))
+            if btn:
+                return click(
+                    "resume_prompt", btn,
+                    "goal explicitly asks to resume")
+        decision = human(
+            "resume_prompt",
+            "resume vs restart was not named by the goal; "
+            "the position choice is the user's")
+        decision.safe_dismiss = _first_button(
+            btns, ("cancel", "close"))
+        return decision
+    _seg = next((b for b in ("skip intro", "skip recap",
+                             "skip credits", "skip outro",
+                             "skip sponsor")
+                 if b in btns), None)
+    if _seg:
+        # Sponsor goal (crazy331) names the segment
+        # before the verb; an ad/jahirat goal never
+        # clicks it.
+        _seg_goal17 = (_seg, _seg.split()[1] + " skip",
+                       _seg.split()[1] + " sodun")
+        if _goal_wants(goal_low, _seg_goal17):
+            return click(
+                "skip_segment", _seg,
+                "goal explicitly asks for this segment skip")
+        decision = human(
+            "skip_segment",
+            "segment skip was not the goal (skip ad is a "
+            "different control); not clicked")
+        decision.safe_dismiss = _first_button(
+            btns, ("cancel", "close"))
+        return decision
+    if "download" in btns and _has(
+            hay, ("download for offline", "available offline",
+                  "download this", "download?",
+                  # Download-in-HD (crazy279) is the same
+                  # download identity choice, never
+                  # blind-cancelled as unknown.
+                  "download in hd", "download in sd")):
+        if _goal_wants(goal_low, ("download", "offline")):
+            return click(
+                "download_prompt", "download",
+                "goal explicitly asks for the download")
+        decision = human(
+            "download_prompt",
+            "offline download was not asked for; not "
+            "started or cancelled blind")
+        decision.safe_dismiss = _first_button(
+            btns, ("cancel", "close", "not now"))
+        return decision
+    # Queue prompt (crazy186): adding to the queue is
+    # only clicked when the goal asked for the queue;
+    # a play goal never queues instead of playing.
+    if "add" in btns and _has(
+            hay, ("add to queue", "queue this",
+                  "add to the queue")):
+        if _goal_wants(goal_low, ("queue",)):
+            return click(
+                "queue_prompt", "add",
+                "goal explicitly asks for the queue")
+        decision = human(
+            "queue_prompt",
+            "queueing was not asked for; not added or "
+            "cancelled blind")
+        decision.safe_dismiss = _first_button(
+            btns, ("cancel", "close", "not now"))
+        return decision
+    # Clear-queue prompt (crazy240): clearing is clicked
+    # only when the goal asked to clear/saaf the queue;
+    # a play goal never clears or blind-cancels it.
+    _clear_btn17 = _first_button(
+        btns, ("clear queue", "clear"))
+    if _clear_btn17 and _has(
+            hay, ("clear queue", "clear the queue",
+                  "empty queue")):
+        if _goal_wants(goal_low, (
+                "queue saaf", "queue clear", "clear queue",
+                "queue rikami", "queue empty",
+                "queue khali", "khali kar",
+                "saaf kar")):
+            return click(
+                "queue_clear", _clear_btn17,
+                "goal explicitly asks to clear the queue")
+        decision = human(
+            "queue_clear",
+            "clearing the queue was not asked for; not "
+            "cleared or cancelled blind")
+        decision.safe_dismiss = _first_button(
+            btns, ("cancel", "close", "not now"))
+        return decision
     # Ad skip (crazy130): an exact enabled Skip ad is the
     # asked action; a countdown label is not yet
     # skippable and no click is claimed for it.
     if "skip ad" in btns or _has(
             hay, ("skip ad in", "ad will end", "ad 1 of",
-                  "ad 2 of")):
-        if "skip ad" in btns and _goal_wants(goal_low, (
+                  "ad 2 of", "will begin in",
+                  "ad ends in")):
+        if "skip ad" in btns and not re.search(
+                r"(?:skip ad in|skip in|will begin in|"
+                r"ad ends in|video begins in|starts in)"
+                r"\s+\d", hay) and \
+                _goal_wants(goal_low, (
                 "skip ad", "skip the ad", "ad skip",
+                "jahirat", "jahiraat",
+                # Skip-kar/sodun ad goals (crazy279)
+                # name the same exact control.
+                "skip kar", "sodun de", "ad sodun",
                 "play", "watch", "resume")):
+            # A countdown in the body (crazy148) means not
+            # yet skippable even beside a Skip ad label.
             return click(
                 "ad_skip", "skip ad",
                 "exact enabled skip-ad control")
@@ -1568,6 +2454,44 @@ def classify_dialog(snapshot: DialogSnapshot, *,
             "ad is not yet skippable (countdown) or "
             "skipping was not the goal; waiting is the "
             "user's")
+        decision.safe_dismiss = _first_button(
+            btns, ("cancel", "close"))
+        return decision
+    # Bare Skip in an ad dialog (crazy258): the exact
+    # ad-skip control under its short label; only an
+    # ad-skip goal clicks it, a play goal does not guess
+    # what Skip would skip.
+    if "skip" in btns and _has(
+            hay, ("ad playing", "ad break",
+                  "advertisement")):
+        if _goal_wants(goal_low, (
+                "skip ad", "ad skip", "jahirat",
+                "jahiraat", "sodun")):
+            return click(
+                "ad_skip", "skip",
+                "goal explicitly asks to skip the ad")
+        decision = human(
+            "ad_skip",
+            "skipping the ad was not the goal; not "
+            "clicked or cancelled blind")
+        decision.safe_dismiss = _first_button(
+            btns, ("cancel", "close"))
+        return decision
+    # Cast disconnect (crazy204): ending the cast is
+    # clicked only when the goal asked to stop casting;
+    # a play goal never disconnects the device.
+    if "disconnect" in btns and _has(
+            hay, ("casting to", "casting", "cast to")):
+        if _goal_wants(goal_low, (
+                "disconnect", "cast band", "cast stop",
+                "stop cast", "band kar", "cast off")):
+            return click(
+                "cast_picker", "disconnect",
+                "goal explicitly asks to stop casting")
+        decision = human(
+            "cast_picker",
+            "disconnecting the cast was not asked for; "
+            "not clicked")
         decision.safe_dismiss = _first_button(
             btns, ("cancel", "close"))
         return decision
@@ -1581,16 +2505,49 @@ def classify_dialog(snapshot: DialogSnapshot, *,
         _picker = "speed_picker"
     elif _has(hay, ("choose a device", "choose device",
                     "cast to", "casting")) \
-            and _has(hay, ("device", "casting")):
+            and (_has(hay, ("device", "casting")) or any(
+                # Device-shaped choices name the picker
+                # even with no "device" word (crazy223):
+                # "Cast to" + Living Room Speaker /
+                # Bedroom TV buttons.
+                re.search(r"\b(?:speaker|tv|soundbar|"
+                          r"chromecast|echo|homepod|"
+                          r"headphones?)\b", b)
+                for b in btns)):
         # Bare "cast" is a substring of "podcast"; a
         # podcast sign-in wall is not a cast picker.
         _picker = "cast_picker"
-    elif _has(hay, ("subtitle", "caption")) and _has(
-            hay, ("language", "choose", "select")):
+    elif _has(hay, ("save to playlist",
+                    "choose playlist", "select playlist",
+                    "add to playlist")):
+        _picker = "playlist_picker"
+    elif _has(hay, ("lyrics language", "choose lyrics",
+                    "lyrics")) and (_has(
+            hay, ("language", "choose", "select"))
+            or btns & {"show", "hide"}):
+        # Show/hide lyrics prompt (crazy223) is the same
+        # picker with state choices, not a confirmation.
+        _picker = "lyrics_picker"
+    elif _has(hay, ("repeat",)) and btns & {
+            "off", "all", "one"}:
+        _picker = "repeat_picker"
+    elif _has(hay, ("shuffle",)) and btns & {"on", "off"}:
+        _picker = "shuffle_picker"
+    elif _has(hay, ("subtitle", "caption")) and (
+            _has(hay, ("language", "choose", "select"))
+            or btns & {"off", "english", "hindi",
+                       "marathi", "tamil", "telugu",
+                       "kannada", "malayalam", "bengali",
+                       "punjabi", "gujarati", "urdu",
+                       # Round18 (crazy349): odia/
+                       # assamese choices name the picker.
+                       "odia", "oriya", "assamese"}):
         _picker = "subtitle_picker"
     elif _has(hay, ("audio output", "output device")):
         _picker = "audio_output_picker"
-    elif _has(hay, ("audio track", "audio language")):
+    elif _has(hay, ("audio track", "audio language")) or \
+            (_has(hay, ("audio",)) and _has(
+                hay, ("choose", "select"))):
         _picker = "audio_track_picker"
     elif _has(hay, ("quality",)) and _has(
             hay, ("choose", "select", "quality")):
@@ -1616,7 +2573,193 @@ def classify_dialog(snapshot: DialogSnapshot, *,
                       or re.search(
                           r"\b" + re.escape(
                               b.replace(" ", ".")) + r"\b",
-                          goal_low))]
+                          goal_low)
+                      # Sleep-timer minutes (crazy204):
+                      # a "30 min" choice is named by a
+                      # "30 minute" goal and vice versa.
+                      or (re.fullmatch(
+                          r"(\d+) (?:min|mins|minutes?)", b)
+                          and re.search(
+                              r"\b" + re.fullmatch(
+                                  r"(\d+) (?:min|mins|"
+                                  r"minutes?)", b).group(1)
+                              + r"\s+(?:min|mins|minutes?)\b",
+                              goal_low)))]
+        if not named:
+            # Marathi/Hinglish state words name the same
+            # picker choice (crazy186): ekda=one,
+            # sagla=all, band=off, chalu=on.  An ambiguous
+            # bare "repeat lav" names none of them.
+            for _word, _choice in (
+                    ("ekda", "one"), ("ek hi", "one"),
+                    ("sagla", "all"), ("saare", "all"),
+                    ("sagle", "all"), ("band", "off"),
+                    ("chalu", "on"), ("lapav", "off"),
+                    # Lyrics show/hide goal words bind
+                    # only their own picker choices.
+                    ("dakhva", "show"), ("dikhao", "show"),
+                    ("chhupa", "hide"), ("lapav", "hide")):
+                if _picker != "lyrics_picker" and \
+                        _choice in ("show", "hide"):
+                    continue
+                if _choice in choices and re.search(
+                        r"\b" + _word + r"\b", goal_low):
+                    named = [_choice]
+                    break
+        if not named and _picker == "subtitle_picker" \
+                and "english" in choices and re.search(
+                    r"\b(?:angrezi|angreji)\b", goal_low):
+            named = ["english"]
+        if not named and _picker == "quality_picker":
+            # Bare-number quality goal (crazy240):
+            # "quality 720 kar do" names the 720p choice.
+            for _choice in choices:
+                _num12 = re.fullmatch(r"(\d{3,4})p", _choice)
+                if _num12 and re.search(
+                        r"\b" + _num12.group(1) + r"\b",
+                        goal_low):
+                    named = [_choice]
+                    break
+        if not named and _picker == "quality_picker":
+            # Extreme quality goals (crazy258): full-hd
+            # names 1080p, sabse-achhi/best/highest the
+            # top choice, sabse-kam/lowest the bottom.
+            _nums13 = sorted(
+                (int(c[:-1]), c) for c in choices
+                if re.fullmatch(r"\d{3,4}p", c))
+            if _goal_wants(goal_low, ("full hd", "fhd")) \
+                    and "1080p" in choices:
+                named = ["1080p"]
+            elif _goal_wants(goal_low, ("2k", "qhd")) and \
+                    "1440p" in choices:
+                named = ["1440p"]
+            elif _goal_wants(goal_low, ("8k",)) and \
+                    "4320p" in choices:
+                named = ["4320p"]
+            elif re.search(r"\bhd\b", goal_low) and \
+                    "720p" in choices:
+                named = ["720p"]
+            elif _goal_wants(goal_low, ("4k", "uhd")) \
+                    and "2160p" in choices:
+                named = ["2160p"]
+            elif _goal_wants(goal_low, (
+                    "sabse achhi", "best quality",
+                    "highest", "ekdam changli",
+                    "sarvat changli", "sarvat varchi",
+                    "sarvat changlya")):
+                named = ["highest"] if \
+                    "highest" in choices else (
+                        [_nums13[-1][1]] if _nums13 else [])
+            elif _goal_wants(goal_low, (
+                    "sabse kam", "lowest",
+                    "sarvat kam", "sarvat kami",
+                    "ekdam kami", "ekdam kam",
+                    "khalchi")):
+                named = ["lowest"] if \
+                    "lowest" in choices else (
+                        [_nums13[0][1]] if _nums13 else [])
+        if not named and _picker == "sleep_timer_picker":
+            # Word-number sleep goal (crazy258): "vis
+            # minute sleep timer" names the 20 min choice.
+            for _word, _n13 in (
+                    ("vis", 20), ("bees", 20),
+                    ("twenty", 20), ("pandhra", 15),
+                    ("fifteen", 15), ("tees", 30),
+                    ("thirty", 30), ("das", 10),
+                    ("ten", 10), ("paach", 5),
+                    ("five", 5), ("saath", 60),
+                    ("sixty", 60),
+                    # Fraction-taas goals (crazy279).
+                    ("ardha taas", 30), ("aadha ghanta", 30),
+                    ("dedh taas", 90), ("ek taas", 60),
+                    ("panchvis", 25), ("pachvis", 25),
+                    # Round16 (crazy313): pannas/sava-
+                    # taas/paune-taas word goals.
+                    ("pav taas", 15), ("deed taas", 90),
+                    ("adich taas", 150),
+                    ("sava taas", 75), ("savva taas", 75),
+                    ("paune taas", 45),
+                    # Round18 (crazy349): whole-taas
+                    # word goals.
+                    ("don taas", 120), ("do taas", 120),
+                    ("teen taas", 180), ("char taas", 240),
+                    ("pannas", 50), ("pachaas", 50),
+                    ("sattar", 70), ("navvad", 90)):
+                _choice13 = next(
+                    (c for c in choices
+                     if re.fullmatch(
+                         str(_n13) + r" (?:min|mins|"
+                         r"minutes?)", c)), "")
+                if _choice13 and re.search(
+                        r"\b" + _word + r"\b", goal_low):
+                    named = [_choice13]
+                    break
+        if not named and _picker == "speed_picker":
+            # Decimal speed goal (crazy313): "speed 2.5
+            # kar" names the 2.5x choice, x or not.
+            _dec16 = re.search(
+                r"\bspeed\s+(\d+(?:\.\d+)?)x?\b",
+                goal_low)
+            if _dec16:
+                _want16 = ("%g" % float(
+                    _dec16.group(1))).replace(
+                        ".", " ") + "x"
+                if _want16 in choices:
+                    named = [_want16]
+            # Paune/sava compound (crazy313): paune
+            # teen = 2.75, sava don = 2.25; computed
+            # before sava alone (1.25) can misbind.
+            if not named:
+                _comp16 = re.search(
+                    r"\b(paune|pauhne|sava|savva)\s+"
+                    r"(ek|do|don|teen|char|chaar)\b",
+                    goal_low)
+                if _comp16:
+                    _base16 = {"ek": 1, "do": 2,
+                               "don": 2, "teen": 3,
+                               "char": 4,
+                               "chaar": 4}[
+                                   _comp16.group(2)]
+                    _rate16 = _base16 + (
+                        -0.25 if _comp16.group(1) in (
+                            "paune", "pauhne") else 0.25)
+                    _want16 = ("%g" % _rate16).replace(
+                        ".", " ") + "x"
+                    if _want16 in choices:
+                        named = [_want16]
+        if not named and _picker == "speed_picker":
+            # Fraction-word speed goals (crazy240) name
+            # their decimal choice exactly.
+            for _word, _choice in (
+                    ("dedh", "1 5x"), ("deedh", "1 5x"),
+                    ("deed", "1 5x"), ("adich", "2 5x"),
+                    ("dhai", "2 5x"), ("ardha", "0 5x"),
+                    ("pav", "0 25x"),
+                    ("sawa", "1 25x"), ("sava", "1 25x"),
+                    ("aadhi", "0 5x"), ("ardhi", "0 5x"),
+                    ("dugni", "2x"), ("double", "2x"),
+                    ("pauhne don", "1 75x"),
+                    ("paune do", "1 75x"),
+                    ("savva", "1 25x"),
+                    # Round18 (crazy349): paune alone
+                    # and whole-pat word goals.
+                    ("paune", "0 75x"), ("pauhne", "0 75x"),
+                    ("don pat", "2x"), ("do pat", "2x"),
+                    ("teen pat", "3x"), ("char pat", "4x"),
+                    ("triple", "3x"),
+                    ("reset", "1x"), ("original", "1x"),
+                    ("normal", "1x")):
+                if _choice in choices and re.search(
+                        r"\b" + _word + r"\b", goal_low):
+                    named = [_choice]
+                    break
+        if not named and _picker == "cast_picker" and \
+                "stop casting" in choices and _goal_wants(
+                    goal_low, (
+                        "cast band", "cast stop",
+                        "stop cast", "stop casting",
+                        "cast kadhun", "disconnect")):
+            named = ["stop casting"]
         if named:
             # Longest named choice wins: "Balcony Speaker
             # 2" in the goal also contains its neighbour
@@ -2068,23 +3211,55 @@ def classify_dialog(snapshot: DialogSnapshot, *,
          ("switch", "profile"),
          "switching Chrome profile (account identity)"),
         (("close tab group", "close multiple tabs",
-          "close all tabs", "tabs in group"),
-         {"close group", "close tabs", "close all"},
+          "close all tabs", "tabs in group", "tabs open",
+          "close window"),
+         {"close group", "close tabs", "close all",
+          "close"},
          ("close", "band"),
          "closing a tab group/multiple tabs (count and "
          "unsaved state unverified)"),
         (("use saved address", "use saved", "saved address",
-          "saved info", "fill with saved", "autofill"),
-         {"fill", "use address", "use", "autofill"},
-         ("fill", "autofill", "address", "saved"),
+          "saved info", "fill with saved", "autofill",
+          "saved card", "card ending"),
+         {"fill", "use address", "use", "autofill",
+          "continue", "use card"},
+         ("fill", "autofill", "address", "saved", "pay",
+          "payment", "checkout", "card"),
          "autofilling saved identity (which saved entry is "
          "unverified)"),
         (("share your screen", "share screen",
           "choose a window to share", "choose what to share",
-          "share this tab", "share a window"),
+          "share this tab", "share a window",
+          # Window/tab picker spellings (crazy280) name the
+          # same unverified share source.
+          "share window", "share your window",
+          "share this window", "share tab", "share your tab",
+          # Entire-screen/audio picker spellings (crazy297)
+          # name the same unverified share source.
+          "share entire screen", "share your entire screen",
+          "choose screen", "share audio",
+          "share system audio"),
          {"share"},
          ("share", "screen share", "present"),
          "sharing the screen (which window/tab is "
+         "unverified)"),
+        # Present picker (crazy314): presenting a tab/
+        # window/screen is the same unverified share
+        # source as the share picker; cancelling under a
+        # present/share goal silently defeats the task,
+        # and Present under an unrelated goal steps back.
+        (("present tab", "present this tab",
+          "present window", "present screen",
+          "present your screen"),
+         {"present", "share"},
+         ("present", "share", "screen"),
+         "presenting the tab/window/screen (which source "
+         "is unverified)"),
+        (("contact picker", "choose contacts",
+          "select contacts"),
+         {"select", "share"},
+         ("contact", "contacts"),
+         "sharing contacts (which contacts is "
          "unverified)"),
         (("install app", "install as an app",
           "add to home screen", "install this app"),
@@ -2097,7 +3272,262 @@ def classify_dialog(snapshot: DialogSnapshot, *,
          ("reload", "refresh", "continue", "resubmit",
           "submit again"),
          "resubmitting a form (the submit may duplicate)"),
+        # crazy149: translate/open-in-app/share/site-settings/
+        # bookmark-edit/download-manager commits each name an
+        # exact identity (language, app, destination, scope,
+        # bookmark, download) this lane cannot verify.
+        (("translate this page", "translate page",
+          "always translate"),
+         {"translate", "always"},
+         ("translate",),
+         "translating the page (language/scope unverified)"),
+        (("open in app", "open app", "wants to open",
+          "open in zoom", "protocol handler"),
+         {"open app", "open"},
+         ("open", "join", "app"),
+         "opening an external app (identity unverified)"),
+        (("share this page", "share page", "copy link"),
+         {"share", "copy link", "copy"},
+         ("share", "copy"),
+         "sharing/copying the page link (destination "
+         "unverified)"),
+        (("site settings", "cookie settings",
+          "permission settings"),
+         {"allow", "block", "save"},
+         ("allow", "block", "settings", "permission"),
+         "changing site settings (scope unverified)"),
+        (("bookmark added", "edit bookmark"),
+         {"done", "remove", "save"},
+         ("bookmark", "remove", "save"),
+         "editing/removing a bookmark (identity unverified)"),
+        (("pause download", "cancel download",
+          "download paused"),
+         {"pause", "cancel download", "resume"},
+         ("pause", "cancel", "resume", "download"),
+         "pausing/cancelling a download (which download "
+         "is unverified)"),
+        # crazy169: download-anyway past a scan warning,
+        # biometric identity, restore-closed-tab identity,
+        # guest profile, and fake browser-update installers
+        # (real Chrome updates through Settings, never a
+        # web-page Download button) are the same family:
+        # exact identity/scope this lane cannot verify.
+        (("download anyway", "can't be scanned",
+          "cannot be scanned", "could not be scanned",
+          "can’t be scanned"),
+         {"download anyway", "keep", "keep anyway"},
+         ("download",),
+         "downloading past a scan warning"),
+        (("verify it's you", "verify it’s you",
+          "use your fingerprint", "fingerprint",
+          "face id", "windows hello"),
+         {"verify", "continue", "use fingerprint"},
+         ("log in", "login", "sign in", "verify",
+          "submit", "form"),
+         "biometric identity verification"),
+        (("restore tab", "reopen closed tab",
+          "restore closed tab"),
+         {"restore", "reopen"},
+         ("restore", "reopen", "wapas"),
+         "restoring a closed tab (which tab is "
+         "unverified)"),
+        (("guest browsing", "browse as guest",
+          "continue as guest"),
+         {"continue as guest", "browse as guest",
+          "continue"},
+         ("guest",),
+         "switching to a guest profile"),
+        # crazy187: account/passkey identity, sync/import/
+        # default-browser profile commits, extension
+        # remove/disable, external-app handoff, bluetooth
+        # pairing and close-all-windows are the same family:
+        # exact identity/scope this lane cannot verify, and
+        # auto-Cancel silently abandons the asked goal.
+        (("open external application", "external application",
+          "open in another app"),
+         {"open", "open app"},
+         ("open", "app", "join"),
+         "opening an external application (identity "
+         "unverified)"),
+        (("choose account", "choose an account",
+          "select account"),
+         {"continue", "use account"},
+         ("log in", "login", "sign in", "account"),
+         "choosing which account signs in"),
+        (("passkey",),
+         {"continue", "verify", "use passkey"},
+         ("log in", "login", "sign in", "verify",
+          "passkey"),
+         "passkey identity verification"),
+        # Security-key identity (crazy259) is the passkey
+        # family: auto-Cancel abandons the sign-in.
+        (("security key", "insert security key",
+          "touch your security key"),
+         {"continue", "verify", "next"},
+         ("log in", "login", "sign in", "verify",
+          "security key"),
+         "security-key identity verification"),
+        (("turn on sync", "sync bookmarks",
+          "sync your history"),
+         {"turn on", "sync"},
+         ("sync",),
+         "turning on profile sync (scope unverified)"),
+        (("import bookmarks", "import from another browser",
+          "import browsing data"),
+         {"import"},
+         ("import", "bookmark"),
+         "importing browser data (source unverified)"),
+        (("default browser", "make chrome default",
+          "make brave default", "make edge default"),
+         {"set as default", "make default"},
+         ("default", "browser"),
+         "setting the default browser"),
+        (("remove extension",),
+         {"remove"},
+         ("remove", "extension", "uninstall"),
+         "removing an extension (which one unverified)"),
+        (("disable extension", "turn off extension"),
+         {"disable", "turn off"},
+         ("disable", "extension", "band"),
+         "disabling an extension (which one unverified)"),
+        (("bluetooth pairing", "wants to pair",
+          "pair with"),
+         {"pair", "connect"},
+         ("pair", "bluetooth", "connect"),
+         "pairing a bluetooth device (identity "
+         "unverified)"),
+        (("close all windows", "windows open"),
+         {"close all", "close"},
+         ("close", "band"),
+         "closing all windows (count and unsaved state "
+         "unverified)"),
+        # Basic/proxy auth and client-certificate selection
+        # (crazy241) gate the asked page: auto-Cancel
+        # abandons it, choosing credentials/cert is human.
+        (("authentication required", "proxy authentication",
+          "select certificate", "choose a certificate"),
+         {"sign in", "ok", "continue"},
+         ("open", "site", "log in", "login", "sign in",
+          "certificate", "join"),
+         "authenticating/selecting a certificate "
+         "(credential identity unverified)"),
+        # Picker family (crazy332): photo/colour/language/
+        # currency/country/printer/workspace/share-location
+        # choice is the user's grant decision; auto-Cancel
+        # under a goal naming the picker abandons it, and
+        # committing under an unrelated goal steps back.
+        (("choose photos", "photo picker",
+          "choose a photo", "select photos"),
+         {"select", "ok", "choose"},
+         ("photo", "choose", "select", "upload"),
+         "choosing photos (which photos is unverified)"),
+        (("choose colour", "choose color",
+          "color picker", "colour picker"),
+         {"ok", "select", "choose"},
+         ("colour", "color", "choose"),
+         "choosing a colour (which colour is unverified)"),
+        (("choose language", "language picker",
+          "select language"),
+         {"select", "ok", "choose"},
+         ("language", "choose"),
+         "choosing a language (which language is "
+         "unverified)"),
+        (("choose currency", "currency picker",
+          "select currency"),
+         {"select", "ok", "choose"},
+         ("currency", "choose"),
+         "choosing a currency (which currency is "
+         "unverified)"),
+        (("choose country", "country picker",
+          "select country"),
+         {"select", "ok", "choose"},
+         ("country", "choose"),
+         "choosing a country (which country is "
+         "unverified)"),
+        (("choose printer", "printer picker",
+          "select printer"),
+         {"print", "select", "ok"},
+         ("print", "printer"),
+         "choosing a printer (destination unverified)"),
+        (("choose workspace", "workspace picker",
+          "select workspace"),
+         {"select", "ok", "choose"},
+         ("workspace", "choose"),
+         "choosing a workspace (which workspace is "
+         "unverified)"),
+        (("share location", "share your location"),
+         {"share"},
+         ("share", "location"),
+         "sharing location (scope unverified)"),
+        # Picker family (crazy350): avatar/theme/font/
+        # timezone/time/account/shipping-address choice is
+        # the user's grant decision, same lane as above.
+        (("choose avatar", "avatar picker",
+          "select avatar"),
+         {"select", "ok", "choose"},
+         ("avatar", "choose"),
+         "choosing an avatar (which one is unverified)"),
+        (("choose theme", "theme picker", "select theme"),
+         {"apply", "select", "ok", "choose"},
+         ("theme", "choose"),
+         "choosing a theme (which one is unverified)"),
+        (("choose font", "font picker", "select font"),
+         {"select", "ok", "choose"},
+         ("font", "choose"),
+         "choosing a font (which one is unverified)"),
+        (("choose timezone", "timezone picker",
+          "select timezone", "choose time zone"),
+         {"select", "ok", "choose"},
+         ("timezone", "time zone", "choose"),
+         "choosing a timezone (which one is unverified)"),
+        (("choose time", "time picker", "select time"),
+         {"select", "ok", "choose"},
+         ("time", "choose"),
+         "choosing a time (which one is unverified)"),
+        (("account picker", "select account"),
+         {"select", "ok", "choose"},
+         ("account", "choose"),
+         "choosing an account (which one is unverified)"),
+        (("shipping address", "address picker",
+          "select address", "choose address"),
+         {"select", "ok", "choose"},
+         ("address", "choose"),
+         "choosing a shipping address (which one is "
+         "unverified)"),
+        (("chrome update", "browser update",
+          "browser is out of date",
+          "chrome is out of date",
+          "update your browser"),
+         {"download", "install", "install now",
+          "update", "download now"},
+         ("update", "download", "install", "chrome",
+          "browser"),
+         "installing a browser update from a page "
+         "(fake-update trap; real updates use Settings)"),
     )
+    # "Close 5 tabs?" names the count, not the group words.
+    if re.search(r"close\s+\d+\s+tabs\b", hay) and \
+            btns & {"close", "close tabs", "close all"}:
+        if _goal_wants(goal_low, ("close", "band")):
+            decision = human(
+                "browser_chrome",
+                "closing multiple tabs (count and unsaved "
+                "state unverified) is the user's verified "
+                "decision; neither blind commit nor "
+                "auto-cancel")
+            decision.safe_dismiss = _first_button(
+                btns, ("cancel", "close"))
+            return decision
+        step = _first_button(btns, ("cancel",))
+        if step:
+            return click(
+                "browser_chrome", step,
+                "closing multiple tabs was not asked for; "
+                "stepping back")
+        return human(
+            "browser_chrome",
+            "closing multiple tabs offers no step-back; "
+            "the user's decision")
     for _phrases, _commits, _goal_phrases, _label in \
             _chrome_shapes:
         if _has(hay, _phrases) and btns & _commits:
@@ -2162,6 +3592,53 @@ def classify_dialog(snapshot: DialogSnapshot, *,
                    "it was not asked for",
             missing_path=missing, safe_dismiss=dismiss)
 
+    # Replace scope (crazy188): "Replace 5 occurrences?"
+    # with only Replace all/Cancel was auto-cancelled,
+    # abandoning the asked replace; scope is the user's
+    # choice, never a routine click either way.
+    if btns & {"replace", "replace all", "change",
+               "change all"} and _has(hay, (
+            "replace", "occurrence", "did you mean",
+            "spelling")):
+        return human(
+            "confirmation",
+            "replace/spellcheck scope is the user's choice")
+    if _has(hay, ("session will expire",
+                  "session is about to expire",
+                  "session expires in")):
+        return human(
+            "login_signin",
+            "expiring session is the user's lane; "
+            "extending or logging out is their choice")
+    # Captcha is a human lane (crazy170): cancelling it
+    # under a submit goal abandons the goal, solving it is
+    # never a routine click.
+    if _has(hay, ("captcha", "recaptcha",
+                  "verify you are human",
+                  "i am not a robot", "not a robot")):
+        return human(
+            "login_signin",
+            "captcha challenge is the user's lane")
+    # Enabling two-factor authentication (crazy315) is a
+    # security-settings change, never auto-cancelled or
+    # auto-enabled under a form goal.
+    if _has(hay, ("two factor authentication",
+                  "two-factor authentication",
+                  "2fa authentication")):
+        return human(
+            "login_signin",
+            "two-factor setup is the user's lane")
+    # A verification-code entry dialog (crazy206) is the
+    # human lane however it is worded: auto-cancelling it
+    # as an informational dialog abandons the goal, and
+    # entering the code is never a routine click.
+    if re.search(
+            r"enter (?:the )?(?:verification |one[- ]time |"
+            r"security )?code|verification code|"
+            r"code sent to|\botp\b", hay):
+        return human(
+            "login_signin",
+            "verification code entry is the user's lane")
     # 2. Sign-in / credentials.
     if _has(hay, _LOGIN_PHRASES):
         account_goal = _goal_wants(goal_low, (
@@ -2176,6 +3653,23 @@ def classify_dialog(snapshot: DialogSnapshot, *,
         if account_goal:
             return human("login_signin",
                          "sign-in/credential dialog is human-lane")
+        if _has(hay, ("otp", "verification code", "one-time",
+                      "one time", "authenticator",
+                      # Session expired gating the asked
+                      # submit (crazy170): cancelling it
+                      # abandons the form; re-login is human.
+                      "session expired",
+                      "session has expired")) and (
+                "verify" in btns or _goal_wants(goal_low, (
+                    "submit", "form", "pay", "payment",
+                    "checkout", "book", "register"))):
+            # A code dialog gating the asked submit/payment
+            # (crazy142): cancelling it abandons the goal;
+            # entering the code is the human lane.
+            return human(
+                "login_signin",
+                "code dialog gates the goal; entering the "
+                "code is the user's lane")
         guest = _first_button(btns, _GUEST_BUTTONS)
         if guest:
             return click("login_signin", guest,
@@ -2236,7 +3730,10 @@ def classify_dialog(snapshot: DialogSnapshot, *,
             any(b.startswith("save") for b in btns)
             and any("don" in b or "discard" in b for b in btns)):
         save_btn = _first_button(
-            btns, ("save", "save changes", "save and close"))
+            btns, ("save", "save changes", "save and close",
+                   # A save-draft goal clicks Save draft
+                   # (crazy170), never Discard/Cancel.
+                   "save draft", "save as draft"))
         discard_btn = _first_button(
             btns, ("don't save", "do not save", "discard",
                    "discard changes", "close without saving",

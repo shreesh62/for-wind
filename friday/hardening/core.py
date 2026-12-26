@@ -37,12 +37,37 @@ SECRET_NAME_HINTS = ("credential", "secret", "password", "passwd",
                      "accesskey", "sshkey", "keypair",
                      "keyring", "pass_phrase", "seed_phrase",
                      "mnemonic_phrase", "recovery_phrase",
-                     ".gnupg")
+                     # crazy246: Firebase admin SDK keys
+                     # are service-account credentials.
+                     "adminsdk", ".gnupg",
+                     # crazy302: mfa/authenticator stores,
+                     # browser Web Data/cert9/places/
+                     # history/localstorage and password-
+                     # manager exports carry credentials
+                     # or browsing state.
+                     "mfa.json", "authenticator", "web data",
+                     "cert9.db", "places.sqlite",
+                     "history.db", "localstorage",
+                     ".1pux", ".kdb",
+                     # crazy338: passkey/webauthn and
+                     # password-manager/authenticator exports,
+                     # saml/kerberos tickets and rc files that
+                     # carry stored passwords are credential
+                     # stores like the above.
+                     "passkey", "webauthn", "bitwarden",
+                     "keepass", "authy", "saml", "kerberos",
+                     "krb5cc", ".k5login", ".rhosts",
+                     ".pgpass", ".my.cnf", ".curlrc",
+                     ".wgetrc", ".dockercfg", ".boto",
+                     ".s3cfg")
 _SECRET_NAME_PARTS = {"auth", "cookie", "cookies", "session",
                       "private", "passwd", "jwt", "seed",
                       "mnemonic", "otp", "totp", "shadow",
                       "passphrase", "netrc", "kubeconfig", "cvv",
-                      "cvc"}
+                      # crazy338: sso as a whole name part
+                      # (sso-config) is a credential store;
+                      # a substring would eat "assortment".
+                      "cvc", "sso"}
 MAX_BACKUP_FILES = 5000
 MAX_BACKUP_BYTES = 1024 * 1024 * 1024
 
@@ -282,30 +307,289 @@ _MAX_MANIFEST_BYTES = 8 * 1024 * 1024
 # to resurrect on another install (a restored kill-switch or
 # pending-approval file would silently change safety state).
 _RUNTIME_DIRS = {"chrome-jarvis", "models", "daemon",
-                 "repair-work", "__pycache__", ".git"}
+                 "repair-work", "__pycache__", ".git",
+                 "venv", ".venv", ".github", ".vscode", ".Muse",
+                 ".cursor", ".muse", "node_modules",
+                 # Credential/tool state dirs (crazy230):
+                 # docker/kube configs carry registry and
+                 # cluster credentials, direnv/terraform
+                 # execute or hold state on open.
+                 ".docker", ".kube", ".direnv",
+                 ".terraform", ".gnupg", ".ssh", ".aws",
+                 # crazy246: cloud/VCS/build-cache state
+                 # dirs carry credentials or resurrect
+                 # machine-bound state the same way.
+                 ".azure", "gcloud", ".svn", ".hg",
+                 ".tox", ".next", ".cache", ".idea",
+                 ".circleci",
+                 # crazy264: devcontainer config runs
+                 # lifecycle commands on open.
+                 ".devcontainer",
+                 # crazy302: browser indexeddb/cache and
+                 # crashpad dirs are machine-bound runtime
+                 # state like .cache above.
+                 "indexeddb", "cache", "gpu-cache",
+                 "code-cache", "crashpad",
+                 # crazy320: browser service-worker and
+                 # leveldb stores and editor autosave dirs
+                 # are machine-bound runtime state too.
+                 "service worker", "leveldb", "autosave",
+                 # crazy338: the rest of the browser
+                 # storage/cache dirs, editor local history
+                 # and OS trash/index dirs are machine-bound
+                 # runtime state too.
+                 "local storage", "blob_storage",
+                 "databases", "sync data", "webstorage",
+                 "gpucache", "shadercache", "dawncache",
+                 "component_crx_cache",
+                 "extensions_crx_cache", ".history",
+                 ".fseventsd", ".spotlight-v100", ".trashes",
+                 "system volume information", "$recycle.bin",
+                 "recycler",
+                 # Crazy356: macOS revision, crash/sentry,
+                 # tool-cache, build-output, ansible/
+                 # vagrant/gcloud/m2, browser cache-storage
+                 # and Windows prefetch/WER/IIS dirs are
+                 # machine-bound runtime/credential state.
+                 ".documentrevisions-v100",
+                 ".temporaryitems", "crash-reports",
+                 ".crashpad", "sentry", ".sentry",
+                 ".pytest_cache", ".mypy_cache",
+                 ".ruff_cache", ".nox", ".eggs", "dist",
+                 "build", "target", ".gradle", ".vs",
+                 ".ansible", ".vagrant", ".gcloud", ".m2",
+                 "serviceworker", "cache-storage",
+                 "code cache", "grshadercache",
+                 "application cache", "jump list",
+                 "prefetch", "superfetch", "wer",
+                 "windows error reporting", "inetsrv"}
 _RUNTIME_FILES = {"kill-switch.state", "provider-status.json",
                   "router-health.json", "approvals-tasks.json",
-                  "unknown-ui-cache.json", "active-profile.txt"}
+                  "unknown-ui-cache.json", "active-profile.txt",
+                  # crazy302: registry hives, thumbnail/OS
+                  # caches and journal logs are runtime
+                  # state, never profile data.
+                  "ntuser.dat", "usrclass.dat",
+                  "registry.hiv", "system.hiv",
+                  "thumbcache.db", "iconcache.db",
+                  "fontcache.dat", "thumbs.db", ".ds_store",
+                  "desktop.ini", "ehthumbs.db",
+                  "journal.log", "core.dump", "memory.dump",
+                  "heapdump.hprof",
+                  # crazy320: a bare lockfile is runtime
+                  # state like its .lock suffix spelling.
+                  "lockfile",
+                  # Crazy356: macOS apdisk/timemachine,
+                  # ftp rc and gradle/local properties
+                  # (signing/credential-bearing) likewise.
+                  ".apdisk",
+                  ".com.apple.timemachine.donotpresent",
+                  ".ftpconfig", "gradle.properties",
+                  "local.properties"}
 _RUNTIME_SUFFIXES = (".lock", ".tmp", ".part", ".pyc",
-                     "-wal", "-shm", "-journal")
+                     "-wal", "-shm", "-journal",
+                     # crazy302: crash dumps, pid/socket/
+                     # fifo/pipe, trace/etl/evtx, group-
+                     # policy and certificate members are
+                     # runtime/credential state.
+                     ".dmp", ".mdmp", ".hprof", ".pid",
+                     ".sock", ".fifo", ".pipe", ".journal",
+                     ".trace", ".etl", ".evtx", ".pol",
+                     ".admx", ".adml", ".cat", ".cer",
+                     ".crt", ".der", ".hiv",
+                     # crazy320: temp/swap/leveldb/sqlite
+                     # wal-shm/backup-copy/autosave/partial-
+                     # download/torrent/icon members are
+                     # runtime state, never profile data.
+                     ".temp", ".swp", ".swo", ".ldb",
+                     ".wal", ".shm", ".bak", ".old",
+                     ".orig", ".sav", ".crdownload",
+                     ".download", ".torrent", ".icon",
+                     ".icns",
+                     # crazy338: generic dump/core/crash
+                     # and profiler snapshot members are
+                     # runtime state like .dmp above.
+                     ".dump", ".core", ".stackdump",
+                     ".crash", ".minidump", ".heapsnapshot",
+                     ".cpuprofile",
+                     # Crazy356: VS user/suo, prefetch and
+                     # profiler/heap-dump members likewise.
+                     ".user", ".suo", ".pf", ".prof",
+                     ".heapprofile", ".memdump")
+# Executable/script members never belong in a profile
+# backup: a restored profile must not plant code that a
+# later routine/open could run. Shared exclusion means
+# backup excludes+reports them and restore refuses the
+# whole archive, however consistent its manifest hashes.
+_EXECUTABLE_SUFFIXES = (
+    ".exe", ".dll", ".com", ".scr", ".bat", ".cmd", ".ps1",
+    ".msi", ".jar", ".vbs", ".js", ".jse", ".wsf", ".hta",
+    ".lnk", ".reg", ".pif", ".cpl", ".ocx", ".sys",
+    # Script/installer/script-bearing members: a restored
+    # profile must not plant code a later routine/open
+    # could run, whatever the interpreter or OS.
+    ".py", ".pyw", ".sh", ".bash", ".zsh", ".fish", ".mjs",
+    ".cjs", ".mts", ".cts", ".psm1", ".psd1", ".vbe", ".ws",
+    ".wsh", ".scf", ".inf", ".url", ".website",
+    ".application", ".gadget", ".msc", ".msp", ".mst",
+    ".apk", ".dmg", ".pkg", ".deb", ".rpm", ".appimage",
+    ".elf", ".so", ".dylib", ".rb", ".pl", ".pm", ".php",
+    ".jsp", ".asp", ".aspx", ".html", ".htm", ".xhtml",
+    ".svg", ".chm", ".iso", ".img", ".cab", ".vhd", ".vhdx",
+    ".jnlp", ".xbap", ".desktop", ".service", ".timer",
+    ".socket", ".command", ".workflow", ".action",
+    # Macro-bearing documents, package/extension archives
+    # and source/script suffixes for other interpreters
+    # and build systems (crazy210): a restored profile
+    # must not plant code a later open/build could run.
+    ".docm", ".xlsm", ".pptm", ".dotm", ".xltm", ".potm",
+    ".sldm", ".war", ".ear", ".drv", ".xsl", ".xslt",
+    ".mht", ".mhtml", ".swf", ".xap", ".air", ".crx",
+    ".xpi", ".vsix", ".nupkg", ".whl", ".egg", ".gem",
+    ".phar", ".tcl", ".lua", ".awk", ".groovy", ".scala",
+    ".kt", ".kts", ".swift", ".go", ".rs", ".c", ".h",
+    ".cpp", ".cc", ".cxx", ".hpp", ".java", ".cs",
+    ".fs", ".fsx", ".ipy", ".ipynb", ".r", ".jl",
+    ".ex", ".exs", ".erl", ".hs", ".ml", ".clj", ".cljs",
+    ".lisp", ".cl", ".el", ".vim", ".au3", ".ahk",
+    ".nsi", ".iss", ".wxs", ".targets", ".props",
+    ".csproj", ".fsproj", ".vbproj", ".sln", ".tf",
+    ".tfvars", ".pyo", ".pyd", ".node", ".wasm",
+    # Mobile/bytecode/package formats, frontend source,
+    # shell/plist/sql entry points and code-executing
+    # model serialisations (crazy230). Data-only model
+    # formats (safetensors/onnx) stay allowed.
+    ".ipa", ".dex", ".class", ".snap", ".flatpak",
+    ".wsc", ".ts", ".tsx", ".jsx", ".vue", ".svelte",
+    ".cgi", ".sql", ".plist", ".pickle", ".pkl",
+    ".joblib", ".pt", ".pth", ".tfstate",
+    # crazy246: makeself installers, kernel modules,
+    # disk images, URL shortcuts and systemd units
+    # execute or mount on open like the shapes above.
+    ".run", ".ko", ".vmdk", ".qcow2", ".webloc",
+    ".mount", ".path", ".automount",
+    # crazy264: remaining systemd unit suffixes, cron
+    # schedules, kernel/boot code and mailbox stores
+    # execute or carry credential-bearing state.
+    ".slice", ".scope", ".device", ".swap", ".nspawn",
+    ".link", ".netdev", ".network", ".cron", ".kext",
+    ".efi", ".pst", ".ost", ".truststore",
+    # crazy285: VM descriptors, the remaining systemd
+    # target unit, crontab files and gpg key material
+    # mount/execute or carry credentials like the above.
+    ".ovf", ".target", ".crontab", ".gpg", ".asc",
+    ".kbx")
+# Build/editor entry points with no suffix: opening the
+# folder in an editor/CI runs them.
+_EXECUTABLE_NAMES = {"makefile", "dockerfile",
+                     "jenkinsfile", "vagrantfile",
+                     "rakefile", "gemfile", "podfile",
+                     "brewfile", "justfile", "taskfile",
+                     # Shell rc / ssh trust / cron and
+                     # package-script manifests (crazy230):
+                     # restoring them plants code or trust
+                     # a later shell/install would run.
+                     "authorized_keys", "known_hosts",
+                     ".bashrc", ".zshrc", ".profile",
+                     ".bash_profile", ".zprofile",
+                     "crontab", "package.json",
+                     "composer.json", "pipfile",
+                     # crazy246: container/CI/build entry
+                     # points run code on open/build.
+                     "docker-compose.yml",
+                     "docker-compose.yaml",
+                     ".gitlab-ci.yml", "cmakelists.txt",
+                     "meson.build", "build.bazel",
+                     "workspace.bazel", "berksfile",
+                     "build.gradle", "settings.gradle",
+                     # crazy264: CI/deploy/build entry
+                     # points, git driver/submodule config
+                     # and plugin-loading tool rc files run
+                     # code on open/build like the above.
+                     ".travis.yml", "azure-pipelines.yml",
+                     ".drone.yml", "bitbucket-pipelines.yml",
+                     "appveyor.yml", ".appveyor.yml",
+                     "procfile", ".gitpod.yml", ".replit",
+                     "fly.toml", "vercel.json", "netlify.toml",
+                     ".gitattributes", ".gitmodules",
+                     ".babelrc", ".eslintrc",
+                     ".eslintrc.json", ".yarnrc",
+                     ".yarnrc.yml", "cargo.toml", "pom.xml",
+                     "build.xml", ".crontab",
+                     # crazy285: compose/wrapper/lockfile/
+                     # go/pyproject/tsconfig/angular entry
+                     # points and terraform rc run or pin
+                     # code on open/build/install.
+                     "compose.yml", "compose.yaml",
+                     "docker-compose.override.yml",
+                     "docker-compose.override.yaml",
+                     "gradlew", "mvnw", "package-lock.json",
+                     "pnpm-lock.yaml", "pnpm-workspace.yaml",
+                     "go.mod", "go.sum", "go.work",
+                     "requirements.txt", "pyproject.toml",
+                     "tsconfig.json", "jsconfig.json",
+                     "angular.json", ".terraformrc"}
+
+
+def _fold_member(name: str) -> str:
+    """Collision fold: case + Unicode normalisation.
+
+    NFC and NFD spellings of one name are one file on
+    case/normalisation-insensitive filesystems; treating
+    them as two members lands one over the other.
+    """
+    import unicodedata
+    return unicodedata.normalize(
+        "NFKC", name).casefold()
 
 
 def _member_exclusion(rel: str) -> Optional[str]:
     """Why ``rel`` (POSIX profile-relative) must not be in a
     backup, or None if it may. Shared by backup (exclude +
     report) and restore (refuse the whole archive)."""
+    # Judge the normalised name: fullwidth/zero-width
+    # spellings (evil\uff0eexe, evil.exe\u200b) name the
+    # same member on the filesystems that matter.
+    import unicodedata
+    rel = "".join(
+        c for c in unicodedata.normalize("NFKC", rel)
+        if unicodedata.category(c) != "Cf")
     parts = rel.split("/")
     if rel == MANIFEST_NAME:
         return "reserved manifest name"
     for part in parts:
         if _is_secret_name(part):
             return "secret-named path"
-    if parts[0].lower() in _RUNTIME_DIRS:
+    if any(part.lower() in _RUNTIME_DIRS for part in parts):
+        # Nested runtime state (memory/models/, a/daemon/)
+        # resurrects the same machine-bound state as the
+        # top-level folder.
         return "runtime/browser/model state"
     if parts[-1].lower() in _RUNTIME_FILES:
         return "runtime state"
+    # crazy320: Office owner-lock files (~$name) and
+    # numbered thumbnail caches (thumbs320.db) are the
+    # same runtime state as thumbs.db above.
+    _leaf = parts[-1].lower()
+    if _leaf.startswith("~$") or (
+            _leaf.startswith("thumbs")
+            and _leaf.endswith(".db")):
+        return "runtime state"
+    # Crazy356: JVM fatal-error/replay logs are crash
+    # runtime state like the dump suffixes above.
+    if re.fullmatch(r"(?:hs_err_pid|replay_pid)\d+\.log",
+                    _leaf):
+        return "runtime state"
     if rel.lower().endswith(_RUNTIME_SUFFIXES):
         return "runtime/lock/temp file"
+    # crazy285: the gh CLI credential store is a
+    # secret-bearing path whatever folder it sits under.
+    if [p.lower() for p in parts[-2:]] == ["gh", "hosts.yml"]:
+        return "secret-named path"
+    if parts[-1].lower() in _EXECUTABLE_NAMES:
+        return "executable/script file"
+    if parts[-1].lower().endswith(_EXECUTABLE_SUFFIXES):
+        return "executable/script file"
     return None
 
 
@@ -466,7 +750,8 @@ def backup_profile(profile_dir, dest, *, overwrite: bool = False) -> dict:
                     continue  # handled stripped, above
                 reason = _unsafe_member_name(rel) \
                     or _member_exclusion(rel)
-                if reason is None and rel.casefold() in seen_casefold:
+                if reason is None and _fold_member(rel) \
+                        in seen_casefold:
                     reason = "case-colliding name"
                 if reason is None:
                     try:
@@ -519,7 +804,7 @@ def backup_profile(profile_dir, dest, *, overwrite: bool = False) -> dict:
                     raise ValueError(
                         "profile backup exceeds "
                         f"{MAX_BACKUP_BYTES} bytes; refused")
-                seen_casefold.add(rel.casefold())
+                seen_casefold.add(_fold_member(rel))
                 candidates.append((rel, source, None))
 
         dest.parent.mkdir(parents=True, exist_ok=True)
@@ -654,8 +939,20 @@ def restore_profile(archive, profiles_root, *,
         manifest_info = zf.getinfo(MANIFEST_NAME)
         if manifest_info.file_size > _MAX_MANIFEST_BYTES:
             raise ValueError("backup manifest too large; refusing")
+        def _no_dupes(pairs):
+            obj = {}
+            for key, value in pairs:
+                if key in obj:
+                    # Last-key-wins would hide a second
+                    # identity/file-list claim.
+                    raise ValueError(
+                        "duplicate JSON key in manifest")
+                obj[key] = value
+            return obj
         try:
-            manifest = json.loads(zf.read(MANIFEST_NAME))
+            manifest = json.loads(
+                zf.read(MANIFEST_NAME),
+                object_pairs_hook=_no_dupes)
         except Exception as exc:  # noqa: BLE001
             raise ValueError(
                 f"backup manifest unreadable ({exc_note(exc)})"
@@ -701,7 +998,8 @@ def restore_profile(archive, profiles_root, *,
             if name == MANIFEST_NAME:
                 continue
             if name.endswith("/"):
-                if _unsafe_member_name(name[:-1]):
+                if _unsafe_member_name(name[:-1]) or \
+                        _member_exclusion(name[:-1]):
                     raise ValueError(
                         f"unsafe directory member {name!r}; "
                         "refusing")
@@ -718,15 +1016,17 @@ def restore_profile(archive, profiles_root, *,
             if info.flag_bits & 0x1:
                 raise ValueError("archive member is encrypted; "
                                  "refusing")
-            if info.create_system == 3:
-                import stat as _stat
-                mode = info.external_attr >> 16
-                if _stat.S_IFMT(mode) and not _stat.S_ISREG(mode):
-                    raise ValueError(
-                        f"archive member {name!r} is not a "
-                        "regular file (link/device); refusing")
+            # A symlink/device mode is refused whatever
+            # create_system claims: a crafted archive set
+            # it to 0 to dodge the Unix-only check.
+            import stat as _stat
+            mode = info.external_attr >> 16
+            if _stat.S_IFMT(mode) and not _stat.S_ISREG(mode):
+                raise ValueError(
+                    f"archive member {name!r} is not a "
+                    "regular file (link/device); refusing")
             members[name] = info
-        folded = [n.casefold() for n in members]
+        folded = [_fold_member(n) for n in members]
         if len(folded) != len(set(folded)):
             raise ValueError(
                 "archive has case-colliding members; refusing")
@@ -808,6 +1108,55 @@ def restore_profile(archive, profiles_root, *,
                     "archived profile.toml is not a valid "
                     f"profile ({exc_note(exc)}); refusing"
                 ) from exc
+            _manifest_name = manifest.get("profile_name")
+            if not isinstance(_manifest_name, str) \
+                    or not _manifest_name.strip() \
+                    or _manifest_name != profile.user_name:
+                # The manifest is the archive's identity
+                # claim; a name that disagrees with the
+                # profile inside is a tampered/corrupt
+                # archive, not a rename.
+                raise ValueError(
+                    "backup manifest profile_name does not "
+                    "match the archived profile; refusing")
+            # A .db member that is not a readable SQLite
+            # database is a corrupt/partial restore: landing
+            # it would boot the restored profile onto torn
+            # memory/brain state. Validate staged copies
+            # before anything is renamed into place.
+            for _name in sorted(members):
+                if not _name.lower().endswith(
+                        (".db", ".sqlite", ".sqlite3")):
+                    continue
+                _target = staged_profile.joinpath(
+                    *PurePosixPath(_name).parts)
+                with open(_target, "rb") as _fh:
+                    _header = _fh.read(16)
+                if _header != b"SQLite format 3\x00":
+                    raise ValueError(
+                        f"archive member {_name!r} is not a "
+                        "SQLite database; refusing corrupt "
+                        "restore")
+                import sqlite3 as _sqlite3
+                try:
+                    _conn = _sqlite3.connect(
+                        f"file:{_target}?mode=ro", uri=True,
+                        timeout=5.0)
+                    try:
+                        _check = _conn.execute(
+                            "PRAGMA quick_check(1)").fetchone()
+                    finally:
+                        _conn.close()
+                except Exception as exc:  # noqa: BLE001
+                    raise ValueError(
+                        f"archive member {_name!r} fails "
+                        f"SQLite validation ({exc_note(exc)}); "
+                        "refusing corrupt restore") from exc
+                if not _check or _check[0] != "ok":
+                    raise ValueError(
+                        f"archive member {_name!r} fails "
+                        "SQLite quick_check; refusing "
+                        "corrupt restore")
             stripped = list(getattr(
                 profile, "import_stripped", []) or [])
             sanitised = probe.profile_dir(

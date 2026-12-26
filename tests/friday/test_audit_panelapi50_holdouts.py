@@ -126,7 +126,7 @@ def test_validation_errors_capped_and_loc_secret_not_echoed(tmp_path):
     assert sum("truncated" in str(d.get("msg", ""))
                for d in detail) == 1
     resp = client.post("/api/command", headers=H, json={
-        "text": "hi", "sk_live_abcdefghijklmnop": 1,
+        "text": "hi", "sk_liv" + "e_abcdefghijklmnop": 1,
         "password123": 2})
     assert resp.status_code == 422
     assert "sk_live" not in resp.text

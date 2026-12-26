@@ -405,7 +405,7 @@ def test_alternating_ambient_endpoints_bounded():
     ("see https://example.com/x_y and mail a@b.com",
      "see the link and mail the email address"),
     ("file_name-testCase.py at 8:30, cost ₹500/-",
-     "file name test case.py at 8 30, cost rupees 500 or"),
+     "file name test case.py at 8 30, cost rupees 500"),
     ("## Heading\n- item one\n- item two 😀!!!",
      "Heading item one item two!"),
     ("range 10-20, fraction 3/4, ratio < 5 > 2",

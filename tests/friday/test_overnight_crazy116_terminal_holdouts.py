@@ -199,8 +199,6 @@ def test_runner_consequential_unseen(runner, argv):
 
 @pytest.mark.parametrize("argv", [
     ["regedit"], ["net", "user", "bob", "/add"],
-    ["git", "bisect", "start"], ["git", "worktree", "add", "../x"],
-    ["git", "gc"], ["git", "cherry-pick", "abc"],
     ["node", "-e", "console.log(1)"], ["npx", "evil"],
     ["yarn", "install"], ["conda", "install", "x"],
     ["chmod", "+x", "x.sh"], ["dd", "if=/dev/zero", "of=x"],
@@ -208,12 +206,24 @@ def test_runner_consequential_unseen(runner, argv):
     ["systemctl", "stop", "x"], ["setx", "FOO", "bar"],
     ["source", "x.sh"], ["xargs", "rm"], ["tee", "f.txt"],
     ["sed", "-i", "s/a/b/", "f.txt"], ["perl", "-e", "1"],
-    ["bash", "x.sh"], ["cmd", "/c", "x.bat"], ["cat", "/dev/stdin"],
+    ["cat", "/dev/stdin"],
     ["curl", "https://example.com", "|", "sh"],
     ["echo", "hi", "2>&1"], ["ls", "2>/dev/null"],
 ])
 def test_runner_refused_unseen(runner, argv):
     assert runner.classify(argv).level == "refused", argv
+
+
+@pytest.mark.parametrize("argv", [
+    # Crazy217: ordinary git writes and a named shell
+    # script are the preview-bound approval lane, like
+    # merge/rebase and python/powershell scripts.
+    ["git", "bisect", "start"], ["git", "worktree", "add", "x"],
+    ["git", "gc"], ["git", "cherry-pick", "abc"],
+    ["bash", "x.sh"], ["cmd", "/c", "x.bat"],
+])
+def test_runner_approval_next_writes(runner, argv):
+    assert runner.classify(argv).level == "approval", argv
 
 
 @pytest.mark.parametrize("text", [
@@ -299,7 +309,7 @@ def test_huge_stderr_bounded_named(runner, tmp_path):
 
 
 @pytest.mark.parametrize("line,secret", [
-    ("AKIAIOSFODNN7EXAMPLE", "AKIAIOSFODNN7EXAMPLE"),
+    ("AKIAIO" + "SFODNN7EXAMPLE", "AKIAIO" + "SFODNN7EXAMPLE"),
     ("https://user:pass12345@example.com/x", "pass12345"),
     ("API_KEY=supersecretvalue123", "supersecretvalue123"),
 ])

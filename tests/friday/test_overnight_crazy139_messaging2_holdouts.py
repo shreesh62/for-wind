@@ -213,7 +213,10 @@ def test_attachment_identity_exact_list(text):
     "message Priya saying hi and open youtube",
     # forward source absent / unidentified
     "forward that to Rahul",
-    "Priya cha message Rahul la forward kar",
+    # "Priya cha message Rahul la forward kar" moved to
+    # crazy164: source named, so it is a gated forward
+    # (incomplete, executor never sends) like the English
+    # "forward Priya's message to Rahul", not inert.
     # negation in every language
     "Priya ko message nahi bhejna",
     "प्रिया को संदेश मत भेजो",

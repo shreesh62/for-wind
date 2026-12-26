@@ -146,7 +146,7 @@ console.log(JSON.stringify({
 def test_progress_unknown_steps_done_is_not_zero_verified():
     render = seg("function renderProgress", "async function refreshProgress")
     # Bar with a verified count requires steps_done to be known.
-    assert "num(t.steps_done, null) != null" in render
+    assert "Number.isInteger(stepsDoneRaw)" in render
     # Queue position / attempts are positive integers only.
     assert "Number.isInteger" in render
 

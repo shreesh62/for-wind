@@ -113,7 +113,9 @@ def test_a_schedule_semantics():
     run = parse_when("25 December ko subah 10 baje", now=now)["run_at"]
     assert datetime.fromtimestamp(run).day == 25
     run = parse_when("kal raat 12 baje", now=now)["run_at"]
-    assert datetime.fromtimestamp(run).hour == 0
+    from zoneinfo import ZoneInfo
+    assert datetime.fromtimestamp(
+        run, ZoneInfo("Asia/Kolkata")).hour == 0
     assert parse_when("kal 5 baje", now=now)["kind"] == "ambiguous"
     weekly = parse_when("har Monday subah 9 baje", now=now)
     assert weekly["kind"] == "weekly" and weekly["weekday"] == 0

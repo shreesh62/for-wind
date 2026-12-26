@@ -37,7 +37,7 @@ def test_sethtml_skips_unchanged_and_binds_only_on_render():
     # Every polled region goes through setHTML, so an identical
     # payload neither rebuilds nor rebinds.
     for region in (
-        'setHTML(box, snap.tasks.slice(0, RENDER_CAPS.progressTasks)',
+        'snap.tasks.slice(0, RENDER_CAPS.progressTasks).map(t => {',
         'setHTML($("wiring"), wiringSummary(w.wiring || {}))',
         'setHTML($("tasks"), tasks.length',
         'setHTML($("credentials"), creds.handles.length',
@@ -50,7 +50,8 @@ def test_sethtml_skips_unchanged_and_binds_only_on_render():
         'setHTML($("toggles"),',
         'setHTML($("setupList"),',
         'setHTML($("degraded"),',
-        'setHTML(box, view.settings.slice(0, RENDER_CAPS.settings)',
+        'setHTML(box, invalidNotes.join("") + migrationNotes.join("")',
+        'view.settings.slice(0, RENDER_CAPS.settings).map(s => {',
         'setHTML($("providers"),',
         'setHTML($("memory"), items.length',
         'setHTML(select, options.join(""))',
@@ -71,7 +72,7 @@ def test_elapsed_time_is_part_of_compared_html():
     assert "elapsedWords(t.elapsed_s)" in progress
     # Null-progress semantics from fixes7 are untouched.
     assert "const frac = num(t.fraction, null);" in progress
-    assert "frac != null && stepsTotal != null && stepsTotal > 0" in progress
+    assert "Number.isInteger(stepsDoneRaw)" in progress
     assert 'role="progressbar"' in progress
 
 
@@ -151,7 +152,8 @@ def test_approvals_never_capped_or_clipped():
                    'data-decide="deny"'):
         assert decide in approvals
     assert 'esc(a.action)' in approvals
-    assert 'esc(a.detail || a.toggle)' in approvals
+    assert 'esc(a.toggle)' in approvals
+    assert 'esc(a.detail)' in approvals
 
 
 # ---------------------------------------------------------- focus

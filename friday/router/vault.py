@@ -38,7 +38,8 @@ from typing import Any, Callable, Dict, List, Optional
 from friday.profile.credentials import CredentialBroker, CredentialHandle
 from friday.router.adapter import OpenAIAdapter, Transport, redact
 from friday.router.providers import (ProviderRegistry, Role,
-                                     is_free_model_id)
+                                     is_free_model_id,
+                                     model_id_is_groq)
 
 
 from friday.verdict import FAILURE_STATUSES as _FAILURE_STATUSES  # noqa: F401  re-exported
@@ -944,10 +945,13 @@ def _row_model_id(row: Any) -> Optional[str]:
     if isinstance(row, str):
         return _clean_model_id(row)
     if isinstance(row, dict):
-        for key, value in row.items():
-            if _canon(key) in ("id", "model_id", "modelid"):
-                return _clean_model_id(value)
-        return None
+        found = {_clean_model_id(value)
+                 for key, value in row.items()
+                 if _canon(key) in ("id", "model_id", "modelid")}
+        found.discard(None)
+        # Conflicting identity fields: which model this row
+        # prices is unknown, so neither id is evidence.
+        return found.pop() if len(found) == 1 else None
     return None
 
 
@@ -1019,7 +1023,8 @@ def _collect_prices(value: Any, depth: int = 0):
     return ([price], False) if price is not None else ([], True)
 
 
-def _row_free_status(row: Any, model_id: str) -> Optional[bool]:
+def _row_free_status(row: Any, model_id: str,
+                     _depth: int = 0) -> Optional[bool]:
     """Tri-state free status: True known free, False known
     not-free, None unknown (no usable metadata).
 
@@ -1029,7 +1034,171 @@ def _row_free_status(row: Any, model_id: str) -> Optional[bool]:
     a :free suffix. Absent pricing is unknown, never lost."""
     flag_true = False
     flag_unknown = False
+    if model_id_is_groq(model_id):
+        return False
     if isinstance(row, dict):
+        for key, value in list(row.items()):
+            if _canon(key) in (
+                    "provider", "owned_by", "owner",
+                    "hosted_by", "vendor", "gateway",
+                    "provider_id", "runtime", "served_via",
+                    "routed_via", "relay", "processor",
+                    "supplier", "reseller", "aggregator",
+                    "hosting", "selected", "target",
+                    "chosen", "carrier", "distributor",
+                    "intermediary", "broker", "proxy",
+                    "mirror", "node", "instance", "worker",
+                    "runner", "compute", "agent", "delegate",
+                    "dispatcher", "router", "bridge",
+                    "pipeline", "conduit", "orchestrator",
+                    "coordinator", "handler", "executor",
+                    "steward", "custodian", "foreman",
+                    "envoy", "liaison", "emissary",
+                    "caretaker", "gatekeeper",
+                    "concierge", "attendant", "usher",
+                    "porter") \
+                    or _canon(key).endswith(
+                        ("_provider", "_engine")) \
+                    or "provider" in _canon(key).split("_") \
+                    or _canon(key).endswith("_name") and \
+                    _canon(key)[:-5] in (
+                        "provider", "vendor", "backend",
+                        "gateway", "operator", "platform",
+                        "served_by", "hosted_by",
+                        "powered_by", "model", "carrier",
+                        "proxy", "node", "worker", "compute",
+                        "agent", "router", "bridge",
+                        "pipeline", "handler", "executor",
+                        "steward", "envoy", "custodian",
+                        "concierge"):
+                idents = [value]
+                if isinstance(value, dict):
+                    idents = [
+                        item for inner, item in
+                        list(value.items())[:32]
+                        if _canon(inner) in (
+                            "name", "id", "display_name",
+                            "label", "title", "slug")]
+                if any(isinstance(ident, str)
+                       and "groq" in _canon(
+                           ident).replace("_", "")
+                       for ident in idents):
+                    return False
+            if _canon(key) in (
+                    "context_length", "context",
+                    "max_context_tokens", "max_context",
+                    "context_window", "max_output_tokens",
+                    "output_limit", "context_window_tokens",
+                    "max_tokens", "token_limit",
+                    "max_completion_tokens",
+                    "completion_limit", "output_tokens",
+                    "max_input_tokens", "input_limit",
+                    "prompt_limit", "max_prompt_tokens",
+                    "input_tokens"):
+                # A zero/negative context window is a dead
+                # row, however free the id claims to be.
+                amount = _price_value(value)
+                if amount is not None and amount <= 0:
+                    return False
+            # Dead/paid/gated facts nested under a meta
+            # wrapper veto exactly like top-level ones.
+            if _depth < 3 and _canon(key) in (
+                    "meta", "metadata", "details", "info",
+                    "attributes", "envelope", "payload",
+                    "output", "completion", "trace",
+                    "debug", "top_provider",
+                    "architecture", "wrapper", "context",
+                    "extra", "inner", "body", "record",
+                    "event", "shell", "packet", "bundle",
+                    "container", "layer", "module",
+                    "component", "segment", "section",
+                    "frame", "capsule", "parcel",
+                    "pouch", "crate", "carton", "basket",
+                    "hamper", "tray", "drawer") and isinstance(
+                        value, dict) \
+                    and _row_free_status(
+                        value, "", _depth + 1) is False:
+                return False
+            if (_canon(key) in (
+                    "requires_payment", "payment_required",
+                    "paid_access", "is_premium", "premium",
+                    "card_required", "requires_card",
+                    "payment_method_required",
+                    "requires_payment_method",
+                    "billing_required", "deposit_required",
+                    "requires_deposit", "requires_credits",
+                    "topup_required", "prepaid_required")
+                    or (_canon(key).startswith("requires_")
+                        or _canon(key).endswith("_required"))
+                    and any(w in _canon(key) for w in (
+                        "wallet", "balance", "payment",
+                        "card", "billing", "deposit",
+                        "credit", "subscription", "topup",
+                        "prepaid", "paid"))) and (
+                    value is True or value == 1 and isinstance(
+                        value, int) or isinstance(value, str)
+                    and _canon(value) in (
+                        "true", "yes", "on", "1")):
+                return False
+            if _canon(key) in ("credits_required",
+                               "min_credits", "minimum_credits",
+                               "min_balance", "minimum_balance",
+                               "required_balance"):
+                amount = _price_value(value)
+                if amount is not None and amount > 0:
+                    return False
+            if _canon(key) in (
+                    "deprecated_at", "sunset_at", "expires_at",
+                    "expiry", "free_until", "valid_until",
+                    "retired_at", "end_of_life_at",
+                    "available_until", "support_ends_at",
+                    "shutdown_at", "removed_at",
+                    "free_trial_until", "trial_ends_at",
+                    "access_until", "valid_to",
+                    "support_end_at", "trial_until",
+                    "deprecation_date", "sunset",
+                    "sunset_date", "retirement_date",
+                    "retired_date", "removal_date",
+                    "end_of_life", "eol_date", "eol",
+                    "deprecation", "discontinued_at",
+                    "withdrawn_at", "obsolete_since",
+                    "decommissioned_at", "terminated_at",
+                    "revoked_at", "ended_at", "dead_since",
+                    "gone_since", "killed_at",
+                    "mothballed_at", "scrapped_at",
+                    "shelved_at", "archived_at"):
+                # A past expiry/sunset date is a dead lane,
+                # however the id is spelled; a future one
+                # is still a live free row. A deprecation
+                # object carries the same date one level in.
+                if isinstance(value, dict):
+                    value = next(
+                        (item for inner, item in
+                         list(value.items())[:32]
+                         if _canon(inner) in (
+                             "date", "at", "deprecated_at",
+                             "sunset", "sunset_at",
+                             "effective_at", "effective")),
+                        None)
+                epoch = None
+                if isinstance(value, (int, float)) and not \
+                        isinstance(value, bool):
+                    epoch = float(value)
+                elif isinstance(value, str):
+                    from datetime import datetime, timezone
+                    try:
+                        parsed = datetime.fromisoformat(
+                            value.strip().replace(
+                                "Z", "+00:00"))
+                        if parsed.tzinfo is None:
+                            parsed = parsed.replace(
+                                tzinfo=timezone.utc)
+                        epoch = parsed.timestamp()
+                    except (ValueError, OverflowError,
+                            OSError):
+                        epoch = None
+                if epoch is not None and epoch <= time.time():
+                    return False
         for key, value in list(row.items()):
             if _canon(key) in ("paid", "is_paid"):
                 if value is True or value == 1 and isinstance(
@@ -1065,20 +1234,122 @@ def _row_free_status(row: Any, model_id: str) -> Optional[bool]:
         # An explicit paid tier/plan is not-free evidence even
         # beside a :free id.
         for key, value in list(row.items()):
-            if _canon(key) in ("tier", "plan", "billing_tier") \
+            if _canon(key) in ("tier", "plan", "billing_tier",
+                               "access", "availability",
+                               "billing") \
                     and isinstance(value, str) \
-                    and _canon(value) in ("paid", "premium",
-                                          "pro", "paid_tier"):
+                    and _canon(value) in (
+                        "paid", "premium", "pro", "paid_tier",
+                        "paid_only", "pro_only", "premium_only",
+                        "subscription_only", "paid_access",
+                        "metered", "pay_as_you_go",
+                        "enterprise", "plus", "business",
+                        "team", "max", "ultimate", "gold",
+                        "platinum", "invite_only",
+                        "restricted", "private", "waitlist",
+                        "members_only", "subscribers_only",
+                        "allowlist", "allow_list", "whitelist",
+                        "closed_beta", "approved_only") \
+                    or _canon(key) in (
+                        "tier", "plan", "billing_tier",
+                        "access", "availability", "billing") \
+                    and isinstance(value, str) \
+                    and _canon(value).endswith("_only"):
+                return False
+            # A dead row is not a free lane: deprecated /
+            # retired / unavailable models must not be
+            # selected however the id is spelled.
+            if _canon(key) in ("deprecated", "is_deprecated",
+                               "retired", "is_retired",
+                               "discontinued",
+                               "is_discontinued", "obsolete",
+                               "is_obsolete", "withdrawn",
+                               "is_withdrawn", "dead", "is_dead",
+                               "gone", "is_gone", "killed",
+                               "is_killed", "extinct",
+                               "is_extinct", "scrapped",
+                               "is_scrapped", "mothballed",
+                               "is_mothballed", "shelved",
+                               "is_shelved") and (
+                    value is True or value == 1 and isinstance(
+                        value, int) or isinstance(value, str)
+                    and _canon(value) in (
+                        "true", "yes", "on", "1")):
+                return False
+            if _canon(key) in ("available", "is_available",
+                               "enabled", "is_enabled",
+                               "active", "is_active",
+                               "serving", "is_serving", "online",
+                               "is_online", "reachable", "live",
+                               "is_live", "operational",
+                               "responding", "up",
+                               "contactable", "pingable",
+                               "discoverable", "visible",
+                               "searchable") and (
+                    value is False or value == 0 and isinstance(
+                        value, int) or isinstance(value, str)
+                    and _canon(value) in (
+                        "false", "no", "off", "0")):
+                return False
+            if _canon(key) in ("status", "state",
+                               "lifecycle", "availability",
+                               "phase", "stage", "health",
+                               "condition", "standing",
+                               "vitality", "fitness",
+                               "wellness", "robustness") \
+                    and isinstance(value, str) \
+                    and _canon(value) in (
+                        "retired", "deprecated", "disabled",
+                        "unavailable", "inactive", "removed",
+                        "sunset", "eol", "end_of_life",
+                        "archived", "hidden", "suspended",
+                        "maintenance", "paused", "offline",
+                        "blocked", "delisted", "closed",
+                        "terminated", "revoked", "expired",
+                        "denied", "shutdown", "ended",
+                        "discontinued", "obsolete",
+                        "defunct", "withdrawn",
+                        "decommissioned", "dead", "gone",
+                        "killed", "extinct", "unhealthy",
+                        "mothballed", "shelved",
+                        "scrapped", "sunsetted"):
+                return False
+            # A subscription gate is not a free lane, however
+            # the id is spelled.
+            if _canon(key) in ("subscription_required",
+                               "requires_subscription",
+                               "paid_only") and (
+                    value is True or value == 1 and isinstance(
+                        value, int) or isinstance(value, str)
+                    and _canon(value) in (
+                        "true", "yes", "on", "1")):
                 return False
 
         def _price_key(key):
             canon = _canon(key)
             return canon in ("pricing", "price", "cost",
                              "costs", "rate", "rates", "billing",
-                             "charges") or any(
+                             "charges", "fee", "fees",
+                             "tariff", "subscription",
+                             "arrears", "dues", "overdraft",
+                             "liability", "emi", "instalment",
+                             "installment", "mortgage",
+                             "penalty", "commission",
+                             "royalty", "rent", "lease",
+                             "deposit", "advance", "retainer",
+                             "interest", "principal",
+                             "dividend", "fine", "damages",
+                             "compensation", "payout",
+                             "wages", "salary", "bonus",
+                             "stipend", "allowance",
+                             "honorarium", "gratuity",
+                             "severance", "pension",
+                             "annuity", "deductible",
+                             "copay", "downpayment") or any(
                 part in canon for part in (
                     "cost_per", "price_per", "per_token",
-                    "per_request", "billing_",
+                    "per_request", "rate_per", "per_1k",
+                    "billing_",
                     "_billing", "charge_", "_price", "price_",
                     "_cost", "cost_", "usd_per", "per_1m",
                     "per_million"))
@@ -1086,12 +1357,23 @@ def _row_free_status(row: Any, model_id: str) -> Optional[bool]:
                         if _price_key(k) and v is not None]
         # Pricing nested one container down (meta/metadata/
         # details) is the same fact with an extra wrapper.
+        def _nested_prices(container, depth=0):
+            found = []
+            if depth > 2 or not isinstance(container, dict):
+                return found
+            for k, v in list(container.items())[:32]:
+                if _price_key(k) and v is not None:
+                    found.append(v)
+                elif _canon(k) in ("meta", "metadata",
+                                   "details", "info",
+                                   "attributes"):
+                    found.extend(_nested_prices(v, depth + 1))
+            return found
+
         for key, value in list(row.items()):
-            if _canon(key) in ("meta", "metadata", "details") \
-                    and isinstance(value, dict):
-                price_values.extend(
-                    v for k, v in list(value.items())[:32]
-                    if _price_key(k) and v is not None)
+            if _canon(key) in ("meta", "metadata", "details",
+                               "info", "attributes"):
+                price_values.extend(_nested_prices(value))
         if price_values:
             prices, unknown = [], False
             for value in price_values:

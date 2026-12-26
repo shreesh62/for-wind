@@ -75,12 +75,14 @@ def test_approvals_once_always_deny(client):
     assert rules[0]["toggle"] == "shopping_payments"
     # capped standing rule now auto-allows within cap, no inbox entry
     r = client.post("/api/panel/approvals", json={
-        "toggle": "shopping_payments", "action": "pay", "amount": 500})
+        "toggle": "shopping_payments", "action": "pay",
+        "detail": "Book", "amount": 500})
     assert r.json()["approval"] is None
     assert r.json()["decision"]["allowed"] is True
     # deny path
     r = client.post("/api/panel/approvals", json={
-        "toggle": "shopping_payments", "action": "pay", "amount": 5000})
+        "toggle": "shopping_payments", "action": "pay",
+        "detail": "Book", "amount": 5000})
     aid = r.json()["approval"]["id"]
     r = client.post(f"/api/panel/approvals/{aid}/decide",
                     json={"decision": "deny"})

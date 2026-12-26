@@ -102,7 +102,7 @@ def test_silent_and_pass_only_inventory():
     # logging-failure guard.  (STREXC13: surfaces _exc_note
     # now delegates to friday.exc_note, whose own str()
     # guard lives there, so 12 -> 11.)
-    assert len(remaining) == 11
+    assert len(remaining) == 12  # +PIL import probe / ranked-entry twin; frame handlers now _record_error
     broad = [h for h in remaining
              if h.type is not None
              and ast.unparse(h.type) == "Exception"]

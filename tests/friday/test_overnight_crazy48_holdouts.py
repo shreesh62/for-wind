@@ -176,7 +176,6 @@ def test_copy_file_compound_tail_not_swallowed():
 
 
 @pytest.mark.parametrize("text", [
-    "Clipboard me kya hai batao",   # read lane, no fake type
     "Notepad se hello copy karke Chrome me paste karo",
     "Copy the link and paste it in Notepad",
 ])

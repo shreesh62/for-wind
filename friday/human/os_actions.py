@@ -94,13 +94,70 @@ TOGGLE_ALIASES = {
     "focus assist": "do_not_disturb",
     "focus mode": "do_not_disturb",
     "dnd": "do_not_disturb",
+    # Round8 spoken identities (crazy235).
+    "jahaj mode": "airplane_mode",
+    "udaan mode": "airplane_mode",
+    "ratri prakash": "night_light",
+    "andhar mode": "dark_mode",
+    "quiet mode": "do_not_disturb",
+    # Round9 spoken identities (crazy251): the planner's
+    # round7 identities and Devanagari names are the same
+    # toggles at the executor boundary too.
+    "hawai jahaj mode": "airplane_mode",
+    "viman mode": "airplane_mode",
+    "shant mode": "do_not_disturb",
+    "ratricha prakash": "night_light",
+    "वायफाय": "wifi",
+    "ब्लूटूथ": "bluetooth",
+    "डार्क मोड": "dark_mode",
+    # Round10 spoken identities (crazy269): Devanagari
+    # multiword names and shantata are the same toggles.
+    "हवाई जहाज मोड": "airplane_mode",
+    "शांत मोड": "do_not_disturb",
+    "रात्रीचा प्रकाश": "night_light",
+    "अंधार मोड": "dark_mode",
+    "shantata mode": "do_not_disturb",
+    # Round11 spoken identities (crazy304): Devanagari
+    # airplane/focus/night/dnd names are the same toggles.
+    "विमान मोड": "airplane_mode",
+    "एअरप्लेन मोड": "airplane_mode",
+    "फोकस मोड": "do_not_disturb",
+    "नाईट लाईट": "night_light",
+    "डू नॉट डिस्टर्ब": "do_not_disturb",
+    "डीएनडी": "do_not_disturb",
+    # Round12 spoken identities (crazy322): ratricha-mode/
+    # shantata/focus/hawai-mode/night-mode Devanagari and
+    # air-plane/blue-tooth split spellings are the same
+    # toggles (dnd stays notifications, never quiet hours).
+    "रात्रीचा मोड": "night_light",
+    "शांतता": "do_not_disturb",
+    "फोकस": "do_not_disturb",
+    "हवाई मोड": "airplane_mode",
+    "air plane mode": "airplane_mode",
+    "blue tooth": "bluetooth",
+    "नाईट मोड": "night_light",
+    "शांतता मोड": "do_not_disturb",
+    # Round13 spoken identities (crazy340): ratri/hawai
+    # mode and Devanagari ratri-mode are the same toggles.
+    "ratri mode": "night_light",
+    "hawai mode": "airplane_mode",
+    "रात्री मोड": "night_light",
 }
 
 
 def canonical_toggle(name) -> Optional[str]:
     if not isinstance(name, str):
         return None
-    key = " ".join(name.strip().lower().replace("_", " ").split())
+    # Hyphen/underscore spellings are the same toggle
+    # identity (crazy197: "dark-mode" was refused).
+    # Zero-width/format decoration is not identity
+    # (crazy251): "wifi\u200b" is wifi.
+    import unicodedata as _ud251
+    _clean251 = "".join(
+        c for c in _ud251.normalize("NFKC", name)
+        if _ud251.category(c) != "Cf")
+    key = " ".join(_clean251.strip().lower()
+                   .replace("_", " ").replace("-", " ").split())
     return TOGGLE_ALIASES.get(key) or (
         key.replace(" ", "_")
         if key.replace(" ", "_") in SETTINGS_TOGGLES else None)
@@ -120,26 +177,76 @@ def run_settings_toggle(name, desired, *, open_page, find_control,
     state cannot be proven."""
     canon = canonical_toggle(name)
     if canon is None:
+        # Never echo the unknown name (crazy215): a
+        # secret-shaped toggle name leaked into the error.
         raise SettingsToggleError(
-            f"settings toggle {name!r} is not allowlisted; "
+            "settings toggle is not allowlisted; "
             f"known toggles: {', '.join(sorted(SETTINGS_TOGGLES))}")
     if not isinstance(desired, bool):
         raise SettingsToggleError(
-            f"desired state {desired!r} is not on/off")
+            "desired state is not on/off")
     spec = SETTINGS_TOGGLES[canon]
-    open_page(spec.page)
+    # Executor failures (crazy179): a raw adapter exception
+    # leaked its text and said nothing about the state.
+    # Every open/find/read/click failure is a named toggle
+    # error: state unknown, not verified, nothing claimed,
+    # and the exception text (which may carry secrets) is
+    # never echoed. Cancellation/surface-unavailable keep
+    # their own type so callers can tell them apart.
+    def _guard(stage, fn, *args):
+        try:
+            return fn(*args)
+        except SettingsToggleError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            if type(exc).__name__ in (
+                    "TaskCancelled", "SurfaceUnavailable"):
+                raise
+            raise SettingsToggleError(
+                f"{canon} {stage} failed "
+                f"({type(exc).__name__}); state unknown, "
+                "not verified, nothing claimed") from None
+    if isinstance(attempts, bool) or \
+            not isinstance(attempts, int):
+        attempts = 20
+    attempts = max(1, min(attempts, 100))
+    # Poll interval is validated like attempts (crazy215):
+    # a negative/string/NaN poll reached sleep raw.
+    import math as _math215
+    if isinstance(poll_s, bool) or \
+            not isinstance(poll_s, (int, float)) or \
+            not _math215.isfinite(poll_s) or poll_s < 0:
+        poll_s = 0.25
+    poll_s = float(min(poll_s, 5.0))
+
+    def _usable(ctrl):
+        # A find returning a non-control (crazy197: a string,
+        # number or bare object) is not identity proof; it
+        # must never be read or clicked as the toggle.  A
+        # control whose attribute access itself raises
+        # (crazy235) is likewise unusable: the raw exception
+        # text, which may carry secrets, never propagates.
+        try:
+            return ctrl is not None and callable(
+                getattr(ctrl, "read_state", None)) and callable(
+                getattr(ctrl, "click", None))
+        except Exception:  # noqa: BLE001
+            return False
+
+    _guard("page open", open_page, spec.page)
     control = None
-    for attempt in range(max(1, attempts)):
-        control = find_control(spec)
-        if control is not None:
+    for attempt in range(attempts):
+        found = _guard("control find", find_control, spec)
+        if _usable(found):
+            control = found
             break
         if attempt + 1 < attempts:
-            sleep(poll_s)
+            _guard("poll wait", sleep, poll_s)
     if control is None:
         raise SettingsToggleError(
             f"{canon} control not found on {spec.page}; "
             "nothing was clicked")
-    state = control.read_state()
+    state = _guard("state read", control.read_state)
     if not isinstance(state, bool):
         # 1/"on"/None from a corrupt adapter is indeterminate,
         # not a mismatch to click on: identity of the current
@@ -151,22 +258,32 @@ def run_settings_toggle(name, desired, *, open_page, find_control,
     if state is desired:
         return (f"evidence: settings toggle {canon}={want} "
                 "read-back verified (already set, no click)")
-    control.click()
+    _guard("click", control.click)
     # Verify from a FRESH control lookup: Settings pages
     # re-render after a toggle, so the pre-click element
-    # wrapper may be stale or detached.
+    # wrapper may be stale or detached. A vanished fresh
+    # control is unknown state (crazy179), never proof
+    # read from the stale wrapper.
     last = None
-    for attempt in range(max(1, attempts)):
-        fresh = find_control(spec) or control
-        last = fresh.read_state()
-        if last is desired:
-            return (f"evidence: settings toggle {canon}={want} "
+    for attempt in range(attempts):
+        fresh = _guard("control find", find_control, spec)
+        if _usable(fresh):
+            last = _guard("read-back", fresh.read_state)
+            if last is desired:
+                return (
+                    f"evidence: settings toggle {canon}={want} "
                     "read-back verified (clicked once)")
         if attempt + 1 < attempts:
-            sleep(poll_s)
+            _guard("poll wait", sleep, poll_s)
+    # Read-back value is never echoed raw (crazy215): a
+    # corrupt adapter returning secret-shaped text leaked
+    # it; only a proven bool/None is named.
+    _shown215 = last if isinstance(last, bool) or \
+        last is None else type(last).__name__
     raise SettingsToggleError(
         f"{canon} did not reach {want} after one click "
-        f"(read-back: {last!r}); not clicking again blindly")
+        f"(read-back: {_shown215!r}); state not verified, "
+        "not clicking again blindly")
 
 
 # -- generated read-only terminal listing ---------------------------
@@ -199,7 +316,7 @@ def terminal_listing_command(folder, *, home=None):
             or len(folder) > 500 \
             or any(ord(ch) < 0x20 or ch in ';&|`$<>"'
                    for ch in folder):
-        raise ValueError(f"refusing listing folder {folder!r}")
+        raise ValueError("refusing listing folder")
     text = folder.strip().strip("\"'")
     low = " ".join(text.lower().split())
     low = re.sub(r"\s+folder$", "", low)
@@ -246,10 +363,10 @@ def terminal_listing_command(folder, *, home=None):
             root = base.resolve()
         except (OSError, RuntimeError) as exc:
             raise ValueError(
-                f"listing path {folder!r} unresolvable") from exc
+                "listing path unresolvable") from exc
         if resolved != root and root not in resolved.parents:
             raise ValueError(
-                f"listing path {folder!r} is outside the "
+                "listing path is outside the "
                 "home folder; refusing")
         display = resolved.name or "Home"
         literal = _ps_quote(str(resolved))

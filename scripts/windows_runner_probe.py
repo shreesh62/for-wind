@@ -28,7 +28,7 @@ def _run(argv, timeout=30):
     try:
         out = subprocess.run(
             argv, capture_output=True, text=True,
-            timeout=timeout)
+            timeout=timeout, encoding="utf-8")
         return {
             "rc": out.returncode,
             "stdout": out.stdout.strip()[:500],

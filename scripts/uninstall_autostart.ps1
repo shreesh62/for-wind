@@ -15,6 +15,24 @@ if ($LASTEXITCODE -ne 0) {
     }
     throw "schtasks /Query failed with exit code $LASTEXITCODE`: $queryOut"
 }
+# Identity before delete (crazy276): a same-named task of the
+# user's is not ours to remove. The registered action must
+# run our daemon exe or python -m friday.daemon.
+$taskXml = schtasks /Query /TN 'JARVIS Daemon' /XML 2>&1
+if ($LASTEXITCODE -ne 0) {
+    throw "schtasks /Query /XML failed with exit code $LASTEXITCODE`: $taskXml"
+}
+# Element-bound identity (crazy293): the daemon name in a
+# description/comment is not proof; the Exec Command (and
+# Arguments for the python form) must name our daemon.
+[xml]$taskDoc = "$taskXml"
+$taskCommand = [string]$taskDoc.Task.Actions.Exec.Command
+$taskArguments = [string]$taskDoc.Task.Actions.Exec.Arguments
+$isDaemonExe = $taskCommand -like '*\jarvis-daemon.exe'
+$isDaemonModule = ($taskCommand -match '(?i)(py|python\d*(\.\d+)?|pythonw\d*(\.\d+)?)(\.exe)?$') -and ($taskArguments -match '^\s*-m\s+friday\.daemon(\s|$)')
+if (-not ($isDaemonExe -or $isDaemonModule)) {
+    throw 'A task named JARVIS Daemon exists but does not run jarvis-daemon.exe or friday.daemon; refusing to delete another program''s task.'
+}
 schtasks /Delete /TN 'JARVIS Daemon' /F
 if ($LASTEXITCODE -ne 0) {
     throw "schtasks /Delete failed with exit code $LASTEXITCODE"

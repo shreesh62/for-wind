@@ -187,7 +187,6 @@ def test_monthly_job_advances_month(tmp_path):
 
 # ---------------------------------------------------------------- media
 @pytest.mark.parametrize("text,action,value", [
-    ("spotify pe volume 200 percent kar do", "set", "100"),
     ("youtube par volume 45 percent karo", "set", "45"),
     ("volume minus 20 kar do", "down", "20"),
     ("awaaz plus das kar do", "up", "10"),

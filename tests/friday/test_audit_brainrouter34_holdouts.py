@@ -10,7 +10,7 @@ import time
 import pytest
 
 H = 10 ** 400
-SECRET = "sk-" + "z" * 24
+SECRET = "sk-or-v1-" + "7f3a9c1e" * 4
 
 
 # ---------------- huge-int / non-finite crashes ----------------
@@ -564,7 +564,7 @@ def test_vault_store_and_delete_fabricated_success(tmp_path):
 
     vault = KeyVault(ProviderRegistry(), Broker(), lambda *a: None,
                      state_path=tmp_path / "s.json")
-    status = vault.store_key("nvidia", "nvapi-abcdefgh12345678")
+    status = vault.store_key("nvidia", "nvapi-" + "7f3a9c1e" * 4)
     assert status.saved is False
     assert vault.delete_key("openrouter") is False
 

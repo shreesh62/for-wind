@@ -20,19 +20,15 @@ if (Test-Path $daemonExe -PathType Leaf) {
     $command = $daemonExe
     $arguments = 'run'
 } else {
-    # Prefer the project venv (where dependencies live) over
-    # whatever pythonw PATH happens to resolve to.
+    # Project venv only (crazy276): whatever pythonw PATH
+    # happens to resolve to is a different interpreter than
+    # the reviewed one (and a PATH shim is code execution at
+    # every logon). No venv = run setup first, honestly.
     $venvPythonw = Join-Path $root '.venv312\Scripts\pythonw.exe'
-    $pythonw = if (Test-Path $venvPythonw -PathType Leaf) {
-        $venvPythonw
-    } else {
-        (Get-Command pythonw.exe -ErrorAction SilentlyContinue).Source
+    if (-not (Test-Path $venvPythonw -PathType Leaf)) {
+        throw "No jarvis-daemon.exe and no project venv pythonw at $venvPythonw; run scripts\setup_dev_env.ps1 first. Refusing a PATH interpreter for a logon task."
     }
-    if (-not $pythonw) {
-        $python = (Get-Command python.exe -ErrorAction Stop).Source
-        $candidate = Join-Path (Split-Path $python) 'pythonw.exe'
-        $pythonw = if (Test-Path $candidate) { $candidate } else { $python }
-    }
+    $pythonw = $venvPythonw
     $command = $pythonw
     $arguments = '-m friday.daemon run'
 }
@@ -78,9 +74,14 @@ try {
     if ($LASTEXITCODE -ne 0) {
         throw "schtasks /Query failed with exit code $LASTEXITCODE; task not verified"
     }
-    # Literal containment, not -like: a path containing * ? [ ]
-    # must not act as a wildcard pattern that matches anything.
-    if (-not "$registered".Contains((ConvertTo-XmlText $command))) {
+    # Element-bound verification (crazy293): the Exec
+    # Command/Arguments the scheduler registered must be
+    # exactly the ones this script meant to install, not
+    # the command string appearing anywhere in the XML.
+    [xml]$registeredDoc = "$registered"
+    $registeredCommand = [string]$registeredDoc.Task.Actions.Exec.Command
+    $registeredArguments = [string]$registeredDoc.Task.Actions.Exec.Arguments
+    if ($registeredCommand -ne $command -or $registeredArguments -ne $arguments) {
         throw "registered task command does not match $command; not verified"
     }
 } finally {

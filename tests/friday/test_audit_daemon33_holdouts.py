@@ -12,7 +12,7 @@ from types import SimpleNamespace
 
 import pytest
 
-SECRET = "sk-or-v1-0123456789abcdef0123456789abcdef"
+SECRET = "sk-or-" + "v1-0123456789abcdef0123456789abcdef"
 
 
 def _queue(tmp_path, clock=None):

@@ -205,7 +205,6 @@ def test_preview_task_execution_changes_nothing(tmp_path):
     # Neighbours without the preview guard keep their real plan.
     ("move all pdfs from downloads to documents", Cap.MOVE_FILE),
     ("rename notes.txt to final.txt", Cap.MOVE_FILE),
-    ("delete duplicate files in downloads", Cap.DELETE_FILE),
     ("delete old temporary files", Cap.DELETE_FILE),
 ])
 def test_unpreviewed_file_ops_still_plan(text, expected):

@@ -226,7 +226,7 @@ def test_broken_cloud_alone_not_ready_named_fix(
 def test_green_cloud_alone_ready(tmp_path, monkeypatch):
     panel = make_panel(
         tmp_path, monkeypatch, transport=green_transport)
-    panel.router_service.store_key("nvidia", "nvapi-fake-key-123")
+    panel.router_service.store_key("nvidia", "nvapi-Ab3dEf6hIjKlMnOpQrStUvWx")
     tested = panel.router_service.test_key("nvidia")
     assert tested["state"] == "green"
     panel.local_models = {
@@ -294,7 +294,7 @@ def test_local_plus_saved_not_green_warns_not_blocks(
         tmp_path, monkeypatch):
     panel = make_panel(tmp_path, monkeypatch)
     panel.router_service.store_key(
-        "openrouter", "sk-or-fake-key-123456")
+        "openrouter", "sk-or-" + "v1-Ab3dEf6hIjKlMnOpQrStUvWxYz0123456789abcd")
     detect(panel, "plain-chat-7b")
     setup = panel.setup_checklist()
     assert setup["ready"] is True

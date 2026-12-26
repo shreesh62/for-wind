@@ -481,7 +481,11 @@ def test_ocr_rapidocr_failure_falls_back_to_tesseract(
         monkeypatch, tmp_path):
     from PIL import Image
     img = tmp_path / "crop.png"
-    Image.new("RGB", (200, 80), (255, 255, 255)).save(img)
+    from PIL import ImageDraw
+    frame = Image.new("RGB", (200, 80), (255, 255, 255))
+    ImageDraw.Draw(frame).rectangle(
+        [5, 5, 60, 30], fill=(0, 0, 0))
+    frame.save(img)
     data = {"text": ["Hello"], "conf": [90], "left": [5],
             "top": [5], "width": [50], "height": [20],
             "block_num": [1], "par_num": [1], "line_num": [1]}

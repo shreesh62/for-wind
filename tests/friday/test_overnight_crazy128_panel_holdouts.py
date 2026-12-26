@@ -39,7 +39,7 @@ SHELL_PANEL = (ROOT / "shell/src/panel.html").read_text(
 SHELL_ORB = (ROOT / "shell/src/orb.html").read_text(
     encoding="utf-8")
 H = {"X-API-Key": "testkey123"}
-SECRET = "sk-proj-1234567890abcdefghijklmnopqrstuv"
+SECRET = "sk-pro" + "j-1234567890abcdefghijklmnopqrstuv"
 
 
 def _mk(tmp_path):
@@ -987,7 +987,8 @@ def test_shell_kill_text_reports_durable_cleanup():
 def test_shell_update_consent_and_install_guards():
     assert "fresh.update_check !== true" in SHELL_PANEL
     install = SHELL_PANEL.split(
-        "Installing update", 1)[0][-900:]
+        'getElementById("installupdate")', 1)[1].split(
+        "Installing update", 1)[0]
     assert "btn.disabled = true" in install
     assert "install_pending_update" in SHELL_PANEL
     # Dismiss hides; a later check may re-prompt, never install.

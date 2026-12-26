@@ -174,6 +174,7 @@ document.getElementById("quitshell").addEventListener(
 let lastAutostart = null, autostartError = "";
 let updateChecked = false, updateRetryAt = 0, updateFailures = 0;
 let syncInFlight = false, syncPending = false;
+let pendingUpdateVersion = null, installInFlight = false;
 const syncShellSettings = async () => {
   if (!window.__TAURI__) return;
   if (syncInFlight) { syncPending = true; return; }
@@ -199,8 +200,14 @@ const syncShellSettingsOnce = async () => {
         "Shell settings not synced: daemon unreachable.");
       return;
     }
-    const wantAutostart = shell.autostart === true;
-    if (wantAutostart !== lastAutostart) {
+    if (typeof shell.autostart !== "boolean") {
+      // Missing/corrupt setting is unknown, not an opt-out:
+      // never disable the OS registration on a fact the
+      // daemon did not actually report.
+      setShellState(autostartError ||
+        "Shell settings not synced: autostart state unknown.");
+    } else if (shell.autostart !== lastAutostart) {
+      const wantAutostart = shell.autostart;
       try {
         await window.__TAURI__.core.invoke("set_autostart",
           { enabled: wantAutostart });
@@ -220,6 +227,7 @@ const syncShellSettingsOnce = async () => {
       updateRetryAt = 0;
       updateFailures = 0;
       document.getElementById("update").hidden = true;
+      pendingUpdateVersion = null;
       return;
     }
     if (updateChecked && Date.now() < updateRetryAt) return;
@@ -236,6 +244,10 @@ const syncShellSettingsOnce = async () => {
       updateFailures += 1;
       updateRetryAt = Date.now() + Math.min(
         30 * 60 * 1000, 60 * 1000 * 2 ** updateFailures);
+      // A failed check clears the prompted version
+      // (crazy328): no stale pending version survives a
+      // branch that hid the Install button.
+      pendingUpdateVersion = null;
       document.getElementById("updatetext").textContent =
         "Update check failed: " + String(e).slice(0, 200);
       document.getElementById("update").hidden = false;
@@ -249,10 +261,12 @@ const syncShellSettingsOnce = async () => {
       if (fresh.update_check !== true) {
         updateChecked = false;
         updateRetryAt = 0;
+        pendingUpdateVersion = null;
         document.getElementById("update").hidden = true;
         return;
       }
     } catch (e) {
+      pendingUpdateVersion = null;
       updateRetryAt = Date.now() + 60 * 1000;
       return;  // unknown consent: do not prompt
     }
@@ -261,12 +275,21 @@ const syncShellSettingsOnce = async () => {
       // check (the shell also drops the pending update).
       updateFailures = 0;
       updateRetryAt = 0;
+      pendingUpdateVersion = null;
       document.getElementById("update").hidden = true;
       return;
     }
     if (typeof info !== "object" ||
         typeof info.version !== "string" ||
-        !info.version.trim()) {
+        info.version.length > 64 ||
+        !/^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*))*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/
+          .test(info.version) ||
+        (info.notes !== undefined && info.notes !== null &&
+         (typeof info.notes !== "string" ||
+          info.notes.length > 10000 ||
+          /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f\u0080-\u009f\u00ad\u115f\u1160\u17b4\u17b5\u2028\u2029\u2800\u3164\uffa0\ufffc\u034f\u061c\u180e\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufe00-\ufe0f\ufeff\ufff9-\ufffb]|\udb40[\udc00-\udc7f]/
+            .test(info.notes)))) {
+      pendingUpdateVersion = null;
       updateFailures += 1;
       updateRetryAt = Date.now() + Math.min(
         30 * 60 * 1000, 60 * 1000 * 2 ** updateFailures);
@@ -278,33 +301,81 @@ const syncShellSettingsOnce = async () => {
     }
     updateFailures = 0;
     updateRetryAt = 0;
+    pendingUpdateVersion = info.version;
+    // Version/notes are publisher text shown at consent
+    // time: bidi/invisible/control characters spoof what
+    // is being installed, so notes carrying them were
+    // refused above as malformed, never stripped clean.
+    // Notes render whole (the 10000-char malformed cap
+    // is the bound): silently truncating consent text
+    // hides what the user is agreeing to install.
     document.getElementById("updatetext").textContent =
-      "Update available: JARVIS " +
-      info.version.slice(0, 64) +
-      (info.notes ? " \u2014 " + String(info.notes).slice(0, 200)
-                  : "");
+      "Update available: JARVIS " + info.version +
+      (info.notes ? " \u2014 " + info.notes : "");
     document.getElementById("installupdate").hidden = false;
     document.getElementById("update").hidden = false;
 };
 document.getElementById("dismissupdate")
   .addEventListener("click", () => {
+    pendingUpdateVersion = null;
     document.getElementById("update").hidden = true;
   });
 document.getElementById("installupdate")
   .addEventListener("click", async () => {
     const btn = document.getElementById("installupdate");
+    if (installInFlight) return;
+    // Bind this click to the prompted version: a dismiss
+    // (or a newer prompt) while consent is re-checked
+    // below must not install under this click.
+    const expectedVersion = pendingUpdateVersion;
+    if (!expectedVersion) return;
+    installInFlight = true;
+    btn.disabled = true;
     if (!window.__TAURI__) {
+      installInFlight = false;
+      btn.disabled = false;
       document.getElementById("updatetext").textContent =
         "Updates install only in the desktop shell.";
       return;
     }
-    btn.disabled = true;
+    // Consent identity at click time: update_check may
+    // have been turned off after the prompt appeared and
+    // before the next poll hid it. Unknown consent (daemon
+    // unreachable) never installs either.
+    try {
+      const fresh = (await orbState()).shell || {};
+      if (fresh.update_check !== true) {
+        pendingUpdateVersion = null;
+        installInFlight = false;
+        btn.disabled = false;
+        document.getElementById("update").hidden = true;
+        document.getElementById("updatetext").textContent =
+          "Update install cancelled: update checks are off.";
+        return;
+      }
+    } catch (e) {
+      installInFlight = false;
+      btn.disabled = false;
+      document.getElementById("updatetext").textContent =
+        "Update install not started: could not confirm " +
+        "update checks are still on.";
+      return;
+    }
+    if (pendingUpdateVersion !== expectedVersion) {
+      installInFlight = false;
+      btn.disabled = false;
+      document.getElementById("updatetext").textContent =
+        "Update install cancelled: prompt dismissed.";
+      return;
+    }
     document.getElementById("updatetext").textContent =
       "Installing update; JARVIS will restart…";
     try {
       await window.__TAURI__.core.invoke(
-        "install_pending_update");
+        "install_pending_update",
+        { expectedVersion });
     } catch (e) {
+      installInFlight = false;
       btn.disabled = false;
       document.getElementById("updatetext").textContent =
         "Update install failed: " + String(e).slice(0, 200);

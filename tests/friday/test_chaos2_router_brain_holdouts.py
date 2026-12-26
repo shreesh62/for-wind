@@ -101,7 +101,7 @@ def test_vault_status_returns_copy(tmp_path):
     svc = RouterService(profile,
                         CredentialBroker(profile, InMemoryBackend()),
                         tmp_path)
-    svc.store_key("nvidia", "nvapi-fake-test-key-123456")
+    svc.store_key("nvidia", "nvapi-7f3a9c1e8b2d4a6f9c1e3b5d7a9f2c4e")
     status = svc.vault.status("nvidia")
     assert status.saved is True
     status.saved = False

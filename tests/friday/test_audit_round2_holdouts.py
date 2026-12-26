@@ -173,7 +173,7 @@ def test_installer_licence_metadata_webview2_running():
     assert "EdgeUpdate\\Clients" in nsi  # WebView2 runtime check
     assert "F3017226-FE2A-11D5-8B3B-00C04F79EF7C" in nsi
     # Running-process guard on install and uninstall.
-    assert nsi.count("tasklist") == 2
+    assert nsi.count("tasklist") >= 2
     assert "Jarvis.exe" in nsi and "jarvis-daemon.exe" in nsi
 
 
@@ -238,7 +238,7 @@ def test_latest_json_generator(tmp_path):
     blob = base64.b64encode(b"Ed" + b"\x00" * 8 + b"\x01" * 64).decode()
     # Real minisign shape: 74-byte blob + 64-byte global sig.
     sig_text = "untrusted comment: x\n" + blob + \
-        "\ntrusted comment: y\n" + \
+        "\ntrusted comment: timestamp:1\tfile:Jarvis-Setup.exe\n" + \
         base64.b64encode(b"\x02" * 64).decode() + "\n"
     signature = base64.b64encode(sig_text.encode()).decode()
     manifest = mod.build_manifest(

@@ -515,6 +515,13 @@ def _fingerprint(path: str) -> str:
         # watched file (could be a multi-GB log) to hash 64 KiB.
         from friday.bounded_io import read_prefix
         head = read_prefix(p, 65536)[0] if p.is_file() else b""
+        tail = b""
+        if p.is_file() and stat.st_size > 65536:
+            # Hash the tail too: a same-size change past the
+            # prefix (mtime restored) is content, not ctime.
+            with p.open("rb") as fh:
+                fh.seek(max(0, stat.st_size - 65536))
+                tail = fh.read(65536)
     except FileNotFoundError:
         return "missing"
     except (OSError, ValueError) as exc:
@@ -522,13 +529,14 @@ def _fingerprint(path: str) -> str:
         # fire the watcher on a permission error and then
         # again when access returns, with no honest signal.
         return f"unreadable:{type(exc).__name__}"
-    digest = hashlib.sha256(head).hexdigest()[:16]
-    # mtime_ns + ctime_ns + inode: a same-size tail change
-    # past the hashed prefix within one second (or with the
-    # mtime restored) still changes ctime, which userland
-    # cannot set back. Format change fires each watcher
-    # once after upgrade; a missed change is worse.
-    return (f"{stat.st_mtime_ns}:{stat.st_ctime_ns}:"
+    digest = hashlib.sha256(head + tail).hexdigest()[:16]
+    # mtime_ns + inode + size + head/tail digest.  ctime_ns
+    # is excluded: it settles asynchronously after a write
+    # (and moves on atime/metadata touches), so including
+    # it made unchanged watchers fire on themselves under
+    # load.  Format change fires each watcher once after
+    # upgrade; a missed change is worse.
+    return (f"{stat.st_mtime_ns}:"
             f"{stat.st_ino}:{stat.st_size}:{digest}")
 
 
@@ -961,7 +969,18 @@ class Scheduler:
 
     def snooze(self, job_id: str,
                delay_seconds: float) -> Optional[Job]:
-        """Delay the next occurrence, preserving the schedule.
+        """Delay the next occurrence (positive only)."""
+        if isinstance(delay_seconds, bool) \
+                or not isinstance(delay_seconds, (int, float)) \
+                or not _is_finite_number(delay_seconds) \
+                or not 1 <= float(delay_seconds) \
+                <= 366 * 86400:
+            raise ValueError("snooze delay out of range")
+        return self.shift_next(job_id, delay_seconds)
+
+    def shift_next(self, job_id: str,
+                   delay_seconds: float) -> Optional[Job]:
+        """Shift the next occurrence, preserving schedule.
 
         Snoozing a recurring job shifts only its next_run;
         converting it to a one-shot (the old conversation
@@ -969,11 +988,17 @@ class Scheduler:
         firing. _advance recomputes the following occurrence
         from the unchanged schedule fields, so the cadence
         resumes. Returns None for a missing/inactive job or
-        a watcher (no timed occurrence to delay)."""
+        a watcher (no timed occurrence to delay). A negative
+        delay is an earlier-move (crazy231: "ek tas aadhi
+        kar"), never into the past; snooze() itself stays
+        positive-only."""
+
         if isinstance(delay_seconds, bool) \
                 or not isinstance(delay_seconds, (int, float)) \
                 or not _is_finite_number(delay_seconds) \
-                or not 1 <= float(delay_seconds) <= 366 * 86400:
+                or float(delay_seconds) == 0 \
+                or not -366 * 86400 <= float(delay_seconds) \
+                <= 366 * 86400:
             raise ValueError("snooze delay out of range")
         if not isinstance(job_id, str) or len(job_id) > 128:
             return None
@@ -995,10 +1020,20 @@ class Scheduler:
                 and claim_until > self._now()) else None
             # Extending a paused timer grows its frozen
             # remaining time; max(now, ...) would erase it.
-            job.next_run = (job.next_run
-                            if job.status == "paused" else
-                            max(self._now(), job.next_run)) \
-                + float(delay_seconds)
+            _base231 = (job.next_run
+                        if job.status == "paused" else
+                        max(self._now(), job.next_run))
+            if float(delay_seconds) < 0 and (
+                    (job.status != "paused" and
+                     _base231 + float(delay_seconds)
+                     <= self._now())
+                    or (job.status == "paused" and
+                        job.paused_at is not None and
+                        _base231 + float(delay_seconds)
+                        <= job.paused_at)):
+                raise ValueError(
+                    "earlier move would land in the past")
+            job.next_run = _base231 + float(delay_seconds)
             _check_epoch(job.next_run, "job next_run")
             if getattr(job, "ends_at", None) is not None and \
                     job.next_run > job.ends_at:
@@ -1734,6 +1769,13 @@ class Scheduler:
             else:
                 trigger = "due"
                 missed = now - job.next_run > self._grace()
+                if missed:
+                    # Catch-up honesty (crazy175): a job
+                    # firing long after its time (machine
+                    # off / clock jump) is labelled missed/
+                    # late in the result and notification,
+                    # never presented as on-time.
+                    trigger = "missed"
                 if missed and job.missed_policy == "skip":
                     if not self._claim(job, now):
                         results.append(
@@ -1882,6 +1924,10 @@ class Scheduler:
                 return {"job": job.id, "goal": goal,
                         "status": "superseded", "detail": detail,
                         "trigger": trigger}
+            if trigger == "missed":
+                detail = ("missed/late catch-up: scheduled "
+                          "time guzar chuka tha, ab chalaya. "
+                          + detail).strip()
             self._notify_safe(
                 f"Scheduled task {status}: {goal}", detail)
             return {"job": job.id, "goal": goal, "status": status,

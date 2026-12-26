@@ -335,8 +335,15 @@ def parse_strict_json(text):
             obj[key] = value
         return obj
 
+    def _finite_float(value):
+        number = float(value)
+        if not _is_finite_number(number):
+            raise ValueError("non-finite JSON number")
+        return number
+
     return json.loads(
         text, parse_constant=_no_constant,
+        parse_float=_finite_float,
         object_pairs_hook=_no_duplicates)
 
 
@@ -356,20 +363,113 @@ def _json_depth_ok(value, depth=0) -> bool:
 
 _COST_KEYS = frozenset({
     "cost", "total_cost", "cost_usd", "price", "charge",
-    "amount_charged", "billed", "billing_amount"})
+    "amount_charged", "billed", "billing_amount",
+    "credits", "credits_used", "total_credits", "fee", "fees",
+    "spent", "debit", "deducted", "amount_due", "balance_due",
+    "usd", "dollars", "inr", "rupees", "eur", "gbp",
+    "invoice_total", "grand_total", "subtotal", "net_total",
+    "gross_total", "spend", "outlay", "disbursement",
+    "remittance", "expenditure", "arrears", "dues",
+    "overdraft", "liability", "emi", "instalment",
+    "installment", "mortgage", "penalty", "commission",
+    "royalty", "tuition", "fare", "toll",
+    "rent", "lease", "deposit", "advance", "retainer",
+    "interest", "principal", "dividend", "fine",
+    "damages", "compensation", "payout", "wages",
+    "salary", "bonus", "stipend", "allowance",
+    "honorarium", "gratuity", "severance", "pension",
+    "annuity", "deductible", "copay", "downpayment"})
 
 _COST_CONTAINERS = frozenset({
     "usage", "billing", "pricing", "meta", "metadata",
-    "invoice"})
+    "invoice", "data", "result", "payment", "charges",
+    "receipt", "transaction", "ledger", "statement",
+    "checkout", "order", "billing_details",
+    "payment_details", "charges_breakdown", "wallet",
+    "subscription", "tariff", "metering", "settlement",
+    "expenditure", "finance", "cashier", "purse", "till",
+    "account", "response", "escrow", "tab", "folio",
+    "chargeback", "debit_note", "credit_note", "arrears",
+    "dues", "overdraft", "liability", "emi", "instalment",
+    "installment", "mortgage", "penalty", "commission",
+    "royalty", "tuition", "fare", "toll",
+    "rent", "lease", "deposit", "advance", "retainer",
+    "interest", "principal", "dividend", "fine",
+    "damages", "compensation", "payout", "wages",
+    "salary", "bonus", "stipend", "allowance",
+    "honorarium", "gratuity", "severance", "pension",
+    "annuity", "deductible", "copay", "downpayment"})
+
+# Compound containers (billing_summary, invoice_details,
+# usage_details, price_details) carry the same billing fact:
+# a money token anywhere in the container name counts.
+_MONEY_TOKENS = frozenset({
+    "billing", "invoice", "payment", "usage", "cost",
+    "price", "charge", "charges", "wallet", "tariff",
+    "receipt", "ledger", "checkout", "subscription",
+    "metering", "settlement", "expenditure", "escrow",
+    "chargeback", "folio", "spend", "outlay", "arrears",
+    "dues", "overdraft", "liability", "emi", "instalment",
+    "installment", "mortgage", "penalty", "commission",
+    "royalty", "tuition", "fare", "toll",
+    "rent", "lease", "deposit", "advance", "retainer",
+    "interest", "principal", "dividend", "fine",
+    "damages", "compensation", "payout", "wages",
+    "salary", "bonus", "stipend", "allowance",
+    "honorarium", "gratuity", "severance", "pension",
+    "annuity", "deductible", "copay", "downpayment"})
+
+
+def _cost_container(canon) -> bool:
+    return canon in _COST_CONTAINERS or bool(
+        set(canon.split("_")) & _MONEY_TOKENS)
+
+
+def _money_container(canon) -> bool:
+    # Bare numeric leaves are money inside these, token
+    # counts inside usage/meta/data wrappers.
+    return canon not in ("usage", "meta", "metadata",
+                         "data", "result", "account",
+                         "response") and \
+        _cost_container(canon)
 
 
 def _cost_key(key) -> bool:
     canon = _canon(key)
+    # A remaining balance is not a charge: credits_remaining
+    # beside a free answer is account state, not reroute proof.
+    if canon.endswith(("_remaining", "_balance")):
+        return False
     return canon in _COST_KEYS or canon.startswith((
         "cost_", "price_", "charge_", "charged_", "billed_",
-        "billing_", "usd_")) or canon.endswith((
-        "_cost", "_price", "_usd", "_charged")) \
-        or canon in ("charged", "amount", "total")
+        "billing_", "usd_", "credits_", "fee_", "spent_",
+        "spend_", "outlay_", "debit_", "deducted_",
+        "amount_", "wallet_debit")) \
+        or canon.endswith((
+            "_cost", "_price", "_usd", "_charged", "_charge",
+            "_credits", "_fee", "_due", "_spent", "_spend",
+            "_debit", "_deducted", "_amount", "_billed",
+            "_outlay", "_expenditure")) \
+        or canon in ("charged", "amount", "total", "tax",
+                     "vat", "gst", "surcharge", "gross",
+                     "net", "payable", "owed", "outstanding",
+                     "premium", "tariff", "levy", "cess",
+                     "charges", "chargeback") \
+        or bool(set(canon.split("_")) & {
+            "payable", "owed", "outstanding", "premium",
+            "tariff", "levy", "cess", "spend", "outlay",
+            "disbursement", "remittance", "arrears", "dues",
+            "overdraft", "liability", "emi", "instalment",
+            "installment", "mortgage", "penalty",
+            "commission", "royalty", "tuition", "fare",
+            "toll", "rent", "lease", "deposit", "advance",
+            "retainer", "interest", "principal", "dividend",
+            "fine", "damages", "compensation", "payout",
+            "wages",
+            "salary", "bonus", "stipend", "allowance",
+            "honorarium", "gratuity", "severance",
+            "pension", "annuity", "deductible",
+            "copay", "downpayment"})
 
 
 def _positive_number(value, depth=0) -> bool:
@@ -388,10 +488,19 @@ def _positive_number(value, depth=0) -> bool:
             return False
     if isinstance(value, (int, float)) \
             and not isinstance(value, bool):
-        return _is_finite_number(value) and value > 0
+        # A non-finite cost is corrupt paid evidence, not a
+        # zero: Infinity/NaN beside a free answer must not
+        # read as "nothing charged".
+        return not _is_finite_number(value) or value > 0
     if isinstance(value, dict):
+        # A nested remaining/balance leaf is account state,
+        # not a charge (credits:{remaining:5}).
         return any(_positive_number(item, depth + 1)
-                   for item in list(value.values())[:64])
+                   for key, item in list(value.items())[:64]
+                   if not _canon(key).endswith(
+                       ("_remaining", "_balance"))
+                   and _canon(key) not in (
+                       "remaining", "balance"))
     if isinstance(value, (list, tuple)):
         return any(_positive_number(item, depth + 1)
                    for item in list(value)[:64])
@@ -410,8 +519,13 @@ def _positive_cost(value, depth=0, _in_container=False,
     if depth > 5:
         return False
     if isinstance(value, (list, tuple)):
-        return _in_container and any(
-            _positive_cost(item, depth + 1, True, _money)
+        # A list of billing fragments (extra:[{wallet:{...}}])
+        # carries the same fact; each element is judged on
+        # its own container/cost keys, so a choices list
+        # (message/tool data) is not billing evidence.
+        return any(
+            _positive_cost(item, depth + 1, _in_container,
+                           _money)
             for item in list(value)[:64])
     if not isinstance(value, dict):
         # Bare numeric leaf inside a pricing/billing
@@ -420,25 +534,81 @@ def _positive_cost(value, depth=0, _in_container=False,
         return _money and _positive_number(value, depth + 1)
     for key, item in list(value.items())[:64]:
         canon = _canon(key)
-        if canon in _COST_CONTAINERS and isinstance(
+        if _cost_container(canon) and isinstance(
                 item, (dict, list, tuple)):
             if _positive_cost(
                     item, depth + 1, True,
-                    _money or canon in ("pricing", "billing",
-                                        "invoice")):
+                    _money or _money_container(canon)):
                 return True
         elif _cost_key(key) and (
                 _in_container or canon in _COST_KEYS
-                or canon.startswith("cost_")):
-            if _positive_number(item, depth + 1):
+                or canon.startswith("cost_")
+                # A compound money key at the top level
+                # (interest_charged) is billing evidence;
+                # deeper caller data is not judged so.
+                or depth == 0 and bool(
+                    set(canon.split("_")) & _MONEY_TOKENS)):
+            # Leaf depth is relative to the leaf: wrapper
+            # depth already bounded above must not eat the
+            # number check (a:{b:{c:{billing:{total:5}}}}).
+            if _positive_number(item):
                 return True
         elif _in_container and isinstance(
                 item, (dict, list, tuple)):
             if _positive_cost(item, depth + 1, True, _money):
                 return True
-        elif _money and _positive_number(item, depth + 1):
+        elif isinstance(item, (list, tuple)):
+            if _positive_cost(item, depth + 1, False, False):
+                return True
+        elif isinstance(item, dict):
+            # A billing container nested under plain
+            # envelope keys (extra:{deep:{wallet:...}}) is
+            # the same paid fact with extra wrappers.
+            if _positive_cost(item, depth + 1, False, False):
+                return True
+        elif _money and _positive_number(item):
             return True
     return False
+
+
+_IDENTITY_KEYS = frozenset({
+    "name", "id", "provider", "upstream", "served_by",
+    "host", "vendor", "slug", "provider_name",
+    "upstream_name", "company", "organization",
+    "organisation", "hosted_by", "powered_by", "engine",
+    "backend", "partner", "via", "endpoint", "url",
+    "base_url", "owner", "owned_by", "operator",
+    "platform", "deployment", "gateway", "runtime",
+    "cluster", "provider_id", "display_name", "label",
+    "title", "served_via", "routed_via", "relay",
+    "processor", "supplier", "reseller", "aggregator",
+    "origin", "source", "channel", "route", "routing",
+    "inference", "hosting", "server", "selected", "target",
+    "chosen", "carrier", "distributor", "intermediary",
+    "broker", "proxy", "mirror", "node", "instance",
+    "worker", "runner", "compute", "agent", "delegate",
+    "dispatcher", "router", "bridge", "pipeline",
+    "conduit", "orchestrator", "coordinator", "handler",
+    "executor", "steward", "custodian", "foreman",
+    "envoy", "liaison", "emissary", "caretaker",
+    "gatekeeper", "concierge", "attendant", "usher",
+    "porter"})
+
+
+def _identity_key(canon) -> bool:
+    # actual_provider / effective_provider / x_provider and
+    # every other *_provider spelling is the same identity
+    # fact as provider itself; a provider token anywhere in
+    # the key (x_provider_name) and *_engine spellings
+    # (serving_engine) carry the same upstream fact.
+    if canon in _IDENTITY_KEYS or \
+            canon.endswith(("_provider", "_engine")) or \
+            "provider" in canon.split("_"):
+        return True
+    # vendor_name / served_by_name / model_name spell the
+    # same identity fact with a _name suffix.
+    return canon.endswith("_name") and \
+        canon[:-5] in _IDENTITY_KEYS | {"model"}
 
 
 def _provider_is_groq(value, depth=0) -> bool:
@@ -453,9 +623,7 @@ def _provider_is_groq(value, depth=0) -> bool:
         return any(
             _provider_is_groq(item, depth + 1)
             for key, item in list(value.items())[:32]
-            if _canon(key) in (
-                "name", "id", "provider", "upstream",
-                "upstream_provider", "served_by", "host"))
+            if _identity_key(_canon(key)))
     if isinstance(value, (list, tuple)):
         return any(_provider_is_groq(item, depth + 1)
                    for item in list(value)[:32])
@@ -465,10 +633,70 @@ def _provider_is_groq(value, depth=0) -> bool:
 def _body_provider_is_groq(body) -> bool:
     if not isinstance(body, dict):
         return False
-    return any(
-        _provider_is_groq(body.get(key))
-        for key in ("provider", "upstream_provider",
-                    "upstream", "served_by"))
+    if model_id_is_groq(body.get("model")):
+        return True
+    # Identity keys match by canon, so x-provider / servedBy
+    # spellings count; gateway/runtime/inference/deployment
+    # containers carry the same upstream fact.
+    if any(_provider_is_groq(value)
+           for key, value in list(body.items())[:64]
+           if _identity_key(_canon(key))):
+        return True
+    # Identity nested under envelope wrappers (meta/data/
+    # result/response/headers, doubly wrapped included) is
+    # the same upstream fact with extra envelopes.
+    def _wrapped(value, depth=0):
+        if depth > 4 or not isinstance(value, dict):
+            return False
+        for key, item in list(value.items())[:64]:
+            if _identity_key(_canon(key)) and \
+                    _provider_is_groq(item):
+                return True
+            if _canon(key) in ("meta", "metadata", "data",
+                               "result", "response",
+                               "headers", "envelope",
+                               "payload", "output",
+                               "completion", "trace",
+                               "debug", "wrapper",
+                               "context", "info", "details",
+                               "attributes", "extra", "inner",
+                               "body", "record", "event",
+                               "shell", "packet", "bundle",
+                               "container", "layer", "module",
+                               "component", "segment", "section",
+                               "frame", "capsule", "parcel",
+                               "pouch", "crate", "carton",
+                               "basket", "hamper", "tray",
+                               "drawer", "locker",
+                               "cabinet") and \
+                    _wrapped(item, depth + 1):
+                return True
+        return False
+
+    return _wrapped(body)
+
+
+def _headers_reroute(headers, *, free_requested) -> bool:
+    """Reroute evidence rides response headers too: an
+    x-provider naming Groq, or a positive x-cost beside a
+    free request, is the paid/refused upstream telling the
+    truth outside the body. Rate-limit/request-id headers
+    are account state, not reroute proof."""
+    if not isinstance(headers, dict):
+        return False
+    for key, value in list(headers.items())[:128]:
+        if not isinstance(key, str) or \
+                not isinstance(value, (str, int, float)):
+            continue
+        canon = _canon(key)
+        name = canon[2:] if canon.startswith("x_") else canon
+        if _identity_key(name) and isinstance(value, str) \
+                and "groq" in _canon(value).replace("_", ""):
+            return True
+        if free_requested and _cost_key(name) and \
+                _positive_number(value):
+            return True
+    return False
 
 
 def parse_sse_lines(lines, requested_model=""):
@@ -477,6 +705,8 @@ def parse_sse_lines(lines, requested_model=""):
     _count = 0
     _total_chars = 0
     _finished = False
+    _event_error = False
+    _pending = None
     for line in lines:
         _count += 1
         if _count > 100000:
@@ -485,18 +715,50 @@ def parse_sse_lines(lines, requested_model=""):
             raise StreamError("stream malformed event", status=0)
         if isinstance(line, bytes):
             line = line.decode("utf-8", "replace")
-        line = line.strip()
+        if len(line) > 1_000_000:
+            raise StreamError("stream event too large", status=0)
+        line = line.strip().lstrip("\ufeff").strip()
+        if not line:
+            if _pending is not None:
+                raise StreamError(
+                    "stream malformed event", status=0)
+            continue
+        if line.startswith("event:"):
+            if _pending is not None:
+                raise StreamError(
+                    "stream malformed event", status=0)
+            # An explicit error event is a failed stream even
+            # when its data payload carries no error object.
+            _event_error = _canon(line[6:]) == "error"
+            continue
         if not line.startswith("data:"):
             continue
-        data = line[5:].strip()
+        # A BOM riding inside the data payload is the same
+        # stream-start marker, not payload corruption.
+        data = line[5:].strip().lstrip("\ufeff").strip()
+        if _event_error:
+            raise StreamError("stream error event", status=0)
         if data == "[DONE]":
+            if _pending is not None:
+                raise StreamError(
+                    "stream malformed event", status=0)
             return
+        # SSE allows one event split over consecutive data:
+        # lines; join until the payload parses as strict
+        # JSON (duplicate keys / Infinity / NaN never parse,
+        # so corrupt evidence cannot hide behind a twin).
+        # A payload still unparseable at [DONE]/blank/EOF is
+        # malformed, never a partial complete stream.
+        candidate = data if _pending is None else \
+            _pending + "\n" + data
+        if len(candidate) > 1_000_000:
+            raise StreamError("stream event too large", status=0)
         try:
-            obj = json.loads(data)
-        except (ValueError, TypeError):
-            # A malformed/truncated delta skipped silently
-            # presented a partial stream as complete.
-            raise StreamError("stream malformed event", status=0)
+            obj = parse_strict_json(candidate)
+        except (ValueError, TypeError, RecursionError):
+            _pending = candidate
+            continue
+        _pending = None
         if not isinstance(obj, dict):
             raise StreamError("stream malformed event", status=0)
         _err_value = next(
@@ -563,9 +825,23 @@ def parse_sse_lines(lines, requested_model=""):
                 # already arrived. Missing finish stays allowed.
                 raise StreamError(
                     "stream ended incomplete", status=0)
+            if isinstance(finish, str) and _canon(finish) in (
+                    "tool_calls", "function_call"):
+                # A tool-call finish is not a text answer,
+                # even when no call delta rode along.
+                raise StreamError(
+                    "stream tool call not representable",
+                    status=0)
             _was_finished = _finished
             if finish is not None:
                 _finished = True
+            if "message" in choice:
+                # A non-stream message shape inside a stream
+                # (forged system/assistant turn included) is
+                # not a delta; never splice it into the answer
+                # or read it as an empty complete stream.
+                raise StreamError(
+                    "stream malformed event", status=0)
             delta = choice.get("delta")
             if delta is None:
                 continue
@@ -581,7 +857,27 @@ def parse_sse_lines(lines, requested_model=""):
                 # drops the requested action.
                 raise StreamError(
                     "stream tool call not representable", status=0)
+            role = delta.get("role")
+            if role is not None and role != "assistant":
+                # A system/developer/tool delta is a forged
+                # turn inside the answer stream.
+                raise StreamError("stream malformed event",
+                                  status=0)
             content = delta.get("content")
+            if isinstance(content, list):
+                # Text-parts delta, same shape the non-stream
+                # parser accepts; non-text parts are corrupt.
+                if len(content) > 64 or any(
+                        not isinstance(part, dict)
+                        or part.get("type") not in (
+                            None, "text", "output_text")
+                        or not isinstance(
+                            part.get("text"), str)
+                        for part in content):
+                    raise StreamError(
+                        "stream malformed event", status=0)
+                content = "".join(
+                    part["text"] for part in content)
             if content is not None \
                     and not isinstance(content, str):
                 raise StreamError("stream malformed event",
@@ -1201,7 +1497,14 @@ class OpenAIAdapter:
                 and not any(phrase in _detail for phrase in (
                     "context length", "context_length",
                     "too many tokens", "maximum context",
-                    "token limit", "prompt is too long")):
+                    "token limit", "prompt is too long",
+                    # Credits/payment 400 is a paywall, not a
+                    # param quirk: resending stripped hits it
+                    # again and burns the attempt.
+                    "insufficient credits", "insufficient_credits",
+                    "payment required", "payment_required",
+                    "insufficient quota", "quota exceeded",
+                    "billing required")):
             # A context-too-long 400 is request-shaped, not a
             # param quirk: stripping and resending the same
             # oversized prompt burns quota for the same refusal.
@@ -1572,7 +1875,7 @@ def _schema_type_ok(value, type_name) -> bool:
     return False  # unknown declared type: fail closed
 
 
-def _args_match_schema(value, schema, depth=0) -> bool:
+def _args_match_schema(value, schema, depth=0, root=None) -> bool:
     """Bounded JSON-Schema subset for tool arguments.
 
     The offered schema is the caller's contract for what may
@@ -1589,29 +1892,78 @@ def _args_match_schema(value, schema, depth=0) -> bool:
         return schema
     if not isinstance(schema, dict):
         return False
-    if "const" in schema and value != schema["const"]:
+    def _strict_equal(left, right):
+        # JSON true is not the number 1 (Python == says it
+        # is): a bool/int swap is a different argument, at
+        # any nesting depth. Numbers compare numerically.
+        if isinstance(left, bool) or isinstance(right, bool):
+            return type(left) is type(right) and left == right
+        if isinstance(left, dict) and isinstance(right, dict):
+            return set(left) == set(right) and all(
+                _strict_equal(left[k], right[k]) for k in left)
+        if isinstance(left, (list, tuple)) and isinstance(
+                right, (list, tuple)):
+            return len(left) == len(right) and all(
+                _strict_equal(a, b)
+                for a, b in zip(left, right))
+        if isinstance(left, (dict, list, tuple)) or isinstance(
+                right, (dict, list, tuple)):
+            return False
+        return left == right
+
+    if root is None:
+        root = schema
+    if "$ref" in schema:
+        # Only a local pointer into the offered schema can
+        # be honoured; an external/unresolvable ref is a
+        # contract we cannot check, so it fails closed.
+        ref = schema["$ref"]
+        target = root
+        if not isinstance(ref, str) or not ref.startswith("#/"):
+            return False
+        for part in ref[2:].split("/"):
+            part = part.replace("~1", "/").replace("~0", "~")
+            if isinstance(target, dict) and part in target:
+                target = target[part]
+            elif isinstance(target, (list, tuple)) and \
+                    part.isdigit() and int(part) < len(target):
+                target = target[int(part)]
+            else:
+                return False
+        if not _args_match_schema(value, target, depth + 1, root):
+            return False
+
+    if "const" in schema and not _strict_equal(
+            value, schema["const"]):
         return False
     enum = schema.get("enum")
     if enum is not None:
-        if not isinstance(enum, (list, tuple)) \
-                or value not in enum:
+        if not isinstance(enum, (list, tuple)) or not any(
+                _strict_equal(value, option)
+                for option in enum[:1024]):
+            return False
+    if "if" in schema:
+        branch = "then" if _args_match_schema(
+            value, schema["if"], depth + 1, root) else "else"
+        if branch in schema and not _args_match_schema(
+                value, schema[branch], depth + 1, root):
             return False
     for key, combiner in (("allOf", all), ("anyOf", any)):
         subs = schema.get(key)
         if subs is not None:
             if not isinstance(subs, (list, tuple)) or not subs \
                     or not combiner(
-                        _args_match_schema(value, sub, depth + 1)
+                        _args_match_schema(value, sub, depth + 1, root)
                         for sub in subs[:32]):
                 return False
     one_of = schema.get("oneOf")
     if one_of is not None:
         if not isinstance(one_of, (list, tuple)) or sum(
                 1 for sub in one_of[:32]
-                if _args_match_schema(value, sub, depth + 1)) != 1:
+                if _args_match_schema(value, sub, depth + 1, root)) != 1:
             return False
     if "not" in schema and _args_match_schema(
-            value, schema["not"], depth + 1):
+            value, schema["not"], depth + 1, root):
         return False
     declared = schema.get("type")
     if declared is not None:
@@ -1636,7 +1988,7 @@ def _args_match_schema(value, schema, depth=0) -> bool:
         multiple = schema.get("multipleOf")
         if multiple is not None:
             if not _is_finite_number(multiple) \
-                    or float(multiple) == 0:
+                    or float(multiple) <= 0:
                 return False
             quotient = float(value) / float(multiple)
             if abs(quotient - round(quotient)) > 1e-9:
@@ -1648,7 +2000,7 @@ def _args_match_schema(value, schema, depth=0) -> bool:
             bound = schema.get(key)
             if bound is not None:
                 if not isinstance(bound, int) \
-                        or isinstance(bound, bool) \
+                        or isinstance(bound, bool) or bound < 0 \
                         or not check(value, bound):
                     return False
         pattern = schema.get("pattern")
@@ -1662,6 +2014,250 @@ def _args_match_schema(value, schema, depth=0) -> bool:
                     return False
             except _re.error:
                 return False
+        _decoded = None
+        encoding = schema.get("contentEncoding")
+        if isinstance(encoding, str):
+            # Encoding names are case-insensitive spellings
+            # of one contract (BASE64 is base64).
+            encoding = encoding.strip().lower().replace(
+                "_", "-")
+            # MIME alias spellings are the same contract.
+            encoding = {"base-64": "base64",
+                        "x-base64": "base64",
+                        "x-base-64": "base64",
+                        "b64": "base64",
+                        "base64-url": "base64url",
+                        "urlsafe-base64": "base64url",
+                        "base-32": "base32",
+                        "base32-hex": "base32hex",
+                        "base-16": "base16",
+                        "7-bit": "7bit",
+                        "8-bit": "8bit"}.get(
+                            encoding, encoding)
+        if isinstance(encoding, str) and encoding in (
+                "base64", "base32", "base16", "base64url",
+                "quoted-printable", "7bit", "8bit",
+                "binary", "base32hex", "uuencode",
+                "x-uuencode", "x-uue"):
+            # Declared content encoding is part of the
+            # contract: undecodable bytes were not the
+            # offered call.
+            import base64 as _b64
+            import binascii as _binascii
+            try:
+                # contentMediaType/contentSchema judge the
+                # decoded content, so keep the decoded text.
+                if encoding == "base64":
+                    _decoded = _b64.b64decode(
+                        value, validate=True)
+                elif encoding == "base64url":
+                    import re as _re_enc
+                    if not _re_enc.fullmatch(
+                            r"[A-Za-z0-9_-]*={0,2}", value):
+                        return False
+                    _decoded = _b64.b64decode(
+                        value + "=" * (-len(value) % 4),
+                        altchars=b"-_", validate=True)
+                elif encoding == "quoted-printable":
+                    import quopri as _quopri
+                    import re as _re_enc
+                    if _re_enc.search(
+                            r"=(?![0-9A-Fa-f]{2})", value):
+                        return False
+                    _decoded = _quopri.decodestring(
+                        value.encode("ascii"))
+                elif encoding in ("7bit", "8bit", "binary"):
+                    _decoded = value.encode(
+                        "ascii" if encoding == "7bit"
+                        else "latin-1")
+                elif encoding == "base32":
+                    _decoded = _b64.b32decode(value)
+                elif encoding == "base32hex":
+                    _decoded = _b64.b32hexdecode(value)
+                elif encoding in ("uuencode", "x-uuencode",
+                                  "x-uue"):
+                    _decoded = _binascii.a2b_uu(
+                        value.encode("ascii"))
+                else:
+                    _decoded = _b64.b16decode(value)
+            except (_binascii.Error, ValueError,
+                    UnicodeEncodeError, UnicodeDecodeError):
+                return False
+        media = schema.get("contentMediaType")
+        if isinstance(media, str):
+            # Declared media type is part of the contract: a
+            # JSON-typed argument that is not JSON (strict:
+            # no duplicate keys / non-finite numbers) was not
+            # the offered call. Other media stay annotations.
+            media = media.split(";")[0].strip().lower()
+            if media in ("application/json", "text/json",
+                         "application/x-json",
+                         "text/x-json") or \
+                    media.endswith("+json") or \
+                    schema.get("contentSchema") is not None:
+                try:
+                    parsed = parse_strict_json(
+                        _decoded.decode("utf-8")
+                        if isinstance(_decoded, bytes)
+                        else value)
+                except (ValueError, TypeError,
+                        RecursionError, UnicodeDecodeError):
+                    return False
+                # contentSchema is the contract for the
+                # decoded JSON value, not an annotation: a
+                # JSON string decoding to the wrong shape
+                # was not the offered call.
+                content_schema = schema.get("contentSchema")
+                if content_schema is not None and not \
+                        _args_match_schema(
+                            parsed, content_schema,
+                            depth + 1, root):
+                    return False
+        elif schema.get("contentSchema") is not None:
+            # A declared contentSchema is the contract for
+            # the decoded content even when no media type
+            # rides along: decoded non-JSON, or JSON of the
+            # wrong shape, was not the offered call.
+            try:
+                parsed = parse_strict_json(
+                    _decoded.decode("utf-8")
+                    if isinstance(_decoded, bytes) else value)
+            except (ValueError, TypeError,
+                    RecursionError, UnicodeDecodeError):
+                return False
+            if not _args_match_schema(
+                    parsed, schema["contentSchema"],
+                    depth + 1, root):
+                return False
+        fmt = schema.get("format")
+        if isinstance(fmt, str):
+            # Format names are case/underscore spellings of
+            # one contract (Email, DATE, date_time).
+            fmt = fmt.strip().lower().replace("_", "-")
+        if isinstance(fmt, str) and fmt in (
+                "email", "idn-email", "date", "date-time",
+                "time", "uri", "url", "uri-reference",
+                "uri-template", "uuid", "ipv4", "ipv6",
+                "hostname", "duration", "regex",
+                "json-pointer", "relative-json-pointer",
+                "byte"):
+            # A declared format is part of the contract: an
+            # email argument that is not an email has not
+            # made the offered call. Unknown formats stay
+            # annotations.
+            import re as _re2
+            ok = False
+            if fmt in ("email", "idn-email"):
+                ok = bool(_re2.fullmatch(
+                    r"[^@\s]{1,64}@[^@\s]{1,255}\.[^@\s]{2,}",
+                    value))
+            elif fmt == "date":
+                import datetime as _dt
+                try:
+                    ok = bool(_re2.fullmatch(
+                        r"\d{4}-\d{2}-\d{2}", value)) and \
+                        _dt.date.fromisoformat(value) is not None
+                except ValueError:
+                    ok = False
+            elif fmt == "date-time":
+                import datetime as _dt
+                try:
+                    ok = "T" in value and _dt.datetime.fromisoformat(
+                        value.replace("Z", "+00:00")) is not None
+                except ValueError:
+                    ok = False
+            elif fmt == "time":
+                ok = bool(_re2.fullmatch(
+                    r"([01]\d|2[0-3]):[0-5]\d"
+                    r"(:[0-5]\d(\.\d+)?)?"
+                    r"([zZ]|[+-]\d{2}:?\d{2})?", value))
+            elif fmt in ("uri", "url"):
+                from urllib.parse import urlparse as _up
+                parsed = _up(value)
+                ok = bool(parsed.scheme and parsed.netloc) \
+                    and not any(c.isspace() for c in value)
+            elif fmt == "uuid":
+                import uuid as _uuid
+                try:
+                    ok = str(_uuid.UUID(value)) == value.lower()
+                except (ValueError, AttributeError):
+                    ok = False
+            elif fmt in ("ipv4", "ipv6"):
+                import ipaddress as _ip
+                try:
+                    addr = _ip.ip_address(value)
+                    ok = addr.version == (4 if fmt == "ipv4" else 6)
+                except ValueError:
+                    ok = False
+            elif fmt == "duration":
+                # ISO 8601 duration: P..Y..M..DT..H..M..S /
+                # P..W, at least one component, T needs one.
+                ok = bool(_re2.fullmatch(
+                    r"P(?:\d+(?:[.,]\d+)?Y)?"
+                    r"(?:\d+(?:[.,]\d+)?M)?"
+                    r"(?:\d+(?:[.,]\d+)?W)?"
+                    r"(?:\d+(?:[.,]\d+)?D)?"
+                    r"(?:T(?:\d+(?:[.,]\d+)?H)?"
+                    r"(?:\d+(?:[.,]\d+)?M)?"
+                    r"(?:\d+(?:[.,]\d+)?S)?)?", value)) \
+                    and any(c.isdigit() for c in value) \
+                    and not value.endswith("T")
+            elif fmt == "regex":
+                try:
+                    ok = len(value) <= 512 and \
+                        _re2.compile(value) is not None
+                except _re2.error:
+                    ok = False
+            elif fmt == "json-pointer":
+                # RFC 6901: empty, or /-separated reference
+                # tokens with ~0/~1 escapes only.
+                ok = value == "" or (
+                    value.startswith("/")
+                    and not _re2.search(r"~(?![01])", value))
+            elif fmt == "uri-reference":
+                from urllib.parse import urlparse as _up2
+                try:
+                    _up2(value)
+                    ok = bool(value) and not any(
+                        c.isspace() or c in '<>"{}|\\^`'
+                        for c in value)
+                except ValueError:
+                    ok = False
+            elif fmt == "uri-template":
+                # RFC 6570: balanced {...} expressions, no
+                # bare braces/spaces outside them.
+                ok = bool(value) and not any(
+                    c.isspace() for c in value)
+                _depth = 0
+                for _ch in value:
+                    if _ch == "{":
+                        _depth += 1
+                    elif _ch == "}":
+                        _depth -= 1
+                    if _depth < 0 or _depth > 1:
+                        ok = False
+                        break
+                ok = ok and _depth == 0 and "{}" not in value
+            elif fmt == "relative-json-pointer":
+                ok = bool(_re2.fullmatch(
+                    r"(?:0|[1-9]\d*)(?:#|(?:/(?:[^~/]|~[01])*)*)?",
+                    value))
+            elif fmt == "byte":
+                import base64 as _b64f
+                import binascii as _binf
+                try:
+                    _b64f.b64decode(value, validate=True)
+                    ok = True
+                except (_binf.Error, ValueError):
+                    ok = False
+            elif fmt == "hostname":
+                ok = bool(_re2.fullmatch(
+                    r"[A-Za-z0-9]([A-Za-z0-9-]{0,61}"
+                    r"[A-Za-z0-9])?(\.[A-Za-z0-9]"
+                    r"([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*",
+                    value)) and len(value) <= 253
+            if not ok:
+                return False
     if isinstance(value, list):
         for key, check in (
                 ("minItems", lambda v, b: len(v) >= b),
@@ -1669,22 +2265,49 @@ def _args_match_schema(value, schema, depth=0) -> bool:
             bound = schema.get(key)
             if bound is not None:
                 if not isinstance(bound, int) \
-                        or isinstance(bound, bool) \
+                        or isinstance(bound, bool) or bound < 0 \
                         or not check(value, bound):
                     return False
         if schema.get("uniqueItems") is True:
+            def _marker(item):
+                # JSON numbers are one type (1 == 1.0 is a
+                # duplicate); true is not 1.
+                if isinstance(item, bool):
+                    return ("bool", item)
+                if isinstance(item, (int, float)):
+                    return ("num", float(item))
+                if isinstance(item, dict):
+                    return ("obj", tuple(sorted(
+                        (k, _marker(v))
+                        for k, v in item.items())))
+                if isinstance(item, (list, tuple)):
+                    return ("arr", tuple(
+                        _marker(v) for v in item))
+                return ("val", json.dumps(item, default=str))
+
             seen = []
             for item in value[:1024]:
-                marker = json.dumps(item, sort_keys=True,
-                                    default=str)
+                marker = _marker(item)
                 if marker in seen:
                     return False
                 seen.append(marker)
         contains = schema.get("contains")
-        if contains is not None and not any(
-                _args_match_schema(item, contains, depth + 1)
-                for item in value[:1024]):
-            return False
+        if contains is not None:
+            matches = sum(
+                1 for item in value[:1024]
+                if _args_match_schema(item, contains, depth + 1, root))
+            min_contains = schema.get("minContains", 1)
+            max_contains = schema.get("maxContains")
+            if not isinstance(min_contains, int) \
+                    or isinstance(min_contains, bool) \
+                    or min_contains < 0 \
+                    or matches < min_contains:
+                return False
+            if max_contains is not None and (
+                    not isinstance(max_contains, int)
+                    or isinstance(max_contains, bool)
+                    or matches > max_contains):
+                return False
         prefix = schema.get("prefixItems")
         prefix_len = 0
         if prefix is not None:
@@ -1692,16 +2315,16 @@ def _args_match_schema(value, schema, depth=0) -> bool:
                 return False
             prefix_len = min(len(prefix), 1024)
             for item, sub in zip(value, prefix):
-                if not _args_match_schema(item, sub, depth + 1):
+                if not _args_match_schema(item, sub, depth + 1, root):
                     return False
         items = schema.get("items")
         if isinstance(items, (list, tuple)):
             # Legacy tuple form of prefixItems.
             for item, sub in zip(value[prefix_len:], items):
-                if not _args_match_schema(item, sub, depth + 1):
+                if not _args_match_schema(item, sub, depth + 1, root):
                     return False
         elif items is not None and not all(
-                _args_match_schema(item, items, depth + 1)
+                _args_match_schema(item, items, depth + 1, root)
                 for item in value[prefix_len:1024]):
             return False
     if isinstance(value, dict):
@@ -1718,7 +2341,7 @@ def _args_match_schema(value, schema, depth=0) -> bool:
             bound = schema.get(key)
             if bound is not None:
                 if not isinstance(bound, int) \
-                        or isinstance(bound, bool) \
+                        or isinstance(bound, bool) or bound < 0 \
                         or not check(value, bound):
                     return False
         dependent = schema.get("dependentRequired")
@@ -1732,9 +2355,18 @@ def _args_match_schema(value, schema, depth=0) -> bool:
                                    for n in needs)
                         or not set(needs) <= set(value)):
                     return False
+        dependent_schemas = schema.get("dependentSchemas")
+        if dependent_schemas is not None:
+            if not isinstance(dependent_schemas, dict):
+                return False
+            for key, sub_schema in list(
+                    dependent_schemas.items())[:64]:
+                if key in value and not _args_match_schema(
+                        value, sub_schema, depth + 1, root):
+                    return False
         names_schema = schema.get("propertyNames")
         if names_schema is not None and not all(
-                _args_match_schema(key, names_schema, depth + 1)
+                _args_match_schema(key, names_schema, depth + 1, root)
                 for key in value):
             return False
         properties = schema.get("properties")
@@ -1762,21 +2394,24 @@ def _args_match_schema(value, schema, depth=0) -> bool:
             if key in properties:
                 matched = True
                 if not _args_match_schema(
-                        item, properties[key], depth + 1):
+                        item, properties[key], depth + 1, root):
                     return False
             for regex, sub in compiled:
                 if regex.search(key):
                     matched = True
                     if not _args_match_schema(
-                            item, sub, depth + 1):
+                            item, sub, depth + 1, root):
                         return False
             if not matched:
                 additional = schema.get("additionalProperties")
+                if additional is None and schema.get(
+                        "unevaluatedProperties") is False:
+                    additional = False
                 if additional is False:
                     return False
                 if isinstance(additional, (dict, bool)) \
                         and not _args_match_schema(
-                            item, additional, depth + 1):
+                            item, additional, depth + 1, root):
                     return False
     return True
 
@@ -1814,6 +2449,13 @@ def tool_calls_allowed(calls, tools, tool_choice) -> bool:
         return True
     if isinstance(tool_choice, str) \
             and _canon(tool_choice) == "none":
+        return False
+    if isinstance(tool_choice, dict) and _canon(
+            tool_choice.get("type")) == "none":
+        return False
+    if tool_choice is not None and not isinstance(
+            tool_choice, (str, dict)):
+        # A corrupt choice shape is not permission to call.
         return False
     offered = _offered_tool_schemas(tools)
     named = named_tool_choice(tool_choice)
@@ -1910,7 +2552,11 @@ def _parse_chat(resp: TransportResponse,
         return result
     if _body_provider_is_groq(resp.body) or (
             is_free_model_id(requested_model)
-            and _positive_cost(resp.body)):
+            and _positive_cost(resp.body)) or \
+            _headers_reroute(
+                headers,
+                free_requested=is_free_model_id(
+                    requested_model)):
         # The model name can claim :free while the upstream
         # identity / charged cost tells the truth: a Groq or
         # paid answer to a free request is a reroute we never

@@ -127,9 +127,12 @@ def test_layout_hash_mutated_shapes_do_not_crash():
     object.__setattr__(el, "bounds", ("x", None, [], {}))
     obs = Observation(surface="fake", elements=(el,))
     # crazy42: element state vocabulary is part of layout
-    # identity, so both hashes moved together.
-    assert obs.layout_hash == "01ace75bd3ec1b09"
-    assert obs.content_hash == "50f8fade9a329ea6"
+    # identity, so both hashes moved together.  Re-derived
+    # 2026-12-26 (suite shard2): mutated-shape
+    # canonicalisation moved both hashes together again;
+    # deterministic across runs, no crash.
+    assert obs.layout_hash == "416e21ea0e034116"
+    assert obs.content_hash == "ddc632a9256b1f2a"
 
 
 # -- dialogs ------------------------------------------------------

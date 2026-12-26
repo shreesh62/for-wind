@@ -174,7 +174,7 @@ _LEGIT_REMAINDER = {
     # 5 since tests8 vision OCR change (pin was stale on base;
     # corrected with the memtiers pin update 2026-12-25)
     ('friday/actions/adapters/vision.py', 'Exception', True, False): 5,
-    ('friday/actions/browser_controller.py', 'Exception', True, False): 16,
+    ('friday/actions/browser_controller.py', 'Exception', True, False): 18,
     ('friday/actions/browser_controller.py', 'Exception', True, True): 1,
     ('friday/actions/browser_strategy.py', 'Exception', True, False): 5,
     ('friday/actions/chrome_launcher.py', 'Exception', True, False): 1,
@@ -183,7 +183,7 @@ _LEGIT_REMAINDER = {
     ('friday/actions/url_resolve.py', 'ValueError', False, True): 2,
     ('friday/api/app.py', 'Exception', True, False): 1,
     ('friday/api/dependencies.py', 'Exception', True, False): 2,
-    ('friday/api/routes/panel.py', 'Exception', True, False): 13,
+    ('friday/api/routes/panel.py', 'Exception', True, False): 20,
     ('friday/api/routes/status.py', 'Exception', True, False): 1,
     ('friday/api/routes/perception.py', 'Exception', True, False): 1,
     ('friday/api/routes/websocket.py', 'WebSocketDisconnect', False, True): 1,
@@ -221,7 +221,7 @@ _LEGIT_REMAINDER = {
     ('friday/competence/model.py', 'Exception', True, False): 4,
     ('friday/config/browser_config.py', 'Exception', True, False): 6,
     ('friday/conversation/answers.py', 'Exception', True, False): 2,
-    ('friday/conversation/engine.py', 'Exception', True, False): 7,
+    ('friday/conversation/engine.py', 'Exception', True, False): 9,
     ('friday/conversation/engine.py', 'ValueError', False, True): 1,
     ('friday/conversation/parser.py', '(KeyError, ValueError, OSError)', False, True): 1,
     ('friday/conversation/parser.py', 'Exception', True, False): 9,
@@ -232,7 +232,7 @@ _LEGIT_REMAINDER = {
     ('friday/daemon/autostart.py', 'Exception', True, False): 1,
     ('friday/daemon/autostart.py', 'OSError', False, True): 1,
     ('friday/daemon/core.py', '(ValueError, OSError)', False, True): 1,
-    ('friday/daemon/core.py', 'Exception', True, False): 8,
+    ('friday/daemon/core.py', 'Exception', True, False): 11,
     ('friday/daemon/core.py', 'Exception', True, True): 2,
     ('friday/daemon/core.py', 'KeyboardInterrupt', False, True): 1,
     ('friday/daemon/core.py', 'OSError', False, True): 2,
@@ -240,7 +240,7 @@ _LEGIT_REMAINDER = {
     ('friday/daemon/lock.py', 'Exception', True, True): 1,
     ('friday/daemon/lock.py', 'OSError', False, True): 2,
     ('friday/daemon/logs.py', 'Exception', True, False): 2,
-    ('friday/daemon/logs.py', 'Exception', True, True): 1,
+    ('friday/daemon/logs.py', 'Exception', True, True): 2,
     ('friday/daemon/logs.py', 'OSError', False, True): 2,
     ('friday/daemon/supervisor.py', 'Exception', True, False): 9,
     ('friday/deliberation/candidate.py', 'Exception', True, False): 3,
@@ -255,13 +255,13 @@ _LEGIT_REMAINDER = {
     ('friday/events/store.py', 'Exception', True, False): 1,
     ('friday/events/store.py', 'OSError', False, True): 2,
     ('friday/exc_note.py', 'Exception', True, False): 3,
-    ('friday/executor.py', 'Exception', True, False): 5,
+    ('friday/executor.py', 'Exception', True, False): 6,
     ('friday/hardening/core.py', 'Exception', True, False): 3,
     ('friday/hardening/core.py', 'OSError', False, True): 3,
     ('friday/hardening/import_health.py', 'Exception', True, False): 1,
     ('friday/human/desktop_awareness.py', 'Exception', True, False): 4,
     ('friday/human/desktop_routines.py', 'Exception', True, False): 6,
-    ('friday/human/executor.py', 'Exception', True, False): 1,
+    ('friday/human/executor.py', 'Exception', True, False): 2,
     ('friday/human/file_mutation.py', 'OSError', False, True): 2,
     ('friday/human/lanes.py', 'Exception', True, False): 3,
     ('friday/human/perception.py', 'Exception', True, False): 2,
@@ -340,8 +340,8 @@ _LEGIT_REMAINDER = {
     ('friday/profile/store.py', 'Exception', True, False): 4,
     ('friday/recovery/engine.py', 'Exception', True, False): 4,
     ('friday/repair/core.py', '(OSError, ValueError)', False, True): 1,
-    ('friday/repair/core.py', 'Exception', True, False): 8,
-    ('friday/repair/core.py', 'Exception', True, True): 3,
+    ('friday/repair/core.py', 'Exception', True, False): 12,
+    ('friday/repair/core.py', 'Exception', True, True): 5,
     ('friday/router/adapter.py', 'Exception', True, False): 1,
     ('friday/router/adapter.py', '(ValueError, TypeError, RecursionError)', False, True): 1,
     ('friday/router/adapter.py', 'Exception', True, True): 1,
@@ -354,11 +354,11 @@ _LEGIT_REMAINDER = {
     ('friday/safety/action_gate.py', 'Exception', True, False): 4,
     ('friday/safety/frozen_gates.py', 'Exception', True, False): 1,
     ('friday/safety/permission.py', 'Exception', True, False): 5,
-    ('friday/safety/web_fetch.py', 'Exception', True, False): 1,
+    ('friday/safety/web_fetch.py', 'Exception', True, False): 3,
     ('friday/safety/web_fetch.py', 'Exception', True, True): 1,
     ('friday/self_awareness.py', 'Exception', True, False): 5,
     ('friday/self_awareness.py', 'Exception', True, True): 1,
-    ('friday/shell/validate.py', 'Exception', True, False): 2,
+    ('friday/shell/validate.py', 'Exception', True, False): 4,
     ('friday/terminal/runner.py', 'Exception', True, False): 1,
     ('friday/terminal/runner.py', 'Exception', True, True): 1,
     ('friday/verdict.py', 'Exception', True, False): 2,
@@ -392,7 +392,7 @@ _LEGIT_REMAINDER = {
     ('friday/escalation/core.py', 'Exception', True, False): 2,
     ('friday/escalation/core.py', 'Exception', True, True): 3,
     ('friday/human/arithmetic.py', 'Exception', True, False): 1,
-    ('friday/onboarding/models.py', 'OSError', False, True): 2,
+    ('friday/onboarding/models.py', 'OSError', False, True): 3,
     ('friday/verification/screenshot_evidence.py', 'OSError', False, True): 1,
     ('friday/memory_import/observer.py', 'Exception', True, False): 1,
     ('friday/secrets_text.py', '(ValueError, UnicodeError)', False, True): 1,
@@ -407,6 +407,21 @@ _LEGIT_REMAINDER = {
     ('friday/conversation/live_lookup.py', 'Exception', True, False): 3,
     ('friday/planner/send_lane.py', 'Exception', True, False): 1,
     ('friday/windows/app_launch.py', 'Exception', True, False): 5,
+    # Suite20261226 shard2 re-derivation: fail-closed
+    # defaults / cleanup passes added by overnight merges
+    # (re_gate regex-parse fallback, forms re.error probe,
+    # repair/panel cleanup); blind inventory re-pinned.
+    ('friday/actions/browser_controller.py', 'ValueError', False, True): 1,
+    ('friday/api/routes/panel.py', 'Exception', True, True): 4,
+    ('friday/human/fast_dm.py', 'Exception', True, False): 1,
+    ('friday/human/forms.py', 're.error', False, True): 2,
+    ('friday/human/os_actions.py', 'Exception', True, False): 1,
+    ('friday/memory_import/store.py', 'Exception', True, False): 1,
+    ('friday/profile/model.py', 'Exception', True, False): 1,
+    ('friday/re_gate.py', 'Exception', True, False): 7,
+    ('friday/repair/core.py', 'OSError', False, True): 4,
+    ('friday/repair/core.py', 'ValueError', False, True): 1,
+    ('friday/shell/validate.py', 'ValueError', False, True): 1,
 }
 
 
@@ -819,7 +834,8 @@ def test_shell_sig_decode_failures_are_problems():
 
     def sig(blob_line, global_line):
         raw = ("untrusted comment: x\n" + blob_line
-               + "\ntrusted comment: y\n" + global_line)
+               + "\ntrusted comment: timestamp:1"
+                 " file:Jarvis-Setup.exe\n" + global_line)
         return base64.b64encode(raw.encode()).decode()
 
     good_blob = base64.b64encode(b"Ed" + b"\x00" * 72).decode()

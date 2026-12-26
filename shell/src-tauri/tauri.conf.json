@@ -58,6 +58,10 @@
       "../../dist/jarvis-daemon": "jarvis-daemon"
     },
     "windows": {
+      "allowDowngrades": false,
+      "webviewInstallMode": {
+        "type": "skip"
+      },
       "nsis": {
         "installMode": "currentUser"
       }

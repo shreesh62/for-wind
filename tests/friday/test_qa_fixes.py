@@ -96,7 +96,7 @@ def test_keyring_missing_is_503_not_500(tmp_path, monkeypatch):
     with TestClient(create_jarvis_api(api_key="", panel=panel),
                     raise_server_exceptions=False) as c:
         r = c.post("/api/panel/router/providers/nvidia/key",
-                   json={"api_key": "nvapi-fake"})
+                   json={"api_key": "nvapi-" + "A1b2C3d4" * 6})
         assert r.status_code == 503
         assert r.json()["detail"] == "install keyring"
         assert c.delete(

@@ -70,7 +70,7 @@ def test_url_userinfo_password_redacted():
 
 @pytest.mark.parametrize("token", [
     "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.signaturepart",
-    "AIzaSyA1234567890abcdefghijklmnopqrstu",
+    "AIzaSy" + "A1234567890abcdefghijklmnopqrstu",
     "gho_1234567890abcdefghij",
 ])
 def test_bare_credential_shapes_detected(token):

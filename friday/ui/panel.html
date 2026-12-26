@@ -119,6 +119,8 @@
     border-radius:999px;overflow:hidden;margin:10px 0 6px}
   .progress>div{height:100%;width:0;background:linear-gradient(90deg,var(--accent),var(--accent2));
     transition:width .4s ease}
+  .progress.indeterminate>div{width:38%!important;
+    animation:slide 1.4s ease-in-out infinite alternate}
   .warn{color:var(--warn)}
   .doctor-check{padding:9px 0;border-bottom:1px solid var(--line)}
   .doctor-check:last-child{border-bottom:0}
@@ -162,7 +164,7 @@
   .pill.warn{color:var(--warn)} .pill.err{color:var(--err)}
   .pill.ok{color:var(--ok)}
   @media (prefers-reduced-motion: reduce){
-    .taskcard .bar.indeterminate>i{animation:none;width:100%!important}
+    .taskcard .bar.indeterminate>i,.progress.indeterminate>div{animation:none;width:100%!important}
     .taskcard .bar>i,.progress>div,.switch,.switch::after{transition:none}
     *,*::before,*::after{animation-duration:.01ms!important;
       animation-iteration-count:1!important;
@@ -2817,9 +2819,14 @@ async function refreshOps() {
       el.onclick = once(async () => {
         $("signinOut").textContent = "Signing in to " + el.dataset.signin + "…";
         try {
+          // The explicit click on this login is the
+          // approval an ASK toggle asks for; without it
+          // the gate returned needs_approval with no
+          // inbox entry to approve, wedging the button.
           const r = await api("/api/panel/signin", {method:"POST",
             body: JSON.stringify({service: el.dataset.signin,
-              username: el.dataset.user, background: true})});
+              username: el.dataset.user, background: true,
+              approved: true})});
           $("signinOut").textContent =
             r.detail || r.status || "Sign-in started.";
         } catch (e) {
@@ -2833,9 +2840,11 @@ async function refreshOps() {
         $("signinOut").textContent =
           "Signing out of " + el.dataset.signout + "…";
         try {
+          // The confirmation above is the approval; send it,
+          // or an ASK toggle wedges on needs_approval.
           const r = await api("/api/panel/signout", {method:"POST",
             body: JSON.stringify({service: el.dataset.signout,
-              username: el.dataset.user})});
+              username: el.dataset.user, approved: true})});
           // Status first: needs_surface/refused must not read
           // as a completed sign-out.
           $("signinOut").textContent = "Sign out "
@@ -3174,7 +3183,10 @@ function renderDownload(job) {
           + `${RENDER_CAPS.downloadModels} of ${models.length} models.`
           + `</span></li>` : "");
   setHTML(out, `<p>${running || job.status === "done" ? esc(head) : head}</p>`
-    + `<div class="progress" role="progressbar" `
+    // Unknown percent is an animated indeterminate bar,
+    // never a static 38% that reads as a measured amount.
+    + `<div class="progress${pct == null ? " indeterminate" : ""}" `
+    + `role="progressbar" `
     + `aria-label="Voice model download progress" aria-valuemin="0" `
     + `aria-valuemax="100"${pct == null
         ? ' aria-valuetext="In progress, amount unknown"'
@@ -3394,7 +3406,10 @@ $("profileSwitch").onclick = once(async () => {
     // The pointer moved; the running panel still serves the old
     // profile until restart, so never claim a live switch.
     announce("Active profile set to " + (r.active || "the chosen one")
-      + ". " + (r.detail || "Restart JARVIS to load it fully."));
+      + ". " + (r.detail || "Restart JARVIS to load it fully.")
+      + (r.restart_required && r.booted_profile
+        ? " This panel still serves the booted profile ("
+          + r.booted_profile + ") until restart." : ""));
   } catch (e) { announce("Profile switch failed: " + e.message, true); }
   opsPoller.kick(); });
 /* --- full profile backup download / restore upload ---
@@ -3558,8 +3573,9 @@ function renderProgress(snap) {
   const allTasks = snap.tasks;
   const stateWord = st =>
     typeof st !== "string" ? "Unknown"
+      : (st && typeof st === "object") ? "Unknown"
       : Object.prototype.hasOwnProperty.call(STATE_WORDS, st)
-        ? STATE_WORDS[st] : clipText(st, 64);
+      ? STATE_WORDS[st] : "Unknown";
   if (_taskStates !== null) {
     const notes = allTasks.filter(t =>
       ATTENTION_STATES.includes(t.state)
@@ -3571,11 +3587,24 @@ function renderProgress(snap) {
           ? ". And " + (notes.length - 5) + " more." : "."));
   }
   _taskStates = new Map(allTasks.map(t => [String(t.id), t.state]));
+  if (snap.orb_state) setOrbFromProgress(snap.orb_state);
+  const summaryLine = typeof snap.summary === "string"
+      && snap.summary
+    ? `<p class="muted">${esc(clipText(snap.summary, 200))}</p>`
+    : "";
   if (!allTasks.length) {
-    setHTML(box, '<p class="muted">Nothing running right now.</p>');
+    // An empty page beside nonzero counts/summary is not
+    // "nothing running": name the aggregate the server
+    // actually reported.
+    const active = num(snap.active, null);
+    setHTML(box, summaryLine
+      || (active > 0
+        ? `<p class="muted">${active} task(s) active.</p>`
+        : '<p class="muted">Nothing running right now.</p>'));
     return;
   }
-  setHTML(box, snap.tasks.slice(0, RENDER_CAPS.progressTasks).map(t => {
+  setHTML(box, summaryLine
+    + snap.tasks.slice(0, RENDER_CAPS.progressTasks).map(t => {
     const warn = ["waiting_approval","blocked","paused"]
       .includes(t.state);
     const bad = ["error","denied","killed"].includes(t.state);
@@ -3613,9 +3642,15 @@ function renderProgress(snap) {
             ? `<li class="muted">Showing ${RENDER_CAPS.progressSteps} of `
               + `${t.steps.length} steps</li>` : ""}</ul>` : "";
     const frac = num(t.fraction, null);
-    const stepsTotal = num(t.steps_total, null);
-    const stepsDone = stepsTotal == null ? num(t.steps_done)
-      : Math.max(0, Math.min(stepsTotal, num(t.steps_done)));
+    // Step counts are integers or unknown: a corrupt float
+    // total rendered "1/2.5 steps" with aria-valuemax=2.5.
+    const stepsTotalRaw = num(t.steps_total, null);
+    const stepsTotal = Number.isInteger(stepsTotalRaw)
+      && stepsTotalRaw > 0 ? stepsTotalRaw : null;
+    const stepsDoneRaw = num(t.steps_done, null);
+    const stepsDone = stepsTotal == null
+        || !Number.isInteger(stepsDoneRaw) ? 0
+      : Math.max(0, Math.min(stepsTotal, stepsDoneRaw));
     // Width derives from verified steps, not a possibly
     // inconsistent fraction, and never reads 100 before the
     // task itself is done (all steps done + still verifying
@@ -3624,8 +3659,8 @@ function renderProgress(snap) {
       ? Math.min(t.state === "done" ? 100 : 99,
           Math.round(100 * stepsDone / stepsTotal))
       : 0;
-    const bar = frac != null && stepsTotal != null && stepsTotal > 0
-        && num(t.steps_done, null) != null
+    const bar = frac != null && stepsTotal != null
+        && Number.isInteger(stepsDoneRaw)
       ? `<div class="bar" role="progressbar" aria-valuemin="0"
            aria-valuemax="${stepsTotal}"
            aria-valuenow="${stepsDone}"
@@ -3702,7 +3737,6 @@ function renderProgress(snap) {
         }));
     }
   });
-  if (snap.orb_state) setOrbFromProgress(snap.orb_state);
 }
 async function refreshProgress() {
   try {

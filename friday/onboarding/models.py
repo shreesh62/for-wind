@@ -26,6 +26,22 @@ from pathlib import Path, PurePosixPath
 from typing import Callable, Dict, List, Optional
 from friday.exc_note import exc_note
 
+def _windows_reserved(part: str) -> bool:
+    """Reserved device stem for one path component.
+
+    Includes COM0/LPT0, CONIN$/CONOUT$/CLOCK$ and the
+    superscript-digit spellings (COM¹) Windows also treats
+    as devices."""
+    stem = part.split(".")[0].upper()
+    stem = stem.translate({
+        0x00B9: "1", 0x00B2: "2", 0x00B3: "3"})
+    return stem in (
+        "CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$",
+        "CLOCK$",
+        *(f"COM{i}" for i in range(10)),
+        *(f"LPT{i}" for i in range(10)))
+
+
 _CHUNK = 256 * 1024
 _HF_REV = "5359861c739e955e79d9a303bcbc70fb988958b1"
 _SILERO_COMMIT = "63d4a2a7bfce8cd9bb39ed8fa0afcb5236d73e01"
@@ -255,12 +271,102 @@ def _spec_error(spec) -> str:
                 or len(value) > 2000 or any(
                     ord(c) < 0x20 for c in value):
             return f"model spec {field_name} malformed"
+    import re as _re
+    if not _re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]*", spec.id):
+        return "model spec id malformed"
+    if getattr(spec, "pinned", None) is not True:
+        # An unpinned (latest/master) url is not the
+        # immutable asset consent was given for.
+        return "model spec url is not pinned"
     if not spec.url.startswith("https://"):
         return "model spec url must be https"
     _parsed = urllib.parse.urlparse(spec.url)
     if not _parsed.hostname or _parsed.username \
             or _parsed.password:
         return "model spec url must name a host, no userinfo"
+    # Pinned model urls are plain public release assets:
+    # query/fragment dressing, whitespace/invisible or
+    # non-ASCII spelling, punycode lookalikes, dot
+    # segments, a non-443 port, a trailing-dot host and
+    # private/loopback hosts are never the pinned asset a
+    # reviewer read (the opener's SSRF pin is the second
+    # gate, not the only one).
+    _host = _parsed.hostname.lower()
+    _labels = _host.split(".")
+    if spec.role not in ("wake", "vad", "stt", "stt_binary",
+                         "tts", "turn"):
+        return "model spec role malformed"
+    if spec.licence not in ("Apache-2.0", "MIT",
+                            "BSD-2-Clause", "BSD-3-Clause"):
+        return "model spec licence is not a shipped licence"
+    if not spec.filename.casefold().endswith(
+            (".onnx", ".bin", ".zip")):
+        return "model spec filename is not a model artifact"
+    if _parsed.path.rsplit("/", 1)[-1] != spec.filename:
+        return "model spec url does not name the filename"
+    if any(seg.lower() in ("latest", "main", "master",
+                           "head", "trunk", "nightly",
+                           "beta", "dev", "develop",
+                           "refs", "branches", "snapshot")
+           for seg in _parsed.path.split("/")):
+        return "model spec url is a mutable ref, not pinned"
+    # Source/note/tier are consent identity too: invisible
+    # text spoofs the origin a reviewer reads, and a tier
+    # on a non-STT spec (or an unknown tier) is a different
+    # download than the manifest describes.
+    for _field in ("source", "note", "tier"):
+        _value = getattr(spec, _field, "")
+        if not isinstance(_value, str) or len(_value) > 2000 \
+                or any(ord(c) < 0x20 or ord(c) == 0x7f
+                       for c in _value):
+            return f"model spec {_field} malformed"
+        import unicodedata as _ud
+        if any(_ud.category(c) == "Cf" or c in "\u034f\u180e"
+               for c in _value):
+            return f"model spec {_field} malformed"
+    _tier = getattr(spec, "tier", "")
+    if _tier and (spec.role != "stt" or _tier not in (
+            "base-q5_1", "small-q5_1", "large-v3-turbo-q5_0",
+            "large-v3-turbo")):
+        return "model spec tier malformed"
+    if _host in ("metadata.google.com", "metadata.google",
+                 "instance-data") or _host.endswith(
+            (".nip.io", ".sslip.io", ".xip.io")):
+        return "model spec url host is not a plain release host"
+    if not spec.url.isascii() or any(
+            c in spec.url for c in " \t\r\n;?%\\") \
+            or any(ord(c) == 0x7f for c in spec.url) \
+            or "@" in _parsed.path \
+            or len(_labels) < 2 or any(
+                not _re.fullmatch(
+                    r"[a-z0-9](?:[a-z0-9-]*[a-z0-9])?", label)
+                for label in _labels) \
+            or _parsed.query or _parsed.fragment \
+            or _host.endswith(".") \
+            or any(part.startswith("xn--")
+                   for part in _host.split(".")) \
+            or _host == "localhost" \
+            or _host.endswith((".localhost", ".local",
+                               ".internal")):
+        return "model spec url must be a plain public https url"
+    try:
+        _port = _parsed.port
+    except ValueError:
+        return "model spec url port malformed"
+    if _port not in (None, 443):
+        return "model spec url must use the https port"
+    import ipaddress as _ip
+    try:
+        _addr = _ip.ip_address(_host)
+    except ValueError:
+        _addr = None
+    if _addr is not None and not _addr.is_global:
+        return "model spec url must not be private/loopback"
+    _segments = _parsed.path.split("/")
+    if any(seg.lower() in (".", "..", "%2e", "%2e%2e",
+                           ".%2e", "%2e.", "")
+           for seg in _segments[1:]):
+        return "model spec url must not contain dot segments"
     _query_keys = {k.lower() for k, _v in
                    urllib.parse.parse_qsl(_parsed.query)}
     if _query_keys & {"token", "key", "api_key", "signature",
@@ -281,14 +387,21 @@ def _spec_error(spec) -> str:
                 # Windows reserved names / trailing dot-space
                 # alias to a different file than the spec names.
                 if _part != _part.strip() or _part.endswith(".") \
-                        or _part.split(".")[0].upper() in (
-                            "CON", "PRN", "AUX", "NUL",
-                            *(f"COM{i}" for i in range(1, 10)),
-                            *(f"LPT{i}" for i in range(1, 10))):
+                        or len(_part) > 255 \
+                        or _windows_reserved(_part):
                     return "unsafe model path in spec"
     if len(PurePosixPath(
             spec.filename.replace("\\", "/")).parts) != 1:
         return "model spec filename must be one component"
+    if spec.filename.casefold().endswith(
+            (".part", ".part.bad")):
+        # Collides with another model's partial/quarantine
+        # file in the single models folder.
+        return "model spec filename collides with partial files"
+    if extract_to and (
+            extract_to.casefold().endswith(".staging")
+            or ".rollback-" in extract_to.casefold()):
+        return "model spec extract destination collides with staging"
     if required:
         if not extract_to:
             return "required member needs an extract destination"
@@ -297,6 +410,17 @@ def _spec_error(spec) -> str:
         if req.parts[:len(dest.parts)] != dest.parts or \
                 len(req.parts) <= len(dest.parts):
             return "required member outside extract destination"
+    # Archive/role binding: an extract destination with no
+    # required member installs whatever the zip held, a zip
+    # with no extract is a dead download, and only the
+    # stt_binary role may carry an executable archive.
+    _is_zip = spec.filename.casefold().endswith(".zip")
+    if bool(extract_to) != bool(required):
+        return "model spec extract/required member mismatch"
+    if _is_zip != bool(extract_to):
+        return "model spec archive/extract mismatch"
+    if spec.role == "stt_binary" and not _is_zip:
+        return "model spec role/archive mismatch"
     for value in (getattr(spec, "approx_bytes", None),
                   getattr(spec, "exact_bytes", None)):
         if value is not None and (isinstance(value, bool)
@@ -306,11 +430,47 @@ def _spec_error(spec) -> str:
     if getattr(spec, "approx_bytes", None) is None and \
             getattr(spec, "exact_bytes", None) is None:
         return "model spec size missing"
+    _approx = getattr(spec, "approx_bytes", None)
+    _exact = getattr(spec, "exact_bytes", None)
+    if isinstance(_approx, int) and isinstance(_exact, int) \
+            and not (0.8 * _exact <= _approx <= 1.25 * _exact):
+        # Consent is given on the approx size; a wild
+        # mismatch understates the download.
+        return "model spec approx/exact size mismatch"
     sha = getattr(spec, "sha256", None)
+    if getattr(spec, "hash_verified", None) is True \
+            and not sha:
+        # "Verified" with no hash is a fake verification:
+        # size alone would install whatever arrived.
+        return "model spec claims verified hash but pins none"
     if sha is not None and (not isinstance(sha, str)
             or len(sha) != 64 or any(
-                c not in "0123456789abcdefABCDEF" for c in sha)):
+                c not in "0123456789abcdef" for c in sha)):
+        # Lowercase exact (crazy276): the pinned digest is
+        # compared/spelled one way everywhere; an uppercase
+        # variant is a second spelling of the pin.
         return "model spec sha256 malformed"
+    # Groq identity in any consent field (crazy276/293):
+    # id, filename, url host/path and source/note, with
+    # homoglyph/fullwidth/invisible spellings folded.
+    import unicodedata as _ud2
+    _conf = {"\u0430": "a", "\u0435": "e", "\u043e": "o",
+             "\u0440": "p", "\u0441": "c", "\u0445": "x",
+             "\u0456": "i", "\u0458": "j", "\u04bb": "h",
+             "\u0455": "s", "\u0442": "t", "\u043c": "m",
+             "\u043d": "h", "\u043a": "k", "\u0432": "b",
+             "\u0433": "r", "\u0443": "y"}
+    def _compact(value):
+        folded = "".join(
+            _conf.get(c, c) for c in _ud2.normalize(
+                "NFKC", str(value or "")).casefold()
+            if _ud2.category(c) != "Cf")
+        return "".join(c for c in folded if c.isalnum())
+    if any("groq" in _compact(getattr(spec, _f, ""))
+           for _f in ("id", "filename", "url",
+                      "source", "note", "extract_to",
+                      "required_member")):
+        return "model spec names groq"
     return ""
 
 
@@ -484,6 +644,26 @@ class ModelDownloader:
             return DownloadResult("error", _spec_error(spec))
         dest_root = self.dir / spec.extract_to
         staging = self.dir / (spec.extract_to + ".staging")
+        if staging.is_symlink() or (
+                staging.exists() and not staging.is_dir()):
+            # A file/link where staging belongs is corrupt
+            # state: refuse cleanly, never rmtree through a
+            # link or delete the user's file to make room.
+            return DownloadResult(
+                "error", "extract staging path exists and is "
+                "not a directory; not installed")
+        _marker = staging / ".jarvis-staging"
+        if staging.is_dir() and any(staging.iterdir()) and not (
+                _marker.is_file()
+                and not _marker.is_symlink()):
+            # A non-empty staging folder we did not create
+            # (no marker) may be the user's own folder that
+            # happens to share the name: preserve it, never
+            # rmtree it to make room for an extract.
+            return DownloadResult(
+                "error", "extract staging folder exists and "
+                "was not created by JARVIS; not installed, "
+                "folder kept")
         try:
             with zipfile.ZipFile(archive) as zf:
                 infos = zf.infolist()
@@ -500,11 +680,16 @@ class ModelDownloader:
                     # Release/x.exe and RELEASE/X.EXE are the
                     # same file there, and the second member
                     # would silently overwrite the first.
-                    if name.casefold() in _seen_names:
+                    # NFC/NFD spellings of one name collide the
+                    # same way on extraction.
+                    import unicodedata as _ud
+                    _folded = _ud.normalize(
+                        "NFC", name).casefold()
+                    if _folded in _seen_names:
                         return DownloadResult(
                             "error", "archive has duplicate "
                             "members; not extracted")
-                    _seen_names.add(name.casefold())
+                    _seen_names.add(_folded)
                     _member_parts = name.rstrip("/").split("/")
                     for _part in _member_parts:
                         # Reserved device names, ADS colons,
@@ -517,12 +702,8 @@ class ModelDownloader:
                                 or ":" in _part \
                                 or _part != _part.strip() \
                                 or _part.endswith(".") \
-                                or _part.split(".")[0].upper() in (
-                                    "CON", "PRN", "AUX", "NUL",
-                                    *(f"COM{i}"
-                                      for i in range(1, 10)),
-                                    *(f"LPT{i}"
-                                      for i in range(1, 10))):
+                                or len(_part) > 255 \
+                                or _windows_reserved(_part):
                             return DownloadResult(
                                 "error", "archive member "
                                 f"{info.filename!r} is not a "
@@ -547,6 +728,10 @@ class ModelDownloader:
                 if staging.exists():
                     shutil.rmtree(staging)
                 staging.mkdir(parents=True)
+                # Ownership marker: a later run may only
+                # clear a staging folder carrying it.
+                (staging / ".jarvis-staging").write_text(
+                    "jarvis staging\n", encoding="utf-8")
                 zf.extractall(staging)
         except (zipfile.BadZipFile, OSError, RuntimeError,
                 NotImplementedError) as exc:
@@ -564,6 +749,9 @@ class ModelDownloader:
             return DownloadResult(
                 "error", "archive missing/empty required member "
                 f"{spec.required_member}; not installed")
+        # The marker is ours, not part of the model.
+        (staging / ".jarvis-staging").unlink(missing_ok=True)
+        _backup = None
         try:
             if dest_root.is_symlink() or \
                     (dest_root.exists()
@@ -575,10 +763,31 @@ class ModelDownloader:
                 return DownloadResult(
                     "error", "extract destination exists and "
                     "is not a directory; not installed")
-            if dest_root.exists():
-                shutil.rmtree(dest_root)
             from friday.atomic_io import replace_atomic
-            replace_atomic(staging, dest_root)
+            if dest_root.exists():
+                # Rollback: move the old install aside
+                # instead of deleting it, so a failed
+                # replace restores the working model
+                # rather than leaving neither version.
+                import tempfile as _tempfile
+                _backup = Path(_tempfile.mkdtemp(
+                    dir=str(self.dir),
+                    prefix=dest_root.name + ".rollback-"))
+                _backup.rmdir()
+                replace_atomic(dest_root, _backup)
+            try:
+                replace_atomic(staging, dest_root)
+            except BaseException:
+                if _backup is not None and _backup.exists() \
+                        and not dest_root.exists():
+                    try:
+                        replace_atomic(_backup, dest_root)
+                        _backup = None
+                    except OSError:
+                        pass  # backup kept for manual recovery
+                raise
+            if _backup is not None:
+                shutil.rmtree(_backup, ignore_errors=True)
         except OSError as exc:
             shutil.rmtree(staging, ignore_errors=True)
             return DownloadResult(
@@ -687,6 +896,16 @@ class ModelDownloader:
                 "unverified_hash",
                 f"{spec.id}: no verified checksum pinned yet; "
                 "onboarding must warn and ask before downloading")
+        if self.dir.is_symlink() or any(
+                parent.is_symlink()
+                for parent in self.dir.parents):
+            # Downloading through a linked models folder
+            # writes outside the profile folder the user
+            # consented to (doctor already calls a linked
+            # models path degraded).
+            return DownloadResult(
+                "error", "models folder is a symlink; "
+                "refusing to download through it")
         if spec.exact_bytes is not None and \
                 spec.exact_bytes > self.max_bytes:
             return DownloadResult(
@@ -795,8 +1014,27 @@ class ModelDownloader:
             return DownloadResult(
                 "error", "download opener returned malformed headers",
                 bytes_downloaded=existing)
+        # Duplicate case-variant headers are ambiguous
+        # (crazy293): which Content-Length describes
+        # these bytes is not proven by dict order.
+        _header_items = list(resp_headers.items())[:100]
+        _header_keys = [str(k).lower()[:200]
+                        for k, _v in _header_items]
+        if len(_header_keys) != len(set(_header_keys)):
+            return DownloadResult(
+                "error", "download opener returned duplicate "
+                "headers; not installed",
+                bytes_downloaded=existing)
         resp_headers = {str(k).lower()[:200]: v
-                        for k, v in list(resp_headers.items())[:100]}
+                        for k, v in _header_items}
+        if "transfer-encoding" in resp_headers and \
+                "content-length" in resp_headers:
+            # TE+CL is the classic smuggling ambiguity:
+            # the body length is not the declared one.
+            return DownloadResult(
+                "error", "Transfer-Encoding beside "
+                "Content-Length; not installed",
+                bytes_downloaded=existing)
         if isinstance(stream, (str, bytes)) or stream is None:
             return DownloadResult(
                 "error", "download opener returned malformed stream",
@@ -830,6 +1068,14 @@ class ModelDownloader:
                           + "; partial file kept for resume")
             return DownloadResult(
                 kind, detail, bytes_downloaded=existing)
+        if status == 200 and resp_headers.get("content-range"):
+            # Content-Range on a 200 (crazy276) is a
+            # contradictory response: the server claims a
+            # partial range while sending a full body, so
+            # which bytes these are is not proven.
+            return DownloadResult(
+                "error", "Content-Range on HTTP 200; "
+                "not installed", bytes_downloaded=existing)
         if existing and status == 200:
             existing = 0           # Range ignored: restart safely
         if status == 206 and not existing:
@@ -840,9 +1086,23 @@ class ModelDownloader:
             crange = str(resp_headers.get("content-range", ""))
             # Missing Content-Range is tolerated only because
             # exact size + sha256 verify the assembled file in
-            # _finish; a present-but-wrong range is rejected.
-            if crange and not crange.startswith(
-                    f"bytes {existing}-"):
+            # _finish; a present-but-wrong range is rejected,
+            # including an end/total that disagrees with the
+            # pinned size (the server is describing a
+            # different file than the manifest pins).
+            import re as _re
+            _crm = _re.fullmatch(
+                r"bytes (\d+)-(\d+)/(\d+|\*)", crange.strip())
+            _cr_bad = bool(crange) and (
+                _crm is None
+                or int(_crm.group(1)) != existing
+                or int(_crm.group(2)) < existing
+                or (spec.exact_bytes is not None and (
+                    int(_crm.group(2)) >= spec.exact_bytes
+                    or (_crm.group(3) != "*"
+                        and int(_crm.group(3))
+                        != spec.exact_bytes))))
+            if _cr_bad:
                 part.unlink(missing_ok=True)
                 if _retried is True:
                     return DownloadResult(

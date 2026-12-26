@@ -212,7 +212,9 @@ def test_past_schedule_never_silently_future_or_past_job(text):
     ("kal raat 12:45 baje yaad dilana", 0, 45),
 ])
 def test_raat_12_mm_is_midnight_not_noon(text, hour, minute):
-    p = _parse(text, now=NOW)
+    # Explicit UTC: parser default is profile IST, and the
+    # assertion below reads the UTC wall clock.
+    p = _parse(text, now=NOW, tz="UTC")
     when = p.slots.get("when", {})
     assert when.get("kind") == "once", (text, when)
     dt = datetime.datetime.fromtimestamp(
@@ -237,7 +239,8 @@ def test_scheduler_neighbours_still_work():
     assert p.slots["when"]["run_at"] > NOW
     p = _parse("29 february 2028 ko 9am reminder lagao", now=NOW)
     assert p.slots["when"]["kind"] == "once"
-    p = _parse("kal raat 12 baje gym yaad dilana", now=NOW)
+    p = _parse("kal raat 12 baje gym yaad dilana", now=NOW,
+               tz="UTC")
     dt = datetime.datetime.fromtimestamp(
         p.slots["when"]["run_at"], datetime.timezone.utc)
     assert dt.hour == 0

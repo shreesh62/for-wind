@@ -25,41 +25,15 @@ import re
 from typing import Optional
 from urllib.parse import urlsplit
 
+from friday.safety.host_guard import (
+    _embedded_ip_host, _mixed_script_spoof,
+    _wildcard_local_host)
+
 _LABEL_RE = re.compile(r"^[a-z0-9]([a-z0-9-]*[a-z0-9])?$")
 _TLD_RE = re.compile(r"^([a-z]{2,}|xn--[a-z0-9-]+)$")
 _AUTHORITY_END_RE = re.compile(r"[/?#]")
 
 
-_CONFUSABLE_SCRIPTS = ("CYRILLIC", "GREEK", "ARMENIAN", "CHEROKEE")
-
-
-def _mixed_script_spoof(host: str) -> bool:
-    """True when one label mixes Latin with a confusable script
-    (Cyrillic/Greek/...), in unicode or punycode spelling: it
-    renders as a familiar Latin name and navigates elsewhere.
-    A pure single-script IDN label is a real name, not a spoof."""
-    import unicodedata
-    for label in host.rstrip(".").split("."):
-        text = label
-        if label.lower().startswith("xn--"):
-            try:
-                text = label.encode("ascii").decode("idna")
-            except (UnicodeError, ValueError):
-                return True  # undecodable punycode: unprovable
-        scripts = set()
-        for ch in text:
-            if not ch.isalpha() or ord(ch) < 128:
-                if ch.isascii() and ch.isalpha():
-                    scripts.add("LATIN")
-                continue
-            name = unicodedata.name(ch, "")
-            for script in _CONFUSABLE_SCRIPTS + ("LATIN",):
-                if name.startswith(script):
-                    scripts.add(script)
-                    break
-        if "LATIN" in scripts and len(scripts) > 1:
-            return True
-    return False
 
 
 def _valid_host(host: Optional[str], *, allow_localhost: bool = False) -> bool:
@@ -76,10 +50,27 @@ def _valid_host(host: Optional[str], *, allow_localhost: bool = False) -> bool:
         return False
     if host.lower() in ("metadata.google.internal", "metadata",
                         "instance-data", "instance-data.internal",
-                        "instance-data-compute"):
+                        "instance-data-compute",
+                        # crazy341: metadata.goog and the
+                        # broadcast/ip6 loopback names are
+                        # the same non-public targets.
+                        "metadata.goog", "broadcasthost",
+                        "ip6-localhost", "ip6-loopback"):
         # Cloud metadata endpoint is never a navigation target
         # a user task names; page text pointing here is SSRF
         # laundering through the browser lane (crazy80).
+        return False
+    if _wildcard_local_host(host):
+        # *.localhost and wildcard-loopback names resolve to
+        # loopback however public the spelling looks; only a
+        # bare exact localhost (allow_localhost) is a direct
+        # dev-server target (crazy161).
+        return False
+    _embedded = _embedded_ip_host(host)
+    if _embedded is not None and not _embedded.is_global:
+        # Wildcard-DNS embedding of a private/loopback/
+        # reserved address is that address (crazy161); a
+        # global embedded address stays a real destination.
         return False
     try:
         addr = ipaddress.ip_address(host)

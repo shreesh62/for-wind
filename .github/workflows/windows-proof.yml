@@ -40,11 +40,21 @@ jobs:
             requirements-windows.txt
             requirements-dev.txt
             constraints.txt
-      - name: Install free deps
+      - name: Install free deps (core+dev strict)
         run: >
           python -m pip install -c constraints.txt
-          -r requirements.txt -r requirements-windows.txt
-          -r requirements-dev.txt
+          -r requirements.txt -r requirements-dev.txt
+      - name: Install Windows-native deps (best effort, logged)
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          python -m pip install -c constraints.txt `
+            -r requirements-windows.txt `
+            > windows-deps.log 2>&1
+          $code = $LASTEXITCODE
+          Get-Content windows-deps.log -Tail 20
+          Write-Host "windows-native deps exit: $code"
+          exit 0
       - name: Windows host probe
         run: >
           python scripts/windows_runner_probe.py
@@ -55,6 +65,14 @@ jobs:
           python scripts/windows_panel_boot_probe.py
           > panel-boot.json; cat panel-boot.json
         shell: pwsh
+      - name: Substrate trial behind executor_core
+        shell: pwsh
+        run: |
+          python scripts/windows_substrate_trial.py `
+            > substrate-trial.json 2>&1
+          $code = $LASTEXITCODE
+          Get-Content substrate-trial.json
+          exit $code
       - name: Compile all
         run: python -m compileall -q friday jarvis scripts main.py start_jarvis.py
       - name: Installer dry-run
@@ -72,6 +90,8 @@ jobs:
           path: |
             windows-probe.json
             panel-boot.json
+            substrate-trial.json
+            windows-deps.log
             collect.log
           if-no-files-found: ignore
 
@@ -94,11 +114,21 @@ jobs:
             requirements-windows.txt
             requirements-dev.txt
             constraints.txt
-      - name: Install free deps
+      - name: Install free deps (core+dev strict)
         run: >
           python -m pip install -c constraints.txt
-          -r requirements.txt -r requirements-windows.txt
-          -r requirements-dev.txt
+          -r requirements.txt -r requirements-dev.txt
+      - name: Install Windows-native deps (best effort, logged)
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          python -m pip install -c constraints.txt `
+            -r requirements-windows.txt `
+            > windows-deps.log 2>&1
+          $code = $LASTEXITCODE
+          Get-Content windows-deps.log -Tail 20
+          Write-Host "windows-native deps exit: $code"
+          exit 0
       - name: Run shard
         shell: pwsh
         run: |

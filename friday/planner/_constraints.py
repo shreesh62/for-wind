@@ -16,7 +16,14 @@ from __future__ import annotations
 
 import math
 import re
-from typing import Iterable, Optional, Set
+from functools import lru_cache
+from typing import Iterable, Optional, Set, Tuple
+
+from friday.re_gate import GatedRe as _GatedRe
+
+# Long goals: skip searches a literal gate proves cannot
+# match (crazy201; see friday/re_gate.py).
+re = _GatedRe(re)  # type: ignore[assignment]
 
 # Consequential / surface categories, as word stems. Matching is
 # word-boundary based with common inflections, never substring.
@@ -36,7 +43,7 @@ CATEGORY_WORDS = {
     "delete": ("delete", "remove", "erase", "trash", "uninstall",
                "wipe", "format", "shutdown",
                "hata", "hatao", "hatana", "mita", "mitao",
-               "mitana"),
+               "mitana", "डिलीट", "मिटवा", "हटवा"),
     "file": (
         "save", "download", "upload", "attach", "file", "folder",
         "document", "spreadsheet", "edit"),
@@ -54,8 +61,15 @@ _INFLECT = r"(?:s|es|ed|ing|d)?"
 
 
 def _word_re(words: Iterable[str]) -> re.Pattern:
+    return _word_re_cached(tuple(words))
+
+
+@lru_cache(maxsize=512)
+def _word_re_cached(words: Tuple[str, ...]) -> re.Pattern:
     # Inflections include the dropped-e forms: summarize ->
     # summarizing, produce -> producing, save -> saving.
+    # Cached (crazy201): has_word rebuilt the same category
+    # regexes hundreds of times per long goal.
     variants = []
     for w in words:
         variants.append(re.escape(w) + _INFLECT)
@@ -72,6 +86,11 @@ _CATEGORY_RES = {name: _word_re(words)
 def _normalize(text: str) -> str:
     """NFKC + format-char strip: fullwidth/zero-width spellings
     of a category or negation word are the same word."""
+    # ASCII is NFKC-stable and contains no Cf format chars,
+    # so the per-character scan is identity there (crazy201:
+    # this ran ~239 times per long goal in the planner).
+    if text.isascii():
+        return text
     import unicodedata
     text = unicodedata.normalize("NFKC", text)
     return "".join(
@@ -122,6 +141,15 @@ def categories_in(text: str) -> Set[str]:
         r"\bpay(?:s|ing|ed)?\s+"
         r"(?:close|full|careful|more|much|special|extra)?\s*"
         r"attention\b", "heed", low)
+    # "format" as a noun is a shape, not a wipe: "convert
+    # 25/12/2026 to ISO date format" planned DELETE_FILE.
+    # The verb aimed at a disk/drive/card stays delete.
+    low = re.sub(
+        r"\b(?:date|time|datetime|number|currency|file|text|"
+        r"iso|csv|json|yyyy|dd|mm)\s+format\b"
+        r"|\bin\s+(?:iso|yyyy[-\s]?mm[-\s]?dd|dd[/\s]mm[/\s]yyyy|"
+        r"\w+)\s+format\b"
+        r"|\bformat\s+of\b", "shape", low)
     return {name for name, rx in _CATEGORY_RES.items()
             if rx.search(low)}
 
@@ -227,6 +255,23 @@ def _split_negation(text: str) -> tuple:
         if inherit_neg:
             prohibited.append(seg)
             continue
+        # Marker gate (crazy201): every lane below needs one
+        # of these substrings (postfix/instead/skip/without/
+        # bina/alawa/except/nako/mat/nahi/negation shapes),
+        # so a marker-free segment is positive as-is without
+        # running ~14 regexes per comma segment of a paste.
+        _seg_low = seg.lower()
+        if not any(_marker in _seg_low for _marker in (
+                "forbidden", "prohibited", "banned", "allowed",
+                "permitted", "ok", "instead", "rather",
+                "in place", "skip", "avoid", "without",
+                "bina", "alawa", "kuch", "nothing", "except",
+                "nako", "naka", "नको", "मत", "नाही", "नहीं",
+                "mat", "nahi", "not",
+                "n't", "dont", "cannot", "never", "refrain",
+                "no")):
+            positive.append(seg)
+            continue
         if _POSTFIX_PROHIBITION_RE.search(seg):
             prohibited.append(seg)
             inherit_neg = True
@@ -247,6 +292,34 @@ def _split_negation(text: str) -> tuple:
             if _tail:
                 prohibited.append(_tail)
             continue
+        # Contrast conjunction + negated tail: "<positive>
+        # pan/lekin <action> karu nako / mat karo" requests
+        # the head and prohibits only the tail ("report.txt
+        # cha saransh short.md madhe save kar pan delete
+        # karu nako" emptied the request; "email likh do
+        # lekin bhejo mat" likewise). "pan" also means
+        # "also" ("notepad pan nako"), so the tail must
+        # name an action before its negation, never the
+        # bare negation alone; "mera pan card share kar
+        # do" has no negated tail and stays whole.
+        _contrast = re.search(
+            r"\b(?:pan|lekin|magar|parantu)\b"
+            r"|(?<!\S)(?:पण|परंतु|लेकिन|मगर)(?!\S)",
+            seg, re.IGNORECASE)
+        if _contrast:
+            _chead = seg[:_contrast.start()].strip(" ,;")
+            _ctail = seg[_contrast.end():].strip(" ,;")
+            _cneg = re.search(
+                r"\b(?:karu|karun)\s+(?:nako|nakos|naka)\b"
+                r"|\bmat\b|\bnahi(?:n)?\b|\bnako\b"
+                r"|\bdo[-\s]+not\b|\bdon'?t\b|\bnever\b"
+                r"|नको|मत|नाही|नहीं",
+                _ctail, re.IGNORECASE)
+            if _chead and _cneg and \
+                    _ctail[:_cneg.start()].strip(" ,;"):
+                positive.append(_chead)
+                prohibited.append(_ctail)
+                continue
         # Skip-ads is a prohibition on the ads, never the
         # requested action ("skip the ads, play song" kept
         # the ads clause as requested; "ads skip karo"
@@ -383,13 +456,52 @@ def _split_negation(text: str) -> tuple:
             seg, re.IGNORECASE)
         if _nako:
             _head = seg[:_nako.start()].strip(" ,;")
+            # Bare "<verb> nako" after a positive clause
+            # ("... emails.txt madhe save kar pathvu nako",
+            # "... save kar arth badlu nako"): only the
+            # final verb is prohibited; the earlier clause
+            # with its own imperative (save kar / kadh /
+            # bana) is the request. The karu-nako form
+            # negates the verb before karu itself
+            # ("delete karu nako") and never splits.
+            if not re.search(r"\b(?:karu|karun)\s+"
+                             r"(?:nako|nakos|naka)\b|करू\s+नको",
+                             seg, re.IGNORECASE):
+                _cand = _head.rsplit(None, 1)[0] \
+                    if len(_head.split()) >= 3 else ""
+                if _cand and re.search(
+                        r"\b(?:save|kar|karo|bana|banav|kadh|"
+                        r"kadha|likho|liha)\b", _cand,
+                        re.IGNORECASE):
+                    positive.append(_cand.strip(" ,;"))
+                    prohibited.append(
+                        seg[len(_cand):].strip(" ,;"))
+                    continue
             _file_head = re.search(
-                r"([\w][\w ._-]*\.(?:txt|md|pdf|docx|xlsx|"
+                r"([\w\u0900-\u097f][\w\u0900-\u097f ._-]*"
+                r"\.(?:txt|md|pdf|docx|xlsx|"
                 r"csv|pptx|log|json|py|js|ts))\s+\S+$",
                 _head, re.IGNORECASE)
             if _file_head:
                 positive.append(_file_head.group(1).strip())
             prohibited.append(seg.strip())
+            continue
+        # Scoped postfix negation (crazy253): a positive
+        # imperative clause followed by a negated neighbour
+        # object ("todo.txt banao notes.txt nahi") keeps
+        # the positive clause; the whole segment was
+        # prohibited and positive text emptied.
+        _scoped_post = re.fullmatch(
+            r"(.+?\b(?:banao|banav|bana|karo|kar|chalao|"
+            r"chalav|kholo|ughad|delete|hatao|likho|"
+            r"liha|padho|vach)\b)\s+"
+            r"(\S+(?:\s+\S+)?\s+(?:nahi|nahin|nako))",
+            seg, re.IGNORECASE)
+        if _scoped_post and _scoped_post.group(1).split()[
+                0].lower() not in _scoped_post.group(
+                    2).lower().split():
+            positive.append(_scoped_post.group(1).strip())
+            prohibited.append(_scoped_post.group(2).strip())
             continue
         # Hindi postfix negation: "<action> mat karna/karo"
         # or "<action> mat" -- the action precedes mat, so

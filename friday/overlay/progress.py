@@ -36,8 +36,10 @@ from __future__ import annotations
 import bisect
 import contextlib
 import itertools
+import re
 import threading
 import time
+import unicodedata
 import uuid
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional, Sequence
@@ -95,11 +97,19 @@ class StepView:
                    and math.isfinite(float(v))
                    for v in (end, self.started_at)):
                 elapsed = round(max(0.0, end - self.started_at), 2)
-        return {"index": self.index, "label": self.label,
-                "action": self.action, "status": self.status,
+        # Serialisation boundary: a mutated/corrupt status
+        # or label must not serialise verbatim (secret-shaped
+        # status reached the panel/overlay raw).
+        return {"index": self.index,
+                "label": safe_text(self.label, limit=90),
+                "action": safe_text(self.action, limit=32),
+                "status": self.status if self.status in (
+                    "pending", "current", "done", "failed",
+                    "skipped") else "unknown",
                 "attempts": self.attempts,
-                "evidence": self.evidence,
-                "delivery": self.delivery, "effect": self.effect,
+                "evidence": evidence_label(self.evidence),
+                "delivery": safe_text(self.delivery, limit=32),
+                "effect": safe_text(self.effect, limit=32),
                 "elapsed_s": elapsed}
 
 
@@ -202,10 +212,27 @@ class TaskView:
             fraction = 0.99
         else:
             fraction = round(done_count / len(self.steps), 4)
+        from friday.secrets_text import contains_secret
+
+        def _id(value, limit):
+            # Ids are system hex: safe_text would mangle
+            # them as token-shaped. Only a genuinely
+            # secret-shaped mutated id is redacted.
+            if not isinstance(value, str):
+                return ""
+            return "[redacted]" if contains_secret(value) \
+                else value[:limit]
+
         return {
-            "id": self.id, "goal": self.goal, "lane": self.lane,
-            "agent": self.agent, "kind": self.kind,
-            "state": self.state, "detail": self.detail,
+            "id": _id(self.id, 128),
+            "goal": safe_goal(self.goal),
+            "lane": self.lane if self.lane in LANES
+                    else "foreground",
+            "agent": safe_text(self.agent, limit=32) or "JARVIS",
+            "kind": safe_text(self.kind, limit=24) or "operator",
+            "state": self.state if self.state in TASK_STATES
+                     else "unknown",
+            "detail": safe_text(self.detail),
             "steps": step_dicts,
             "steps_done": done_count,
             # Skipped steps are complete, not verified.
@@ -222,13 +249,14 @@ class TaskView:
             "created_at": self.created_at,
             "started_at": self.started_at,
             "finished_at": self.finished_at,
-            "approval_id": self.approval_id,
-            "error": self.error, "evidence": self.evidence,
+            "approval_id": _id(self.approval_id, 256),
+            "error": safe_text(self.error),
+            "evidence": evidence_label(self.evidence),
             "cancel_requested": self.cancel_requested,
             "pause_requested": self.pause_requested,
             "queue_position": self.queue_position,
             "cursor": self.cursor,
-            "can_cancel": not self.terminal
+            "can_cancel": self.state in ACTIVE_STATES
             and not self.cancel_requested,
             # Affordances mirror the request_* guards exactly:
             # a card must never offer pause/resume that the
@@ -468,13 +496,40 @@ class ProgressTracker:
                     state: str = "queued") -> str:
         with self._guard():
             if isinstance(task_id, str) and task_id:
-                # Identity is exact or refused: truncating /
-                # redacting an id collides distinct tasks
-                # into one card past the cap.
-                if len(task_id) > 128 or \
-                        safe_text(task_id, limit=128) != task_id:
-                    return ""
                 tid = task_id
+                if tid not in self._tasks:
+                    # Identity is exact or refused: truncating /
+                    # redacting an id collides distinct tasks
+                    # into one card past the cap.  But an id is
+                    # not a display label: validating it with
+                    # safe_text refused ~2% of generated uuid
+                    # hex ids, whose digit runs match the phone
+                    # pattern ("b48739947960" -> "b[number]"),
+                    # so queued tasks silently lost their card
+                    # (crazy171 rotating compound failures).  An
+                    # opaque identifier token is valid identity
+                    # unless it is itself PII/secret-shaped as a
+                    # whole (bare phone-length digit run, email,
+                    # secret shape); anything outside the token
+                    # charset keeps the old redaction check.
+                    if len(task_id) > 128 or \
+                            task_id != task_id.strip() or \
+                            any(unicodedata.category(ch) in
+                                ("Cc", "Cf", "Cs")
+                                for ch in task_id):
+                        return ""
+                    from friday.secrets_text import contains_secret
+                    if contains_secret(task_id):
+                        return ""
+                    if re.fullmatch(
+                            r"[A-Za-z0-9][A-Za-z0-9._:\-]*",
+                            task_id):
+                        _digits = re.sub(r"\D", "", task_id)
+                        if re.fullmatch(r"\+?\d[\d\-]*", task_id) \
+                                and len(_digits) >= 10:
+                            return ""  # bare phone-shaped id
+                    elif safe_text(task_id, limit=128) != task_id:
+                        return ""
             else:
                 tid = uuid.uuid4().hex[:12]
             if tid in self._tasks:
@@ -960,7 +1015,10 @@ class ProgressTracker:
     def request_cancel(self, task_id: str) -> bool:
         with self._guard():
             task = self._task(task_id)
-            if not task or task.terminal:
+            if not task or task.state not in ACTIVE_STATES:
+                # Unknown/cancelled corrupt state is not
+                # live work: cancelling it resurrected the
+                # card to "cancelling" (crazy210).
                 return False
             if task.cancel_requested is True:
                 return True  # already requested; no dup event
@@ -1174,6 +1232,28 @@ class ProgressTracker:
             self._refresh_queue_positions_locked()
             self._prune_finished_locked()
 
+    def kill_all_active(self) -> int:
+        """Terminalise every non-terminal card as killed.
+
+        Kill cleanup that only walks panel task rows leaves
+        progress-only cards (terminal/scheduler lanes)
+        running, resurrecting as acting after a kill reset.
+        Returns how many cards this call killed; terminal
+        cards keep their first outcome.
+        """
+        killed = 0
+        with self._guard():
+            for tid in list(self._order):
+                task = self._tasks.get(tid)
+                if task is None or task.terminal:
+                    continue
+                self.task_error(
+                    tid, error="kill switch tripped",
+                    state="killed")
+                if task.state == "killed":
+                    killed += 1
+        return killed
+
     # ------------------------------------------------------------- reads
     def events_since(self, since_seq: int = 0, *,
                      limit: int = 500) -> dict:
@@ -1243,15 +1323,56 @@ class ProgressTracker:
             include_finished = 8 if include_finished < 0 else \
                 min(100, int(include_finished))
             shown = active + finished[:include_finished]
+            # Exact per-clause counts + a summary naming every
+            # nonzero clause: a mixed partial aggregate (some
+            # running, some paused, one failed) must not read
+            # as a single state or hide its failed clause
+            # behind the active total. Counts cover ALL tasks,
+            # not only the capped page shown.
+            def _count(states):
+                return sum(1 for t in tasks
+                           if t.state in states)
+            counts = {
+                "running": _count(
+                    ("running", "planning", "verifying",
+                     "retrying", "repairing", "cancelling")),
+                "queued": _count(("queued",)),
+                "paused": _count(("paused",)),
+                "blocked": _count(("blocked",)),
+                "waiting_approval": _count(
+                    ("waiting_approval",)),
+                "done": _count(("done",)),
+                "failed": _count(("error",)),
+                "denied": _count(("denied",)),
+                "stopped": _count(("killed",)),
+                "interrupted": _count(("interrupted",)),
+                "unverified": _count(("unverified",)),
+                # A corrupt state counted active but named
+                # by no clause summarised "nothing running"
+                # beside a live card.
+                "unknown": sum(
+                    1 for t in tasks
+                    if t.state not in TASK_STATES),
+            }
+            _words = (
+                ("running", "running"), ("queued", "queued"),
+                ("paused", "paused"), ("blocked", "blocked"),
+                ("waiting_approval", "waiting for approval"),
+                ("done", "done"), ("failed", "failed"),
+                ("denied", "denied"), ("stopped", "stopped"),
+                ("interrupted", "interrupted"),
+                ("unverified", "unverified"),
+                ("unknown", "unknown"))
+            summary = ", ".join(
+                f"{counts[key]} {word}"
+                for key, word in _words if counts[key]) \
+                or "nothing running"
             return {
                 "schema": SCHEMA,
                 "tasks": [t.to_dict(now) for t in shown],
                 "active": len(active),
-                "queued": sum(1 for t in active
-                              if t.state == "queued"),
-                "waiting_approval": sum(
-                    1 for t in active
-                    if t.state == "waiting_approval"),
+                **counts,
+                "summary": summary,
                 # Exact totals beside the capped page, so a
                 # "showing X of Y" note never understates
                 # finished history the snapshot trimmed.
@@ -1270,7 +1391,8 @@ class ProgressTracker:
         waiting/blocked > acting > paused > queued > idle.
         A pause that is only requested still reads acting until
         the executor confirms it (mark_paused)."""
-        waiting = acting = blocked = paused = queued = False
+        waiting = acting = blocked = paused = queued = \
+            unknown = False
         all_background = True
         any_active = False
         for tid in self._order:
@@ -1292,11 +1414,15 @@ class ProgressTracker:
                 paused = True
             elif task.state == "queued":
                 queued = True
+            elif task.state not in TASK_STATES:
+                unknown = True
         if waiting or blocked:
             return "waiting"
         if acting:
             return "background_busy" if any_active \
                 and all_background else "acting"
+        if unknown:
+            return "unknown"
         if paused:
             return "paused"
         if queued:
@@ -1474,9 +1600,13 @@ class ProgressTracker:
                 if task.terminal:
                     # A terminal card carrying live pause/
                     # cancel requests contradicts itself in
-                    # every export and affordance read.
+                    # every export and affordance read.  A
+                    # cancel that already landed as killed
+                    # keeps its requested flag as the record
+                    # of why it died.
                     task.pause_requested = False
-                    task.cancel_requested = False
+                    if task.state != "killed":
+                        task.cancel_requested = False
                 self._tasks[tid] = task
                 self._order.append(tid)
                 restored += 1

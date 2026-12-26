@@ -23,6 +23,7 @@ import json
 import logging
 import math
 import os
+import re
 import threading
 import time
 import uuid
@@ -190,7 +191,26 @@ _CHROME_VIEW_TTL_S = 10.0
 _TASKS_TERMINAL_LIMIT = 50
 _ACTIVE_TASK_STATUSES = ("queued", "running", "waiting_approval")
 _TERMINAL_TASK_STATUSES = frozenset(
-    ("done", "error", "denied", "killed", "unverified"))
+    ("done", "error", "denied", "killed", "unverified",
+     # Crazy264: interrupted is a known progress-lane
+     # terminal, not corrupt vocabulary.
+     "interrupted",
+     # Crazy320: failed is the same terminal truth as
+     # error, not corrupt vocabulary reading unknown.
+     "failed",
+     # Crazy338: cancelled/completed/succeeded/timeout/
+     # expired rows are the same terminal truth.
+     "cancelled", "canceled", "completed", "succeeded",
+     "timeout", "timed_out", "expired",
+     # Crazy356: stopped/halted/aborted/terminated/
+     # finished/complete/success/errored/failure/crashed/
+     # rejected/declined/skipped/ignored/stale/orphaned/
+     # lost/closed/archived rows likewise.
+     "stopped", "halted", "aborted", "terminated",
+     "finished", "complete", "success", "successful",
+     "errored", "failure", "crashed", "rejected",
+     "declined", "skipped", "ignored", "stale",
+     "orphaned", "lost", "closed", "archived"))
 
 
 def _task_transition_lock(panel):
@@ -273,6 +293,185 @@ def _raw_orb_state(panel) -> str:
     return value if value in _ORB_STATES else "unknown"
 
 
+def _foreground_orb_state(panel) -> str:
+    """Raw foreground claim, minus stale waiting: the raw
+    state is set for approvals, and when the panel lane
+    proves none is pending (expired/decided while the raw
+    state lingered) foreground_state must not keep
+    claiming waiting beside an idle aggregate (crazy210)."""
+    raw = _raw_orb_state(panel)
+    if raw == "waiting":
+        waiting, _r, _q, _p, known, _c = _panel_lane(panel)
+        if known and not waiting:
+            return "idle"
+    return raw
+
+
+def _panel_lane(panel):
+    """(waiting, running, queued, paused, known, corrupt).
+
+    The panel task/approval rows are a lane of their own: a
+    running panel task with no progress card, and a pending
+    approval restored after restart (raw orb reset to idle),
+    both read "idle" while the daemon said waiting/active.
+    Expired approvals are not waiting. Containers absent on
+    a test double mean the lane is simply not attached
+    (known=False); containers present but corrupt are
+    unknown, never a confirmed idle.
+    """
+    waiting = running = queued = paused = known = \
+        corrupt = False
+    tasks = getattr(panel, "tasks", None)
+    if tasks is not None:
+        known = True
+        if not isinstance(tasks, dict):
+            corrupt = True
+        else:
+            for task in list(tasks.values()):
+                status = getattr(task, "status", None)
+                # paused/blocked/cancelling are valid panel
+                # statuses (load + duplicate-claim know them);
+                # calling them corrupt read "unknown" for
+                # honestly held work.
+                if status in ("waiting_approval", "blocked",
+                              # Crazy320: waiting/pending
+                              # task rows are waiting on the
+                              # user, never unknown.
+                              "waiting", "pending",
+                              # Crazy338: waiting-for-user /
+                              # needs-input / awaiting rows
+                              # are the same waiting truth.
+                              "waiting_for_user", "needs_input",
+                              "awaiting_approval",
+                              "awaiting_user",
+                              # Crazy356: awaiting-input /
+                              # needs-approval / action-
+                              # required / pending-decision
+                              # rows wait on the user too.
+                              "awaiting_input",
+                              "awaiting_user_input",
+                              "blocked_on_user",
+                              "needs_approval",
+                              "needs_confirmation",
+                              "confirm_pending",
+                              "user_action_required",
+                              "action_required",
+                              "input_required",
+                              "approval_required",
+                              "permission_required",
+                              "waiting_for_approval",
+                              "waiting_for_input",
+                              "waiting_for_confirmation",
+                              "pending_confirmation",
+                              "pending_input", "pending_user",
+                              "awaiting_decision",
+                              "needs_decision",
+                              "decision_pending"):
+                    waiting = True
+                elif status in ("running", "cancelling",
+                                # Crazy264: active
+                                # progress-lane states on a
+                                # panel task are acting,
+                                # never unknown.
+                                "planning", "verifying",
+                                "retrying", "repairing",
+                                # Crazy338: in-progress /
+                                # processing / executing /
+                                # starting / stopping rows
+                                # are acting too.
+                                "in_progress", "processing",
+                                "executing", "starting",
+                                "stopping",
+                                # Crazy356: working/busy/
+                                # active/ongoing/preparing/
+                                # reasoning/searching/
+                                # loading/syncing/retry rows
+                                # are acting too.
+                                "inflight", "in_flight",
+                                "working", "busy", "active",
+                                "live", "ongoing", "underway",
+                                "dispatching", "launched",
+                                "booting", "initializing",
+                                "initialising", "preparing",
+                                "thinking", "reasoning",
+                                "analyzing", "analysing",
+                                "researching", "searching",
+                                "reading", "writing",
+                                "typing", "clicking",
+                                "navigating", "loading",
+                                "fetching", "downloading",
+                                "uploading", "installing",
+                                "updating", "syncing",
+                                "rendering", "exporting",
+                                "importing", "scanning",
+                                "printing", "backing_up",
+                                "retry", "backoff",
+                                "cooldown", "throttled",
+                                "rate_limited"):
+                    running = True
+                elif status in ("queued",
+                                # Crazy338: scheduled /
+                                # deferred / ready rows are
+                                # queued work, thinking.
+                                "scheduled", "deferred",
+                                "ready",
+                                # Crazy356: enqueued/new/
+                                # created/draft/open rows are
+                                # queued work, thinking.
+                                "enqueued", "new", "created",
+                                "draft", "open"):
+                    queued = True
+                elif status in ("paused",
+                                # Crazy338: held/suspended
+                                # rows are paused work.
+                                "held", "suspended",
+                                # Crazy356: on-hold/frozen
+                                # rows are paused work.
+                                "paused_by_user", "on_hold",
+                                "hold", "frozen",
+                                "suspended_by_user"):
+                    paused = True
+                elif status not in _TERMINAL_TASK_STATUSES:
+                    corrupt = True
+    approvals = getattr(panel, "approvals", None)
+    if approvals is not None:
+        known = True
+        if not isinstance(approvals, dict):
+            corrupt = True
+        else:
+            for approval in list(approvals.values()):
+                status = getattr(approval, "status", None)
+                if status in ("pending",
+                              # Crazy338: waiting/awaiting/
+                              # needs-input approval rows are
+                              # pending on the user too.
+                              "waiting", "awaiting",
+                              "needs_input",
+                              "pending_approval",
+                              # Crazy356: awaiting-decision /
+                              # action-required / open /
+                              # requested approval rows are
+                              # pending on the user too.
+                              "awaiting_decision",
+                              "needs_decision",
+                              "decision_pending",
+                              "confirm_pending",
+                              "pending_confirmation",
+                              "action_required",
+                              "user_action_required",
+                              "blocked", "open", "new",
+                              "created", "requested",
+                              "submitted", "escalated"):
+                    if not _approval_expired(approval):
+                        waiting = True
+                elif status not in ("approved", "always",
+                                    "denied", "expired"):
+                    # A corrupt status is not a decided
+                    # approval: unknown, never idle.
+                    corrupt = True
+    return waiting, running, queued, paused, known, corrupt
+
+
 def _orb_aggregate(panel) -> str:
     """One honest orb state from every lane that can be busy.
 
@@ -311,6 +510,21 @@ def _orb_aggregate(panel) -> str:
                 raw = "idle"
             elif enabled is not True:
                 raw = "unknown"
+    lane_waiting, lane_running, lane_queued, lane_paused, \
+        lane_known, lane_corrupt = _panel_lane(panel)
+    if lane_corrupt and not lane_waiting and not lane_running:
+        return "unknown"
+    if raw == "waiting" and lane_known and not lane_waiting:
+        # Raw waiting is set for approvals; when the panel
+        # lane proves none is pending (expired/decided while
+        # the raw state lingered) it is a stale claim. The
+        # progress lane can still re-raise waiting below.
+        raw = "idle"
+    _waiting_claim = lane_waiting or raw == "waiting"
+    _known = ("waiting" if _waiting_claim else
+              "acting" if lane_running else
+              "paused" if lane_paused or _paused(panel)
+              else "thinking" if lane_queued else "unknown")
     progress_state = None
     progress_obj = getattr(panel, "progress", None)
     snapshot = getattr(progress_obj, "snapshot", None)
@@ -319,53 +533,76 @@ def _orb_aggregate(panel) -> str:
         # or malformed is a failed read, exactly like a
         # raising one: unknown, never a confirmed idle.
         # (progress=None is the not-attached lane; raw stands.)
+        # A known waiting/running panel lane is the truth
+        # even when another lane reads corrupt/unknown
+        # (crazy210): unknown must not mask live work.
+        # Queued/paused panel work is known too (crazy230):
+        # an unknown progress lane beside it read unknown
+        # instead of thinking/paused.
+        _known = ("waiting" if _waiting_claim else
+                  "acting" if lane_running else
+                  "paused" if lane_paused or _paused(panel)
+                  else "thinking" if lane_queued
+                  else "unknown")
         if not callable(snapshot):
-            return "waiting" if raw == "waiting" else "unknown"
+            return _known
         try:
             snap = snapshot()
         except Exception as exc:
             _log_swallowed("orb progress snapshot", exc)
-            return "waiting" if raw == "waiting" else "unknown"
+            return _known
         candidate = snap.get("orb_state") \
             if isinstance(snap, dict) else None
-        if candidate not in _ORB_STATES:
-            return "waiting" if raw == "waiting" else "unknown"
+        # The progress lane's own vocabulary (crazy230):
+        # it never emits listening/error/offline, so a
+        # snapshot claiming them is corrupt, not idle
+        # proof; unknown likewise falls to the known lane.
+        if candidate not in ("idle", "thinking", "acting",
+                             "waiting", "background_busy",
+                             "paused"):
+            return _known
         progress_state = candidate
     background_busy = False
     background_obj = getattr(panel, "background", None)
     status = getattr(background_obj, "status", None)
     if background_obj is not None:
         if not callable(status):
-            return "waiting" if raw == "waiting" else "unknown"
+            return _known
         try:
             view = status()
         except Exception as exc:
             _log_swallowed("orb background status", exc)
-            return "waiting" if raw == "waiting" else "unknown"
+            return _known
         if not isinstance(view, dict) \
                 or type(view.get("busy")) is not bool:
             # Corrupt busy ("yes"/1/missing) is unknown,
             # never a confirmed not-busy idle.
-            return "waiting" if raw == "waiting" else "unknown"
+            return _known
         background_busy = view["busy"]
-    if raw == "waiting" or progress_state == "waiting":
+    if _waiting_claim or progress_state == "waiting":
         return "waiting"
     if progress_state == "acting":
         # A step genuinely still running under a cooperative
         # pause is acting until the executor confirms hold.
         return "acting"
+    if lane_running and not _paused(panel):
+        return "acting"
     if progress_state == "background_busy" or background_busy:
         return "background_busy" if raw in (
             "idle", "background_busy", "unknown") else raw
-    if progress_state == "paused" or _paused(panel):
+    if progress_state == "paused" or _paused(panel) \
+            or lane_paused:
         # Global pause outranks a stale raw acting/listening/
         # thinking claim: no foreground lane runs while
         # paused, so the avatar must not claim it does.
         return "paused"
-    if raw == "acting":
+    if raw == "acting" or lane_running:
         return "acting"
-    if progress_state == "thinking" and raw in (
-            "idle", "unknown"):
+    if (progress_state == "thinking" or lane_queued) \
+            and raw in ("idle", "unknown", "thinking"):
+        # Queued work outranks idle/unknown; a raw error/
+        # offline/listening claim is the foreground truth
+        # and stands (crazy157 orb matrix).
         return "thinking"
     return raw
 
@@ -508,6 +745,22 @@ _CURRENT_TASK_ID: contextvars.ContextVar = contextvars.ContextVar(
     "jarvis_current_task_id", default="")
 
 
+# In-process serialisation of inbox read-merge-write per
+# path: two panel instances on one profile (reload overlap)
+# must not interleave merge and replace.
+_INBOX_PERSIST_LOCKS: dict = {}
+_INBOX_PERSIST_LOCKS_GUARD = threading.Lock()
+
+
+def _inbox_persist_lock(path):
+    key = os.path.normcase(os.path.abspath(str(path)))
+    with _INBOX_PERSIST_LOCKS_GUARD:
+        lock = _INBOX_PERSIST_LOCKS.get(key)
+        if lock is None:
+            lock = _INBOX_PERSIST_LOCKS[key] = threading.RLock()
+        return lock
+
+
 _APPROVAL_MAX_LIFETIME_S = 86400.0
 _APPROVAL_CLOCK_SKEW_S = 300.0
 
@@ -529,8 +782,569 @@ def _approval_expired(approval, now=None) -> bool:
     if created is None or created < 0 \
             or created > now + _APPROVAL_CLOCK_SKEW_S:
         return True
+    if expires <= created:
+        # Inconsistent lifetime (mutated/imported): an
+        # expiry at or before creation is not a grant.
+        return True
     return expires - created > (
         _APPROVAL_MAX_LIFETIME_S + _APPROVAL_CLOCK_SKEW_S)
+
+
+def _dedupe_norm(text) -> str:
+    """Double-submit identity for a goal/action/detail:
+    whitespace, case, trailing punctuation and amount
+    formatting ("500.00" vs "500") are typing variants of
+    the same work, not new work (crazy210). Numbers keep
+    their value; words keep their identity."""
+    if not isinstance(text, str):
+        return ""
+    # Fullwidth/zero-width spellings are the same work
+    # (crazy230), as are currency spellings of one amount:
+    # the rupee sign, Rs., rupees, INR and 500/- are one
+    # identity, while dollars stay a different currency.
+    import unicodedata
+    folded = "".join(
+        " " if unicodedata.category(c) == "Cf" else c
+        for c in unicodedata.normalize("NFKC", text))
+    norm = " ".join(folded.split()).casefold()
+    norm = norm.strip(" \t\"'`").rstrip(".!?;,")
+    # Accent folds and emoji tails are presentation
+    # (crazy264): café / cafe+combining / cafe and a
+    # trailing emoji are one double-submit. Only Latin
+    # accents fold; Devanagari marks keep identity.
+    def _accent(c):
+        parts = unicodedata.normalize("NFKD", c)
+        if len(parts) > 1 and parts[0].isascii() and \
+                parts[0].isalpha() and all(
+                    unicodedata.category(p) == "Mn"
+                    for p in parts[1:]):
+            return parts[0]
+        return c
+    norm = "".join(_accent(c) for c in norm)
+    norm = re.sub(
+        r"[\s\ufe0f\u200d]*"
+        r"(?:[\U0001F000-\U0001FAFF\u2600-\u27BF]"
+        r"[\ufe0f\u200d]*)+$",
+        "", norm).strip().rstrip(".!?;,")
+    # Word numbers are the same amount (crazy264):
+    # two/fifty spell 2/50 in a double-submit.
+    _words = {
+        "one": 1, "two": 2, "three": 3, "four": 4,
+        "five": 5, "six": 6, "seven": 7, "eight": 8,
+        "nine": 9, "ten": 10, "eleven": 11, "twelve": 12,
+        "thirteen": 13, "fourteen": 14, "fifteen": 15,
+        "sixteen": 16, "seventeen": 17, "eighteen": 18,
+        "nineteen": 19, "twenty": 20, "thirty": 30,
+        "forty": 40, "fifty": 50, "sixty": 60,
+        "seventy": 70, "eighty": 80, "ninety": 90,
+    }
+    # Compound word numbers (crazy285): twenty-five /
+    # twenty five is 25 and one hundred is 100, not the
+    # two separate amounts 20 5 / 1 hundred. Half a dozen
+    # is 6 likewise.
+    norm = re.sub(r"\bhalf\s+(?:a\s+)?dozen\b", "6", norm)
+    # Crazy356: dozen-and-a-half, half-a-gross,
+    # one/two-and-a-half and a-third/quarter/score/gross/
+    # pair/century counts keep their value like half a
+    # dozen above.
+    norm = re.sub(
+        r"\b(\d+(?:\.\d+)?)\s+dozen\s+and\s+a\s+half\b",
+        lambda m: str((float(m.group(1)) + 0.5) * 12)
+        if (float(m.group(1)) + 0.5) * 12 == int(
+            (float(m.group(1)) + 0.5) * 12)
+        else str((float(m.group(1)) + 0.5) * 12), norm)
+    norm = re.sub(r"\bhalf\s+a\s+gross\b", "72", norm)
+    norm = re.sub(
+        r"\b(one|two|three|four|five|six|seven|eight|"
+        r"nine|ten)\s+and\s+a\s+half\b",
+        lambda m: str(_words[m.group(1)] + 0.5), norm)
+    norm = re.sub(r"\ba\s+third\b", str(1 / 3), norm)
+    norm = re.sub(r"\ba\s+quarter\b", "0.25", norm)
+    norm = re.sub(r"\ba\s+score\b", "1 score", norm)
+    norm = re.sub(r"\ba\s+gross\b", "1 gross", norm)
+    norm = re.sub(r"\ba\s+pair\b", "1 pair", norm)
+    norm = re.sub(r"\bpair\s+of\b", "1 pair", norm)
+    norm = re.sub(r"\ba\s+century\b", "1 century", norm)
+    # Fraction words and vulgar fractions are the same
+    # amount (crazy302): half kg is 0.5 kg, ½ is 0.5.
+    norm = norm.translate(str.maketrans({
+        "\u00bd": " 0.5 ", "\u00bc": " 0.25 ",
+        "\u00be": " 0.75 ", "\u2153": " 0.3333333333333333 ",
+        "\u2154": " 0.6666666666666666 "}))
+    norm = " ".join(norm.split())
+    # NFKC already folded ½ to the 1⁄2 spelling.
+    norm = re.sub(
+        r"(\d+)\u2044(\d+)",
+        lambda m: str(int(m.group(1)) / int(m.group(2)))
+        if int(m.group(2)) else m.group(0), norm)
+    # Plain fraction before a unit is the same amount
+    # (crazy338): 2/3 kg is two thirds kg. Unit-anchored
+    # so a date spelling keeps its identity.
+    norm = re.sub(
+        r"\b(\d+)/(\d+)(?=\s+(?:kg|g|litres?|liters?|ml|"
+        r"km|m|cm|metres?|meters?|hours?|hrs?|minutes?|"
+        r"mins?|seconds?|secs?)\b)",
+        lambda m: str(int(m.group(1)) / int(m.group(2)))
+        if int(m.group(2)) else m.group(0), norm)
+    norm = re.sub(r"\bhalf\b", "0.5", norm)
+    # Counted quarters are the same amount (crazy320):
+    # three quarters kg is 0.75 kg, like 750 g.
+    norm = re.sub(
+        r"\b(one|two|three)\s+quarters?\b",
+        lambda m: str(_words[m.group(1)] * 0.25), norm)
+    norm = re.sub(r"\bquarter\b", "0.25", norm)
+    # Fraction words past quarters are the same amount
+    # (crazy338): two thirds / five eighths keep value.
+    _frac_den = {"third": 3, "thirds": 3, "fifth": 5,
+                 "fifths": 5, "sixth": 6, "sixths": 6,
+                 "eighth": 8, "eighths": 8, "tenth": 10,
+                 "tenths": 10,
+                 # Crazy356: sevenths/ninths/elevenths/
+                 # twelfths keep value like thirds above.
+                 "seventh": 7, "sevenths": 7,
+                 "ninth": 9, "ninths": 9,
+                 "eleventh": 11, "elevenths": 11,
+                 "twelfth": 12, "twelfths": 12}
+    norm = re.sub(
+        r"\b(one|two|three|four|five|six|seven|eight|"
+        r"nine)\s+(thirds?|fifths?|sixths?|eighths?|"
+        r"tenths?|sevenths?|ninths?|elevenths?|"
+        r"twelfths?)\b",
+        lambda m: str(_words[m.group(1)]
+                      / _frac_den[m.group(2)]), norm)
+    # A dozen is one dozen and a dozen dozen is a gross
+    # (crazy338), like the bare dozen below.
+    norm = re.sub(r"\ba\s+dozen\b", "12", norm)
+    norm = re.sub(
+        r"\b(\d+(?:\.\d+)?)\s+dozen\s+dozen\b",
+        lambda m: str(int(float(m.group(1)) * 144))
+        if float(m.group(1)) * 144 == int(
+            float(m.group(1)) * 144)
+        else str(float(m.group(1)) * 144), norm)
+    norm = re.sub(r"\bdozen\s+dozen\b", "144", norm)
+    _tens = {w: v for w, v in _words.items() if v >= 20}
+    _ones = {w: v for w, v in _words.items() if v < 10}
+    norm = re.sub(
+        r"\b(" + "|".join(_tens) + r")[- ]("
+        + "|".join(_ones) + r")\b",
+        lambda m: str(_tens[m.group(1)] + _ones[m.group(2)]),
+        norm)
+    norm = re.sub(
+        r"\b(" + "|".join(_ones) + r")\s+hundred\b",
+        lambda m: str(_ones[m.group(1)] * 100), norm)
+    norm = re.sub(
+        r"\b(?:" + "|".join(_words) + r")\b",
+        lambda m: str(_words[m.group(0)]), norm)
+    # Lakh/crore amounts keep their value (crazy285):
+    # 1 lakh is 100000 and 1 crore is 10000000 in this
+    # panel's home numbering, like 1k is 1000.
+    def _scaled(factor):
+        def repl(m):
+            value = float(m.group(1)) * factor
+            return str(int(value)) if value == int(value) \
+                else str(value)
+        return repl
+    norm = re.sub(r"\b(\d+(?:\.\d+)?)\s*lakhs?\b",
+                  _scaled(100000), norm)
+    norm = re.sub(r"\b(\d+(?:\.\d+)?)\s*crores?\b",
+                  _scaled(10000000), norm)
+    # Thousand/million/billion multipliers keep their
+    # value (crazy302) like lakh/crore; gross/pair counts
+    # likewise (1 gross is 144, 1 pair is 2).
+    norm = re.sub(r"\b(\d+(?:\.\d+)?)\s*thousands?\b",
+                  _scaled(1000), norm)
+    norm = re.sub(r"\b(\d+(?:\.\d+)?)\s*millions?\b",
+                  _scaled(1000000), norm)
+    norm = re.sub(r"\b(\d+(?:\.\d+)?)\s*billions?\b",
+                  _scaled(1000000000), norm)
+    norm = re.sub(r"\b(\d+(?:\.\d+)?)\s*gross\b",
+                  _scaled(144), norm)
+    norm = re.sub(r"\b(\d+(?:\.\d+)?)\s*pairs?\b",
+                  _scaled(2), norm)
+    # Score and baker's dozen counts keep their value
+    # (crazy320): 1 score is 20, 1 baker's dozen is 13.
+    norm = re.sub(r"\b(\d+(?:\.\d+)?)\s*scores?\b",
+                  _scaled(20), norm)
+    norm = re.sub(
+        r"\b(\d+(?:\.\d+)?)\s*baker'?s?\s+dozen\b",
+        _scaled(13), norm)
+    # Dozen and k-suffix amounts keep their value:
+    # 1 dozen is 12, 1k / 1.5k are 1000 / 1500.
+    norm = re.sub(
+        r"\b(\d+(?:\.\d+)?)\s*dozen\b",
+        lambda m: str(int(float(m.group(1)) * 12))
+        if float(m.group(1)) * 12 == int(
+            float(m.group(1)) * 12)
+        else str(float(m.group(1)) * 12), norm)
+    # A bare dozen is one dozen (crazy320).
+    norm = re.sub(r"\bdozen\b", "12", norm)
+    norm = re.sub(
+        r"\b(\d+(?:\.\d+)?)k\b",
+        lambda m: str(int(float(m.group(1)) * 1000))
+        if float(m.group(1)) * 1000 == int(
+            float(m.group(1)) * 1000)
+        else str(float(m.group(1)) * 1000), norm)
+    # Month spellings and day/month order are one date:
+    # 5 jan / 5 january / jan 5 / january 5.
+    _months = {
+        "january": "jan", "february": "feb",
+        "march": "mar", "april": "apr", "june": "jun",
+        "july": "jul", "august": "aug",
+        "september": "sep", "sept": "sep",
+        "october": "oct", "november": "nov",
+        "december": "dec",
+    }
+    norm = re.sub(
+        r"\b(?:" + "|".join(_months) + r")\b",
+        lambda m: _months[m.group(0)], norm)
+    norm = re.sub(
+        r"\b(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|"
+        r"nov|dec)\s+(\d{1,2})(?:st|nd|rd|th)?\b",
+        r"\2 \1", norm)
+    norm = re.sub(
+        r"\b(\d{1,2})(?:st|nd|rd|th)\s+"
+        r"(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|"
+        r"nov|dec)\b",
+        r"\1 \2", norm)
+    # Quoted words are presentation (crazy246): send 'hi'
+    # and send hi are one double-submit. Only wrapping
+    # quotes go; the word inside keeps its identity.
+    norm = re.sub(r"(?<![\w])['\"`]([^'\"`]+)['\"`](?![\w])",
+                  r"\1", norm)
+    # Clock spellings are one time: 5.30 pm is 5:30 pm,
+    # and 5:00 pm / 5.00 pm are 5 pm, not decimals.
+    norm = re.sub(
+        r"\b(\d{1,2})[.:]00\s*(am|pm)\b", r"\1 \2", norm)
+    norm = re.sub(
+        r"\b(\d{1,2})\.(\d{2})\s*(am|pm)\b",
+        r"\1:\2 \3", norm)
+    # 24h clock is the same time (crazy264): 17:00 is
+    # 5 pm and a bare 12:30 is 12:30 pm.
+    def _clock(m):
+        hour, minute = int(m.group(1)), int(m.group(2))
+        if hour > 23 or minute > 59:
+            return m.group(0)
+        suffix = "am" if hour < 12 else "pm"
+        hour12 = hour % 12 or 12
+        if minute == 0:
+            return f"{hour12} {suffix}"
+        return f"{hour12}:{minute:02d} {suffix}"
+    norm = re.sub(
+        r"\b(\d{1,2}):(\d{2})\b(?!\s*(?:am|pm)\b)",
+        _clock, norm)
+    # Midnight/noon are the same clock times (crazy285).
+    norm = re.sub(r"\bmidnight\b", "12 am", norm)
+    norm = re.sub(r"\bnoon\b", "12 pm", norm)
+    # Speed spellings are one unit (crazy320): kmph, kph
+    # and km/h are the same rate. Mph keeps its value in
+    # kmh (crazy338): 60 mph is 96.56064 kmh.
+    norm = re.sub(r"\b(?:kmph|kph|km/hr|km/h)\b", "kmh", norm)
+    norm = re.sub(
+        r"\b(\d+(?:\.\d+)?)\s*mph\b",
+        lambda m: f"{float(m.group(1)) * 1.609344} kmh",
+        norm)
+    # Temperature scales are one amount (crazy320):
+    # canonical fahrenheit, 100 celsius is 212 fahrenheit.
+    def _temp(m):
+        value = float(m.group(1))
+        if m.group(2).startswith("c"):
+            value = value * 9 / 5 + 32
+        text = str(int(value)) if value == int(value) \
+            else str(value)
+        return f"{text} fahrenheit"
+    norm = re.sub(
+        r"\b(\d+(?:\.\d+)?)\s*(?:degrees?\s+)?"
+        r"(celsius|fahrenheit|°c|°f)\b", _temp, norm)
+    # Glued number+unit and unit synonyms are one amount:
+    # 2kg / 2 kilograms, 5pm / 5 pm, 10min / 10 minutes,
+    # 50% / 50 percent. The unit word canonicalises, the
+    # number keeps its value, different units stay apart.
+    _units = {
+        "kg": "kg", "kgs": "kg", "kilogram": "kg",
+        "kilograms": "kg", "g": "g", "gram": "g",
+        "grams": "g", "min": "min", "mins": "min",
+        "minute": "min", "minutes": "min",
+        "hr": "hr", "hrs": "hr", "hour": "hr",
+        "hours": "hr", "sec": "sec", "secs": "sec",
+        "second": "sec", "seconds": "sec",
+        "am": "am", "pm": "pm", "%": "%",
+        "percent": "%", "percentage": "%", "h": "hr",
+        # Crazy285: litre/ml, km/m, tonne and day/week
+        # spellings canonicalise like kg/g and hr/min.
+        "litre": "litre", "litres": "litre",
+        "liter": "litre", "liters": "litre", "l": "litre",
+        "ml": "ml", "km": "km", "m": "m",
+        "metre": "m", "metres": "m", "meter": "m",
+        "meters": "m", "tonne": "tonne",
+        "tonnes": "tonne", "day": "day", "days": "day",
+        "week": "week", "weeks": "week",
+        # Crazy302: imperial length and longer calendar
+        # units canonicalise like km/m and day/week.
+        "foot": "foot", "feet": "foot", "ft": "foot",
+        "yard": "yard", "yards": "yard",
+        "inch": "inch", "inches": "inch",
+        "cm": "cm", "fortnight": "fortnight",
+        "fortnights": "fortnight", "decade": "decade",
+        "decades": "decade", "year": "year",
+        "years": "year",
+        # Crazy320: hectare and square-metre spellings
+        # canonicalise like km/m.
+        "hectare": "hectare", "hectares": "hectare",
+        "sqm": "sqm", "sq m": "sqm",
+        "square metre": "sqm", "square metres": "sqm",
+        "square meter": "sqm", "square meters": "sqm",
+        "kmh": "kmh",
+        # Crazy338: imperial mile/lb/oz/gallon/acre and
+        # century/millennium spellings canonicalise like
+        # foot/yard and decade above.
+        "mile": "mile", "miles": "mile",
+        "lb": "lb", "lbs": "lb",
+        "oz": "oz", "ounce": "oz", "ounces": "oz",
+        "gallon": "gallon", "gallons": "gallon",
+        "acre": "acre", "acres": "acre",
+        "century": "century", "centuries": "century",
+        "millennium": "millennium",
+        "millennia": "millennium",
+        # Crazy356: pint/quart/spoon/stone/furlong/
+        # nautical-mile/knot/mm/cl/dl/square units
+        # canonicalise like mile/lb above.
+        "pint": "pint", "pints": "pint",
+        "quart": "quart", "quarts": "quart",
+        "tablespoon": "tablespoon",
+        "tablespoons": "tablespoon",
+        "teaspoon": "teaspoon", "teaspoons": "teaspoon",
+        "stone": "stone", "stones": "stone",
+        "furlong": "furlong", "furlongs": "furlong",
+        "nautical mile": "nautical mile",
+        "nautical miles": "nautical mile",
+        "knot": "knot", "knots": "knot",
+        "mm": "mm", "cl": "cl", "dl": "dl",
+        "square foot": "square foot",
+        "square feet": "square foot",
+        "square yard": "square yard",
+        "square yards": "square yard",
+        "square mile": "square mile",
+        "square miles": "square mile",
+        "square km": "square km",
+        "sqcm": "sqcm", "sq cm": "sqcm",
+    }
+    norm = re.sub(
+        r"(\d+(?:\.\d+)?)\s*(%|kilograms?|kgs?|grams?|g|"
+        r"minutes?|mins?|hours?|hrs?|h|seconds?|secs?|"
+        r"nautical\s+miles?|square\s+foot|square\s+feet|"
+        r"square\s+yards?|square\s+miles?|square\s+km|"
+        r"tablespoons?|teaspoons?|pints?|quarts?|"
+        r"stones?|furlongs?|knots?|mm|cl|dl|sq\s*cm|sqcm|"
+        r"litres?|liters?|ml|l|km|metres?|meters?|m|"
+        r"tonnes?|days?|weeks?|feet|foot|ft|yards?|"
+        r"inches|inch|cm|fortnights?|decades?|years?|"
+        r"hectares?|sq\s*m|sqm|square\s+metres?|"
+        r"square\s+meters?|kmh|miles?|lbs?|ounces?|oz|"
+        r"gallons?|acres?|centur(?:y|ies)|"
+        r"millenni(?:um|a)|"
+        r"percent(?:age)?|am|pm)(?![a-z0-9])",
+        lambda m: f"{m.group(1)} "
+        f"{_units[' '.join(m.group(2).split())]}",
+        norm)
+    # Equivalent units keep one value (crazy264):
+    # 1 hr is 60 min, 120 sec is 2 min, 2.5 kg is
+    # 2500 g. Canonical unit is min / g.
+    def _convert(factor, unit):
+        def repl(m):
+            value = float(m.group(1)) * factor
+            text = str(int(value)) if value == int(value) \
+                else str(value)
+            return f"{text} {unit}"
+        return repl
+    norm = re.sub(r"\b(\d+(?:\.\d+)?) hr\b",
+                  _convert(60, "min"), norm)
+    norm = re.sub(r"\b(\d+(?:\.\d+)?) sec\b",
+                  _convert(1 / 60, "min"), norm)
+    norm = re.sub(r"\b(\d+(?:\.\d+)?) kg\b",
+                  _convert(1000, "g"), norm)
+    # Crazy285 equivalents: 1 litre is 1000 ml, 1 km is
+    # 1000 m, 1 tonne is 1000000 g, 1 day/week are
+    # 1440/10080 min.
+    norm = re.sub(r"\b(\d+(?:\.\d+)?) litre\b",
+                  _convert(1000, "ml"), norm)
+    norm = re.sub(r"\b(\d+(?:\.\d+)?) km\b",
+                  _convert(1000, "m"), norm)
+    norm = re.sub(r"\b(\d+(?:\.\d+)?) tonne\b",
+                  _convert(1000000, "g"), norm)
+    norm = re.sub(r"\b(\d+(?:\.\d+)?) day\b",
+                  _convert(1440, "min"), norm)
+    norm = re.sub(r"\b(\d+(?:\.\d+)?) week\b",
+                  _convert(10080, "min"), norm)
+    # Crazy302 equivalents: 1 fortnight is 14 days,
+    # 1 decade is 10 years (canonical year), 1 foot is
+    # 12 inches, 1 yard is 3 feet, 1 inch is 2.54 cm
+    # (canonical cm).
+    norm = re.sub(r"\b(\d+(?:\.\d+)?) fortnight\b",
+                  _convert(20160, "min"), norm)
+    norm = re.sub(r"\b(\d+(?:\.\d+)?) decade\b",
+                  _convert(10, "year"), norm)
+    norm = re.sub(r"\b(\d+(?:\.\d+)?) yard\b",
+                  _convert(91.44, "cm"), norm)
+    norm = re.sub(r"\b(\d+(?:\.\d+)?) foot\b",
+                  _convert(30.48, "cm"), norm)
+    norm = re.sub(r"\b(\d+(?:\.\d+)?) inch\b",
+                  _convert(2.54, "cm"), norm)
+    # Crazy320: 1 hectare is 10000 sq m.
+    norm = re.sub(r"\b(\d+(?:\.\d+)?) hectare\b",
+                  _convert(10000, "sqm"), norm)
+    # Crazy338 equivalents: 1 mile is 1609.344 m, 1 lb
+    # is 453.592 g (16 oz the same), 1 gallon is
+    # 3785.411784 ml, 1 acre is 4046.8564224 sqm, and
+    # century/millennium are 100/1000 years.
+    norm = re.sub(r"\b(\d+(?:\.\d+)?) mile\b",
+                  _convert(1609.344, "m"), norm)
+    norm = re.sub(r"\b(\d+(?:\.\d+)?) lb\b",
+                  _convert(453.592, "g"), norm)
+    norm = re.sub(r"\b(\d+(?:\.\d+)?) oz\b",
+                  _convert(28.3495, "g"), norm)
+    norm = re.sub(r"\b(\d+(?:\.\d+)?) gallon\b",
+                  _convert(3785.411784, "ml"), norm)
+    norm = re.sub(r"\b(\d+(?:\.\d+)?) acre\b",
+                  _convert(4046.8564224, "sqm"), norm)
+    norm = re.sub(r"\b(\d+(?:\.\d+)?) century\b",
+                  _convert(100, "year"), norm)
+    norm = re.sub(r"\b(\d+(?:\.\d+)?) millennium\b",
+                  _convert(1000, "year"), norm)
+    # Crazy356 equivalents: pint/quart/spoon to ml,
+    # stone to g, furlong/nautical-mile to m, knots to
+    # kmh, mm to cm, cl/dl to ml, square units to
+    # sqcm/sqm.
+    norm = re.sub(r"\b(\d+(?:\.\d+)?) pint\b",
+                  _convert(473.176, "ml"), norm)
+    norm = re.sub(r"\b(\d+(?:\.\d+)?) quart\b",
+                  _convert(946.353, "ml"), norm)
+    norm = re.sub(r"\b(\d+(?:\.\d+)?) tablespoon\b",
+                  _convert(14.7868, "ml"), norm)
+    norm = re.sub(r"\b(\d+(?:\.\d+)?) teaspoon\b",
+                  _convert(4.92892, "ml"), norm)
+    norm = re.sub(r"\b(\d+(?:\.\d+)?) stone\b",
+                  _convert(6350.29, "g"), norm)
+    norm = re.sub(r"\b(\d+(?:\.\d+)?) furlong\b",
+                  _convert(201.168, "m"), norm)
+    norm = re.sub(r"\b(\d+(?:\.\d+)?) nautical mile\b",
+                  _convert(1852, "m"), norm)
+    norm = re.sub(r"\b(\d+(?:\.\d+)?) knot\b",
+                  _convert(1.852, "kmh"), norm)
+    norm = re.sub(r"\b(\d+(?:\.\d+)?) mm\b",
+                  _convert(0.1, "cm"), norm)
+    norm = re.sub(r"\b(\d+(?:\.\d+)?) cl\b",
+                  _convert(10, "ml"), norm)
+    norm = re.sub(r"\b(\d+(?:\.\d+)?) dl\b",
+                  _convert(100, "ml"), norm)
+    norm = re.sub(r"\b(\d+(?:\.\d+)?) square foot\b",
+                  _convert(929.0304, "sqcm"), norm)
+    norm = re.sub(r"\b(\d+(?:\.\d+)?) square yard\b",
+                  _convert(0.83612736, "sqm"), norm)
+    norm = re.sub(r"\b(\d+(?:\.\d+)?) square mile\b",
+                  _convert(2589988.110336, "sqm"), norm)
+    norm = re.sub(r"\b(\d+(?:\.\d+)?) square km\b",
+                  _convert(1000000, "sqm"), norm)
+    # A compound duration is its total (crazy302):
+    # 1 hour 30 minutes canonicalises to 60 min 30 min
+    # above and is the same work as 90 minutes.
+    def _compound_min(m):
+        total = float(m.group(1)) + float(m.group(2))
+        text = str(int(total)) if total == int(total) \
+            else str(total)
+        return f"{text} min"
+    norm = re.sub(
+        r"\b(\d+(?:\.\d+)?) min\s+"
+        r"(\d+(?:\.\d+)?) min\b", _compound_min, norm)
+    # Crazy302: a currency prefix after an earlier number
+    # ("order 302 rs 500") must not be re-read as that
+    # number's suffix unit ("inr 302 500"); mark prefixes
+    # with a sentinel the suffix rules cannot swallow,
+    # then resolve both spellings to one marker.
+    norm = re.sub(r"(?:₹|\brs\.?|\binr\b)\s*(?=\d)",
+                  lambda m: "\x00inr ", norm)
+    norm = re.sub(
+        r"([\d,]+(?:\.\d+)?)\s*(?:/-|\brupees?\b|\binr\b)",
+        lambda m: "\x00inr " + m.group(1), norm)
+    # Crazy320: a usd code prefix is the same amount as
+    # its dollar suffix spelling, like rs/inr above.
+    norm = re.sub(r"(?:\$|\busd\b)\s*(?=\d)",
+                  lambda m: "\x00usd ", norm)
+    norm = re.sub(
+        r"([\d,]+(?:\.\d+)?)\s*(?:\bdollars?\b|\busd\b)",
+        lambda m: "\x00usd " + m.group(1), norm)
+    # Pound/yen spellings are their own currencies
+    # (crazy320), marked like USD/EUR so they never
+    # merge with INR/USD/EUR.
+    norm = re.sub(r"(?:£|\bgbp\b)\s*(?=\d)",
+                  lambda m: "\x00gbp ", norm)
+    norm = re.sub(
+        r"([\d,]+(?:\.\d+)?)\s*(?:\bpounds?\b|\bgbp\b)",
+        lambda m: "\x00gbp " + m.group(1), norm)
+    norm = re.sub(r"(?:¥|\bjpy\b)\s*(?=\d)",
+                  lambda m: "\x00jpy ", norm)
+    norm = re.sub(
+        r"([\d,]+(?:\.\d+)?)\s*(?:\byen\b|\bjpy\b)",
+        lambda m: "\x00jpy " + m.group(1), norm)
+    # Other currency codes are their own currencies
+    # (crazy338): aud/cad/chf/aed/sgd and kin prefix and
+    # suffix spellings are one amount, marked like USD
+    # so distinct codes never merge. Quid is GBP and
+    # bucks is USD in the same spelling class.
+    # (try/rub omitted: ordinary verbs, not codes here.)
+    _codes338 = (r"aud|cad|chf|aed|sgd|nzd|hkd|zar|thb|"
+                 r"myr|idr|php|vnd|krw|cny|pln|sek|nok|dkk|"
+                 # Crazy356: more currency codes are their
+                 # own currencies like aud/cad above.
+                 r"mxn|brl|pkr|bdt|lkr|npr|twd|czk|huf|"
+                 r"ils|qar|kwd|uah|kzt|ngn|kes|egp|isk|"
+                 r"ron|sar")
+    norm = re.sub(
+        r"\b(" + _codes338 + r")\s*(?=\d)",
+        lambda m: "\x00" + m.group(1) + " ", norm)
+    norm = re.sub(
+        r"([\d,]+(?:\.\d+)?)\s*\b(" + _codes338 + r")\b",
+        lambda m: "\x00" + m.group(2) + " " + m.group(1),
+        norm)
+    norm = re.sub(r"([\d,]+(?:\.\d+)?)\s*\bquid\b",
+                  lambda m: "\x00gbp " + m.group(1), norm)
+    norm = re.sub(r"([\d,]+(?:\.\d+)?)\s*\bbucks\b",
+                  lambda m: "\x00usd " + m.group(1), norm)
+    # Crazy356: currency names are their code's amount
+    # (dirham is AED, rand ZAR, baht THB, ringgit MYR,
+    # rupiah IDR, won KRW, yuan/renminbi CNY, zloty PLN).
+    for _cname, _ccode in (
+            ("dirham", "aed"), ("rand", "zar"),
+            ("baht", "thb"), ("ringgit", "myr"),
+            ("rupiah", "idr"), ("won", "krw"),
+            ("yuan", "cny"), ("renminbi", "cny"),
+            ("zloty", "pln")):
+        norm = re.sub(
+            r"([\d,]+(?:\.\d+)?)\s*\b" + _cname + r"s?\b",
+            lambda m, c=_ccode: "\x00" + c + " " + m.group(1),
+            norm)
+    # Euro spellings are one currency (crazy285), kept
+    # marked like USD so it never merges with INR/USD.
+    norm = re.sub(r"€\s*(?=\d)",
+                  lambda m: "\x00eur ", norm)
+    norm = re.sub(
+        r"([\d,]+(?:\.\d+)?)\s*(?:\beuros?\b|\beur\b)",
+        lambda m: "\x00eur " + m.group(1), norm)
+    norm = norm.replace("\x00usd", "usd").replace(
+        "\x00eur", "eur").replace("\x00gbp", "gbp").replace(
+        "\x00jpy", "jpy")
+    norm = re.sub(r"\x00(" + _codes338 + r")\b", r"\1", norm)
+    # A bare amount and its INR spelling are the same
+    # double-submit in this panel's home currency; USD
+    # keeps its marker so the two never merge.
+    norm = re.sub(r"\x00inr\s+(?=\d)", "", norm)
+    def _num(m):
+        try:
+            value = float(m.group(0).replace(",", ""))
+        except ValueError:
+            return m.group(0)
+        return str(int(value)) if value == int(value) \
+            else str(value)
+    return re.sub(r"\d[\d,]*(?:\.\d+)?", _num, norm)
 
 
 @dataclass
@@ -736,6 +1550,109 @@ class PanelTask:
                 "created_at": created}
 
 
+
+def _compound_control_clause(text: str) -> bool:
+    """True when a compound joins a panel-control clause.
+
+    "pause jarvis and play music" parses whole as operator
+    work, so the panel queued/approval-gated the whole
+    sentence and never paused (crazy210). The engine's
+    multi-intent lane already decomposes and names both
+    clauses, including inert conditional/report clauses;
+    routing there is the general fix. A single clause, or
+    a compound with no control/status clause, keeps its
+    existing lane.
+    """
+    try:
+        from friday.conversation.parser import parse as _p
+        clauses = [c.strip(" ,;.!?") for c in re.split(
+            r"[,;]\s*(?:and\s+|aur\s+|phir\s+|then\s+|"
+            r"ani\s+|mag\s+)?|\.\s+|\s+(?:aur|and|ani|"
+            r"aani|phir|then|mag|nantar)\s+|और|आणि|फिर|मग|"
+            r"नंतर", str(text or ""), flags=re.IGNORECASE)
+            if len(c.split()) >= 1]
+        clauses = [c for c in clauses if c]
+        if len(clauses) < 2:
+            return False
+        return any(_p(c).intent in (
+            "pause", "resume", "kill", "kill_reset",
+            "status") for c in clauses)
+    except Exception:
+        return False
+
+
+def _find_saved_handle(panel, name):
+    """Saved login handle for a generic service name.
+
+    A handle saved as "spotify" is the same saved login
+    asked for as "spotify.com"/"www.spotify.com", and a
+    handle saved under the host spelling answers the bare
+    name (crazy302). Crazy320: a known service subdomain
+    (open./music./accounts./app./web./m.) and the .in /
+    .co.in host spellings fold the same way. Lookalike
+    hosts (spotify.example, spotify-verify, a foreign
+    parent like spotify.evil.example) never match.
+    """
+    if not isinstance(name, str) or not name:
+        return None
+    base = name.strip().lower()
+    # Crazy338: play/login/secure/auth/old/my/dashboard/
+    # portal/api/drive/docs/mail/watch/listen subdomains
+    # and .co.uk/.org/.net/.io/.app/.de/.co/.me/.tv host
+    # spellings fold the same way; a foreign parent
+    # (spotify.co.uk.evil.example) still keeps its dot
+    # and never matches.
+    for prefix in ("www.", "open.", "music.", "accounts.",
+                   "app.", "web.", "m.", "play.", "login.",
+                   "secure.", "auth.", "old.", "my.",
+                   "dashboard.", "portal.", "api.",
+                   "drive.", "docs.", "mail.", "watch.",
+                   "listen.",
+                   # Crazy356: sso/id/account/signin/oauth/
+                   # connect/mobile subdomains fold too.
+                   "sso.", "id.", "account.", "signin.",
+                   "sign-in.", "oauth.", "connect.",
+                   "mobile."):
+        if base.startswith(prefix):
+            base = base[len(prefix):]
+            break
+    _suffixes = (".co.in", ".co.uk",
+                 # Crazy356: compound ccTLD and more
+                 # country host spellings fold the same
+                 # way; longest first so .com.au is not
+                 # read as .au over a dotted remainder.
+                 ".com.au", ".co.nz", ".com.br", ".co.jp",
+                 ".com.sg", ".co.za", ".com.mx", ".com.ar",
+                 ".com", ".in",
+                 ".org", ".net", ".io", ".app", ".de",
+                 ".co", ".me", ".tv", ".ca", ".fr", ".es",
+                 ".it", ".nl", ".ae", ".au", ".nz", ".jp",
+                 ".sg", ".za", ".mx", ".br")
+    for suffix in _suffixes:
+        if base.endswith(suffix):
+            base = base[:-len(suffix)]
+            break
+    if not base or "." in base or \
+            not re.fullmatch(r"[a-z0-9][a-z0-9-]*", base):
+        return panel.broker.find(name)
+    _candidates = [name, base]
+    for suffix in _suffixes:
+        _candidates.append(base + suffix)
+        _candidates.append("www." + base + suffix)
+    for prefix in ("open.", "play.", "login.",
+                   # Crazy356: a handle saved under an
+                   # accounts/secure/sso host spelling
+                   # answers the bare name too.
+                   "accounts.", "secure.", "sso.", "auth.",
+                   "my.", "app.", "web.", "mobile."):
+        _candidates.append(prefix + base + ".com")
+    for candidate in _candidates:
+        handle = panel.broker.find(candidate)
+        if handle is not None:
+            return handle
+    return None
+
+
 class PanelState:
     """One profile, one gate, one broker, one inbox. Injected in tests
     with a temp profile root; in production loads/creates the profile."""
@@ -870,6 +1787,21 @@ class PanelState:
         # (from the pre-first base) silently drops the first
         # update while both report success.
         self._profile_lock = threading.RLock()
+        # Merge-on-save baseline (crazy210): settings/toggles
+        # as this instance last saw them on disk, so a stale
+        # instance's whole-profile save keeps keys another
+        # instance changed instead of clobbering them.
+        self._settings_baseline = dict(
+            self.profile.settings or {})
+        self._toggles_baseline = dict(
+            self.profile.toggle_levels or {})
+        # Identity-field baseline (crazy230): assistant/
+        # wake/language merge like settings; user_name
+        # stays explicit rename, never merged.
+        self._identity_baseline = {
+            fname: getattr(self.profile, fname, "")
+            for fname in ("assistant_name", "wake_phrase",
+                          "language")}
         self._executing_tasks: set = set()
         self._executing_lock = threading.Lock()
         # Short-TTL discovery caches for polled endpoints
@@ -1518,6 +2450,22 @@ class PanelState:
         live panel still has open; POSIX masks that.  Safe to
         call twice; the panel is not usable afterwards."""
         from friday.sqlite_guard import close_store
+        # Stop the daemon and release daemon.log first:
+        # Windows cannot rename/delete the profile dir
+        # while the log handler holds it (WinError 32).
+        daemon = getattr(self, "daemon", None)
+        stop = getattr(daemon, "stop", None)
+        if callable(stop):
+            try:
+                stop()
+            except Exception:  # noqa: BLE001
+                pass
+        try:
+            from friday.daemon.logs import (
+                close_daemon_logging)
+            close_daemon_logging()
+        except Exception:  # noqa: BLE001
+            pass
         self.close_errors = []
         seen = set()
         stack = list(vars(self).values())
@@ -1545,7 +2493,20 @@ class PanelState:
         """Boot notices plus leftover corrupt-DB artifacts, so
         doctor still reports the data loss on later boots when
         the in-memory notice from quarantine day is gone."""
-        notices = list(getattr(self, "degraded_notices", []))
+        from friday.secrets_text import contains_secret
+
+        def _safe_notice(text):
+            text = text if isinstance(text, str) else str(text)
+            if contains_secret(text):
+                try:
+                    from friday.escalation.core import redact
+                    text = redact(text)
+                except Exception:  # noqa: BLE001
+                    text = "[redacted notice]"
+            return text[:2000]
+
+        notices = [_safe_notice(n) for n in
+                   getattr(self, "degraded_notices", [])]
         persist_error = getattr(self, "_inbox_persist_error", "")
         if persist_error:
             notices.append(
@@ -1571,7 +2532,7 @@ class PanelState:
                 "could not check for quarantined corrupt "
                 "databases (" + _typed_error(exc) + "); any "
                 "earlier data-loss notice may be missing")
-        return notices
+        return [_safe_notice(n) for n in notices]
 
     # -- durable pause (mirrors the kill switch contract) --
     def _pause_marker_present(self) -> bool:
@@ -1694,18 +2655,24 @@ class PanelState:
             if approval.binding and approval.status == "pending":
                 now = time.time()
                 for existing in self.approvals.values():
-                    expires = _finite_number(
-                        existing.expires_at)
                     if (existing.status == "pending"
                             and existing.toggle == approval.toggle
-                            and existing.action == approval.action
+                            and _dedupe_norm(existing.action)
+                            == _dedupe_norm(approval.action)
                             and existing.amount == approval.amount
-                            and existing.detail == approval.detail
+                            and _dedupe_norm(existing.detail)
+                            == _dedupe_norm(approval.detail)
                             and existing.task_id == approval.task_id
                             and existing.binding
                             and approval.binding
-                            and expires is not None
-                            and expires > now):
+                            # Full expiry truth, not just a
+                            # future expires_at: deduping onto
+                            # an over-long/future-created card
+                            # returns a decision that listing
+                            # expires and decide refuses, so
+                            # the fresh request is lost.
+                            and not _approval_expired(
+                                existing, now)):
                         return existing
                 weaker = {
                     exact_approval_binding(
@@ -1782,6 +2749,95 @@ class PanelState:
             for approval in decided[:-self._INBOX_KEEP_TERMINAL]:
                 self.approvals.pop(approval.id, None)
 
+    def _merge_disk_inbox_locked(self, data: dict) -> None:
+        """Fold on-disk inbox state into ``data`` in place.
+
+        Caller holds _inbox_lock and the per-path persist
+        lock. Raises on a corrupt/symlinked disk inbox so
+        persist fails closed instead of overwriting the
+        only copy.
+        """
+        path = self._inbox_path()
+        if path.is_symlink():
+            raise ValueError(
+                "inbox is a symlink; refusing to overwrite it")
+        if not path.is_file():
+            return
+        from friday.bounded_io import read_text_capped
+
+        def _no_dupes(pairs):
+            obj = {}
+            for key, value in pairs:
+                if key in obj:
+                    raise ValueError(
+                        "duplicate JSON key in inbox")
+                obj[key] = value
+            return obj
+
+        disk = json.loads(
+            read_text_capped(path, 8 * 1024 * 1024),
+            object_pairs_hook=_no_dupes)
+        if not isinstance(disk, dict):
+            raise ValueError("inbox is not an object")
+        for key in ("approvals", "tasks"):
+            if key in disk and not isinstance(disk[key], list):
+                raise ValueError(f"inbox {key} is not a list")
+
+        def _merge(key, decided_statuses, live_statuses,
+                   objects):
+            disk_by_id = {}
+            for entry in disk.get(key, []):
+                if isinstance(entry, dict) and isinstance(
+                        entry.get("id"), str) and entry["id"]:
+                    disk_by_id[entry["id"]] = entry
+            merged = []
+            seen = set()
+            for entry in data[key]:
+                entry_id = entry.get("id")
+                seen.add(entry_id)
+                disk_entry = disk_by_id.get(entry_id)
+                if disk_entry is not None and \
+                        disk_entry.get("status") in \
+                        decided_statuses and \
+                        entry.get("status") in live_statuses and \
+                        entry_id not in getattr(
+                            self, "_approval_rollback_ids", ()):
+                    # First terminal/decided outcome wins,
+                    # whichever instance recorded it.
+                    merged.append(disk_entry)
+                    obj = objects.get(entry_id)
+                    if obj is not None:
+                        obj.status = disk_entry["status"]
+                        if isinstance(
+                                disk_entry.get("result"), str):
+                            obj.result = disk_entry["result"]
+                else:
+                    merged.append(entry)
+            for entry_id, entry in disk_by_id.items():
+                if entry_id not in seen:
+                    merged.append(entry)
+            # Bound terminal history in the merged payload
+            # exactly as _prune_inbox_locked bounds memory;
+            # live entries are never pruned.
+            terminal = [e for e in merged
+                        if e.get("status") in decided_statuses]
+            if len(terminal) > self._INBOX_KEEP_TERMINAL:
+                terminal.sort(key=lambda e: _finite_number(
+                    e.get("created_at"), default=0.0) or 0.0)
+                drop = {id(e) for e in terminal[
+                    :-self._INBOX_KEEP_TERMINAL]}
+                merged = [e for e in merged
+                          if id(e) not in drop]
+            data[key] = merged
+
+        _merge("approvals",
+               ("approved", "always", "denied", "expired"),
+               ("pending",), self.approvals)
+        _merge("tasks", tuple(_TERMINAL_TASK_STATUSES),
+               ("queued", "running", "waiting_approval",
+                "paused", "blocked", "cancelling"),
+               self.tasks)
+
     def persist_inbox(self) -> bool:
         """Persist approvals/tasks; True only when durable.
 
@@ -1800,16 +2856,28 @@ class PanelState:
                 "refusing to overwrite it")
             return False
         try:
-            with self._inbox_lock:
-                self._prune_inbox_locked()
-                data = {"approvals": [a.to_dict() for a in
+            # Merge-on-persist under a per-path lock: a stale
+            # second instance (reload overlap) writing its
+            # old view resurrected decided approvals, revived
+            # killed tasks and dropped entries the other
+            # instance added. Disk terminal/decided state
+            # wins over stale pending/active memory, disk-only
+            # entries survive, and a corrupt/symlinked inbox
+            # on disk is never overwritten blind.
+            with _inbox_persist_lock(self._inbox_path()):
+                with self._inbox_lock:
+                    self._prune_inbox_locked()
+                    data = {
+                        "approvals": [a.to_dict() for a in
                                       self.approvals.values()],
                         "tasks": [t.to_dict() for t in
                                   self.tasks.values()]}
-            from friday.atomic_io import write_text_atomic
-            from friday.secrets_text import redact_obj
-            write_text_atomic(self._inbox_path(),
-                              json.dumps(redact_obj(data)))
+                    self._merge_disk_inbox_locked(data)
+                from friday.atomic_io import write_text_atomic
+                from friday.secrets_text import redact_obj
+                write_text_atomic(
+                    self._inbox_path(),
+                    json.dumps(redact_obj(data)))
         except Exception as exc:
             self._inbox_persist_error = _log_swallowed(
                 "approvals/tasks inbox persist", exc)
@@ -2765,8 +3833,25 @@ class PanelState:
         the paste-key router. Voice transcripts and chat text
         behave identically.
         """
+        # Panel control is not media transport: "jarvis
+        # resume karo" matched the desktop media-resume
+        # routine and demanded approval instead of resuming
+        # JARVIS (crazy210). A whole-text control/status
+        # parse goes straight to the conversational layer;
+        # media objects ("pause music") parse as operator
+        # work and keep the desktop lane.
         try:
-            desktop = self._run_desktop_command(text)
+            from friday.conversation.parser import (
+                parse as _parse_control)
+            _control = _parse_control(text).intent in (
+                "pause", "resume", "kill", "kill_reset",
+                "status") or _compound_control_clause(text)
+        except Exception as exc:
+            _log_swallowed("panel control parse", exc)
+            _control = False
+        try:
+            desktop = None if _control else \
+                self._run_desktop_command(text)
         except Exception as exc:
             _log_swallowed("desktop command", exc)
             desktop = {"answer": _typed_error(exc),
@@ -3556,11 +4641,88 @@ class PanelState:
         with self._profile_mutation_lock():
             self._save_locked()
 
+    def _merge_disk_profile_locked(self, target_dir) -> None:
+        """Fold another instance's on-disk settings/toggles
+        into this save (crazy210 concurrent reload).
+
+        A key the disk changed since this instance's
+        baseline, and this instance did not change, keeps
+        the disk value; a key this instance changed wins;
+        deletions by the other instance stick. Assistant/
+        wake/language merge too (crazy230); user_name is
+        not merged: rename stays explicit."""
+        try:
+            disk_file = Path(target_dir) / "profile.toml"
+            if not disk_file.is_file() or \
+                    disk_file.is_symlink():
+                return
+            disk = self.store._load_file(disk_file)
+        except Exception as exc:
+            _log_swallowed("profile merge load", exc)
+            return
+        for attr, baseline_attr in (
+                ("settings", "_settings_baseline"),
+                ("toggle_levels", "_toggles_baseline")):
+            local = dict(getattr(self.profile, attr) or {})
+            disk_values = dict(getattr(disk, attr) or {})
+            baseline = getattr(self, baseline_attr, None)
+            if not isinstance(baseline, dict):
+                baseline = {}
+            for key in set(disk_values) | set(baseline):
+                if key == "onboarded":
+                    continue
+                disk_changed = disk_values.get(key) != \
+                    baseline.get(key) or (
+                        (key in disk_values)
+                        != (key in baseline))
+                local_changed = local.get(key) != \
+                    baseline.get(key) or (
+                        (key in local) != (key in baseline))
+                if disk_changed and not local_changed:
+                    if key in disk_values:
+                        local[key] = disk_values[key]
+                    else:
+                        local.pop(key, None)
+            setattr(self.profile, attr, local)
+        # Assistant/wake/language merge the same way
+        # (crazy230): a stale instance saving one field
+        # clobbered another instance's identity fields.
+        # user_name is not merged: rename stays explicit.
+        baseline = getattr(self, "_identity_baseline", None)
+        if not isinstance(baseline, dict):
+            baseline = {}
+        for fname in ("assistant_name", "wake_phrase",
+                      "language"):
+            disk_value = getattr(disk, fname, None)
+            local_value = getattr(self.profile, fname, None)
+            if disk_value != baseline.get(fname) and \
+                    local_value == baseline.get(fname) and \
+                    isinstance(disk_value, str) and disk_value:
+                setattr(self.profile, fname, disk_value)
+
     def _save_locked(self) -> None:
         # Persist onboarded flag with the profile itself.
         self.profile.settings = dict(self.profile.settings or {})
         self.profile.settings["onboarded"] = \
             self.onboarded is True
+        # Serialise merge+write per profile file across
+        # instances (reload overlap), like the inbox.
+        _merge_dir = getattr(self, "profile_dir", None)
+        if _merge_dir is None:
+            try:
+                _merge_dir = self.store.profile_dir(
+                    self.profile.user_name or "default")
+            except Exception:
+                _merge_dir = None
+        if _merge_dir is not None:
+            with _inbox_persist_lock(
+                    Path(_merge_dir) / "profile.toml"):
+                self._merge_disk_profile_locked(_merge_dir)
+                self._save_locked_inner()
+            return
+        self._save_locked_inner()
+
+    def _save_locked_inner(self) -> None:
         # Stable home: first save fixes profile_dir; a rename writes
         # profile.toml into the SAME folder (pointer updated), so
         # memory/jobs/DBs never split from the profile.
@@ -3580,12 +4742,28 @@ class PanelState:
             if self._claims_active(target_dir.name):
                 # Pointer names the folder slug, not the name.
                 self.store.set_active(target_dir.name)
+            self._settings_baseline = dict(
+                self.profile.settings or {})
+            self._toggles_baseline = dict(
+                self.profile.toggle_levels or {})
+            self._identity_baseline = {
+                fname: getattr(self.profile, fname, "")
+                for fname in ("assistant_name",
+                              "wake_phrase", "language")}
             return
         folder = (target_dir.name if target_dir is not None
                   else self.store.profile_dir(
                       self.profile.user_name or "default").name)
         self.store.save(self.profile,
                         set_active=self._claims_active(folder))
+        self._settings_baseline = dict(
+            self.profile.settings or {})
+        self._toggles_baseline = dict(
+            self.profile.toggle_levels or {})
+        self._identity_baseline = {
+            fname: getattr(self.profile, fname, "")
+            for fname in ("assistant_name", "wake_phrase",
+                          "language")}
 
     def _profile_mutation_lock(self):
         lock = getattr(self, "_profile_lock", None)
@@ -3759,7 +4937,16 @@ class PanelState:
         validated: Dict[str, Any] = {}
         for key, value in updates.items():
             if registry.has(key):
-                if value == "<redacted>":
+                from friday.placeholder_keys import (
+                    is_placeholder_key, is_redacted_marker)
+                if isinstance(value, str) and \
+                        is_redacted_marker(value):
+                    # The placeholder as displayed, pasted
+                    # back with surrounding whitespace or in
+                    # the bracket spelling other surfaces
+                    # emit, is still the placeholder: saving
+                    # it must not clobber a stored secret
+                    # with the marker text itself.
                     from friday.secrets_text import contains_secret
                     saved_value = (self.profile.settings
                                    or {}).get(key)
@@ -3781,6 +4968,28 @@ class PanelState:
                     raise ValueError(
                         f"{key}: '<redacted>' is a display "
                         "placeholder, not a setting value")
+                if isinstance(value, str) and value.strip() \
+                        and is_placeholder_key(value):
+                    # Empty is an explicit clear, not a
+                    # placeholder paste (crazy246): it
+                    # clears even a secret-backed value.
+                    # A placeholder spelling past the marker
+                    # (unknown/not-configured/pending/
+                    # qwerty123, crazy230) pasted over a
+                    # stored secret is still not a value:
+                    # keep the secret. With no secret behind
+                    # it the word is an ordinary plain value
+                    # the user may choose, so it sets below.
+                    from friday.secrets_text import \
+                        contains_secret
+                    saved_value = (self.profile.settings
+                                   or {}).get(key)
+                    if isinstance(saved_value, str) and \
+                            saved_value and (
+                                registry.spec(key).secret
+                                or contains_secret(saved_value)):
+                        merged[key] = saved_value
+                        continue
                 validated[key] = registry.spec(key).validate(value)
                 if key == "terminal.protected_roots":
                     # Strict canonicalisation at write time:
@@ -4022,12 +5231,22 @@ class PanelState:
 
     def profile_view(self) -> dict:
         p = self.profile
+        from friday.secrets_text import contains_secret
+
+        def _name(value):
+            # A mutated/hand-edited secret-shaped name must
+            # not echo through the profile API.
+            if not isinstance(value, str):
+                return ""
+            return "[redacted]" if contains_secret(value) \
+                else value
+
         return {
-            "user_name": p.user_name,
-            "assistant_name": p.assistant_name,
-            "wake_phrase": p.wake_phrase,
-            "language": p.language,
-            "autonomy_preset": p.autonomy_preset,
+            "user_name": _name(p.user_name),
+            "assistant_name": _name(p.assistant_name),
+            "wake_phrase": _name(p.wake_phrase),
+            "language": _name(p.language),
+            "autonomy_preset": _name(p.autonomy_preset),
             "onboarded": self.onboarded is True,
             "toggles": [
                 {"key": k, "label": label,
@@ -4061,9 +5280,18 @@ class PanelState:
                     "is_dedicated_fallback": True,
                     "explicit_fallback": True,
                     "never_chromium": True}
-        name = str(settings.get("browser.chrome_profile_name") or "")
-        directory = str(
-            settings.get("browser.chrome_profile_directory") or "")
+        from friday.secrets_text import contains_secret
+
+        def _label(value):
+            text = str(value or "")
+            return "[redacted]" if contains_secret(text) \
+                else text
+
+        mode = _label(mode)
+        name = _label(settings.get(
+            "browser.chrome_profile_name"))
+        directory = _label(settings.get(
+            "browser.chrome_profile_directory"))
         if mode == "selected" and (name or directory):
             label = (f"Real Chrome profile: {name or directory} "
                      f"[{directory}] (selected)" if directory
@@ -4791,6 +6019,9 @@ def _decide_approval_locked(panel: PanelState, ctx,
         # forever: every real approval carries a finite
         # future expiry within its 24h lifetime.
         approval.status = "expired"
+        panel.__dict__.get(
+            "_terminal_preview_digests", {}).pop(
+                approval_id, None)
         panel.persist_inbox()
         raise HTTPException(410, "approval expired; ask again")
     if not isinstance(approval.action, str) \
@@ -4880,6 +6111,27 @@ def _decide_approval_locked(panel: PanelState, ctx,
         raise HTTPException(
             409, "approval amount is not a finite positive "
                  "number; refusing")
+    if decision != "deny":
+        # Toggle flipped OFF (or unknown/corrupt) after the
+        # card was created: off means off. Deciding once
+        # executed under a switched-off toggle, and always
+        # minted a standing rule that silently allowed the
+        # action when the toggle later flipped back to ask.
+        # Refuse before consuming; deny still clears.
+        try:
+            _level = panel.profile.level(approval.toggle)
+            _level_int = int(_level)
+        except Exception:
+            raise HTTPException(
+                409, "approval toggle is unknown or corrupt; "
+                     "refusing to execute, approval left "
+                     "pending (deny clears the card)")
+        if _level_int == 0:
+            raise HTTPException(
+                409, f"{approval.toggle} is switched off; "
+                     "approval left pending and nothing "
+                     "executed (deny clears the card, or "
+                     "switch the toggle back on first)")
     if decision != "deny" and _execution_block_reason(panel):
         # Kill (or unreadable kill state) wins over every
         # execution-bearing decision
@@ -4918,13 +6170,14 @@ def _decide_approval_locked(panel: PanelState, ctx,
                     "detail": "self-repair is off "
                               "(repair.enabled); not promoting, "
                               "approval left pending"}
-    if decision == "once" and \
+    if decision in ("once", "always") and \
             approval.action.startswith("terminal:") and \
             (_paused(panel) or _paused_unknown(panel)):
         # Global pause means nothing executes, terminal
-        # included (repair already refused this way): leave
-        # the approval pending for an honest decide after
-        # resume instead of running under pause.
+        # included (repair already refused this way), and
+        # "always" must not mint its standing rule under
+        # pause either: leave the approval pending for an
+        # honest decide after resume.
         return {"ok": False,
                 "persisted": panel.persist_inbox(),
                 "approval": approval.to_dict(),
@@ -4937,10 +6190,75 @@ def _decide_approval_locked(panel: PanelState, ctx,
         raise HTTPException(
             422, "self-repair approval is once-only; "
                  "no standing rule")
+    # Race guard (crazy195): kill / toggle-off / pause can
+    # land between the preflight above and the status/rule
+    # commit or the inbox persist. A block that arrives
+    # before anything executes rolls the decision back to
+    # pending (and un-mints a just-created standing rule),
+    # exactly as if it had been tripped at preflight.
+    _minted_rule = None
+    _prior_rule_ids = set()
+
+    def _race_block():
+        blocked = _execution_block_reason(panel)
+        if blocked:
+            return ("kill", blocked)
+        try:
+            if int(panel.profile.level(approval.toggle)) == 0:
+                return ("toggle",
+                        f"{approval.toggle} is switched off")
+        except Exception:  # noqa: BLE001 - unknown is off
+            return ("toggle",
+                    "approval toggle is unknown or corrupt")
+        if approval.action.startswith(
+                ("terminal:", "repair:")) and (
+                _paused(panel) or _paused_unknown(panel)):
+            return ("pause", "daemon is paused")
+        return None
+
+    def _rollback_race():
+        if _minted_rule is not None and \
+                id(_minted_rule) not in _prior_rule_ids and \
+                _minted_rule in panel.profile.standing_rules:
+            panel.profile.standing_rules.remove(_minted_rule)
+            try:
+                panel.save()
+            except Exception as exc:  # noqa: BLE001
+                _log_swallowed("standing rule rollback", exc)
+        approval.status = "pending"
+        # Merge-on-persist would resurrect the decided disk
+        # copy over this deliberate rollback (crazy195): mark
+        # the one approval whose pending state must win.
+        _rollbacks = panel.__dict__.setdefault(
+            "_approval_rollback_ids", set())
+        _rollbacks.add(approval_id)
+        try:
+            if panel.persist_inbox():
+                _rollbacks.discard(approval_id)
+        except Exception:  # noqa: BLE001 - keep the marker
+            pass
+
+    def _raise_race(block):
+        kind, detail = block
+        _rollback_race()
+        if kind == "pause":
+            return {"ok": False, "persisted": True,
+                    "approval": approval.to_dict(),
+                    "detail": detail + "; not executed, "
+                              "approval left pending"}
+        raise HTTPException(
+            409, detail + "; approval left pending, "
+                 "nothing executed")
+
     if decision == "deny":
         approval.status = "denied"
         if approval.action.startswith("repair:"):
             panel._repair_pending.pop(approval_id, None)
+        # Crazy285: a denied script-preview approval must
+        # not leave its memory-only digest behind.
+        panel.__dict__.get(
+            "_terminal_preview_digests", {}).pop(
+                approval_id, None)
     elif decision == "once":
         approval.status = "approved"
     elif decision == "always":
@@ -4948,10 +6266,21 @@ def _decide_approval_locked(panel: PanelState, ctx,
             use_cap = cap if cap is not None else approval.amount
             prior_rule_ids = {
                 id(r) for r in panel.profile.standing_rules}
+            _prior_rule_ids = prior_rule_ids
+            # Bind the detail/target the card named (crazy195)
+            # unless the action already encodes it (task:<goal>
+            # with detail=<goal>): always for one recipient
+            # must not allow the same action to another.
+            _target = approval.detail if (
+                isinstance(approval.detail, str)
+                and approval.detail
+                and approval.detail not in approval.action
+            ) else ""
             try:
                 rule = panel.gate.approve_once(
                     approval.toggle, approval.action,
-                    always=True, cap=use_cap)
+                    always=True, cap=use_cap, target=_target)
+                _minted_rule = rule
             except ValueError as exc:
                 raise HTTPException(422, _exc_detail(exc))
             approval.status = "always"
@@ -4974,6 +6303,10 @@ def _decide_approval_locked(panel: PanelState, ctx,
                     + _log_swallowed("standing rule save", exc)
                     + "); approval left pending, nothing "
                     "executed")
+    if decision in ("once", "always"):
+        _block = _race_block()
+        if _block is not None:
+            return _raise_race(_block)
     if decision in ("once", "always") and \
             not panel.persist_inbox():
         # Fail closed: executing now and losing the
@@ -4993,6 +6326,11 @@ def _decide_approval_locked(panel: PanelState, ctx,
             + getattr(panel, "_inbox_persist_error", "")
             + "); action not executed, ask again once "
             "storage is fixed")
+    if decision in ("once", "always"):
+        # The persist itself is a race window (crazy195).
+        _block = _race_block()
+        if _block is not None:
+            return _raise_race(_block)
     if not any(a.status == "pending"
                for a in panel._approvals_snapshot()):
         panel.orb_state = OrbState.IDLE
@@ -5035,10 +6373,47 @@ def _decide_approval_locked(panel: PanelState, ctx,
                           "terminal parser ("
                           + _exc_detail(exc) + "); not run"}
         else:
-            result = run_terminal_tracked(
-                panel.progress, panel.cursor, panel.terminal,
-                argv, approved=True)
-            terminal_result = result.to_dict()
+            _digest = panel.__dict__.setdefault(
+                "_terminal_preview_digests", {}
+            ).pop(approval_id, None)
+            # Crazy285: the preview digest is memory-only,
+            # so after a restart it is gone while the
+            # approval (and its bound preview detail)
+            # survives. Re-preview and compare the script
+            # hash the card showed: unchanged runs under
+            # the fresh digest, swapped refuses instead of
+            # running unchecked with no digest at all.
+            _preview_refused = False
+            if _digest is None and isinstance(
+                    approval.detail, str) and \
+                    "Script preview" in approval.detail:
+                _shown = re.search(
+                    r"sha256 ([0-9a-f]{12})",
+                    approval.detail)
+                try:
+                    _now = panel.terminal.preview(argv)
+                except Exception:  # noqa: BLE001
+                    _now = None
+                _script = (_now or {}).get("script") or {}
+                if _shown and str(
+                        _script.get("sha256", "")
+                        ).startswith(_shown.group(1)):
+                    _digest = (_now or {}).get("digest")
+                else:
+                    _preview_refused = True
+            if _preview_refused:
+                terminal_result = {
+                    "ok": False,
+                    "classification": "refused",
+                    "detail": "script changed since the "
+                              "preview was approved; "
+                              "not run, ask again"}
+            else:
+                result = run_terminal_tracked(
+                    panel.progress, panel.cursor,
+                    panel.terminal, argv, approved=True,
+                    approved_preview=_digest)
+                terminal_result = result.to_dict()
     task_view = None
     if approval.task_id and approval.task_id in panel.tasks:
         task = panel.tasks[approval.task_id]
@@ -5299,8 +6674,34 @@ def build_router(ctx, auth) -> APIRouter:
         """Gate-check first: if already allowed, no inbox entry needed."""
         if req.toggle not in TOGGLES:
             raise HTTPException(404, "unknown toggle")
-        decision = panel.gate.check(req.toggle, req.action,
-                                    amount=req.amount)
+        _blocked = _execution_block_reason(panel)
+        if _blocked:
+            # A card queued while killed would become
+            # decidable after reset for an action requested
+            # under the kill: refuse creation, ask again
+            # after reset.
+            raise HTTPException(
+                409, _blocked + "; approval not created")
+        from friday.secrets_text import contains_secret
+        if contains_secret(req.action) or \
+                contains_secret(req.detail):
+            # A secret-bearing card can never survive
+            # redacted persistence with its binding intact,
+            # and must not echo the secret back.
+            raise HTTPException(
+                422, "approval action/detail carries a "
+                     "secret value; refusing (use the "
+                     "credential broker)")
+        decision = panel.gate.check(
+            req.toggle, req.action, amount=req.amount,
+            target=req.detail)
+        # Kill landing mid-gate (crazy195): neither an
+        # allowed-by-rule verdict nor a fresh card may be
+        # handed out for an action requested under the kill.
+        _blocked = _execution_block_reason(panel)
+        if _blocked:
+            raise HTTPException(
+                409, _blocked + "; approval not created")
         if decision.allowed:
             return {"decision": decision.to_dict(), "approval": None}
         if not decision.needs_approval:
@@ -5716,9 +7117,11 @@ def build_router(ctx, auth) -> APIRouter:
                     "intent": "secret_refused", "routine": "",
                     "args": {}, "task": None, "status": "denied",
                     "secret_refused": True,
-                    "answer": "Ye secret lagta hai, isliye main use "
+                    "answer": "Password chat mein mat bhejo. "
+                    "Ye secret lagta hai, isliye main use "
                               "repeat, store ya queue nahi karunga. "
-                              "Passwords/codes credential broker "
+                              "Password chat mein mat bhejo; "
+                              "passwords/codes credential broker "
                               "(the Credentials & sign-in section) mein rakho; "
                               "wahan se main bina dekhe use kar "
                               "sakta hun.",
@@ -5735,7 +7138,15 @@ def build_router(ctx, auth) -> APIRouter:
             match_desktop_command,
             preferred_apps_from_settings)
         _desktop = None
-        if not _parsed.consequential and not _parsed.needs:
+        _compound_control = _compound_control_clause(text)
+        if _parsed.intent in ("pause", "resume", "kill",
+                              "kill_reset", "status") or \
+                _compound_control:
+            # Panel control is not media transport
+            # (crazy210): "jarvis pause kar do" demanded a
+            # media approval instead of pausing JARVIS.
+            _desktop = None
+        elif not _parsed.consequential and not _parsed.needs:
             _desktop = match_desktop_command(
                 text,
                 preferred_apps=preferred_apps_from_settings(
@@ -5773,8 +7184,22 @@ def build_router(ctx, auth) -> APIRouter:
         # Answer intents (negation, gibberish, identity, clarify)
         # must never fall through to the operator queue.
         _conversational = _parsed.intent != "operator_task" \
-            or _parsed.consequential or bool(_parsed.needs)
-        if _kill_tripped(panel) and not _conversational:
+            or _parsed.consequential or bool(_parsed.needs) \
+            or _compound_control
+        # Crazy338: a read-only settings-state read
+        # (battery/volume/wifi/storage status) stays
+        # responsive behind pause and kill -- the frozen
+        # gate holds work, never a read. It still flows
+        # through the same approval/operator lane as
+        # unpaused; executing anything consequential
+        # remains gated there and at decide time.
+        _state_read = (
+            _parsed.intent == "operator_task"
+            and not _parsed.consequential
+            and not _parsed.needs
+            and _parsed.slots.get("state_read") is True)
+        if _kill_tripped(panel) and not _conversational \
+                and not _state_read:
             raise HTTPException(
                 409, "kill switch is tripped; reset it to continue")
         if _conversational:
@@ -5789,7 +7214,8 @@ def build_router(ctx, auth) -> APIRouter:
                     409, "kill switch is tripped; reset it to "
                          "continue")
             return result
-        if _paused(panel) and _parsed.intent == "operator_task":
+        if _paused(panel) and _parsed.intent == "operator_task" \
+                and not _state_read:
             return panel.conversation.handle(
                 text, session="chat", source="chat",
                 progress_id=progress_id)
@@ -5967,7 +7393,9 @@ def build_router(ctx, auth) -> APIRouter:
                 # state first keeps it; an active task becomes
                 # killed and no finishing executor overwrites it.
                 if task.status in ("queued", "running",
-                                   "waiting_approval") and \
+                                   "waiting_approval",
+                                   "paused", "blocked",
+                                   "cancelling") and \
                         _claim_task_outcome(
                             panel, task, "killed",
                             "kill switch tripped"):
@@ -5983,6 +7411,14 @@ def build_router(ctx, auth) -> APIRouter:
                     except Exception as exc:
                         errors.append(_log_swallowed(
                             "kill progress state", exc))
+            try:
+                # Progress-only cards (no panel task row)
+                # are active work too: left running, they
+                # resurrect as acting after a kill reset.
+                panel.progress.kill_all_active()
+            except Exception as exc:
+                errors.append(_log_swallowed(
+                    "kill progress cards", exc))
             if not panel.persist_inbox():
                 errors.append(
                     "inbox persist: " + getattr(
@@ -6049,7 +7485,7 @@ def build_router(ctx, auth) -> APIRouter:
         # saves re-sending an unchanged body.
         return _conditional_json(request, {
             "state": _orb_aggregate(panel),
-            "foreground_state": _raw_orb_state(panel),
+            "foreground_state": _foreground_orb_state(panel),
             "always_visible": _setting_bool(
                 panel.profile.settings or {},
                 "ui.orb_always_visible", default=True),
@@ -6073,8 +7509,8 @@ def build_router(ctx, auth) -> APIRouter:
             state = OrbState(update.state)
         except ValueError:
             raise HTTPException(422, "unknown orb state")
-        if state is OrbState.LISTENING and not (
-                getattr(panel.voice, "enabled", False) is True):
+        if state is OrbState.LISTENING and \
+                getattr(panel.voice, "enabled", False) is not True:
             # The avatar must never claim a live mic while
             # voice listening is off; the voice pipeline
             # itself sets listening when it really listens.
@@ -6083,7 +7519,7 @@ def build_router(ctx, auth) -> APIRouter:
                      "claim to be listening")
         panel.orb_state = state
         return {"state": _orb_aggregate(panel),
-                "foreground_state": _raw_orb_state(panel)}
+                "foreground_state": _foreground_orb_state(panel)}
 
 
     # -- virtual cursor + task progress overlay -------------------------
@@ -6209,6 +7645,13 @@ def build_router(ctx, auth) -> APIRouter:
         _blocked = _execution_block_reason(panel)
         if _blocked:
             raise HTTPException(409, _blocked)
+        if _paused(panel):
+            # Global pause outranks a per-task resume: the
+            # card must not flip back to "running" while
+            # every lane is held. Resume the daemon first.
+            raise HTTPException(
+                409, "paused; resume JARVIS before resuming "
+                     "individual tasks")
         if panel.progress.get(task_id) is None:
             raise HTTPException(404, "no such progress task")
         ok = panel.progress.request_resume(task_id) is True
@@ -6539,12 +7982,22 @@ def build_router(ctx, auth) -> APIRouter:
                 422, "secret values are never stored in memory; "
                      "use the credential broker")
         if req.kind == "fact":
-            ref = panel.memory.add_fact(req.text, source=req.source)
-            brain = panel.memory_brain.remember(
-                req.text, tier="semantic", domain="personal",
-                source=req.source if req.source in (
-                    "user", "manual", "import", "export") else "user",
-                provenance="panel memory (unified)")
+            clean_text = " ".join(req.text.split())
+            ref = panel.memory.add_fact(
+                clean_text, source=req.source)
+            if ref is None:
+                # Duplicate fact: the brain must not mint a
+                # fresh active copy of a whitespace/case
+                # variant the fact store already deduped.
+                brain = {"status": "duplicate"}
+            else:
+                brain = panel.memory_brain.remember(
+                    clean_text, tier="semantic",
+                    domain="personal",
+                    source=req.source if req.source in (
+                        "user", "manual", "import", "export")
+                    else "user",
+                    provenance="panel memory (unified)")
             return {"id": ref, "duplicate": ref is None,
                     "brain": brain}
         if req.kind == "event":
@@ -6976,10 +8429,27 @@ def build_router(ctx, auth) -> APIRouter:
         if len(service) > 120:
             raise HTTPException(422, "service name too long")
         from friday.signin import (
-            clean_service_name, plan_sign_in, resolve_service)
-        name = clean_service_name(service)
+            parse_service_request, plan_sign_in,
+            resolve_service)
+        name, _u, secret_supplied = parse_service_request(
+            service)
+        if secret_supplied:
+            return JSONResponse(status_code=422, content={
+                "status": "refused",
+                "detail": "passwords/secrets are never "
+                          "accepted in the service name"})
         spec = resolve_service(name)
-        handle = panel.broker.find(spec.id if spec else name)
+        handle = _find_saved_handle(
+            panel, spec.id if spec else name)
+        if spec is None and not handle:
+            # An unknown service with no saved login has no
+            # verified origin to plan against; echoing the
+            # caller-supplied name back as a plan target
+            # laundered secret/URL-shaped input (crazy210).
+            return JSONResponse(status_code=404, content={
+                "status": "refused",
+                "detail": "unknown service; save its login "
+                          "in Settings > Credentials first"})
         return {"service": spec.id if spec else name,
                 "plan": plan_sign_in(name, profile_label=panel.chrome_profile_summary()["label"]),
                 "saved_login": bool(handle),
@@ -6995,11 +8465,19 @@ def build_router(ctx, auth) -> APIRouter:
             raise HTTPException(409, _blocked)
         name, _u, secret_supplied = parse_service_request(req.service)
         if secret_supplied:
-            return {"status": "refused", "service": name or "unknown",
-                    "detail": "passwords in chat are never accepted "
-                              "or echoed; save the login in Settings "
-                              "> Credentials",
-                    "whatsapp_flag": True}
+            return JSONResponse(status_code=422, content={
+                "status": "refused",
+                "detail": "passwords/secrets are never "
+                          "accepted in the service name; "
+                          "save the login in Settings > "
+                          "Credentials"})
+        from friday.signin import resolve_service
+        if resolve_service(name) is None and \
+                not _find_saved_handle(panel, name):
+            return JSONResponse(status_code=404, content={
+                "status": "refused",
+                "detail": "unknown service; save its login "
+                          "in Settings > Credentials first"})
         if panel.surface is None:
             return {"status": "needs_surface",
                     "service": name,
@@ -7020,13 +8498,28 @@ def build_router(ctx, auth) -> APIRouter:
 
     @router.post("/signout", dependencies=[Depends(auth)])
     def signout_run(req: SignInRun) -> dict:
-        from friday.signin import SignInExecutor, clean_service_name
+        from friday.signin import (
+            SignInExecutor, parse_service_request,
+            resolve_service)
         _blocked = _execution_block_reason(panel)
         if _blocked:
             raise HTTPException(409, _blocked)
+        _name, _u, _secret = parse_service_request(req.service)
+        if _secret:
+            return JSONResponse(status_code=422, content={
+                "status": "refused",
+                "detail": "passwords/secrets are never "
+                          "accepted in the service name"})
+        _spec = resolve_service(_name)
+        if _spec is None and not _find_saved_handle(
+                panel, _name):
+            return JSONResponse(status_code=404, content={
+                "status": "refused",
+                "detail": "unknown service; save its login "
+                          "in Settings > Credentials first"})
         if panel.surface is None:
             return {"status": "needs_surface",
-                    "service": clean_service_name(req.service),
+                    "service": _spec.id if _spec else _name,
                     "detail": "no browser surface attached here",
                     "whatsapp_flag": True}
         executor = SignInExecutor(panel.surface, panel.broker,
@@ -7082,12 +8575,28 @@ def build_router(ctx, auth) -> APIRouter:
             origin=obs.url)}
 
     # -- profile export/import/switch ---------------------------------
+    def _booted_profile() -> str:
+        # The booted folder is the identity: a rename writes
+        # the same folder under a new display name, so
+        # resolving export/backup by user_name broke both
+        # (500/422) until restart.
+        folder = getattr(panel, "profile_dir", None)
+        if folder is not None and getattr(folder, "name", ""):
+            return folder.name
+        return getattr(panel, "_profile_slug", None) or \
+            panel.profile.user_name
+
     @router.get("/profiles", dependencies=[Depends(auth)])
     def list_profiles() -> dict:
+        active = panel.store.active_profile()
+        booted = _booted_profile()
         return {"profiles": panel.store.list_profiles(),
-                "active": panel.store.active_profile()}
+                "active": active, "booted_profile": booted,
+                "restart_required": bool(
+                    active and active != booted)}
 
     @router.get("/profiles/export", dependencies=[Depends(auth)])
+    @_profile_mutation
     def export_profile() -> dict:
         import shutil
         import tempfile
@@ -7099,9 +8608,7 @@ def build_router(ctx, auth) -> APIRouter:
             # pointer: after a switch (restart pending) the
             # pointer names a different person than the
             # panel the user is looking at.
-            panel.store.export_profile(
-                getattr(panel, "_profile_slug", None)
-                or panel.profile.user_name, dest)
+            panel.store.export_profile(_booted_profile(), dest)
             return {"content": dest.read_text(
                         encoding="utf-8"),
                     "note": "secrets are stripped from exports"}
@@ -7109,6 +8616,7 @@ def build_router(ctx, auth) -> APIRouter:
             shutil.rmtree(tmp, ignore_errors=True)
 
     @router.post("/profiles/import", dependencies=[Depends(auth)])
+    @_profile_mutation
     def import_profile(req: ProfileImport) -> dict:
         import shutil
         import tempfile
@@ -7131,6 +8639,7 @@ def build_router(ctx, auth) -> APIRouter:
                     profile, "import_stripped", [])}
 
     @router.get("/profiles/backup", dependencies=[Depends(auth)])
+    @_profile_mutation
     def backup_profile_route() -> dict:
         """Full secret-free backup archive of the booted
         profile (memory/routines/settings; never credentials,
@@ -7145,12 +8654,10 @@ def build_router(ctx, auth) -> APIRouter:
             dest = tmp / "profile-backup.zip"
             # Booted profile folder, not the active pointer
             # (same rule as export above).
-            try:
+            folder = getattr(panel, "profile_dir", None)
+            if folder is None:
                 folder = panel.store._folder_for_identity(
-                    getattr(panel, "_profile_slug", None)
-                    or panel.profile.user_name)
-            except Exception:  # noqa: BLE001
-                folder = panel.profile_dir
+                    _booted_profile())
             try:
                 result = backup_profile(folder, dest)
             except Exception as exc:
@@ -7190,40 +8697,89 @@ def build_router(ctx, auth) -> APIRouter:
             raise HTTPException(
                 422, 'on_collision must be "refuse" or "rename"')
         try:
+            # Archives copied through mail/terminals arrive
+            # line-wrapped; whitespace is transport noise,
+            # not archive content. Everything else stays
+            # strict (validate=True on the stripped text).
             raw = base64.b64decode(
-                req.content_base64, validate=True)
+                "".join(req.content_base64.split()),
+                validate=True)
         except (binascii.Error, ValueError):
             raise HTTPException(
                 422, "content_base64 is not valid base64")
-        tmp = Path(tempfile.mkdtemp(
-            prefix="jarvis-profile-restore-"))
+        # Concurrent identical restores are one double-
+        # submit, not N deliberate copies (crazy210): the
+        # first runs, identical in-flight callers share its
+        # result; a later sequential restore still copies.
+        import hashlib as _hashlib
+        _key = (_hashlib.sha256(raw).hexdigest(),
+                req.on_collision, str(panel.store.root))
+        _flights = getattr(panel, "_restore_flights", None)
+        if _flights is None:
+            _flights = panel._restore_flights = {}
+            panel._restore_flights_lock = threading.Lock()
+        with panel._restore_flights_lock:
+            _flight = _flights.get(_key)
+            _leader = _flight is None
+            if _leader:
+                _flight = {"event": threading.Event(),
+                           "result": None, "error": None}
+                _flights[_key] = _flight
+        if not _leader:
+            _flight["event"].wait(timeout=600)
+            if _flight["error"] is not None:
+                raise _flight["error"]
+            if _flight["result"] is None:
+                raise HTTPException(
+                    503, "identical restore still running; "
+                         "check Profiles before retrying")
+            return dict(_flight["result"])
         try:
-            src = tmp / "profile-backup.zip"
-            src.write_bytes(raw)
+            tmp = Path(tempfile.mkdtemp(
+                prefix="jarvis-profile-restore-"))
             try:
-                result = restore_profile(
-                    src, panel.store.root,
-                    on_collision=req.on_collision)
-            except FileExistsError as exc:
-                raise HTTPException(409, _exc_detail(
-                    exc, include_message=False))
-            except Exception as exc:
-                raise HTTPException(422, _exc_detail(
-                    exc, include_message=False))
+                src = tmp / "profile-backup.zip"
+                src.write_bytes(raw)
+                try:
+                    with panel._profile_mutation_lock():
+                        result = restore_profile(
+                            src, panel.store.root,
+                            on_collision=req.on_collision)
+                except FileExistsError as exc:
+                    raise HTTPException(409, _exc_detail(
+                        exc, include_message=False))
+                except Exception as exc:
+                    raise HTTPException(422, _exc_detail(
+                        exc, include_message=False))
+            finally:
+                shutil.rmtree(tmp, ignore_errors=True)
+            _flight["result"] = result
+            return result
+        except BaseException as exc:
+            _flight["error"] = exc
+            raise
         finally:
-            shutil.rmtree(tmp, ignore_errors=True)
-        return result
+            with panel._restore_flights_lock:
+                _flights.pop(_key, None)
+            _flight["event"].set()
 
     @router.post("/profiles/switch", dependencies=[Depends(auth)])
+    @_profile_mutation
     def switch_profile(req: ProfileSwitch) -> dict:
         if req.name not in panel.store.list_profiles():
             raise HTTPException(404, "no such profile")
         panel.store.set_active(req.name)
         panel.invalidate_credential_presence()
         panel.invalidate_chrome_view()
-        return {"active": req.name,
-                "detail": "restart JARVIS to load the switched "
-                          "profile fully"}
+        booted = _booted_profile()
+        restart = req.name != booted
+        return {"active": req.name, "booted_profile": booted,
+                "restart_required": restart,
+                "detail": ("restart JARVIS to load the switched "
+                           "profile fully; until then this "
+                           "panel still serves the booted "
+                           "profile" if restart else
+                           "already the booted profile")}
 
     # -- voice ---------------------------------------------------------
     @router.get("/voice", dependencies=[Depends(auth)])
@@ -7989,13 +9545,39 @@ def build_router(ctx, auth) -> APIRouter:
                     "detail": decision.reason}}
             from friday.mechanisms import exact_approval_binding
             action = f"terminal:{req.command}"
+            # Preview-bound approval (crazy184): the digest
+            # of the exact script content shown to the
+            # approver is kept beside the approval; a script
+            # swapped before the decision refuses at run.
+            _preview = None
+            try:
+                _preview = panel.terminal.preview(argv)
+            except Exception:  # noqa: BLE001 - advisory
+                _preview = None
+            _script = (_preview or {}).get("script") or {}
+            _desc = req.command
+            if _script.get("preview"):
+                _desc += (
+                    f"\nScript preview "
+                    f"({_script.get('path', '')}, sha256 "
+                    f"{str(_script.get('sha256', ''))[:12]}):\n"
+                    + str(_script["preview"])[:800])
+            # Crazy285: bind the exact detail the card
+            # shows (command + script preview), not the
+            # bare command -- binding the command while the
+            # detail carried the preview made every
+            # script-preview approval undecidable.
             approval = Approval(
                 uuid.uuid4().hex[:12], "coding", action,
-                req.command, None,
+                _desc, None,
                 binding=exact_approval_binding(
-                    action, None, req.command,
+                    action, None, _desc,
                     toggle="coding"))
             approval = panel._add_approval(approval)
+            if _preview is not None:
+                panel.__dict__.setdefault(
+                    "_terminal_preview_digests", {}
+                )[approval.id] = _preview.get("digest")
             panel.orb_state = OrbState.WAITING
             persisted = panel.persist_inbox()
             from friday.overlay.privacy import command_label
@@ -8543,6 +10125,20 @@ def _run_overlay_demo(panel: PanelState) -> str:
     return task_id
 
 
+def _new_panel_task_id() -> str:
+    """Generated task id that is never PII-shaped as a whole.
+
+    A bare uuid hex slice can be all digits (~0.3% at 12
+    chars), which reads as a phone/account number and is
+    refused as a progress-card id; regenerate those so a
+    generated identity is never the reason a queued task
+    loses its card (crazy171)."""
+    while True:
+        tid = uuid.uuid4().hex[:12]
+        if not tid.isdigit():
+            return tid
+
+
 def _submit_task(panel: PanelState, ctx, goal: str,
                  toggle: str = "",
                  task_id: str = "") -> PanelTask:
@@ -8552,8 +10148,18 @@ def _submit_task(panel: PanelState, ctx, goal: str,
     waits; kill marks tasks killed.  ``task_id`` reuses the
     progress card created at command entry (one card)."""
     from friday.secrets_text import contains_secret
+    if task_id:
+        with panel._inbox_lock:
+            existing = panel.tasks.get(task_id)
+        if existing is not None:
+            # One card, one task: a duplicate submit with
+            # the same id returns the existing task instead
+            # of overwriting it and executing twice. This
+            # precedes even the secret lane, whose denied
+            # card must not replace a live task of that id.
+            return existing
     if contains_secret(goal):
-        task = PanelTask(task_id or uuid.uuid4().hex[:12],
+        task = PanelTask(task_id or _new_panel_task_id(),
                          "[redacted secret-bearing task]")
         task.status = "denied"
         task.result = ("secret value in task text; refused and "
@@ -8578,21 +10184,47 @@ def _submit_task(panel: PanelState, ctx, goal: str,
             task.evidence["progress_error"] = _log_swallowed(
                 "secret task progress", exc)
         return task
-    if task_id:
-        with panel._inbox_lock:
-            existing = panel.tasks.get(task_id)
-        if existing is not None:
-            # One card, one task: a duplicate submit with
-            # the same id returns the existing task instead
-            # of overwriting it and executing twice.
-            return existing
+    # Duplicate check and insertion are one atomic claim:
+    # checking, releasing the lock, then adding let a
+    # concurrent double-submit (double-click/retry burst)
+    # pass the check in every thread and queue N copies of
+    # the same goal, each of which would execute.
+    inferred_toggle = toggle or _infer_toggle(panel, goal)
     with panel._inbox_lock:
+        if task_id and task_id in panel.tasks:
+            return panel.tasks[task_id]
+        # Progress card is the live truth: a task cancelled
+        # via conversation is killed there while its panel
+        # row may still read queued; that zombie must not
+        # dedupe a genuine repeat after cancel.
+        _terminal = {}
+        try:
+            for _row in panel.progress.snapshot()["tasks"]:
+                if _row.get("state") in (
+                        "killed", "done", "error", "denied",
+                        "cancelled", "canceled"):
+                    _terminal[str(_row.get("id"))] = \
+                        _row.get("state")
+        except Exception:
+            _terminal = {}
+        for _t in panel.tasks.values():
+            if _t.id in _terminal and _t.status in (
+                    "queued", "running", "waiting_approval",
+                    "paused", "blocked", "cancelling"):
+                _t.status = _terminal[_t.id]
         duplicate = next(
             (t for t in panel.tasks.values()
-             if t.goal == goal and t.status in (
+             if _dedupe_norm(t.goal) == _dedupe_norm(goal)
+             and t.status in (
                  "queued", "running", "waiting_approval",
                  "paused", "blocked", "cancelling")
              and t.id != task_id), None)
+        task = None
+        if duplicate is None:
+            task = PanelTask(
+                task_id or _new_panel_task_id(), goal)
+            task.toggle = inferred_toggle
+            panel.tasks[task.id] = task
     if duplicate is not None:
         # Panel double-click / retry of the identical goal
         # while it is still active: one task, not two queued
@@ -8609,9 +10241,6 @@ def _submit_task(panel: PanelState, ctx, goal: str,
             except Exception as exc:
                 _log_swallowed("duplicate task progress", exc)
         return duplicate
-    task = PanelTask(task_id or uuid.uuid4().hex[:12], goal)
-    task.toggle = toggle or _infer_toggle(panel, goal)
-    panel._add_task(task)
     if task.toggle not in TOGGLES:
         task.status = "denied"
         task.result = "unknown toggle; refusing to run ungated"
@@ -8633,7 +10262,22 @@ def _submit_task(panel: PanelState, ctx, goal: str,
     except Exception as exc:
         task.evidence["progress_error"] = _log_swallowed(
             "task progress create", exc)
-    if _kill_blocked(panel):
+    # Crazy338: a read-only settings-state read stays
+    # responsive behind kill (approval lane below, and
+    # decide-time execution remains kill-gated); every
+    # other task is still marked killed here.
+    _state_read = False
+    try:
+        from friday.conversation.parser import (
+            parse as _parse_goal)
+        _gp = _parse_goal(goal)
+        _state_read = (
+            _gp.intent == "operator_task"
+            and not _gp.consequential and not _gp.needs
+            and _gp.slots.get("state_read") is True)
+    except Exception as exc:
+        _log_swallowed("readonly read parse", exc)
+    if _kill_blocked(panel) and not _state_read:
         task.status = "killed"
         task.result = ("kill switch tripped"
                        if _kill_tripped(panel) else
@@ -8660,8 +10304,21 @@ def _submit_task(panel: PanelState, ctx, goal: str,
         from friday.mechanisms import exact_approval_binding
         from friday.conversation.parser import _AMOUNT
         _m = _AMOUNT.search(goal)
-        _amount = float((_m.group(1) or _m.group(2)).replace(",", "")) \
-            if _m else None
+        # _AMOUNT groups: rupees+paise | currency | rupees
+        # (crazy262): reading only groups 1/2 crashed on a
+        # plain "pay 100 rupees" goal (group 4) whenever an
+        # approved confirm submitted it for approval.
+        _amount = None
+        if _m:
+            _g = _m.groups()
+            if _g[0] is not None:
+                _amount = float(_g[0].replace(",", "")) + \
+                    float(_g[1] or 0) / 100.0
+            else:
+                _raw_amt = next(
+                    (g for g in _g[2:] if g is not None), None)
+                if _raw_amt is not None:
+                    _amount = float(_raw_amt.replace(",", ""))
         if _amount is not None and not math.isfinite(_amount):
             _amount = None
         approval = Approval(

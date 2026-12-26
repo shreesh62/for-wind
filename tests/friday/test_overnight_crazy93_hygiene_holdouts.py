@@ -81,15 +81,15 @@ def test_module_matrix_counts_and_docs():
         "friday.motor.harness", "scripts.build_installer"])
     # Re-derive and update both docs when a lane legitimately
     # adds/removes a production module; do not just bump here.
-    assert len(prod) == 313, len(prod)
-    assert len(reach & prod) == 299, len(reach & prod)
+    assert len(prod) == 316, len(prod)
+    assert len(reach & prod) == 302, len(reach & prod)
     assert (cli - reach) & prod == guard.CLI_ONLY
     assert len(guard.CLI_ONLY) == 14
     assert prod - reach - (cli - reach) == set()
     for doc in ("docs/legacy-quarantine.md",
                 "docs/spec-compliance.md"):
         text = (ROOT / doc).read_text(encoding="utf-8")
-        assert "313" in text and "299" in text, doc
+        assert "316" in text and "302" in text, doc
         assert "307 production" not in text, doc
         assert "293 reachable" not in text, doc
 
@@ -299,7 +299,7 @@ def test_file_ops_import_stays_lazy_for_archive_codecs():
         "print('lazy-ok')\n")
     proc = subprocess.run(
         [sys.executable, "-c", code], cwd=ROOT,
-        capture_output=True, text=True, timeout=60)
+        capture_output=True, text=True, timeout=60, encoding="utf-8")
     assert proc.returncode == 0, proc.stderr
     assert "lazy-ok" in proc.stdout
 

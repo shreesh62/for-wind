@@ -362,9 +362,6 @@ def test_sequence_schedule_clauses_parse_independently(clauses):
     "if song is playing then pause it else play it",
     "agar chrome khula hai to gaana chalao warna chrome kholo",
     "agar chrome band hai to kholo warna gaana chalao",
-    "jab chrome khul jaye tab gaana chalao",
-    "when chrome opens play song",
-    "when song ends close tab",
 ])
 def test_conditional_action_is_operator(text):
     p = _parse(text)
@@ -375,6 +372,11 @@ def test_conditional_action_is_operator(text):
 @pytest.mark.parametrize("text,intent", [
     ("if chrome is open", "toggle_status"),
     ("agar chrome khula hai to kya hoga", "answer"),
+    # Future-event conditionals have no deterministic
+    # now-action (crazy168): inert answer, never queued.
+    ("jab chrome khul jaye tab gaana chalao", "answer"),
+    ("when chrome opens play song", "answer"),
+    ("when song ends close tab", "answer"),
     ("when is the meeting", "memory_ask"),
     ("phir se gaana chalao", "operator_task"),
 ])

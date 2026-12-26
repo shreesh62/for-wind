@@ -563,11 +563,11 @@ def test_autostart_xml_unicode_and_spaces_round_trip():
     spec = AutostartSpec(
         command="C:\\Users\\Shreesh K\\जर्विस daemon.exe",
         arguments="run", working_dir="C:\\Users\\Shreesh K",
-        task_name="JARVIS Daemon Ü")
+        task_name="माझा Daemon Ü")
     root = ET.fromstring(task_xml(spec))
     ns = {"t": "http://schemas.microsoft.com/windows/2004/02/mit/task"}
     assert root.find(".//t:Command", ns).text == spec.command
-    assert root.find(".//t:URI", ns).text == "\\JARVIS Daemon Ü"
+    assert root.find(".//t:URI", ns).text == "\\माझा Daemon Ü"
 
 
 def test_autostart_install_unwritable_xml_path_is_result(tmp_path):

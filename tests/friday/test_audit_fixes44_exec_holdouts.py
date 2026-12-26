@@ -599,7 +599,8 @@ def test_conversation_operator_task_unknown_status():
     from friday.conversation.engine import ConversationEngine
     eng = ConversationEngine.__new__(ConversationEngine)
     eng.panel = SimpleNamespace(
-        surface_status={}, profile=SimpleNamespace(settings={}))
+        surface_status={}, kill=None,
+        profile=SimpleNamespace(settings={}))
     eng.submit_task = lambda goal: {"status": "weird_new_status",
                                     "result": "done"}
     parsed = SimpleNamespace(

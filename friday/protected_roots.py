@@ -192,8 +192,14 @@ def path_within_shape(candidate, root,
         return False
     windows = platform_name == "win32" or _is_windows_shape(
         cand) or _is_windows_shape(base)
-    cand_key = _fold_key(cand) if windows else cand.rstrip("/")
-    base_key = _fold_key(base) if windows else base.rstrip("/")
+    # A win32 target folds case even for POSIX-shaped
+    # spellings of the same folder (crazy217: CANONICAL/b.txt
+    # judged a different folder than canonical/ on the
+    # Windows PC, so cp into it was merely approval).
+    cand_key = cand.replace("\\", "/").rstrip("/").casefold() \
+        if windows else cand.rstrip("/")
+    base_key = base.replace("\\", "/").rstrip("/").casefold() \
+        if windows else base.rstrip("/")
     if not windows:
         cand_key = cand_key or "/"
         base_key = base_key or "/"

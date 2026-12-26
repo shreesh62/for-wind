@@ -488,6 +488,13 @@ def solve_arithmetic(text: str) -> Optional[Solution]:
     if not isinstance(text, str) or len(text) > 20000:
         return None
     low = text.lower()
+    # A labelled expiry/birth date ("card expiry 12/28") is a
+    # date, not a division: deterministic arithmetic must not
+    # swallow dictated personal content as a fraction.
+    if re.search(r"\b(expiry|expires|valid thru|date of birth|"
+                 r"dob|born|janamdin)\b", low) and re.search(
+            r"\d{1,2}\s*/\s*\d{2,4}", text):
+        return None
     if not re.search(r"\b(calculate|what is|how much is|compute|"
                      r"percent of|minus|plus)\b", low) \
             and not re.search(r"\d\s*[+\-*/x]\s*\d", text):

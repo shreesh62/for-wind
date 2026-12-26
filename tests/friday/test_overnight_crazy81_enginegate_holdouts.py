@@ -263,7 +263,11 @@ def test_future_timestamp_card_does_not_dedupe(tmp_path):
 
 def test_cancelling_card_does_not_dedupe(tmp_path):
     panel = make_panel(tmp_path)
-    seed(panel, "open chrome", state="cancelling")
+    # create_task refuses to fabricate a cancelling card
+    # (nobody requested it); seed queued, then move the
+    # card to cancelling as a real cancel request would.
+    tid = seed(panel, "open chrome", state="queued")
+    panel.progress._tasks[tid].state = "cancelling"
     out = say(panel, "open chrome")
     assert not out.get("duplicate"), out
     assert out["status"] == "queued", out

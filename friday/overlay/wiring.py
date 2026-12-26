@@ -134,7 +134,9 @@ def tracked(tracker, goal: str, **kw) -> TrackedTask:
 def run_terminal_tracked(tracker, cursor, runner, argv, *,
                          approved: bool = False,
                          timeout_s: Optional[float] = None,
-                         task_id: str = "") -> object:
+                         task_id: str = "",
+                         approved_preview: Optional[str] = None
+                         ) -> object:
     """Terminal command with progress.  Label is program-only;
     output is never put on the overlay (it can contain anything)."""
     if not isinstance(argv, (list, tuple)) or not argv or \
@@ -150,10 +152,13 @@ def run_terminal_tracked(tracker, cursor, runner, argv, *,
         task.step(0, "run", label=label)
         task.progress_only(
             "terminal work has no on-screen target; progress only")
+        _kwargs = {}
+        if timeout_s is not None:
+            _kwargs["timeout_s"] = timeout_s
+        if approved_preview is not None:
+            _kwargs["approved_preview"] = approved_preview
         result = runner.run(list(argv), approved=approved,
-                            timeout_s=timeout_s) \
-            if timeout_s is not None else runner.run(
-                list(argv), approved=approved)
+                            **_kwargs)
         ok = getattr(result, "ok", False) is True and \
             not _contradictory_failure(result)
         classification = getattr(result, "classification", None)

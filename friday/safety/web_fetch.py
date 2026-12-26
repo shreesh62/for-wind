@@ -80,14 +80,18 @@ DEFAULT_MAX_BYTES = 2_000_000
 MAX_REDIRECTS = 5
 _CHUNK = 16_384
 _REDIRECT_STATUSES = (301, 302, 303, 307, 308)
-_BLOCKED_HOST_SUFFIXES = (".local", ".internal", ".home.arpa",
+_BLOCKED_HOST_SUFFIXES = (".local", ".internal", ".home.arpa", ".lan",
                           ".metadata.google.internal", ".home",
                           ".corp", ".intranet", ".private",
                           ".localdomain")
 _BLOCKED_HOSTS = ("metadata.google.internal", "metadata",
                   "metadata.google.com", "instance-data",
                   "instance-data.internal",
-                  "instance-data-compute")
+                  "instance-data-compute",
+                  # crazy341: metadata.goog and the
+                  # broadcast/ip6 loopback names likewise.
+                  "metadata.goog", "broadcasthost",
+                  "ip6-localhost", "ip6-loopback")
 _SENSITIVE_HEADER_TOKENS = frozenset({
     "authorization", "auth", "cookie", "token", "secret",
     "password", "passwd", "credential", "credentials",
@@ -95,7 +99,69 @@ _SENSITIVE_HEADER_TOKENS = frozenset({
     "csrf", "xsrf", "jwt", "authentication", "signature",
     "hmac", "authz", "verification", "totp", "mfa", "2fa",
     "passcode", "recovery", "backup", "seed", "mnemonic",
-    "ssn", "aadhaar", "passport", "iban"})
+    "ssn", "aadhaar", "passport", "iban",
+    # crazy195: passphrase/pass/login and payment/identity
+    # header names are credentials/PII exactly like password.
+    "passphrase", "pass", "login", "card", "bank", "pan",
+    "mpin", "database", "magic", "vault", "wallet",
+    "private", "dsn", "webhook",
+    # crazy213: biometric identity headers ride a
+    # cross-origin redirect exactly like a password.
+    "biometric", "fingerprint", "voiceprint", "face",
+    "iris", "retina",
+    # crazy233: financial/health/location-history/contact
+    # and remote-access header names are PII/credentials
+    # on a cross-origin redirect exactly like the above.
+    "credit", "health", "location", "palm", "lock",
+    "remote", "keystore", "address", "phone",
+    # crazy249: financial/health/identity/device/contact
+    # header names are PII on a cross-origin redirect.
+    "salary", "blood", "menstrual", "criminal", "gstin",
+    "visa", "imei", "emergency", "contact", "sleep",
+    "disability", "caste", "religion",
+    # crazy267: surveillance/contact/message/recording/
+    # gps/birth/payment-rail header names are PII on a
+    # cross-origin redirect exactly like the above.
+    "spyware", "contacts", "messages", "voice",
+    "recording", "gps", "birth", "upi", "ifsc",
+    # crazy272: cvv/account/mac/voter/dl/customer/serial/
+    # sim header names are PII on a cross-origin redirect.
+    "cvv", "cvc", "account", "mac", "voter", "dl",
+    "customer", "serial", "sim", "ration",     # crazy288: email/device/android/advertising-id header
+    # names are PII on a cross-origin redirect.
+    "email", "device", "android", "advertising",
+    # crazy305: pnr/employee/student/roll/lat/long/uan/
+    # demat/folio/cheque/passbook/history header names
+    # are PII on a cross-origin redirect exactly like
+    # the above.
+    "pnr", "employee", "student", "roll", "latitude",
+    "longitude", "uan", "demat", "folio", "cheque",
+    "passbook", "history",
+    # crazy323: ctc/licence/offer/flat/puk/payroll/
+    # passwords/cards/exam/bill/claim/therapy/hra/
+    # chassis/engine/warranty/transcript/school/college/
+    # hostel/redis/esim/train/amazon/gas/bsb/timesheet/
+    # leave/gratuity/loan/rent/fir/farmer header names
+    # are PII on a cross-origin redirect like the above.
+    "ctc", "driving", "licence", "license", "offer",
+    "flat", "puk", "payroll", "passwords", "cards",
+    "exam", "electricity", "insurance", "claim",
+    "therapy", "hra", "chassis", "engine", "warranty",
+    "transcript", "school", "college", "hostel", "redis",
+    "esim", "train", "amazon", "gas", "bsb", "timesheet",
+    "leave", "gratuity", "loan", "rent", "agreement",
+    "fir", "farmer",
+    # crazy341: bonafide/fee/scholarship/pmjay/eshram/
+    # digilocker/hotel-booking/fastag/vaccination/spo2/
+    # cholesterol/ultrasound/netbanking/premium/gst/
+    # udyam/wife/signal/apple/native/resignation/form16/
+    # puc/meter header names are PII like the above.
+    "bonafide", "fee", "receipt", "scholarship", "pmjay",
+    "eshram", "digilocker", "hotel", "booking", "fastag",
+    "vaccination", "spo2", "cholesterol", "ultrasound",
+    "netbanking", "premium", "gst", "udyam", "wife",
+    "signal", "apple", "native", "resignation", "form16",
+    "puc", "meter"})
 
 
 def _is_sensitive_header(name: str) -> bool:
@@ -109,7 +175,8 @@ def _is_sensitive_header(name: str) -> bool:
         t.startswith(("cookie", "auth")) for t in tokens) or any(
         marker in compact for marker in (
             "apikey", "accesskey", "privatekey", "authtoken",
-            "accesstoken", "sessionid", "csrftoken"))
+            "accesstoken", "sessionid", "csrftoken",
+            "onetimecode", "onetimepassword"))
 
 
 class FetchError(RuntimeError):
@@ -401,11 +468,32 @@ def _mixed_script_host(host: str) -> bool:
     """Latin+confusable-script label (homoglyph spoof), judged
     exactly as the browser-target lane judges it."""
     try:
-        from friday.actions.url_resolve import (
+        from friday.safety.host_guard import (
             _mixed_script_spoof)
         return _mixed_script_spoof(host)
     except Exception:  # noqa: BLE001 - unprovable is refused
         return True
+
+
+def _embedded_or_wildcard_refusal(host: str) -> Optional[str]:
+    """Wildcard-DNS host embedding a non-global address, or a
+    wildcard-loopback name (crazy161), judged exactly as the
+    browser-target lane judges it.  The pinned fetch would
+    also catch the private DNS answer; the literal check
+    must not read the name clean before resolution."""
+    try:
+        from friday.safety.host_guard import (
+            _embedded_ip_host, _wildcard_local_host)
+        if _wildcard_local_host(host):
+            return (f"refusing wildcard-loopback host {host} "
+                    "(SSRF guard)")
+        embedded = _embedded_ip_host(host)
+        if embedded is not None and not embedded.is_global:
+            return (f"refusing embedded non-global target "
+                    f"{host} (SSRF guard)")
+    except Exception:  # noqa: BLE001 - unprovable is refused
+        return "refusing unprovable host (SSRF guard)"
+    return None
 
 
 def resolve_validated(host: str, port: int, *,
@@ -441,9 +529,20 @@ def resolve_validated(host: str, port: int, *,
         raise SSRFRefusal(
             "refusing mixed-script homoglyph host (SSRF guard)")
     if host in _BLOCKED_HOSTS or host.endswith(
-            _BLOCKED_HOST_SUFFIXES):
+            _BLOCKED_HOST_SUFFIXES) or host.endswith(".lan") \
+            or ("." not in host and ":" not in host
+                and host != "localhost"):
+        # Pinned fetch only (crazy195): a single-label name
+        # (router/nas/printer) or a .lan name resolves through
+        # search domains / LAN DNS to an intranet host; a
+        # server-side fetch has no legitimate single-label
+        # target. Browser navigation keeps its own lane.
         raise SSRFRefusal(
             f"refusing metadata/intranet host {host[:100]} (SSRF guard)")
+    _embedded_refusal = _embedded_or_wildcard_refusal(host)
+    if _embedded_refusal and not (
+            allow_loopback and host.endswith(".localhost")):
+        raise SSRFRefusal(_embedded_refusal)
     is_localhost = host == "localhost" or host.endswith(".localhost")
     literal = _literal_ip(host)
     if literal is None and _numeric_looking(host):
@@ -536,6 +635,10 @@ def literal_ssrf_refusal(url: str) -> Optional[str]:
     if ":" not in host and _mixed_script_host(host):
         return ("refusing mixed-script homoglyph host "
                 "(SSRF guard)")
+    if ":" not in host:
+        refusal = _embedded_or_wildcard_refusal(host)
+        if refusal:
+            return refusal
     return None
 
 
@@ -1087,7 +1190,8 @@ def _prepare_request(method, url, *, headers, data, params, body,
 
 
 def _redirect_next(current_url, current_method, current_body,
-                   send_headers, status, location):
+                   send_headers, status, location, *,
+                   allow_loopback: bool = False):
     """Validate one redirect hop; return the next request shape.
 
     https->http downgrades are refused, a body is never replayed
@@ -1098,15 +1202,32 @@ def _redirect_next(current_url, current_method, current_body,
     location = location.strip() if isinstance(location, str) else ""
     next_url = urljoin(current_url, location)
     next_parsed = _validate_url(next_url)
+    # A redirect hop to a literal private/loopback/metadata
+    # target is refused here, not only at the pinned connect
+    # (crazy177): the hop validator is the boundary callers
+    # and tests judge, and defence in depth costs nothing.
+    if not allow_loopback:
+        refusal = literal_ssrf_refusal(next_url)
+        if refusal:
+            raise SSRFRefusal(refusal)
     if urlparse(current_url).scheme == "https" and \
             next_parsed.scheme.lower() == "http":
         raise SSRFRefusal(
             "refusing https->http redirect downgrade")
     _cur = urlparse(current_url)
-    if ((next_parsed.hostname or "").lower(),
-            next_parsed.port, next_parsed.scheme.lower()) != \
-            ((_cur.hostname or "").lower(), _cur.port,
-             _cur.scheme.lower()):
+
+    def _origin(parsed):
+        # Same origin under its other spellings (crazy195):
+        # explicit default port and a trailing-dot host are
+        # the same origin, not a cross-host hop that strips
+        # credentials and refuses the body.
+        scheme = parsed.scheme.lower()
+        port = parsed.port or (443 if scheme == "https"
+                                else 80)
+        return ((parsed.hostname or "").lower().rstrip("."),
+                port, scheme)
+
+    if _origin(next_parsed) != _origin(_cur):
         if current_body:
             raise FetchError(
                 "refusing cross-host redirect with a request body")
@@ -1173,7 +1294,8 @@ def pinned_fetch(method: str, url: str, *,
         (current_url, current_method, current_body,
          send_headers) = _redirect_next(
             current_url, current_method, current_body,
-            send_headers, result.status, location)
+            send_headers, result.status, location,
+            allow_loopback=allow_loopback)
     raise FetchError("redirect loop")  # pragma: no cover
 
 
@@ -1260,7 +1382,8 @@ class _PinnedStream:
                     (current_url, current_method, current_body,
                      send_headers) = _redirect_next(
                         current_url, current_method, current_body,
-                        send_headers, resp.status, location)
+                        send_headers, resp.status, location,
+                        allow_loopback=self._allow_loopback)
                 finally:
                     # Redirect body is never read: Connection:
                     # close means closing discards it safely.

@@ -261,13 +261,13 @@ def test_progressbar_values_clamped_and_unknown_honest():
     # Task bar: steps_done clamped to [0, steps_total], labelled
     # with the goal; indeterminate bar is a real progressbar with
     # no valuenow instead of aria-hidden decoration.
-    assert "Math.max(0, Math.min(stepsTotal, num(t.steps_done)))" in HTML
+    assert "Math.max(0, Math.min(stepsTotal, stepsDoneRaw))" in HTML
     assert 'aria-label="Progress for ${esc(clipText(t.goal' in HTML
     assert 'class="bar indeterminate" role="progressbar"' in HTML
     assert 'class="bar indeterminate" aria-hidden' not in HTML
     # Null fraction semantics from earlier audits are preserved.
     assert "const frac = num(t.fraction, null);" in HTML
-    assert "frac != null && stepsTotal != null && stepsTotal > 0" in HTML
+    assert "Number.isInteger(stepsDoneRaw)" in HTML
 
 
 # ---------------------------------------------------------- behaviour (node)

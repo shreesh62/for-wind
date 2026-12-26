@@ -58,21 +58,21 @@ _PATTERNS = [
     re.compile(
         r"^send\s+(?P<q>['\"])(?P<msg>.+?)(?P=q)\s+to\s+"
         r"(?P<who>.+?)\s+on\s+"
-        r"(?P<app>instagram|whatsapp|gmail)$", re.IGNORECASE),
+        r"(?P<app>instagram|insta|ig|whatsapp|wa|gmail)$", re.IGNORECASE),
     re.compile(
         r"^(?:message|dm|text)\s+(?P<who>.+?)\s+on\s+"
-        r"(?P<app>instagram|whatsapp|gmail)(?:\s+"
+        r"(?P<app>instagram|insta|ig|whatsapp|wa|gmail)(?:\s+"
         r"(?:saying|that)|\s*:)\s*(?P<msg>.+)$", re.IGNORECASE),
     re.compile(
         r"^send\s+(?P<msg>.+?)\s+to\s+(?P<who>.+?)\s+on\s+"
-        r"(?P<app>instagram|whatsapp|gmail)$", re.IGNORECASE),
+        r"(?P<app>instagram|insta|ig|whatsapp|wa|gmail)$", re.IGNORECASE),
     re.compile(
-        r"^(?P<app>instagram|whatsapp|gmail)\s+(?:pe|par)\s+"
+        r"^(?P<app>instagram|insta|ig|whatsapp|wa|gmail)\s+(?:pe|par)\s+"
         r"(?P<who>.+?)\s+ko\s+(?:message|dm)\s+"
         r"(?:karo|kar|bhejo|bhej)\s*(?:saying|:)?\s*(?P<msg>.+)$",
         re.IGNORECASE),
     re.compile(
-        r"^(?P<who>.+?)\s+ko\s+(?P<app>instagram|whatsapp|gmail)\s+"
+        r"^(?P<who>.+?)\s+ko\s+(?P<app>instagram|insta|ig|whatsapp|wa|gmail)\s+"
         r"(?:pe|par)\s+(?:message|dm)\s+(?:karo|kar|bhejo|bhej)\s*"
         r"(?:saying|:)?\s*(?P<msg>.+)$", re.IGNORECASE),
 ]
@@ -201,8 +201,136 @@ _TAIL_REFUSAL = re.compile(
     r"(?:^|[,;]\s*|\s+but\s+|\s+par\s+|\s+pan\s+|\s+and\s+also\s+)"
     r"(?:don'?t|do\s+not|never|mat|nahi|nahin|nako)\b"
     r"[^.!?]*\b(?:send|bhej\w*|pathav\w*|press|enter)\b"
-    r"|\b(?:bhejo|bhej\w*|send|pathav\w*)\s+"
+    r"|\b(?:bhejo|bhej\w*|send|pathav\w*|pathvu)\s+"
     r"(?:mat|nako|nahi|nahin)\b"
+    r"|\band\s+\w+(?:\s+\w+)?\s+saying\b"
+    r"|^(?:hi|hello|hey|namaste|namaskar|suprabhat|"
+    r"shubh\s+(?:sakal|ratri|sandhyakal|dipawali|diwali)|"
+    r"happy\s+(?:birthday|anniversary|new\s+year)|"
+    r"vaddivasachya\s+shubhechha|shubhechha|abhinandan|"
+    r"eid\s+mubarak|congratulations|congrats|"
+    r"all\s+the\s+best|best\s+wishes|"
+    r"good\s+(?:morning|evening|afternoon|night))[,\s]+"
+    r"(?:tomorrow\s+morning|next\s+(?:week|month|year)|"
+    r"(?:kal|udya|parva)(?:\s+(?:pathav|bhejo|send))?|"
+    r"(?:birthday|vaddivas\w*)\s+(?:la|ko)|"
+    r"\d{1,2}\s+tarikh\s+(?:la|ko)|"
+    r"(?:kal|udya)\s+(?:subah|sakali|shaam|sandhyakali)|"
+    r"aaj\s+(?:shaam|sham)\s+ko|month\s+end(?:\s+la)?|"
+    r"\w+(?:\s+madhe)?\s+(?:aalyavar|alyavar|"
+    r"pohchlyavar|baslyavar|gelyavar)|"
+    r"(?:ratri|subah|sakali|shaam|sham)\s+\d{1,2}"
+    r"(?::\d{2})?\s*(?:baje|vajta|la|ko)|"
+    r"(?:somvar|mangalvar|budhvar|guruvar|shukravar|"
+    r"shanivar|ravivar)i?\s+(?:sakali|subah|morning)|"
+    r"(?:monday|tuesday|wednesday|thursday|friday|"
+    r"saturday|sunday)\s+(?:morning|evening|night)|"
+    r"pudhchya\s+\w+|agle\s+\w+|"
+    r"(?:in|after)\s+(?:\d+|one|two|three|four|five|six|"
+    r"seven|few)\s+(?:days?|weeks?|months?)|"
+    r"\w+\s+(?:divsani|divasani|din\s+baad|dino\s+baad)|"
+    r"after\s+college|"
+    r"after\s+school|when\s+free|in\s+an?\s+hour|"
+    r"(?:this\s+)?weekend(?:\s+(?:la|ko))?|"
+    r"\w+\s+(?:minitani|minutani|taasane|tasane)|"
+    r"\w+\s+(?:minute|ghante)\s+baad|"
+    r"\w+\s+zal[ay]avar|\w+nantar|"
+    r"on\s+(?:monday|tuesday|wednesday|thursday|friday|"
+    r"saturday|sunday)|sham\s+ko|shaam\s+ko|sandhyakali|"
+    r"aaj\s+sandhyakali|aaj\s+raat\s+ko|ratri|sakali|"
+    r"subah|parva|jevlyavar|ghari\s+gelyavar|"
+    r"baad\s+me(?:in)?|if\s+possible|"
+    r"at\s+\d{1,2}(?::\d{2})?(?:\s*(?:am|pm))?|"
+    r"\d{1,2}(?::\d{2})?\s*(?:baje|vajta|la)|"
+    r"after\s+\d+\s+(?:minutes?|mins?|hours?)|"
+    r"(?:next\s+)?(?:monday|tuesday|wednesday|thursday|"
+    r"friday|saturday|sunday)(?:\s+ko)?|"
+    r"(?:somvar|mangalvar|budhvar|guruvar|shukravar|"
+    r"shanivar|ravivar)i?)"
+    r"(?:[,;]?\s*(?:pathav|bhejo|send))?\s*\.?$"
+    r"|^(?:hi|hello|hey|namaste|good\s+(?:morning|evening|"
+    r"afternoon|night))[,;]\s*"
+    r"(?:send\s+(?:it\s+)?)?"
+    r"(?:ratri|sakali|jevlyavar|ghari\s+gelyavar|tomorrow|"
+    r"at\s+\d{1,2}(?::\d{2})?(?:\s*(?:am|pm))?)\s*"
+    r"(?:pathav|bhejo|send)?\s*\.?$"
+    r"|[,;]\s*(?:preview\s+first|show\s+preview\s+first|"
+    r"pehle\s+preview\s+dikhao|aadhi\s+preview\s+dakhav|"
+    r"(?:aadhi\s+mala|mala\s+aadhi)\s+dakhav"
+    r"(?:\s+magach\s+pathav)?|"
+    r"(?:pehle\s+mujhe|mujhe\s+pehle)\s+dikhao"
+    r"(?:\s+phir\s+bhejo)?|"
+    r"dakhavlyashivay\s+(?:pathvu|pathav)\s+nako|"
+    r"dikhaye\s+bina\s+(?:mat\s+bhejo|bhejna\s+mat)|"
+    r"(?:approval|manjuri|permission)\s+milalyashivay\s+"
+    r"(?:pathvu|pathav)\s+nako|"
+    r"(?:approval|manjuri|permission)\s+ke\s+bina\s+"
+    r"(?:mat\s+bhejo|bhejna\s+mat)|"
+    r"ho\s+mhanalyavarach\s+pathav|"
+    r"haan\s+bolne\s+par\s+hi\s+bhejo|"
+    r"hold\s+it|wait\s+before\s+sending|"
+    r"send\s+(?:it\s+)?after\s+i\s+(?:confirm|say|approve)|"
+    r"mi\s+sanglyavar\s+pathav|main\s+bolu\s+tab\s+bhejo|"
+    r"confirm\s+(?:kelyavar|karne\s+ke\s+baad)\s+"
+    r"(?:pathav|bhejo)|show\s+me\s+before\s+sending|"
+    r"(?:dikha|dekh)\s+ke\s+bhejo|"
+    r"(?:dakhavun|baghun|check\s+karun|vicharun|"
+    r"confirm\s+karun)\s+pathav|"
+    r"(?:check|confirm|puchh)\s+(?:karke|ke)\s+bhejo|"
+    r"(?:approval|manjuri|permission)\s+"
+    r"(?:gheun\s+pathav|milalyavar\s+pathav|"
+    r"milne\s+par\s+bhejo)|thevun\s+de|rakho\s+abhi|"
+    r"save\s+(?:karun\s+thev\w*|karke\s+rakho)|"
+    r"aadhi\s+dakhav\s+mag\s+pathav|"
+    r"pehle\s+dikha\s+phir\s+bhejna|"
+    r"pathavnyapurvi\s+dakhav|"
+    r"bhejne\s+se\s+pehle\s+dikhana|"
+    r"edit\s+karun\s+dakhav|badal\s+kar\s+dikhao|"
+    r"mi\s+(?:ok|hoy)\s+mhanalyavar\s+pathav|"
+    r"main\s+haan\s+bolu\s+tab\s+bhejo|"
+    r"(?:approval|manjuri|permission)\s+shivay\s+"
+    r"pathvu\s+nako|"
+    r"bina\s+(?:approval|manjuri|permission)\s+"
+    r"(?:bhejna\s+mat|mat\s+bhejo|bhejo\s+mat))\s*\.?$"
+    # Compound tail: a second consequential act after
+    # and/ani/aur is not message content.
+    r"|\b(?:and|ani|aur|mag|phir)\s+(?:also\s+)?"
+    r"(?:delete|block|report|archive|pin|star|mute|"
+    r"forward|edit|unsend|email|message|dm|send|call|"
+    r"phone|remind|pay)\b"
+    r"|\b(?:ani|aur|mag|phir)\b[^.]*\b"
+    r"(?:delete|block|report|archive|mute|call|phone|"
+    r"remind)\s+"
+    r"(?:kar|karo)\b"
+    r"|[,;]\s*also\s+(?:call|phone|remind|pay|message|"
+    r"email|send|delete|block)\b"
+    r"|\b(?:ani|aur)\b[^.]*\b\d+\s*(?:rupees?|rs\.?)?\s*"
+    r"(?:pathav|bhejo|bhej\s+do)\b"
+    r"|\b(?:ani|aur)\b[^.]*\b(?:email|message|dm)\s+"
+    r"(?:kar|karo)\b"
+    r"|[,;]\s*also\s+book\b"
+    r"|\b(?:aadhi\s+baghayla\s+de|pehle\s+padh\s+ke\s+sunao|"
+    r"vachun\s+dakhav|check\s+karun\s+dakhav|"
+    r"(?:fakt|sirf)\s+draft\s+(?:thev\w*|rakho)|"
+    r"(?:majhi|meri)\s+(?:parvangi|ijazat)\b|"
+    r"confirm\s+(?:kelyashivay|kiye\s+bina))\b"
+    r"|[,;]\s*(?:dupari|dopahar\s+ko|pahate)\s+"
+    r"(?:pathav|bhejo)\b"
+    r"|[,;]\s*(?:diwali|deepavali|christmas|rakhi|"
+    r"raksha\s+bandhan|onam|pongal|ugadi|gudi\s+padw\w*|"
+    r"anniversary|eid)\b[^.]*\b(?:pathav|bhejo)\b"
+    r"|[,;]\s*(?:raat|dupari|dopahar)\s+\d{1,2}"
+    r"(?::\d{2})?\s*(?:baje|vajta|la|ko)\s+"
+    r"(?:pathav|bhejo)\b"
+    r"|[,;]\s*khane\s+ke\s+baad\s+(?:pathav|bhejo)\b"
+    r"|\baadhi\s+dakhavun\s+ghe\b"
+    r"|\b(?:ani|aur)\b[^.]*\b(?:torch|wifi|volume|"
+    r"timer|flight|train|khana|food|ticket)\b"
+    r"|\b(?:fakt|sirf)\s+masuda\b"
+    r"|\b(?:majhi|meri)\s+(?:sahi|haan)\b"
+    r"|\b(?:ani|aur)\b[^.]*\b(?:photo|music|gaana|"
+    r"reminder|browser|youtube|note)\b"
+    r"|[,;]\s*also\s+(?:play|open)\b"
     r"|\b(?:abhi\s+)?mat\s+(?:bhejo|bhej\w*|pathav\w*)\b"
     r"|(?:^|[,;]\s*|\s+but\s+)(?:wait|ruko|thamba|hold\s+on)\b"
     r"|\b(?:draft\s+only|just\s+draft|only\s+draft|"
@@ -213,7 +341,13 @@ _TAIL_REFUSAL = re.compile(
     r"cancel\s+kar\s+do|cancel\s+karo|never\s+mind|"
     r"actually\s+don'?t|forget\s+it|rehne\s+do)\s*\.?$"
     r"|\b(?:ask\s+me\s+first|show\s+me\s+first|"
-    r"preview\s+dikhao)\b"
+    r"preview\s+dikhao|draft\s+dikhao|preview\s+only|"
+    r"only\s+preview|fakt\s+dakhav\w*|sirf\s+dikhao)\b"
+    r"|(?:^|[,;]\s*|\s+)(?:draft\s+it\s+first|"
+    r"save\s+as\s+draft|draft\s+first|"
+    r"draft\s+madhe\s+thev\w*|draft\s+me(?:in)?\s+rakho|"
+    r"draft\s+karun\s+thev\w*|masudyat\s+thev\w*|"
+    r"मसुद्यात\s+ठेव\w*)\s*\.?$"
     r"|\b(?:unless|when)\s+(?:he|she|they|it)\b",
     re.IGNORECASE)
 # Deferral/scheduling words trailing an unquoted message or
@@ -221,6 +355,10 @@ _TAIL_REFUSAL = re.compile(
 # a scheduled send is not an immediate send.
 _DEFER_TAIL = re.compile(
     r"\b(?:later|tomorrow|tonight|kal|udya|parso|"
+    r"next\s+(?:week|month|year)|pudhchya\s+\w+|agle\s+\w+|"
+    r"(?:in|after)\s+(?:\d+|one|two|three|four|five|six|"
+    r"seven|few)\s+(?:days?|weeks?|months?)|"
+    r"\w+\s+(?:divsani|divasani|din\s+baad|dino\s+baad)|"
     r"kal\s+(?:subah|shaam|raat)|"
     r"in\s+\d+\s+(?:minutes?|hours?|mins?)|"
     r"after\s+(?:lunch|dinner|class|meeting|breakfast)|"
@@ -229,7 +367,17 @@ _DEFER_TAIL = re.compile(
     r"\d{1,2}\s*(?:am|pm|baje))\s*$", re.IGNORECASE)
 _BROADCAST = frozenset({
     "everyone", "everybody", "all", "all contacts",
-    "all chats", "sabko", "sab", "saglyanna", "broadcast"})
+    "all chats", "sabko", "sab", "saglyanna", "broadcast",
+    "sagle", "sarva", "sare", "each", "kadachit", "shayad",
+    "my contacts", "mailing list", "all friends",
+    "subscribers", "followers", "audience", "every",
+    "me", "you", "us", "community", "channel",
+    "contacts list", "broadcast list",
+    "tyala", "tila", "tyanna", "hila", "hyala", "usko",
+    "unko", "isko", "inko", "tyna", "donhinna", "saglya",
+    "tyana", "tilach", "tyalach", "doghinna",
+    "tya doghinna", "tya doghanna", "un dono",
+    "in dono", "ye dono", "woh dono"})
 # Attachment nouns are file identity, not message text.
 _ATTACHMENT_MSG = re.compile(
     r"^(?:the|a|an|ye|yeh|woh|wo)?\s*"
@@ -251,10 +399,27 @@ def parse_dm_command(text: str) -> Optional[DmPlan]:
         if not m:
             continue
         app = m.group("app").lower()
+        if app in ("insta", "ig"):
+            app = "instagram"
+        elif app == "wa":
+            app = "whatsapp"
         raw_who = " ".join(m.group("who").split())
         # @handle is exact identity only on instagram; on
         # whatsapp/gmail stripping it invents a display name.
         if raw_who.startswith("@") and app != "instagram":
+            return None
+        # "@handle Name" names two identities; neither may
+        # be guessed as the exact thread.
+        if raw_who.startswith("@") and " " in raw_who:
+            return None
+        if re.search(r"\S+\s+(?:kinva|kivha|kiva|athava|"
+                     r"athva|athwa|nahitar|varna|ya|or)\s+\S+"
+                     r"|\S+\s+(?:nahi\s+(?:tar|to)|"
+                     r"ya\s+phir|varna\s+to)\s+\S+",
+                     raw_who, re.IGNORECASE):
+            return None
+        if re.match(r"(?:tichya|tyachya|uski|uske|unki|"
+                    r"unke)\s+\w+", raw_who, re.IGNORECASE):
             return None
         who = raw_who.strip(" @'\"")
         msg = m.group("msg").strip()
@@ -273,12 +438,45 @@ def parse_dm_command(text: str) -> Optional[DmPlan]:
         # deferral swallowed into the recipient slot.  A group
         # name is one exact thread; "X and Y" is two people.
         if who.lower() in _BROADCAST or "," in who \
+                or who.lower().startswith(
+                    ("everyone ", "everybody ", "whole ",
+                     "entire ")) \
+                or who.lower().endswith(
+                    (" channel", " community",
+                     " broadcast list", " group members",
+                     " members")) \
+                or re.match(
+                    r"(?:all|both|every|each|sare|sagle|sarva|"
+                    r"sabhi|kadachit|shayad|group)\s+\w+",
+                    who, re.IGNORECASE) \
+                or re.search(r"\s+from\s+\w+$", who,
+                             re.IGNORECASE) \
+                or "(" in who or ")" in who \
+                or re.search(r"\s+\d+$", who) \
+                or who.lower().endswith(("'s", "’s")) \
+                or re.search(
+                    r"\b(?:cha|chi|che|ka|ki|ke|chya)\s+"
+                    r"(?:aai|amma|mummy|mom|mother|papa|"
+                    r"baba|father|vadil|vadeel|bhau|bhai|"
+                    r"brother|bahin|behen|sister|tai|dada|"
+                    r"aaji|ajji|aajoba|ajoba|kaka|kaki|"
+                    r"mama|mami|mitra|maitrin|dost|friend|"
+                    r"mavshi|mausi|chacha|chachi|atya|bua|"
+                    r"fufa|jija|bhabhi|vahini|aunt|uncle)$",
+                    who, re.IGNORECASE) \
                 or re.search(r"\s+(?:and|aur|ani)\s+", who,
                              re.IGNORECASE) \
                 or _DEFER_TAIL.search(who):
             return None
+        # A trailing time word defers only a greeting
+        # ("hi later"); content mentioning a time
+        # ("call me later") is the exact message.
+        _greet_led = bool(re.match(
+            r"(?:hi|hello|hey|namaste|thanks|bye|"
+            r"dhanyavaad)\b", msg, re.IGNORECASE))
         if not quoted and (_TAIL_REFUSAL.search(msg)
-                           or _DEFER_TAIL.search(msg)
+                           or (_greet_led
+                               and _DEFER_TAIL.search(msg))
                            or _ATTACHMENT_MSG.search(msg)):
             return None
         # Secret-shaped content never enters a speculative

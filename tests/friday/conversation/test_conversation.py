@@ -252,10 +252,12 @@ def test_deny_by_index(tmp_path):
 # --------------------------------------------------------------- keys
 def test_key_status_never_shows_value(tmp_path):
     panel = make_panel(tmp_path)
-    panel.router_service.store_key("openrouter", "sk-or-fake-123")
+    panel.router_service.store_key(
+        "openrouter",
+        "sk-or-" + "v1-7f3a9c1e5b2d8046a1c9e3f7b5d2a806")
     out = say(panel, "openrouter key status")
     assert "saved" in out["answer"]
-    assert "sk-or-fake" not in out["answer"]
+    assert "7f3a9c1e" not in out["answer"]
     out = say(panel, "which providers")
     assert "nvidia" in out["answer"]
 
@@ -267,10 +269,12 @@ def test_key_test_with_fake_transport(tmp_path):
         return TransportResponse(200, {}, {"data": [
             {"id": "m1"}]})
     panel = make_panel(tmp_path, transport=transport)
-    panel.router_service.store_key("openrouter", "sk-or-fake")
+    panel.router_service.store_key(
+        "openrouter",
+        "sk-or-v1-9c4e2a7f1b8d3056e9a2c4f7")
     out = say(panel, "openrouter key test karo")
     assert out["intent"] == "key_test"
-    assert "sk-or-fake" not in out["answer"]
+    assert "9c4e2a7f" not in out["answer"]
 
 
 # --------------------------------------------------------------- memory

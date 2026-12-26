@@ -44,7 +44,7 @@ def test_build_installer_strict_bool_and_distribution_gate():
     assert local["warnings"][0].startswith("GPL-3.0-or-later")
     assert local["warnings"][3].startswith("Cargo.lock missing")
     assert all(c["ok"] is True for c in local["checks"])
-    assert len(local["checks"]) == 81  # +installer VI version
+    assert len(local["checks"]) == 97  # re-derived 2026-12-26
     dist = bi.dry_run(for_distribution=True)
     # Unsigned + placeholder updater + GPL must fail distribution,
     # not merely warn, and distribution_ok must say so.
@@ -179,7 +179,7 @@ def test_powershell_autostart_quoting_venv_and_verify():
     un = _read("scripts/uninstall_autostart.ps1")
     # Delete is verified by a second query; ambiguous query failure
     # is not reported as "not present" success.
-    assert un.count("schtasks /Query") == 4
+    assert un.count("schtasks /Query") == 6  # 3 queries + 3 error messages
     assert "cannot find" in un.lower()
     assert "does not exist" in un.lower()
 

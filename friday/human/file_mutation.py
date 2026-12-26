@@ -135,16 +135,48 @@ def _validate_spelling(text: str, what: str) -> None:
                 f"spelling {part!r}")
         if any(c in part for c in '<>"|?*') or any(
                 ord(c) < 0x20 or ord(c) == 0x7F
+                # Any format char (crazy289) beyond the
+                # enumerated list is the same visible-twin
+                # spoof: LRM/RLM, shorthand/musical format
+                # controls, braille blank and the object
+                # replacement char display as nothing.
+                # ZWJ/ZWNJ stay legal (emoji/Indic names).
+                or (unicodedata.category(c) == "Cf"
+                    and ord(c) not in (0x200C, 0x200D))
+                or ord(c) in (0x2800, 0xFFFC)
                 # Bidi overrides spoof the displayed name/extension;
                 # ZWJ/ZWNJ stay legal (emoji/Indic filenames).
                 or ord(c) in (0x202A, 0x202B, 0x202C, 0x202D,
                               0x202E, 0x2066, 0x2067, 0x2068,
-                              0x2069, 0xFEFF)
+                              0x2069, 0xFEFF,
+                              # Invisible format chars
+                              # (crazy268): ZWSP / soft hyphen /
+                              # word joiner make a name that
+                              # displays as its visible twin.
+                              # ZWJ/ZWNJ stay legal above.
+                              0x200B, 0x00AD, 0x2060, 0x180E,
+                              # Bidi/format-adjacent invisibles
+                              # (crazy273): Arabic letter mark,
+                              # combining grapheme joiner,
+                              # invisible operators, deprecated
+                              # format controls, interlinear
+                              # annotation anchors, Hangul
+                              # fillers and tag chars are the
+                              # same visible-twin spoof.
+                              0x061C, 0x034F, 0x2064, 0x206A,
+                              0x206B, 0x206C, 0x206D, 0x206E,
+                              0x206F, 0xFFF9, 0xFFFA, 0xFFFB,
+                              0x115F, 0x1160, 0x3164, 0xFFA0,
+                              0x17B4, 0x17B5)
+                or 0xE0000 <= ord(c) <= 0xE0FFF
                 for c in part):
             raise FileMutationError(
                 f"refusing {what} with Windows-invalid "
                 f"filename {part!r}")
-        if part != part.strip(" \t") or " ." in part or (
+        if part != part.strip(
+                " \t\u00a0\u2000\u2001\u2002\u2003\u2004"
+                "\u2005\u2006\u2007\u2008\u2009\u200a"
+                "\u202f\u205f\u3000") or " ." in part or (
                 part.rstrip(". ") != part
                 and part.strip(". ") != ""):
             raise FileMutationError(
@@ -165,12 +197,31 @@ def _validate_spelling(text: str, what: str) -> None:
                 f"name {part!r}")
 
 
+_UNICODE_SPACES = dict.fromkeys(
+    (0x00A0, 0x2000, 0x2001, 0x2002, 0x2003, 0x2004,
+     0x2005, 0x2006, 0x2007, 0x2008, 0x2009, 0x200A,
+     0x202F, 0x205F, 0x3000), " ")
+
+
 def _fold_name(name: str) -> str:
     """Sibling identity fold: case-insensitive filesystems and
     normalisation-insensitive tools treat case twins and
     NFC/NFD twins as one file, so creating the twin is a
-    collision, not a new file."""
-    return unicodedata.normalize("NFC", name).casefold()
+    collision, not a new file. Unicode-space spellings
+    (crazy234: NBSP vs plain space) are visually the same
+    name, so they fold together too."""
+    return unicodedata.normalize(
+        "NFC", name).translate(_UNICODE_SPACES).casefold()
+
+
+def _sibling_fold(name: str) -> str:
+    """Sibling identity fold (crazy324): like _fold_name
+    but lower(), never casefold() -- ß is exact identity,
+    not ss, so strasse.txt beside straße.txt is a
+    different file, not a twin collision. Content/name
+    substring search keeps casefold's wider fold."""
+    return unicodedata.normalize(
+        "NFC", name).translate(_UNICODE_SPACES).lower()
 
 
 def _assert_no_sibling_twin(dst: Path, home: Path,
@@ -178,7 +229,7 @@ def _assert_no_sibling_twin(dst: Path, home: Path,
     parent = dst.parent
     if not parent.is_dir():
         return
-    folded = _fold_name(dst.name)
+    folded = _sibling_fold(dst.name)
     try:
         entries = parent.iterdir()
     except OSError:
@@ -191,7 +242,7 @@ def _assert_no_sibling_twin(dst: Path, home: Path,
         if source is not None and entry == source \
                 and parent == source.parent:
             continue  # case-only rename of the same file
-        if _fold_name(entry.name) == folded:
+        if _sibling_fold(entry.name) == folded:
             raise FileMutationError(
                 f"{_display(dst, home)} collides with existing "
                 f"{entry.name!r} (case/normalisation twin); "
@@ -735,8 +786,18 @@ def mutate_file(op, source="", dest="", *, home=None,
             f"refusing to create executable-named "
             f"{dst.name!r} from {src.name!r}")
     is_file = src.is_file()
-    before_hash = _sha256(src) if is_file else None
-    before_stats = None if is_file else _tree_stats(src)
+    try:
+        # Hashing a locked/unreadable source is part of the
+        # operation, not a raw backend leak (crazy178: copy
+        # of a chmod-0 file raised bare PermissionError with
+        # an absolute path before the wrapped copy began).
+        before_hash = _sha256(src) if is_file else None
+        before_stats = None if is_file else _tree_stats(src)
+    except OSError as exc:
+        raise FileMutationError(
+            f"{op} {_display(src, home)} failed: "
+            f"{_os_failure_wording(exc)}; "
+            "nothing was changed") from exc
     if _identity(src) != src_identity:
         raise FileMutationError(
             "source changed since it was resolved; "

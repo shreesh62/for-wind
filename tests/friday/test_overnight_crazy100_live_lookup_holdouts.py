@@ -288,10 +288,17 @@ def test_cache_within_freshness_then_relookup():
 
 
 def test_cache_key_separates_place_and_category():
+    from friday.conversation.live_lookup import (
+        LiveLookupUnavailable)
     surface = FakeSurface(WEATHER_TEXT)
     lookup = lane(surface)
     lookup("mausam kaisa hai", category="weather", place="Thane")
-    lookup("mausam kaisa hai", category="weather", place="Pune")
+    # crazy144: WEATHER_TEXT has no Pune line, so the Pune
+    # lookup honestly fails instead of shipping Thane
+    # weather; it still opened (separate cache key).
+    with pytest.raises(LiveLookupUnavailable):
+        lookup("mausam kaisa hai", category="weather",
+               place="Pune")
     lookup("mausam kaisa hai", category="traffic", place="Thane")
     assert len(surface.opened) == 3
 

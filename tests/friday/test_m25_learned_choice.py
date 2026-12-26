@@ -11,7 +11,7 @@ from __future__ import annotations
 import json
 
 import pytest
-from hypothesis import given, settings, HealthCheck
+from hypothesis import assume, given, settings, HealthCheck
 from hypothesis import strategies as st
 
 from friday.deliberation.decision_point import DecisionPoint
@@ -235,6 +235,9 @@ def test_property_3_contextual_scope_gating(goal, env, cat, tmp_path):
     """Property 3: A preference stored with scope X is treated as inapplicable
     when the current context differs completely.
     Validates: Requirements 4.1, 4.4"""
+    from friday.secrets_text import contains_secret
+    assume(not contains_secret(
+        f"goal:{goal},env:{env},cat:{cat}"))
     pref_mem = PreferenceMemory(store_path=str(tmp_path / "p3.json"))
     # Store with a specific context scope
     pref_mem.record_preference(

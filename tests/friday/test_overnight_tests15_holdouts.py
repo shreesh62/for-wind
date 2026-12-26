@@ -187,7 +187,8 @@ def test_model_spec_url_and_windows_names():
 
     def spec(**kw):
         data = dict(id="m", role="tts", filename="m.onnx",
-                    url="https://example.com/m", licence="MIT",
+                    url="https://example.com/m.onnx",
+                    licence="MIT", pinned=True,
                     approx_bytes=10, exact_bytes=10,
                     sha256="0" * 64, hash_verified=True)
         data.update(kw)

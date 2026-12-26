@@ -48,7 +48,7 @@ _SECRET_NAME = re.compile(
     r"field|fields)(?:[-_.]|$))|passwd|"
     r"\.(pem|key|pfx|p12|keystore|jks|kdbx)$|"
     r"^id_(rsa|ed25519|ecdsa|dsa)($|\.)|"
-    r"(^|[._-])(tokens?|auth|apikey|api-key)([._-]|$)|"
+    r"(^|[._-])(tokens?|auth|apikeys?|api-keys?)([._-]|$)|"
     # Bare key file, *.env anywhere, browser credential
     # stores, magic/reset/login links, id_* under a prefix.
     r"^key(\.|$)|\.env(\.|rc$|$)|"
@@ -58,7 +58,7 @@ _SECRET_NAME = re.compile(
     # Crypto wallet / keystore / seed material under any
     # extension (wallet.dat, keystore.json, seed.txt,
     # mnemonic-backup.md, recovery-codes.txt).
-    r"(^|[._-])(wallet|keystore|mnemonic|seed)([._-]|$)|"
+    r"(^|[._-])(wallets?|keystores?|mnemonics?|seeds?)([._-]|$)|"
     r"(recovery|backup)[._-]codes?(?![a-z])|"
     r"\.(wallet|keystore)$|"
     # Cloud service-account / private-key / keyfile
@@ -80,12 +80,26 @@ _SECRET_NAME = re.compile(
     r"master|license|licence|activation|session|"
     r"access|auth|api|ssh|gpg|pgp|recovery|backup|"
     r"deploy|github|gitlab|aws|azure|gcp|google|"
-    r"reset|private)[-_]?key|"
-    r"keypair|key[-_]?pair|keyring|key[-_]?ring)"
+    # Security/hardware/wireless key material (crazy289):
+    # security-key / hardware-key / wpa-key / hmac-key are
+    # the same credential component as signing-key.
+    r"security|hardware|wpa|hmac|tls|ssl|"
+    r"reset|private)[-_]?keys?|"
+    r"keypairs?|key[-_]?pairs?|keyrings?|key[-_]?rings?)"
     r"([._-]|$)|"
+    # Authenticator / passkey credential stores (crazy289):
+    # authenticator.txt, passkey.json, webauthn/fido2/
+    # yubikey exports hold the same second-factor material
+    # as 2fa.txt; a guide/setup document keeps its suffix.
+    r"(^|[._-])(authenticators?|passkeys?|webauthn|"
+    r"fido2|yubikeys?)"
+    r"(?![-_](?:guide|setup|app|download)(?:[-_.]|$))"
+    r"([._-]|$)|"
+    # A vault credential file, not a folder named Vault.
+    r"(^|[._-])vaults?\.(?:txt|json|dat|db|kdbx|yaml|yml|ini|cfg|bak|csv)$|"
     r"^auth\.json$|::\$DATA|"
-    r"(^|[._-])(pwd|cookie|cookies|session|otp|jwt|bearer|"
-    r"keychain|passcode|totp)([._-]|$)|"
+    r"(^|[._-])(pwd|cookies?|sessions?|otp|jwt|bearer|"
+    r"keychains?|passcodes?|totp)([._-]|$)|"
     # Passphrase / recovery-phrase / verification-code /
     # security-answer labels, Kerberos keytabs, pgpass,
     # ssh authorized_keys, kubeconfig, and browser credential
@@ -94,9 +108,51 @@ _SECRET_NAME = re.compile(
     # Secure Preferences / Top Sites / tab-session files).
     r"passphrase|(recovery|backup)[._-]phrase|"
     r"(verification|security|auth)[._-]code|"
+    # Code-plural credential stores (crazy268):
+    # access/login/mfa/2fa/one-time codes and pin_codes
+    # are the same secret as recovery_codes; the singular
+    # pin-code (a postal code) stays ordinary.
+    r"(access|login|mfa|2fa|one[-_]?time|otp|totp)"
+    r"[._-]codes?(?![a-z])|pin[._-]codes(?![a-z])|"
     r"security[._-]answer|\.keytab$|(^|[._-])keytab([._-]|$)|"
     r"^\.?pgpass$|^authorized_keys$|^kubeconfig$|"
-    r"^logins\.json$|^(key4|cert9)\.db$|"
+    # Bare 2fa/mfa/login credential stores (crazy273): the
+    # repair lane already refused 2fa.txt/mfa.json/login.json
+    # as credential data; the file lane copied them. A
+    # login-page/guide document keeps its suffix word.
+    # Payment-card credential stores (crazy306): cvv /
+    # credit-card / debit-card / atm-pin / card-details /
+    # card-number hold the same spendable secret as a
+    # password; a guide/policy/offer document keeps its
+    # suffix word.
+    r"(^|[._-])(cvv|cvc|credit[-_]?cards?|debit[-_]?cards?|"
+    r"card[-_]?(?:details?|numbers?|pins?)|atm[-_]?pin|"
+    r"upi[-_]?pin)"
+    r"(?![-_](?:guide|policy|offers?|rewards?)(?:[-_.]|$))"
+    r"([._-]|$)|"
+    # Identity/banking credential stores (crazy324): bare
+    # pin, bank-details/account, pan/aadhar card,
+    # login-details and netbanking hold the same spendable
+    # or identity secret; a guide/policy document keeps
+    # its suffix word, pin-code (postal) stays ordinary.
+    r"(^|[._-])(pin(?=\.|$)|bank[-_]?(?:details?|accounts?|"
+    r"info)|pan[-_]?cards?|aadha+r[-_]?(?:cards?|numbers?)?|"
+    r"login[-_]?details?|net[-_]?banking)"
+    r"(?![-_](?:guide|policy|offers?|rewards?|statement)"
+    r"(?:[-_.]|$))([._-]|$)|"
+    # Payment/identity document stores (crazy342): bare
+    # upi, account-number, passport, voter-id, driving
+    # licence and ration-card hold the same identity or
+    # payment secret; a guide/shop/notes document keeps
+    # its suffix word.
+    r"(^|[._-])(upi|account[-_]?numbers?|passports?|"
+    r"voter[-_]?id|driving[-_]?licen[cs]e|"
+    r"ration[-_]?cards?)"
+    r"(?![-_](?:guide|policy|offers?|rewards?|shop|notes?)"
+    r"(?:[-_.]|$))([._-]|$)|"
+    r"^(?:2fa|mfa)(?:\.|$)|"
+    r"^logins?\.(?:json|txt|dat|db|yaml|yml|ini|cfg|csv)$|"
+    r"^(key4|cert9)\.db$|"
     r"^sessionstore\.|^places\.sqlite$|"
     r"^formhistory\.sqlite$|^history$|"
     r"^secure preferences$|^top sites$|"
@@ -233,8 +289,10 @@ class FileTool:
         parent = path.parent
         if not parent.is_dir():
             return None
+        # lower(), never casefold() (crazy324): ß must
+        # not fold to ss beside the different strasse file.
         folded = unicodedata.normalize(
-            "NFC", path.name).casefold()
+            "NFC", path.name).lower()
         try:
             entries = parent.iterdir()
         except OSError:
@@ -243,7 +301,7 @@ class FileTool:
             if count > 20000:
                 break  # bounded scan; exact checks still apply
             if entry.name != path.name and unicodedata.normalize(
-                    "NFC", entry.name).casefold() == folded:
+                    "NFC", entry.name).lower() == folded:
                 return entry
         return None
 

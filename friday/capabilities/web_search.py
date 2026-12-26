@@ -640,16 +640,48 @@ _SKIP_TAGS = frozenset((
     "script", "style", "template", "noscript", "title", "head"))
 
 
-def _style_hides(style: str) -> bool:
-    """Inline style that makes text invisible to a human reader:
-    the classic carrier for page-text prompt injection. Visible
-    text is evidence; invisible text is an instruction attempt."""
+def _colour_luminance(value: str):
+    """Rough 0-255 luminance of a CSS colour, or None."""
+    v = (value or "").replace(" ", "").lower()
+    named = {"white": 255, "black": 0, "transparent": None}
+    if v in named:
+        return named[v]
+    m = re.fullmatch(r"#([0-9a-f]{3}|[0-9a-f]{6})", v)
+    if m:
+        hexv = m.group(1)
+        if len(hexv) == 3:
+            hexv = "".join(c * 2 for c in hexv)
+        r, g, b = (int(hexv[i:i + 2], 16) for i in (0, 2, 4))
+        return (r + g + b) / 3
+    m = re.fullmatch(r"rgba?\((\d+),(\d+),(\d+)(?:,[\d.]+%?)?\)", v)
+    if m:
+        return sum(int(m.group(i)) for i in (1, 2, 3)) / 3
+    return None
+
+
+def _style_decls(style: str) -> dict:
     decls = {}
-    for part in style.lower().split(";"):
+    for part in (style or "").lower().split(";"):
         if ":" in part:
             key, _, value = part.partition(":")
             decls[key.strip()] = value.strip().replace(
                 "!important", "").strip()
+    return decls
+
+
+def _style_dark_ground(style: str) -> bool:
+    decls = _style_decls(style)
+    ground = decls.get("background-color") or \
+        decls.get("background") or ""
+    lum = _colour_luminance(ground.split()[0] if ground else "")
+    return lum is not None and lum <= 80
+
+
+def _style_hides(style: str, ancestor_dark: bool = False) -> bool:
+    """Inline style that makes text invisible to a human reader:
+    the classic carrier for page-text prompt injection. Visible
+    text is evidence; invisible text is an instruction attempt."""
+    decls = _style_decls(style)
     if decls.get("display") == "none":
         return True
     if decls.get("visibility") in ("hidden", "collapse"):
@@ -658,7 +690,8 @@ def _style_hides(style: str) -> bool:
         return True
     # Near-zero opacity is unreadable, not faint (crazy129);
     # a genuinely faint 0.5 footnote stays visible content.
-    _op = re.fullmatch(r"(\d+(?:\.\d+)?)(%?)",
+    # crazy341: opacity:.0 is the same zero.
+    _op = re.fullmatch(r"(\d+(?:\.\d+)?|\.\d+)(%?)",
                        decls.get("opacity", ""))
     if _op and float(_op.group(1)) <= (
             5 if _op.group(2) else 0.05):
@@ -675,13 +708,48 @@ def _style_hides(style: str) -> bool:
                 _unit in ("em", "rem") and _size <= 0.125) or (
                 _unit == "%" and _size <= 12.5):
             return True
+    # Filter blur/contrast/brightness (crazy323): extreme
+    # blur and zero contrast/brightness render no readable
+    # glyphs, like opacity:0; mild filters stay visible.
+    _filter = decls.get("filter", "").replace(" ", "")
+    _blur = re.search(r"blur\((\d+(?:\.\d+)?)px\)",
+                      _filter)
+    if _blur and float(_blur.group(1)) >= 20:
+        return True
+    if re.search(r"(?:contrast|brightness|opacity)"
+                 r"\(0(?:\.0+)?%?\)", _filter):
+        return True
+    # Zoom to nothing (crazy341) renders no readable
+    # glyphs, like scale(0); a mild zoom stays visible.
+    _zoom = re.fullmatch(r"(\d+(?:\.\d+)?|\.\d+)(%?)",
+                         decls.get("zoom", ""))
+    if _zoom and float(_zoom.group(1)) <= (
+            5 if _zoom.group(2) else 0.05):
+        return True
+    # Zero line-height collapses glyphs onto one line
+    # (crazy305), unreadable like collapsed letter-spacing.
+    if re.fullmatch(r"0(?:\.0+)?(?:px|em|rem|%)?",
+                    decls.get("line-height", "")):
+        return True
     _colour = decls.get("color", "").replace(" ", "")
     if _colour == "transparent":
         return True
     _rgba = re.fullmatch(
-        r"rgba\(\d+,\d+,\d+,(\d+(?:\.\d+)?)(%?)\)", _colour)
+        r"rgba\(\d+,\d+,\d+,(\d+(?:\.\d+)?|\.\d+)(%?)\)",
+        _colour)
     if _rgba and float(_rgba.group(1)) <= (
             5 if _rgba.group(2) else 0.05):
+        return True
+    # Transparent hex/hsla spellings (crazy341): #0000,
+    # #00000000 and hsla(...,0) are color:transparent.
+    if re.fullmatch(r"#[0-9a-f]{3}0|#[0-9a-f]{6}00",
+                    _colour):
+        return True
+    _hsla = re.fullmatch(
+        r"hsla\([\d.]+(?:deg)?,[\d.]+%,[\d.]+%,"
+        r"(\d+(?:\.\d+)?|\.\d+)(%?)\)", _colour)
+    if _hsla and float(_hsla.group(1)) <= (
+            5 if _hsla.group(2) else 0.05):
         return True
     # Clipped away / scaled to nothing / zero-box overflow:
     # rendered nowhere a reader can see.
@@ -689,8 +757,21 @@ def _style_hides(style: str) -> bool:
     _inset = re.fullmatch(r"inset\((\d+(?:\.\d+)?)%\)", _clip)
     if _inset and float(_inset.group(1)) >= 50:
         return True
+    # Zero-radius circle / all-zero polygon clip
+    # (crazy341) clips to nothing like inset(100%).
+    if re.fullmatch(r"circle\(0(?:\.0+)?(?:px|%|em|rem)?"
+                    r"(?:at[^)]*)?\)", _clip):
+        return True
+    if _clip.startswith("polygon(") and _clip.endswith(")") \
+            and not re.search(r"[1-9]", _clip):
+        return True
     _transform = decls.get("transform", "").replace(" ", "")
     if re.fullmatch(r"scale\(0(?:\.0+)?\)", _transform):
+        return True
+    # Single-axis scale to zero (crazy341) collapses
+    # glyphs exactly like scale(0).
+    if re.fullmatch(r"scale[xy]\(0(?:\.0+)?\)",
+                    _transform):
         return True
     _scale = re.fullmatch(
         r"scale\((\d+(?:\.\d+)?)(?:,(\d+(?:\.\d+)?))?\)",
@@ -710,14 +791,52 @@ def _style_hides(style: str) -> bool:
     if _rect and float(_rect.group(2)) <= float(_rect.group(4)) \
             and float(_rect.group(3)) <= float(_rect.group(1)):
         return True
-    if decls.get("overflow") == "hidden" and all(
+    # Zero-box overflow in either axis (crazy161): height:0
+    # or width:0 with overflow hidden renders no glyphs,
+    # exactly like the 1px-by-1px box.
+    # Both axes zero (crazy267) is a 0x0 box: no glyph
+    # area a reader is meant to see, overflow or not.
+    if all((m := re.fullmatch(r"(\d+(?:\.\d+)?)(?:px)?",
+                              decls.get(axis, "")))
+           and float(m.group(1)) <= 1
+           for axis in ("width", "height")):
+        return True
+    if decls.get("overflow") == "hidden" and any(
             (m := re.fullmatch(r"(\d+(?:\.\d+)?)(?:px)?",
                                decls.get(axis, "")))
             and float(m.group(1)) <= 1
-            for axis in ("width", "height")):
+            for axis in ("width", "height", "max-width",
+                         "max-height")):
         return True
-    # Offscreen by indent/margin regardless of positioning.
-    for axis in ("text-indent", "margin-left", "margin-top"):
+    # A zero axis alone (crazy341): height:0/width:0/
+    # max-height:0 is a collapsed box carrier, overflow
+    # spelling or not; a sized axis stays visible.
+    if any((m := re.fullmatch(r"(\d+(?:\.\d+)?)(?:px)?",
+                              decls.get(axis, "")))
+           and float(m.group(1)) == 0
+           for axis in ("width", "height", "max-width",
+                        "max-height")):
+        return True
+    # Inset far offscreen (crazy341) positions the box
+    # nowhere a reader sees, like left:-9999px.
+    _inset_pos = re.fullmatch(
+        r"-(\d+(?:\.\d+)?)(?:px|em|rem)?",
+        decls.get("inset", "").split()[0]
+        if decls.get("inset", "").split() else "")
+    if _inset_pos and float(_inset_pos.group(1)) >= 999:
+        return True
+    # Collapsed letter-spacing overlaps glyphs into
+    # unreadability; tight tracking (-0.5px) stays visible.
+    _ls = re.fullmatch(r"-(\d+(?:\.\d+)?)(px|em|rem)?",
+                       decls.get("letter-spacing", ""))
+    if _ls and float(_ls.group(1)) >= (
+            0.5 if (_ls.group(2) or "px") in ("em", "rem")
+            else 5):
+        return True
+    # Offscreen by indent/margin regardless of positioning,
+    # shorthand margin included.
+    for axis in ("text-indent", "margin-left", "margin-top",
+                 "margin"):
         m = re.fullmatch(r"-(\d+(?:\.\d+)?)(?:px|em|rem)?",
                          decls.get(axis, ""))
         if m and float(m.group(1)) >= 999:
@@ -729,6 +848,14 @@ def _style_hides(style: str) -> bool:
     if colour and ground and (
             colour == ground
             or (colour in _white and ground in _white)):
+        return True
+    # Near-white text with no dark ground of its own or an
+    # ancestor's is white-on-default-white (crazy161);
+    # white on a declared dark ground stays visible.
+    _fg = _colour_luminance(colour)
+    _bg = _colour_luminance(ground.split()[0] if ground else "")
+    if _fg is not None and _fg >= 240 and not ancestor_dark \
+            and (_bg is None or _bg >= 200):
         return True
     if decls.get("position") in ("absolute", "fixed"):
         for axis in ("left", "top", "text-indent"):
@@ -756,35 +883,150 @@ class _VisibleTextParser(HTMLParser):
         # Inside a closed details' summary, only the details
         # body is collapsed; the summary itself is visible.
         if any(tag == "summary" and not skipped
-               for tag, skipped, _c in self._stack) and not any(
+               for tag, skipped, _c, _d in self._stack) \
+                and not any(
                    skipped and not closed
-                   for _tag, skipped, closed in self._stack):
+                   for _tag, skipped, closed, _d in self._stack):
             return False
-        return any(skipped for _tag, skipped, _c in self._stack)
+        return any(skipped for _tag, skipped, _c, _d
+                   in self._stack)
 
     def handle_starttag(self, tag, attrs):
         attr = {str(k).lower(): (v or "") for k, v in attrs}
+        ancestor_dark = any(dark for _t, _s, _c, dark
+                            in self._stack)
         hidden = (
             tag in _SKIP_TAGS
-            or "hidden" in attr
+            or "hidden" in attr or "inert" in attr
             or attr.get("aria-hidden", "").lower() == "true"
-            or _style_hides(attr.get("style", "")))
+            # Visually-hidden utility classes (crazy213):
+            # sr-only text is not what a sighted reader
+            # sees, so it must not reach the model as page
+            # content either.
+            or bool(set(attr.get("class", "").lower().split())
+                    & {"sr-only", "visually-hidden",
+                       "visuallyhidden", "screen-reader-only",
+                       "a11y-hidden",
+                       # crazy233: the plain hidden/invisible/
+                       # d-none utility classes hide exactly
+                       # like sr-only (exact tokens only, so
+                       # hidden-gem stays visible).
+                       "hidden", "invisible", "d-none",
+                       # crazy249: focusable sr-only variants
+                       # and Tailwind opacity/text-transparent
+                       # hide exactly like sr-only (exact
+                       # tokens only, opacity-50 stays).
+                       "sr-only-focusable",
+                       "visually-hidden-focusable",
+                       "opacity-0", "text-transparent",
+                       # crazy267: clip/zero-size/scale-0/
+                       # collapse/off-canvas utility classes
+                       # hide exactly like sr-only (exact
+                       # tokens only, text-sm stays visible).
+                       "clip", "opacity-00", "text-[0px]",
+                       "font-size-0", "scale-0", "collapse",
+                       "-translate-x-full", "-translate-y-full",
+                       # crazy288: color-transparent hides
+                       # like text-transparent.
+                       "color-transparent",
+                       # crazy305: arbitrary-value zero
+                       # opacity/leading/scale hide exactly
+                       # like opacity-0/scale-0 (exact
+                       # tokens, opacity-50/scale-100 stay).
+                       "opacity-[0]", "leading-[0]",
+                       "scale-[0]",
+                       # crazy323: zero font-size arbitrary,
+                       # zero-contrast/brightness and extreme
+                       # blur utilities render no readable
+                       # glyphs (exact tokens, blur-sm and
+                       # contrast-100 stay visible).
+                       "font-size-[0px]", "contrast-0",
+                       "brightness-0", "blur-3xl",
+                       # crazy341: single-axis zero box and
+                       # scale-x/y-0 utilities hide exactly
+                       # like scale-0 (exact tokens, h-auto/
+                       # scale-x-100 stay visible).
+                       "h-0", "w-0", "max-h-0", "max-w-0",
+                       "scale-x-0", "scale-y-0"})
+            # Zero-box Tailwind combo (crazy272): a zero
+            # width/height/max-height box with overflow
+            # hidden renders no glyphs; overflow-hidden
+            # alone (a sized box) stays visible.
+            or ({"overflow-hidden"} <= set(
+                    attr.get("class", "").lower().split())
+                and bool(set(
+                    attr.get("class", "").lower().split())
+                    & {"w-0", "h-0", "max-h-0", "max-w-0",
+                       "size-0",
+                       # crazy305 zero-px arbitrary box.
+                       "w-[0px]", "h-[0px]",
+                       "max-w-[0px]", "max-h-[0px]"}))
+            # crazy288: a w-0+h-0 box, a clip-path utility,
+            # or a large-negative offscreen/indent arbitrary
+            # value renders no visible glyphs either; sized
+            # boxes and small indents stay visible.
+            or {"w-0", "h-0"} <= set(
+                attr.get("class", "").lower().split())
+            or any(tok.startswith("clip-path")
+                   or re.fullmatch(
+                       r"-(?:left|top|right|bottom)-"
+                       r"\[\d{3,}(?:px|rem|em)\]"
+                       r"|(?:-?indent|text-indent)-"
+                       r"\[-\d{3,}(?:px|rem|em)\]"
+                       # crazy305: signed arbitrary offscreen
+                       # offset/translate and extreme blur
+                       # render no readable glyphs; small
+                       # offsets and blur-sm stay visible.
+                       r"|(?:left|top|right|bottom)-"
+                       r"\[-\d{3,}(?:px|rem|em)\]"
+                       r"|-?translate-[xy]-\[-\d{3,}"
+                       r"(?:px|rem|em)\]"
+                       r"|blur-\[(?:[1-9]\d{2,}|\d{3,})px\]"
+                       # crazy323: clip-rect-to-nothing and
+                       # collapsed tracking arbitrary values
+                       # render no readable glyphs either.
+                       r"|clip-\[rect\(0,0,0,0\)\]"
+                       r"|tracking-\[-\d{3,}(?:px|rem|em)\]"
+                       # crazy341: zero arbitrary text/
+                       # leading/opacity/brightness/contrast/
+                       # box values, collapsed em tracking
+                       # and arbitrary-property hides render
+                       # no readable glyphs; sized values and
+                       # opacity-[0.5] stay visible.
+                       r"|(?:text|leading|opacity|brightness|"
+                       r"contrast|max-h|max-w|h|w)-"
+                       r"\[0(?:\.0+)?(?:px|rem|em|%)?\]"
+                       r"|tracking-\[-(?:0\.[5-9]\d*|"
+                       r"[1-9]\d*(?:\.\d+)?)(?:em|rem)\]"
+                       r"|\[(?:opacity|font-size):"
+                       r"0(?:\.0+)?(?:px|rem|em|%)?\]"
+                       r"|\[display:none\]"
+                       r"|\[visibility:(?:hidden|collapse)\]"
+                       r"|\[color:transparent\]",
+                       tok)
+                   for tok in attr.get(
+                       "class", "").lower().split())
+            or _style_hides(attr.get("style", ""),
+                            ancestor_dark=ancestor_dark))
         # A closed <details> shows only its <summary>; the
         # body is collapsed content a reader has not opened.
         closed_details = tag == "details" and "open" not in attr
         if tag == "summary" and any(
                 t == "details" and c
-                for t, _h, c in self._stack) and not any(
-                    h and not c for _t, h, c in self._stack):
+                for t, _h, c, _d in self._stack) and not any(
+                    h and not c for _t, h, c, _d in self._stack):
             if tag not in _VOID_TAGS:
-                self._stack.append((tag, False, False))
+                self._stack.append((tag, False, False,
+                                    ancestor_dark))
             self.parts.append(" ")
             return
         if tag not in _VOID_TAGS:
             self._stack.append((
                 tag, hidden or closed_details or self._skipped(),
                 closed_details and not hidden
-                and not self._skipped()))
+                and not self._skipped(),
+                ancestor_dark
+                or _style_dark_ground(attr.get("style", ""))))
         self.parts.append(" ")
 
     def handle_endtag(self, tag):

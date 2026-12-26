@@ -762,7 +762,11 @@ def test_planner_compound_browser_verbs(text, keys):
     "if the page loads reload it", "he said reload the page",
     "reload later", "download the invoice pdf",
     "allow notifications", "share my screen",
-    "proceed anyway", "select india from the country dropdown",
+    "proceed anyway",
+    # "select india from the country dropdown" moved to
+    # crazy206: the general dropdown lane (field click +
+    # exact option + read-back, gate inventory) now proves
+    # it; it is capability, not an absent shape.
 ])
 def test_planner_absent_honest_no_plan(text):
     assert _plan(text) == [], (text, _plan(text))

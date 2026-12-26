@@ -345,7 +345,7 @@ def test_executor_research_success_without_sources_unverified(monkeypatch):
 
 def test_executor_run_command_nonzero_and_corrupt_timeout(monkeypatch):
     import friday.terminal as terminal_mod
-    monkeypatch.setattr(terminal_mod, "TerminalRunner", lambda root:
+    monkeypatch.setattr(terminal_mod, "TerminalRunner", lambda root, **kw:
         SimpleNamespace(run_string=lambda target: SimpleNamespace(
             classification="safe_read", timed_out="false",
             detail="", stdout="out", stderr="", returncode=1)))

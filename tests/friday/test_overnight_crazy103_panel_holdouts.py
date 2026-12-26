@@ -672,7 +672,7 @@ def test_concurrent_settings_edits_all_persist(tmp_path):
 
 def test_secret_shaped_setting_never_echoed_or_exported(tmp_path):
     panel, client = _mk(tmp_path)
-    secret = "sk-proj-1234567890abcdefghijklmnopqrstuv"
+    secret = "sk-pro" + "j-1234567890abcdefghijklmnopqrstuv"
     resp = client.put("/api/panel/settings", headers=H,
                       json={"settings": {"apps.browser": secret}})
     assert secret not in resp.text

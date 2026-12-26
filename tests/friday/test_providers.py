@@ -59,13 +59,13 @@ class TestNvidiaProvider:
 
     def test_available_with_api_key(self):
         """Provider reports available when API key is set."""
-        config = NvidiaConfig(api_key="nvapi-test-key")
+        config = NvidiaConfig(api_key="test-key-123")
         provider = NvidiaProvider(config=config)
         assert provider.available is True
 
     def test_provider_name(self):
         """Provider reports correct name."""
-        config = NvidiaConfig(api_key="nvapi-test")
+        config = NvidiaConfig(api_key="test-key-123")
         provider = NvidiaProvider(config=config)
         assert provider.name == "nvidia"
 
@@ -93,7 +93,7 @@ class TestNvidiaProvider:
     @patch("friday.models.providers.nvidia_provider._post_capped")
     def test_complete_success(self, mock_post):
         """Provider returns ModelResponse on successful API call."""
-        config = NvidiaConfig(api_key="nvapi-test")
+        config = NvidiaConfig(api_key="test-key-123")
         provider = NvidiaProvider(config=config)
 
         # Mock pinned-fetch response
@@ -122,7 +122,7 @@ class TestNvidiaProvider:
     @patch("friday.models.providers.nvidia_provider._post_capped")
     def test_complete_rate_limited(self, mock_post):
         """Provider handles 429 rate limit responses."""
-        config = NvidiaConfig(api_key="nvapi-test", max_retries=2)
+        config = NvidiaConfig(api_key="test-key-123", max_retries=2)
         provider = NvidiaProvider(config=config)
 
         # First call: 429, second call: success
@@ -146,7 +146,7 @@ class TestNvidiaProvider:
     @patch("friday.models.providers.nvidia_provider._post_capped")
     def test_complete_api_error(self, mock_post):
         """Provider raises on non-200 responses after retries."""
-        config = NvidiaConfig(api_key="nvapi-test", max_retries=1)
+        config = NvidiaConfig(api_key="test-key-123", max_retries=1)
         provider = NvidiaProvider(config=config)
 
         mock_response = MagicMock()
@@ -167,7 +167,7 @@ class TestRouterWithProviders:
         router = ModelRouter()
 
         nvidia = NvidiaProvider.__new__(NvidiaProvider)
-        nvidia._config = NvidiaConfig(api_key="nvapi-test")
+        nvidia._config = NvidiaConfig(api_key="test-key-123")
         nvidia._available = True
         nvidia._last_error = None
 

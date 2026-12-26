@@ -167,7 +167,7 @@ def test_golden_unseen_site_generalisation(tmp_path):
         "https://college.example/portal": (
             "Student Portal",
             [el("e1", "button", "Download Hall Ticket"),
-             el("e2", "textbox", "Roll Number")],
+             el("e2", "textbox", "Batch Number")],
             "Student Portal"),
         "portal/ticket": ("Hall Ticket",
                           [el("e1", "link", "Print")],
@@ -176,11 +176,13 @@ def test_golden_unseen_site_generalisation(tmp_path):
     site = FakeSite(pages, {
         ("https://college.example/portal", "Download Hall Ticket"):
         "portal/ticket"})
+    # Batch Number, not Roll Number: crazy281 made
+    # identity numbers human-lane, never routine-typed.
     op = operator(site, tmp_path)
     result = op.run("download hall ticket", "browser", [
         RoutineStep("open", "https://college.example/portal",
                     expect="Student Portal"),
-        RoutineStep("type", "Roll Number", text="42"),
+        RoutineStep("type", "Batch Number", text="42"),
         RoutineStep("click", "Download Hall Ticket",
                     expect="Seat 42"),
     ])

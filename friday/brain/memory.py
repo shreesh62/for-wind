@@ -130,13 +130,84 @@ def _row_text(value) -> str:
 
 def _safe_row_text(value, cap: int = 5000) -> str:
     """Legacy/corrupt rows on the way out: bounded and
-    secret-redacted, whatever was stored before the guards."""
+    secret-redacted, whatever was stored before the guards.
+
+    Control/ANSI bytes in a corrupt row (crazy248) are
+    stripped on the way out: a stored escape sequence
+    must never reach recall, export or a terminal.
+    Bidi-override/isolate and zero-width format characters
+    (crazy266) are stripped the same way: they can spoof
+    the displayed fact without changing its visible text,
+    and a row of only invisible characters is blank.
+    Word-joiner/arabic-letter-mark/soft-hyphen/combining-
+    grapheme-joiner/Mongolian-vowel-separator invisibles
+    (crazy287) join them; format characters are removed
+    outright, not spaced, so a word split by one
+    ("Pu<wj>ne") reads whole again.  Tag/variation-
+    selector/interlinear-annotation/hangul-and-khmer
+    filler/object-replacement invisibles (crazy337) join
+    them, and embedded tab/newline in a corrupt row is
+    flattened so recall never replays row structure.
+    Unicode space/line/paragraph separators and C1
+    controls (crazy355) flatten the same way: a row
+    split by one never replays as structure either."""
     if not isinstance(value, str):
         return ""
     try:
-        return _redact_text(value[:20000])[:cap]
+        cleaned = re.sub(
+            r"[\x00-\x1f\x7f-\x9f\u00a0\u1680"
+            r"\u2000-\u200a\u2028\u2029\u202f\u205f"
+            r"\u3000]", " ",
+            value[:20000])
+        cleaned = re.sub(
+            r"[\u00ad\u034f\u061c\u115f\u1160\u17b4"
+            r"\u17b5\u180e\u200b-\u200f\u202a-\u202e"
+            r"\u2060-\u206f\u3164\ufe00-\ufe0f\ufeff"
+            r"\uffa0\ufff9-\ufffc"
+            r"\U000e0000-\U000e007f"
+            r"\U000e0100-\U000e01ef]", "",
+            cleaned)
+        return _redact_text(cleaned)[:cap]
     except Exception:
         return "[redacted]"
+
+
+def _row_plausible(ts, confidence=None) -> bool:
+    """False for a corrupt row's implausible metadata.
+
+    Writes clamp confidence to [0, 1] and bound ts, so a
+    row outside those bounds (crazy248: far-future or
+    negative ts, confidence 1e9/-3) was never written by
+    this store and is quarantined from recall beside its
+    healthy neighbours.  Legacy small/NULL ts and NULL
+    confidence stay recallable."""
+    if ts is not None:
+        if isinstance(ts, bool) or not isinstance(
+                ts, (int, float)) or \
+                not _is_finite_number(ts) or \
+                float(ts) < 0 or float(ts) > 4102444800:
+            return False
+    if confidence is not None:
+        if isinstance(confidence, bool) or not isinstance(
+                confidence, (int, float)) or \
+                not _is_finite_number(confidence) or \
+                not (0.0 <= float(confidence) <= 1.0):
+            return False
+    return True
+
+
+def _meta_plausible(*values) -> bool:
+    """False for corrupt non-text metadata (crazy337):
+    a blob source/norm was never written by this store,
+    so the row is quarantined from recall beside its
+    healthy neighbours, like implausible ts/confidence.
+    NULL metadata stays recallable (legacy rows).
+    Empty/blank id/source/norm (crazy355) was never
+    written either: writes always mint an id and a
+    source, so a blank one is quarantined the same way."""
+    return all(v is None or (isinstance(v, str)
+                             and v.strip())
+               for v in values)
 
 
 def _safe_ts(value):
@@ -705,8 +776,15 @@ class ProfileMemory:
                 # Orphan FTS row (deleted/legacy): the index
                 # copy must not resurrect forgotten memory.
                 continue
-            text, source, ts = found
+            text, source, ts = found[:3]
             if not isinstance(text, str) or not text:
+                continue
+            if not _meta_plausible(
+                    source, row["ref_id"],
+                    found[4] if len(found) > 4 else None):
+                continue
+            if not _row_plausible(
+                    ts, found[3] if len(found) > 3 else None):
                 continue
             # Redaction is deferred to the returned slice
             # below (crazy72): every candidate paid three
@@ -731,12 +809,25 @@ class ProfileMemory:
                 "%", "\\%").replace("_", "\\_") + "%"
             for kind, table, idcol in (("event", "events", "id"),
                                        ("fact", "facts", "id")):
+                _conf = ", confidence, norm" \
+                    if kind == "fact" else ", meta"
                 for row in self._conn.execute(
-                        f"SELECT {idcol} AS ref, text, source, ts FROM {table}"
+                        f"SELECT {idcol} AS ref, text, source, ts{_conf} FROM {table}"
                         " WHERE text LIKE ? ESCAPE '\\' "
                         "ORDER BY CAST(ts AS REAL) DESC LIMIT ?",
                         (like, limit)).fetchall():
                     if not isinstance(row["text"], str):
+                        continue
+                    if not _meta_plausible(
+                            row["source"], row["ref"],
+                            row["norm"]
+                            if kind == "fact"
+                            else row["meta"]):
+                        continue
+                    if not _row_plausible(
+                            row["ts"],
+                            row["confidence"]
+                            if kind == "fact" else None):
                         continue
                     results.setdefault(
                         (kind, row["ref"]),
@@ -752,6 +843,8 @@ class ProfileMemory:
                     "LIMIT ?",
                     (like, like, limit)).fetchall():
                 if not isinstance(row["value"], str):
+                    continue
+                if not _row_plausible(row["ts"]):
                     continue
                 results.setdefault(
                     ("preference", row["key"]),
@@ -850,15 +943,23 @@ class ProfileMemory:
                         detail[(kind, r["key"])] = (
                             f"{_row_text(r['key'])}: "
                             f"{_row_text(r['value'])}",
-                            _row_text(r["source"]), r["ts"])
+                            _row_text(r["source"]), r["ts"],
+                            None)
                 else:
                     table = "events" if kind == "event" else "facts"
+                    _conf = ", confidence, norm" \
+                        if kind == "fact" else ", meta"
                     found = self._conn.execute(
-                        f"SELECT id, text, source, ts FROM {table}"
+                        f"SELECT id, text, source, ts{_conf} "
+                        f"FROM {table}"
                         f" WHERE id IN ({marks})", chunk).fetchall()
                     for r in found:
                         detail[(kind, r["id"])] = (
-                            r["text"], r["source"], r["ts"])
+                            r["text"], r["source"], r["ts"],
+                            r["confidence"]
+                            if kind == "fact" else None,
+                            r["norm"]
+                            if kind == "fact" else r["meta"])
         return detail
 
 
@@ -881,18 +982,38 @@ class ProfileMemory:
                              MAX_PREFERENCE_VALUE_CHARS),
                          "ts": _safe_ts(r["ts"]),
                          "source": _safe_row_text(r["source"], 256)}
-                        for r in rows]
+                        for r in rows
+                        if _row_plausible(r["ts"])]
             table = "events" if kind == "event" else "facts"
+            _conf = ", confidence, norm" \
+                if kind == "fact" else ", meta"
             rows = self._conn.execute(
-                f"SELECT id, ts, text, source FROM {table}"
+                f"SELECT id, ts, text, source{_conf} "
+                f"FROM {table}"
                 " ORDER BY CAST(ts AS REAL) DESC LIMIT ?",
                 (limit,)).fetchall()
+            # Corrupt blank rows are quarantined from every
+            # list/export (crazy152) and oversized legacy
+            # rows leave bounded at the fact cap, never as
+            # a multi-KB blob in recall.
             return [{"kind": kind,
                      "id": _safe_row_text(r["id"], 256),
-                     "text": _safe_row_text(r["text"]),
+                     "text": _safe_row_text(
+                         r["text"], MAX_FACT_CHARS),
                      "ts": _safe_ts(r["ts"]),
                      "source": _safe_row_text(r["source"], 256)}
-                    for r in rows]
+                    for r in rows
+                    if isinstance(r["text"], str)
+                    and _safe_row_text(
+                        r["text"], MAX_FACT_CHARS).strip()
+                    and _meta_plausible(
+                        r["id"], r["source"],
+                        r["norm"] if kind == "fact"
+                        else r["meta"])
+                    and _row_plausible(
+                        r["ts"],
+                        r["confidence"]
+                        if kind == "fact" else None)]
 
     def counts(self) -> Dict[str, int]:
         with self._lock:

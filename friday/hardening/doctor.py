@@ -29,12 +29,19 @@ from __future__ import annotations
 
 import json
 import math
+import re
 import time
 from pathlib import Path
 from typing import Any, Dict, Optional
 from friday.exc_note import exc_note
 
 LOOPBACK = ("127.0.0.1", "localhost", "::1", "tauri.localhost")
+
+
+def _invisible_format(text) -> bool:
+    import unicodedata
+    return any(unicodedata.category(c) == "Cf"
+               or c in "\u034f\u180e" for c in str(text))
 
 
 def _is_loopback(host) -> bool:
@@ -106,6 +113,104 @@ def _providers_check(providers: list,
     corrupt_rows = 0
     probe = str(local_probe_status or "").strip().lower()
     probe_unknown = probe in ("probing", "error", "not_probed")
+
+    def _groq_identity(prov) -> bool:
+        # Every identity spelling (crazy293): canon-key
+        # variants (baseUrl), host/display_name/label
+        # fields and the model ids themselves. Groq is
+        # never a working free/local route.
+        from friday.router.providers import (
+            model_id_is_groq, provider_identity_has)
+        # Identity keys anywhere in the row (crazy328):
+        # publisher/owner/service/platform/backend/source
+        # spellings, nested meta/config identity, a
+        # models-dict value's provider and a model's
+        # slug/owner/served_by are the same publisher
+        # however clean the top-level id/url look. Bounded
+        # recursion; non-identity text (detail/notes) is
+        # not identity and stays unscanned.
+        _identity_keys = {
+            "id", "name", "display_name", "label",
+            "provider", "host", "hostname",
+            "base_url", "api_base", "url", "endpoint",
+            "endpoint_url", "base",
+            "provider_id", "slug", "vendor",
+            "company", "brand", "title", "api_url",
+            "api_host", "domain", "origin",
+            "website", "homepage", "server", "upstream",
+            "publisher", "owner", "organization",
+            "organisation", "provider_name", "service",
+            "service_name", "platform", "backend",
+            "gateway", "source", "developer", "maker",
+            "channel", "served_by", "hosted_by",
+            "model_provider", "upstream_provider",
+            # crazy346 identity spellings: author/
+            # maintainer/creator/operator/distributor,
+            # inference/llm/api provider, powered/provided/
+            # owned/created/built/supplied/offered/run/
+            # operated/managed-by, engine/runtime/hosting,
+            # x-provider and corporate-entity fields name
+            # the same publisher (detail/notes stay
+            # unscanned non-identity text).
+            "author", "maintainer", "creator", "operator",
+            "distributor", "reseller", "partner",
+            "affiliate", "subsidiary", "division", "group",
+            "team", "entity", "firm", "legal_entity",
+            "parent_company", "holding_company", "licensor",
+            "copyright_holder", "copyright", "attribution",
+            "originator", "founder", "inference_provider",
+            "llm_provider", "api_provider", "model_host",
+            "powered_by", "provided_by", "owned_by",
+            "created_by", "built_by", "supplied_by",
+            "offered_by", "run_by", "operated_by",
+            "managed_by", "engine", "runtime", "hosting",
+            "deployment", "x_provider", "via", "route"}
+        values = []
+        _budget = [2000]
+
+        def _collect(node, depth):
+            if depth > 4 or _budget[0] <= 0:
+                return
+            _budget[0] -= 1
+            if isinstance(node, dict):
+                for key_name, value in list(
+                        node.items())[:100]:
+                    canon_key = re.sub(
+                        r"[^a-z0-9]+", "_",
+                        re.sub(r"(?<=[a-z0-9])(?=[A-Z])",
+                               "_", str(key_name)).lower()
+                    ).strip("_")
+                    if canon_key in _identity_keys:
+                        if isinstance(value, str):
+                            values.append(value)
+                        elif isinstance(value, (list, tuple)):
+                            # A list-valued identity field
+                            # (provider: ["groq"]) names the
+                            # same publisher (crazy346).
+                            values.extend(
+                                v for v in value
+                                if isinstance(v, str))
+                    _collect(value, depth + 1)
+            elif isinstance(node, (list, tuple)):
+                for item in list(node)[:1000]:
+                    _collect(item, depth + 1)
+
+        _collect(prov, 0)
+        if provider_identity_has("groq", *values):
+            return True
+        models = prov.get("models")
+        if isinstance(models, dict):
+            # A models dict keyed by id names the model
+            # in the key, not in a row.
+            return any(model_id_is_groq(k)
+                       for k in list(models)[:1000])
+        if isinstance(models, list):
+            for m in models[:1000]:
+                if not isinstance(m, dict) and \
+                        model_id_is_groq(
+                            getattr(m, "id", None)):
+                    return True
+        return False
     for prov in list(providers)[:100]:
         if not isinstance(prov, dict):
             corrupt_rows += 1
@@ -157,7 +262,9 @@ def _providers_check(providers: list,
             # chat route (no false ok). Probing/error/
             # not-yet-probed is unknown, never ok, matching
             # the setup checklist.
-            if probe_unknown:
+            if _groq_identity(prov):
+                red.append(pid)
+            elif probe_unknown:
                 local_unknown.append(pid)
             else:
                 local.append(pid)
@@ -167,7 +274,15 @@ def _providers_check(providers: list,
             # A local "green" with no chat-model evidence
             # (legacy presence-only row) is unknown, not a
             # working route; cloud green is key-test evidence.
-            green.append(pid)
+            # Groq identity (crazy276) is never a working
+            # free route, green key test or not: id, name or
+            # a proxy base-url path naming Groq is refused
+            # everywhere else, so doctor must not call setup
+            # ready on it.
+            if _groq_identity(prov):
+                red.append(pid)
+            else:
+                green.append(pid)
         elif state == "red" and not row_is_local(prov):
             red.append(pid)
         elif row_is_local(prov) and (
@@ -328,9 +443,28 @@ def _chrome_check(chrome: dict) -> dict:
             "Chrome profile facts are corrupt, so browser "
             "readiness is unknown.",
             "Pick your primary profile in the Chrome profile section.")
-    mode = str(chrome.get("mode") or "primary")
+    mode = chrome.get("mode")
     label = str(chrome.get("label") or "Primary real Chrome profile")
     error = str(chrome.get("selection_error") or "")
+    if chrome.get("error") or chrome.get("errors") or (
+            "autoconnect_available" in chrome
+            and not isinstance(
+                chrome.get("autoconnect_available"), bool)) or (
+            "label" in chrome and (
+                not isinstance(chrome.get("label"), str)
+                or not chrome.get("label", "").strip()
+                or len(label) > 200
+                or _invisible_format(label)
+                or any(ord(c) < 0x20 or ord(c) == 0x7f
+                       for c in label))):
+        # An error beside a primary mode, a junk
+        # auto-connect fact, or a spoofed label is not a
+        # verified Chrome profile.
+        return _check(
+            "chrome", "warn",
+            "Chrome profile facts are contradictory, so "
+            "browser readiness is unknown.",
+            "Check the Chrome profile section.")
     if error or mode == "unresolved":
         return _check(
             "chrome", "warn",
@@ -364,11 +498,21 @@ def _chrome_check(chrome: dict) -> dict:
     if "profiles_found" in chrome and (
             isinstance(chrome.get("profiles_found"), bool)
             or not isinstance(chrome.get("profiles_found"), int)
-            or chrome.get("profiles_found") < 0):
+            or not 0 <= chrome.get("profiles_found") <= 1000):
         return _check(
             "chrome", "warn",
             "Chrome profile discovery facts are corrupt, so "
             "browser readiness is unknown.",
+            "Check the Chrome profile section.")
+    if mode is None or "executable_found" not in chrome \
+            or "profiles_found" not in chrome:
+        # Missing discovery facts are unknown, not a
+        # working Chrome profile: an empty facts dict once
+        # reported "using your primary profile" ok.
+        return _check(
+            "chrome", "warn",
+            "Chrome discovery facts are missing, so browser "
+            "readiness is unknown.",
             "Check the Chrome profile section.")
     if chrome.get("executable_found") is False:
         return _check(
@@ -416,17 +560,44 @@ def _voice_models_check(models: list) -> dict:
             "Check the Voice section.")
     by_status: Dict[str, list] = {}
     corrupt_rows = 0
+    _seen_ids = set()
     for model in list(models)[:100] if isinstance(models, list) else []:
-        if isinstance(model, dict) and str(
-                model.get("status") or "missing") in (
+        _mid = model.get("id") if isinstance(model, dict) else None
+        _status = str(model.get("status") or "missing") \
+            if isinstance(model, dict) else ""
+        _bytes = model.get("bytes_present") \
+            if isinstance(model, dict) else None
+        _total_b = model.get("total_bytes") \
+            if isinstance(model, dict) else None
+        _percent = model.get("percent") \
+            if isinstance(model, dict) else None
+        _contradiction = (
+            not isinstance(_mid, str)
+            or not re.fullmatch(
+                r"[A-Za-z0-9][A-Za-z0-9_-]*", _mid or "")
+            or _mid.casefold() in _seen_ids
+            or (_status == "installed" and (
+                # Installed with no/zero/string size facts
+                # is unknown, not "sizes match".
+                not isinstance(_bytes, int)
+                or isinstance(_bytes, bool)
+                or not isinstance(_total_b, int)
+                or isinstance(_total_b, bool)
+                or _bytes <= 0 or _bytes != _total_b
+                or ("percent" in model
+                    and _percent != 100
+                    and _percent != 100.0))))
+        if isinstance(_mid, str) and _mid:
+            _seen_ids.add(_mid.casefold())
+        if isinstance(model, dict) and _status in (
                 "installed", "missing", "corrupt",
-                "quarantined", "partial"):
-            by_status.setdefault(
-                str(model.get("status") or "missing"),
-                []).append(str(model.get("id") or "?"))
+                "quarantined", "partial") \
+                and not _contradiction:
+            by_status.setdefault(_status, []).append(_mid)
         else:
-            # A non-dict/unknown-status row dropped silently
-            # let the remaining rows report all-installed ok.
+            # A non-dict/unknown-status/duplicate/contradictory
+            # row dropped silently let the remaining rows
+            # report all-installed ok.
             corrupt_rows += 1
     if corrupt_rows:
         return _check(
@@ -457,6 +628,12 @@ def _voice_models_check(models: list) -> dict:
             "Tap Download voice models in the Voice section "
             "to replace the unverified file.")
     total = sum(len(v) for v in by_status.values())
+    if total == 0:
+        return _check(
+            "voice_models", "warn",
+            "No voice model facts were reported, so voice "
+            "readiness is unknown, not ok.",
+            "Check the Voice section.")
     installed = by_status.get("installed", [])
     if total and len(installed) == total:
         verified = all(m.get("hash_verified") is True for m in models
@@ -504,7 +681,22 @@ def _downloads_check(job: dict) -> Optional[dict]:
             "Download facts are corrupt, so the last model "
             "download state is unknown.",
             "Check the Voice section.")
-    status = str(job.get("status") or "idle")
+    if not isinstance(job.get("status"), str) \
+            or not job.get("status"):
+        return _check(
+            "downloads", "warn",
+            "Download facts are corrupt (no status), so the "
+            "last model download state is unknown.",
+            "Check the Voice section.")
+    if "resumable" in job and not isinstance(
+            job.get("resumable"), bool):
+        return _check(
+            "downloads", "warn",
+            "Download facts are corrupt (resumable is not "
+            "a boolean), so the last model download state "
+            "is unknown.",
+            "Check the Voice section.")
+    status = job["status"]
     # Contradictory facts beside any status (an error, a
     # failure count, corrupt/over-100 percent, bytes short
     # of the total, an explicit checksum failure) are not
@@ -525,17 +717,35 @@ def _downloads_check(job: dict) -> Optional[dict]:
         or (_num(job.get("error_count")) or 0) > 0
         or (_num(job.get("failed_count")) or 0) > 0
         or job.get("checksum_verified") is False
+        or ("checksum_verified" in job and not isinstance(
+            job.get("checksum_verified"), bool))
         or (_percent is not None
             and not 0 <= _percent <= 100)
         or ("percent" in job and _percent is None
             and status in ("running", "cancelling", "done"))
+        or (_downloaded is not None and _downloaded < 0)
+        or (_total is not None and _total < 0)
+        or (_downloaded is not None and _total is not None
+            and _total > 0 and _downloaded > _total)
         or (status == "done" and _downloaded is not None
             and _total is not None and _total > 0
             and _downloaded < _total)
+        # Percent and bytes are one progress fact spelled
+        # two ways: 10% beside 49/50 bytes is contradictory
+        # evidence, not a running download to report ok.
+        or (_percent is not None and _downloaded is not None
+            and _total is not None and _total > 0
+            and abs(_percent
+                    - 100.0 * _downloaded / _total) > 1.0)
+        or (status == "idle" and (
+            job.get("resumable") is True
+            or (_percent is not None and _percent > 0)
+            or (_downloaded is not None
+                and _downloaded > 0)))
         or (status == "done"
             and job.get("resumable") is True))
     if _contradiction and status in (
-            "running", "cancelling", "done"):
+            "running", "cancelling", "done", "idle"):
         return _check(
             "downloads", "warn",
             "The last model download reports contradictory "
@@ -544,6 +754,14 @@ def _downloads_check(job: dict) -> Optional[dict]:
             "verified complete.",
             "Tap Resume in the Voice section to finish "
             "and verify the partial files.")
+    if status in ("running", "cancelling") and (
+            _percent is None or _downloaded is None
+            or _total is None or _total <= 0):
+        return _check(
+            "downloads", "warn",
+            "The model download reports running without "
+            "progress facts, so its state is unknown.",
+            "Check the Voice section.")
     if status in ("running", "cancelling"):
         def _n(value):
             try:
@@ -607,7 +825,7 @@ def _install_check(install: dict) -> dict:
             "Install facts are corrupt, so Jarvis cannot "
             "confirm the install/profile state.",
             "Restart Jarvis and check the panel notices.")
-    kind = str(install.get("kind") or "source")
+    kind = install.get("kind")
     degraded = install.get("degraded_notices")
     if isinstance(degraded, str) and degraded.strip():
         # A single notice as a bare string is still a
@@ -619,7 +837,24 @@ def _install_check(install: dict) -> dict:
             "Install degraded-state facts are corrupt, so "
             "Jarvis cannot confirm it started cleanly.",
             "Restart Jarvis and check the panel notices.")
+    if isinstance(degraded, list) and (
+            len(degraded) > 20
+            or any(not isinstance(d, str) or not d.strip()
+                   for d in degraded)):
+        # Junk/overflow notices truncated away read as a
+        # clean start; they are corrupt degraded facts.
+        return _check(
+            "install", "warn",
+            "Install degraded-state facts are corrupt, so "
+            "Jarvis cannot confirm it started cleanly.",
+            "Restart Jarvis and check the panel notices.")
     degraded = degraded[:20] if isinstance(degraded, list) else []
+    if install.get("error") or install.get("errors"):
+        return _check(
+            "install", "warn",
+            "Install facts report an error, so Jarvis "
+            "cannot confirm it started cleanly.",
+            "Restart Jarvis and check the panel notices.")
     if install.get("profile_writable") is False:
         return _check(
             "install", "fail",
@@ -646,7 +881,27 @@ def _install_check(install: dict) -> dict:
             "Install facts are corrupt or unknown, so Jarvis "
             "cannot confirm the install/profile state.",
             "Restart Jarvis and check the panel notices.")
+    if install.get("profile_writable") is not True:
+        # Missing/None writability is unknown, not a
+        # writable profile: an empty facts dict once
+        # reported a clean install ok.
+        return _check(
+            "install", "warn",
+            "Jarvis could not confirm the profile folder "
+            "is writable, so install/profile state is "
+            "unknown.",
+            "Check the profile folder permissions and free "
+            "disk space, then restart Jarvis.")
     python = install.get("python_version")
+    if python is not None and not (
+            isinstance(python, str)
+            and re.fullmatch(
+                r"3\.(?:1[1-9]|20)(?:\.\d{1,3})?", python)):
+        return _check(
+            "install", "warn",
+            "Install Python version fact is corrupt, so "
+            "Jarvis cannot confirm the install state.",
+            "Restart Jarvis and check the panel notices.")
     detail = ("Running from the installed app."
               if kind == "installer" else
               "Running from source on this machine; no "
@@ -945,7 +1200,16 @@ def doctor_report(*, bind_host: str = "127.0.0.1",
 
     install_kind = str(install.get("kind") or "") \
         if isinstance(install, dict) else ""
-    if install_kind == "source":
+    if installer_signed is True:
+        checks.append(_check(
+            "installer_signing", "ok",
+            "The installer is signed."))
+    elif install_kind not in ("source", "installer"):
+        checks.append(_check(
+            "installer_signing", "warn",
+            "Doctor cannot confirm the install kind, so "
+            "installer signing state is unknown."))
+    elif install_kind == "source":
         checks.append(_check(
             "installer_signing", "ok",
             "Running from source, so installer signing does "
@@ -1091,7 +1355,16 @@ def _profile_facts(profile_dir: Path) -> dict:
             "kind": "source", "degraded_notices": degraded,
             "profile_writable": False}
         return facts
-    if profile_file.is_file():
+    if profile_file.is_symlink() or (
+            profile_file.exists()
+            and not profile_file.is_file()):
+        # A folder/link where profile.toml belongs read as
+        # "no profile, all defaults" before: degraded, and
+        # toggles stay unknown rather than fabricated.
+        degraded.append(
+            "profile.toml exists but is not a regular file; "
+            "profile settings could not be read")
+    elif profile_file.is_file():
         try:
             import tomllib
             from friday.profile.model import TOGGLES, Profile
@@ -1128,7 +1401,12 @@ def _profile_facts(profile_dir: Path) -> dict:
             "corrupt-database check could not run "
             f"({type(exc).__name__}); data loss unknown")
     models_dir = profile_dir / "models"
-    if models_dir.is_dir():
+    if models_dir.is_symlink() or (
+            models_dir.exists() and not models_dir.is_dir()):
+        degraded.append(
+            "models path exists but is not a folder; voice "
+            "models could not be checked")
+    elif models_dir.is_dir():
         try:
             from friday.onboarding import (ModelDownloader,
                                            default_download_specs)

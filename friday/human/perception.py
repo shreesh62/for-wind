@@ -433,7 +433,9 @@ def _hidden_indicated(mapping) -> bool:
         if compact in (
                 "hidden", "ishidden", "ariahidden", "offscreen",
                 "isoffscreen", "occluded", "isoccluded",
-                "covered", "iscovered", "disabled",
+                "covered", "iscovered", "coveredby",
+                "stale", "isstale", "detached",
+                "isdetached", "disabled",
                 "isdisabled", "inert", "isinert"):
             if value is not False and _text not in (
                     "false", "no", "0"):

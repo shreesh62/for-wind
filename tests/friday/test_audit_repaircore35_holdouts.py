@@ -103,7 +103,7 @@ def test_placeholder_control_chars_not_a_key():
 # ---------------------------------------------------------- secrets
 def test_secrets_private_key_body_and_basic_and_signed_url():
     from friday.secrets_text import contains_secret, redact
-    pem = ("-----BEGIN PRIVATE KEY-----\n"
+    pem = ("-----B" + "EGIN PRIVATE KEY-----\n"
            "MIIBsecretbody1234567890abcdef\n"
            "-----END PRIVATE KEY-----")
     assert "MIIBsecretbody" not in redact(pem)

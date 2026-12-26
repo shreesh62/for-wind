@@ -114,30 +114,38 @@ class ServiceSpec:
 
 SERVICES: Dict[str, ServiceSpec] = {
     "gmail": ServiceSpec(
-        "gmail", ("gmail", "google mail", "google", "mail"),
+        "gmail", ("gmail", "google mail", "google", "mail",
+         "जीमेल", "जिमेल", "mail.google.com", "gmail.com"),
         "email", "https://mail.google.com/",
         # No bare google.com: any *.google.com page (Docs form etc.)
         # must not count as a Gmail origin.
         ("mail.google.com", "accounts.google.com"),
         ("compose", "inbox", "search mail"), "Google email address"),
     "instagram": ServiceSpec(
-        "instagram", ("instagram", "insta", "ig"),
+        "instagram", ("instagram", "insta", "ig", "इंस्टाग्राम",
+         "इन्स्टाग्राम", "इंस्टा", "इन्स्टा",
+         "instagram.com"),
         "messaging", "https://www.instagram.com/",
         ("instagram.com",),
         ("home", "search", "explore", "messages", "profile"),
         "Instagram username"),
     "whatsapp": ServiceSpec(
-        "whatsapp", ("whatsapp", "whatsapp web"),
+        "whatsapp", ("whatsapp", "whatsapp web", "wa web",
+         "व्हाट्सएप",
+         "व्हॉट्सअॅप", "व्हाट्सऐप",
+         "web.whatsapp.com", "whatsapp.com"),
         "messaging", "https://web.whatsapp.com/",
         ("web.whatsapp.com",), ("chats", "search or start new chat"),
         "phone number (QR/passkey on phone)"),
     "chatgpt": ServiceSpec(
-        "chatgpt", ("chatgpt", "openai"),
+        "chatgpt", ("chatgpt", "openai", "gpt chat",
+         "चैटजीपीटी",
+         "चॅटजीपीटी", "chatgpt.com", "chat.openai.com"),
         "browser", "https://chatgpt.com/",
         ("chatgpt.com", "auth.openai.com"),
         ("new chat", "search chats"), "email address"),
     "github": ServiceSpec(
-        "github", ("github",),
+        "github", ("github", "गिटहब", "github.com"),
         "coding", "https://github.com/login",
         ("github.com",), ("dashboard", "pull requests", "issues"),
         "GitHub username or email"),
@@ -186,15 +194,75 @@ def resolve_service(name: str) -> Optional[ServiceSpec]:
     key = " ".join(cleaned.strip().lower().split())
     if not key:
         return None
+    # Crazy285: a trailing-dot host spelling (gmail.) and
+    # a signin prefix/suffix word name the same service;
+    # the remaining identity must still match exactly, so
+    # gmail..com and gmail-signin.example stay unknown.
+    if key.endswith(".") and ".." not in key:
+        key = key[:-1]
+    for _affix in ("signin ", "sign in ", "login "):
+        if key.startswith(_affix):
+            key = key[len(_affix):]
+            break
+    for _affix in (" signin", " sign in", " login"):
+        if key.endswith(_affix):
+            key = key[:-len(_affix)]
+            break
+    if not key:
+        return None
     spec = SERVICES.get(key)
     if isinstance(spec, ServiceSpec):
         return spec
+    # URL spellings of a known host are the same identity
+    # (crazy246): www.gmail.com and
+    # https://mail.google.com/ name Gmail exactly, while
+    # a userinfo or lookalike host (gmail.com@evil,
+    # gmail.com.evil) stays unknown. Identity only: the
+    # start URL and credential hosts stay the spec's.
+    if "://" in key or key.startswith("www."):
+        parsed = urlparse(
+            key if "://" in key else "https://" + key)
+        host = (parsed.hostname or "").lower().rstrip(".")
+        if parsed.username or parsed.password or not host:
+            return None
+        for spec in SERVICES.values():
+            if isinstance(spec, ServiceSpec) and isinstance(
+                    spec.aliases, tuple) and any(
+                    host in (alias, "www." + alias)
+                    for alias in spec.aliases
+                    if isinstance(alias, str)
+                    and "." in alias):
+                return spec
+        return None
+    # Separator spellings of one service name are the same
+    # identity (crazy230): chat-gpt / git hub / whats app /
+    # google_mail fold to the alias they spell. Folding is
+    # exact after separator removal, so lookalikes
+    # (gmaill, instagran, gmail.evil.example) stay unknown.
+    folded = re.sub(r"[-_ ]+", "", key)
     for spec in SERVICES.values():
         # A mutated aliases string would substring-match; only a
         # real tuple of alias strings is identity evidence.
         if isinstance(spec, ServiceSpec) and isinstance(
-                spec.aliases, tuple) and key in spec.aliases:
+                spec.aliases, tuple) and (
+                key in spec.aliases or folded in {
+                    re.sub(r"[-_ ]+", "", alias)
+                    for alias in spec.aliases
+                    if isinstance(alias, str)}):
             return spec
+    # Truncated host alias (crazy264): mail.google /
+    # chat.openai / web.whatsapp name the same service
+    # as their full host alias; the remaining dotted
+    # stem is still exact, so lookalikes stay unknown.
+    if "." in key:
+        for spec in SERVICES.values():
+            if isinstance(spec, ServiceSpec) and isinstance(
+                    spec.aliases, tuple) and any(
+                    isinstance(alias, str)
+                    and alias.count(".") >= 2
+                    and key == alias.rsplit(".", 1)[0]
+                    for alias in spec.aliases):
+                return spec
     return None
 
 
@@ -225,7 +293,9 @@ def parse_service_request(text: str) -> Tuple[str, str, bool]:
     _scan = _leet_fold(_unfolded)
     # Both copies: leet folding turns "otp123456" into letters,
     # hiding the glued-digit form from the label scan.
-    secret = any(w in _scan for w in _SECRET_WORDS) or bool(
+    from friday.secrets_text import contains_secret
+    secret = contains_secret(raw) or any(
+        w in _scan for w in _SECRET_WORDS) or bool(
         _SECRET_WORD_RE.search(_scan)) or bool(
         _SECRET_WORD_RE.search(_unfolded)) or bool(re.search(
             r"\b(code|passcode|otp|pin)\b\s*(is|:|=)?\s*\d{4,}",
@@ -241,11 +311,49 @@ def parse_service_request(text: str) -> Tuple[str, str, bool]:
         spec = resolve_service(raw)
         if spec:
             return spec.id, username, secret
-    # Known alias as a whole word inside longer text.
+    # Known alias as a whole word inside longer text --
+    # only with benign request words around it (crazy230):
+    # "login to gmail" / "my gmail account" is Gmail, but
+    # "evil-gmail" / "gmail.evil.example" laundered a
+    # lookalike into the real service identity. A secret-
+    # bearing text keeps the alias so the caller refuses
+    # it as secret-supplied, never as an unknown service.
+    _benign = {"please", "login", "log", "in", "sign",
+               "into", "to", "the", "my", "account", "open",
+               "on", "for", "me", "karo", "kar", "do",
+               # crazy246: "gmail app" / "github website"
+               # name the same service surface.
+               "app", "website", "site", "web", "page",
+               # crazy264: "openai chat" names ChatGPT.
+               "chat"}
+    # Benign surface suffix after a separator spelling
+    # (crazy264): "g-mail app" / "chat-gpt app" /
+    # "git-hub app" resolve once the suffix is lifted;
+    # the stem still folds exactly, lookalikes do not.
+    _stem = re.sub(
+        r"(?:\s+(?:app|website|site|web|page|chat))+$",
+        "", low)
+    if _stem != low and not secret:
+        spec = resolve_service(_stem)
+        if spec:
+            return spec.id, username, secret
     for spec in sorted(SERVICES.values(),
                        key=lambda s: -max(len(a) for a in s.aliases)):
         for alias in sorted(spec.aliases, key=len, reverse=True):
-            if re.search(rf"\b{re.escape(alias)}\b", low):
+            # Not hyphen/dot-glued (crazy246): benign
+            # words around a separate alias name the
+            # service, but "gmail-login-page" is a
+            # lookalike identity, not gmail + benign.
+            match = re.search(
+                rf"(?<![\w.-]){re.escape(alias)}"
+                rf"(?![\w.-])", low)
+            if not match:
+                continue
+            rest = (low[:match.start()] + " "
+                    + low[match.end():])
+            rest_words = re.findall(r"[a-z0-9]+", rest)
+            if secret or all(
+                    w in _benign for w in rest_words):
                 return spec.id, username, secret
     if secret:
         return "", username, True
@@ -283,8 +391,14 @@ def is_phishing_host(host: str, allowed_hosts: Sequence[str]) -> bool:
                for h in allowed_hosts
                if isinstance(h, str) and h.strip()] \
         if isinstance(allowed_hosts, (list, tuple)) else []
-    if any(host in (h, "www." + h) for h in allowed):
+    if any(host == h or host == "www." + h for h in allowed):
         return False
+    if any(host.endswith("." + h) for h in allowed):
+        # Unlisted subdomain of a known service host: service
+        # specs list exact hosts (accounts.google.com), so an
+        # arbitrary subdomain is impersonation-shaped, not
+        # automatically that service.
+        return True
     if _is_punycode(host):
         return True
     if not host.isascii():
@@ -458,10 +572,27 @@ def _field_usable(e) -> bool:
 
 def _field_identity(e) -> str:
     parts = [_elabel(e)]
+    # Title attribute too (crazy305): a field titled PIN/
+    # PAN is that qualified field whatever its label says.
     for name in ("autocomplete", "name", "id", "placeholder",
-                 "aria-label"):
+                 "aria-label", "title"):
         parts.append(_field_attr(e, name))
-    return _normalise_page_text(" ".join(parts))
+    # Separator spellings name the same field (crazy161):
+    # wifi_password / app-password / current-password in a
+    # name/id/autocomplete attribute is the qualified (or
+    # current) password its spaced label spelling is.
+    return re.sub(r"[_-]+", " ",
+                  _normalise_page_text(" ".join(parts)))
+
+
+def _autocomplete_field(e) -> str:
+    """The autocomplete field name: per spec the last token
+    (section-*/shipping/billing modifiers precede it), so
+    "section-blue current-password" names current-password
+    and "cc-number" names a card field, whatever the label
+    says (crazy249)."""
+    tokens = _field_attr(e, "autocomplete").split()
+    return tokens[-1] if tokens else ""
 
 
 def _password_field(obs: Observation) -> Optional[Element]:
@@ -475,25 +606,136 @@ def _password_field(obs: Observation) -> Optional[Element]:
                   if _etype(e) == "password" and _field_usable(e)]
     if not candidates:
         return None
-    wrong = ("new password", "new-password", "confirm",
-             "repeat password", "re-enter", "reenter",
-             "one-time", "one time", "verification code",
+    wrong = ("new password", "confirm",
+             "repeat password", "re enter", "reenter",
+             "one time", "verification code",
              "security code", "authenticator", "otp", "totp",
              # Recovery/backup codes and API keys are other
              # secrets' fields, never the password's (crazy106).
              "recovery code", "backup code", "api key",
-             "api-key", "secret key", "access token",
+             "secret key", "access token",
              # Qualified passwords are other credentials
              # (crazy129): the account password typed into a
              # Wi-Fi/app/router field leaks it to that form,
              # and a visibility toggle is not a field at all.
-             "wi-fi password", "wifi password", "app password",
-             "router password", "device password",
-             "visibility", "show password")
+             # Temporary/hint/PIN/passcode fields and the
+             # Devanagari new-password label are the same
+             # wrong field (crazy161).
+             "wi fi password", "wifi password", "app password",
+             "router password", "router pass", "device password",
+             "temporary password", "temp password",
+             "password hint", "hint",
+             # crazy177: old/master/vault/encryption/admin/
+             # shared/recovery passwords are other credentials
+             # exactly like Wi-Fi/app ones; "password for X"
+             # names someone/something else's field.
+             "old password", "master password",
+             "vault password", "encryption password",
+             "admin password", "shared password",
+             "recovery password", "password for",
+             # crazy195: create/choose/set-password and an
+             # optional password are account-creation fields;
+             # the saved credential typed there becomes a new
+             # password on a site it was never saved for.
+             "create password", "create a password",
+             "choose password", "choose a password",
+             "set password", "set a password",
+             "password optional", "optional password",
+             "(optional)",
+             "नया पासवर्ड", "नई पासवर्ड", "अस्थायी पासवर्ड",
+             "कन्फर्म", "पासवर्ड हिंट",
+             # crazy233: Marathi/Hindi new/old/create/repeat
+             # password labels are the same wrong field.
+             "नवीन पासवर्ड", "जुना पासवर्ड", "पुराना पासवर्ड",
+             "पासवर्ड तयार", "पासवर्ड बनवा", "पासवर्ड बनाएं",
+             "पासवर्ड पुन्हा", "पासवर्ड फिर", "नवीन गुप्तशब्द",
+             "visibility", "show password",
+             # crazy267: card-number/CVV fields are payment
+             # secrets' fields, never the password's, even
+             # when masked as type=password.
+             "card number", "card code", "cvv", "cvc",
+             # crazy272: MPIN/Aadhaar/account-number and
+             # username/email fields are other identifiers'
+             # fields, never the password's.
+             "aadhaar", "aadhar", "account number",
+             "username", "user name", "email", "e mail",
+             # crazy288: expiry/passport/account-holder and
+             # recovery/backup contact fields are other
+             # identifiers' fields, never the password's,
+             # even when masked as type=password.
+             "expiry", "passport", "account holder",
+             "backup", "recovery",
+             # crazy305: finance/identity/security-answer
+             # fields are other identifiers' fields, never
+             # the password's, even masked as type=password.
+             "salary", "bank balance", "credit score",
+             "pnr", "employee id", "roll number", "uan",
+             "demat", "folio", "cheque", "passbook",
+             "insurance policy", "student id",
+             "hall ticket", "latitude", "longitude",
+             "billing address", "delivery address",
+             "place of birth", "first school", "pet name",
+             "favourite teacher", "favorite teacher",
+             "mother maiden", "security answer",
+             "date of birth", "ssh key", "locker",
+             "marksheet",
+             # crazy323: payroll/identity/vehicle/legal/
+             # education/travel/health/contact/finance/
+             # credential/security-question fields are other
+             # identifiers' fields, never the credential's,
+             # even masked or labelled as the login field.
+             "ctc", "voter", "ration", "driving licence",
+             "driving license", "imei", "mac address",
+             "offer letter", "bank account", "flat number",
+             "permanent address", "github token",
+             "database url", "refresh token", "puk",
+             "payroll", "live location", "exam score",
+             "boarding pass", "electricity bill",
+             "insurance claim", "blood pressure", "therapy",
+             "emergency contact", "hra", "chassis",
+             "transcript", "report card", "school name",
+             "college id", "hostel", "postal address",
+             "primary phone", "azure key", "stripe key",
+             "redis", "esim", "train ticket",
+             "amazon order", "gate pass", "gas bill", "bsb",
+             "timesheet", "leave balance", "gratuity",
+             "current account", "ppf", "home loan",
+             "rent agreement", "fir number",
+             "birth certificate", "farmer", "mother name",
+             "father name", "nominee", "heart rate",
+             "sleep data", "diagnosis", "warranty",
+             "claim number", "library card", "society name",
+             "landline", "discord", "password question",
+             "secret question", "first pet", "birth city",
+             "childhood street",
+             # crazy341: admit/fee/scholarship/pmjay/
+             # hotel/metro/fastag/health-report/netbanking/
+             # premium/gst/udyam/family-name/signal/apple/
+             # google/native/resignation/form16/puc/meter/
+             # wallet/loyalty/tuition/flyer fields are other
+             # identifiers' fields, never the credential's.
+             "admit card", "bonafide", "fee receipt",
+             "scholarship", "pmjay", "hotel booking",
+             "metro card", "fastag", "vaccination",
+             "blood sugar", "spo2", "cholesterol",
+             "ultrasound", "ct scan", "netbanking",
+             "insurance premium", "gst", "udyam",
+             "wife name", "husband name", "signal number",
+             "apple id", "google account", "native place",
+             "resignation", "form 16", "puc", "meter number",
+             "wallet balance", "loyalty", "tuition fee",
+             "frequent flyer")
     plain = []
     for e in candidates:
+        # A qualified autocomplete names another field's
+        # secret (cc-number/cc-csc/tel/one-time-code): the
+        # saved password never goes there, label or not.
+        if _autocomplete_field(e) not in (
+                "", "off", "on", "current-password"):
+            continue
         identity = _field_identity(e)
-        if any(marker in identity for marker in wrong):
+        if any(marker in identity for marker in wrong) or \
+                re.search(r"\b(?:pin|mpin|passcode|pan)\b", identity):
             if any(marker in identity for marker in (
                     "confirm", "repeat password")):
                 # Confirm/repeat means a set/change-password
@@ -507,8 +749,7 @@ def _password_field(obs: Observation) -> Optional[Element]:
     if not plain:
         return None
     for e in plain:
-        if "current-password" in _field_identity(e) or \
-                "current password" in _field_identity(e):
+        if "current password" in _field_identity(e):
             return e
     return plain[0]
 
@@ -521,11 +762,108 @@ def _username_field(obs: Observation) -> Optional[Element]:
                 "subscription", "coupon", "promo", "referral",
                 "invite", "gift", "discount",
                 # Qualified emails are not the account
-                # identifier (crazy129).
-                "recovery email", "recovery e-mail",
+                # identifier (crazy129); another person's
+                # email and an OTP phone are not either
+                # (crazy161).
+                "recovery email", "recovery e mail",
                 "for receipts", "receipt email",
                 "billing email", "notification email",
-                "alternate email", "alternative email")
+                "alternate email", "alternative email",
+                "parent email", "guardian email",
+                "spouse email", "partner email",
+                "manager email", "for otp", "otp phone",
+                "phone for otp",
+                # crazy177: backup/admin identifiers are not
+                # the account's own login identifier.
+                "backup email", "admin email",
+                "admin username", "admin user name",
+                # crazy213: a new/choose-username field is
+                # account creation, and an email/username
+                # qualified by its purpose (for recovery /
+                # receipts / admin) is not the login id.
+                "new username", "choose username",
+                "create username", "for recovery",
+                "for receipts", "for admin", "for billing",
+                "for notifications",
+                # crazy233: Devanagari new-username is the
+                # same account-creation field.
+                "नवीन वापरकर्ता", "नया उपयोगकर्ता",
+                "नवीन ईमेल", "नया ईमेल",
+                # crazy267: OTP/code/card fields are other
+                # secrets' fields, never the username's --
+                # the unlabelled-field fallback offered the
+                # vault username to a lone OTP/PIN box.
+                "otp", "one time code", "verification code",
+                "card number", "card code", "cvv", "cvc",
+                "passcode",
+                # crazy272: Aadhaar/account-number/password
+                # fields are other secrets' fields, never
+                # the username's.
+                "aadhaar", "aadhar", "account number",
+                "password",
+                # crazy288: passport and recovery/backup
+                # code/contact fields are other secrets'
+                # fields, never the username's.
+                "passport", "recovery", "backup",
+                # crazy305: finance/identity/security-
+                # answer fields are never the username's.
+                "salary", "bank balance", "credit score",
+                "pnr", "employee id", "roll number", "uan",
+                "demat", "folio", "cheque", "passbook",
+                "insurance policy", "student id",
+                "hall ticket", "latitude", "longitude",
+                "billing address", "delivery address",
+                "place of birth", "first school",
+                "pet name", "favourite teacher",
+                "favorite teacher", "mother maiden",
+                "security answer", "date of birth",
+                "ssh key", "locker", "marksheet",
+                # crazy323: payroll/identity/vehicle/legal/
+                # education/travel/health/contact/finance/
+                # credential/security-question fields are other
+                # identifiers' fields, never the credential's,
+                # even masked or labelled as the login field.
+                "ctc", "voter", "ration", "driving licence",
+                "driving license", "imei", "mac address",
+                "offer letter", "bank account", "flat number",
+                "permanent address", "github token",
+                "database url", "refresh token", "puk",
+                "payroll", "live location", "exam score",
+                "boarding pass", "electricity bill",
+                "insurance claim", "blood pressure", "therapy",
+                "emergency contact", "hra", "chassis",
+                "transcript", "report card", "school name",
+                "college id", "hostel", "postal address",
+                "primary phone", "azure key", "stripe key",
+                "redis", "esim", "train ticket",
+                "amazon order", "gate pass", "gas bill", "bsb",
+                "timesheet", "leave balance", "gratuity",
+                "current account", "ppf", "home loan",
+                "rent agreement", "fir number",
+                "birth certificate", "farmer", "mother name",
+                "father name", "nominee", "heart rate",
+                "sleep data", "diagnosis", "warranty",
+                "claim number", "library card", "society name",
+                "landline", "discord", "password question",
+                "secret question", "first pet", "birth city",
+                "childhood street",
+             # crazy341: admit/fee/scholarship/pmjay/
+                # hotel/metro/fastag/health-report/netbanking/
+                # premium/gst/udyam/family-name/signal/apple/
+                # google/native/resignation/form16/puc/meter/
+                # wallet/loyalty/tuition/flyer fields are other
+                # identifiers' fields, never the credential's.
+             "admit card", "bonafide", "fee receipt",
+                "scholarship", "pmjay", "hotel booking",
+                "metro card", "fastag", "vaccination",
+                "blood sugar", "spo2", "cholesterol",
+                "ultrasound", "ct scan", "netbanking",
+                "insurance premium", "gst", "udyam",
+                "wife name", "husband name", "signal number",
+                "apple id", "google account", "native place",
+                "resignation", "form 16", "puc", "meter number",
+                "wallet balance", "loyalty", "tuition fee",
+                "frequent flyer")
     scored = []
     for index, e in enumerate(_elements(obs)):
         if _etype(e) not in ("email", "text", "tel", "") or \
@@ -534,7 +872,19 @@ def _username_field(obs: Observation) -> Optional[Element]:
             continue
         label = _normalise_page_text(_elabel(e))
         identity = _field_identity(e)
-        if any(word in identity for word in excluded):
+        if any(word in identity for word in excluded) or \
+                re.search(r"\b(?:pin|mpin|pan)\b", identity):
+            continue
+        # A qualified autocomplete names another field
+        # (one-time-code/new-password/cc-name/current-
+        # password): the vault username never goes there.
+        # tel is the phone-login identifier only when the
+        # label itself says phone/mobile.
+        _ac = _autocomplete_field(e)
+        if _ac not in ("", "off", "on", "username",
+                       "email") and not (
+                _ac == "tel" and any(
+                    w in label for w in ("phone", "mobile"))):
             continue
         score = None
         for rank, words in enumerate((
@@ -559,7 +909,11 @@ def _username_field(obs: Observation) -> Optional[Element]:
                 and _erole(e) in ("input", "textbox") \
                 and _field_usable(e) and not any(
                     word in _field_identity(e)
-                    for word in excluded):
+                    for word in excluded) and not re.search(
+                    r"\b(?:pin|mpin|pan)\b",
+                    _field_identity(e)) and \
+                _autocomplete_field(e) in (
+                    "", "off", "on", "username", "email"):
             return e
     return None
 

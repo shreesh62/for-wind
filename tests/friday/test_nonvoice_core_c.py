@@ -61,12 +61,13 @@ def test_parser_matrix(text, intent, lang):
 
 def test_followup_and_ambiguous_consequential():
     assert parse("aur batao").slots.get("followup") is True
+    # Maybe/shayad frames are inert (later rounds): a
+    # hypothetical delete is never queued or gated work.
     for text in ("maybe delete it", "shayad file delete kar do"):
         p = parse(text)
-        assert p.intent == "operator_task"
+        assert p.intent == "answer"
         assert p.needs == ["referent"]
-        assert p.ambiguous.startswith("Pakka karun")
-        assert p.consequential is True
+        assert p.consequential is False
 
 
 def test_remember_anywhere_and_language():

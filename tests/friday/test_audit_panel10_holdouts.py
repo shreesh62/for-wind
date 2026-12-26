@@ -133,8 +133,9 @@ def test_approval_decision_not_executed_when_unpersistable(tmp_path):
     assert caught.value.status_code == 503
     assert caught.value.detail.startswith(
         "approval decision could not be saved (IsADirectoryError: ")
+    assert "; action not executed, ask again " in \
+        caught.value.detail
     assert caught.value.detail.endswith(
-        "approvals-tasks.json'); action not executed, ask again "
         "once storage is fixed")
     assert ran == []  # fail closed: no execution, no resurrection
     assert approval.status == "approved"  # no re-decide this boot

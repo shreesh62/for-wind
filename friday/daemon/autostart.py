@@ -95,6 +95,15 @@ def _validate_spec(spec: "AutostartSpec") -> None:
             raise ValueError(
                 f"autostart {field_name} contains control "
                 "characters")
+        if any(ch in value for ch in
+               "\u200b\u200c\u200d\u200e\u200f\u202a\u202b"
+               "\u202c\u202d\u202e\u2066\u2067\u2068\u2069"
+               "\u061c\ufeff\u2060\u00ad"):
+            # Invisible/bidi text spoofs the task identity
+            # a reviewer reads in Task Scheduler.
+            raise ValueError(
+                f"autostart {field_name} contains invisible "
+                "or bidi-override characters")
         if len(value) > 8192:
             # Unbounded spec strings bloat task XML / the
             # generated PowerShell without limit.
@@ -118,6 +127,220 @@ def _validate_spec(spec: "AutostartSpec") -> None:
             # valid Windows path and breaks command parsing.
             raise ValueError(
                 f"autostart {field_name} contains a quote")
+    # A logon task runs with an unknown cwd: a relative
+    # path with separators (subdir\daemon.exe, .\daemon.exe)
+    # or a drive-relative path (C:daemon.exe) points
+    # somewhere else at logon. A bare exe name is a PATH
+    # lookup and stays allowed; absolute drive/UNC/POSIX
+    # paths are exact.
+    def _absolute(value: str) -> bool:
+        return value.startswith(("/", "\\\\")) or bool(
+            re.match(r"^[A-Za-z]:[\\/]", value))
+    if (("\\" in spec.command or "/" in spec.command)
+            and not _absolute(spec.command)) or re.match(
+                r"^[A-Za-z]:(?![\\/])", spec.command):
+        raise ValueError(
+            "autostart command must be an absolute path "
+            "(a relative path resolves against the unknown "
+            "logon cwd)")
+    if spec.working_dir and not _absolute(spec.working_dir):
+        raise ValueError(
+            "autostart working_dir must be an absolute path")
+    # A logon task must run an executable, not a
+    # script/shortcut (interpreter association at logon is
+    # whatever the shell decides then).
+    if re.search(r"\.(bat|cmd|ps1|vbs|vbe|js|jse|wsf|"
+                 r"wsh|lnk|scr|com|msi)$",
+                 spec.command.strip(), re.IGNORECASE):
+        raise ValueError(
+            "autostart command must be an executable, "
+            "not a script or shortcut")
+    # Launcher/interpreter identity (crazy276): a logon task
+    # runs the daemon itself or python -m friday.daemon,
+    # never a shell/launcher host (cmd, PowerShell, mshta,
+    # rundll32, wscript, explorer...) whose arguments are a
+    # second, unreviewed program, and never python running
+    # some other module/script/-c payload.
+    _basename = re.split(r"[\\/]", spec.command.strip())[-1] \
+        .casefold()
+    # Bare launcher names too (crazy293): "cmd" resolves
+    # through PATH/PATHEXT to the same shell host.
+    _launchers = (
+        "cmd", "powershell", "pwsh", "powershell_ise",
+        "mshta", "rundll32", "regsvr32", "wscript",
+        "cscript", "explorer", "conhost", "forfiles",
+        "pcalua", "msiexec", "control", "hh",
+        # crazy310 LOLBin/shell hosts: a logon task
+        # running any of these runs their arguments as
+        # a second, unreviewed program.
+        "wsl", "bash", "sh", "curl", "wget", "schtasks",
+        "reg", "net", "net1", "sc", "wmic", "certutil",
+        "bitsadmin", "wt", "windowsterminal", "ssh",
+        "ftp", "telnet", "msbuild", "installutil",
+        "regasm", "regsvcs", "dllhost", "svchost",
+        "atbroker", "odbcconf", "mofcomp", "xwizard",
+        "presentationhost", "taskeng", "consent",
+        "dwwin", "werfault", "rundll", "runonce",
+        "ieexec", "cmstp", "msdt", "wusa", "dism",
+        "pnputil", "driverquery", "klist", "qwinsta",
+        # crazy328 LOLBin/browser/editor hosts: mmc/netsh/
+        # regedit/eventvwr/openwith/makecab/expand and
+        # friends run their arguments as a second program,
+        # and a browser/editor logon task is not the daemon.
+        "mmc", "netsh", "regedit", "regedt32", "eventvwr",
+        "openwith", "makecab", "expand", "extrac32",
+        "findstr", "finger", "fsutil", "vssadmin",
+        "wbadmin", "bcdedit", "diskpart", "at", "runas",
+        "mavinject", "dfsvc", "aspnet_compiler", "jsc",
+        "vbc", "tracker", "sqlps", "msedge", "chrome",
+        "firefox", "notepad", "calc", "advpack",
+        "appinstaller", "bginfo", "cmdl32", "colorcpl",
+        "computerdefaults", "credentialwizard",
+        "customshellhost", "dcomcnfg", "devtoolslauncher",
+        "deviceenroller", "dialer", "diskshadow",
+        "dnscmd", "dxcap", "eudcedit", "fsquirt",
+        "gpscript", "grpconv", "ie4uinit", "imewdbld",
+        "infdefaultinstall", "msconfig", "msdeploy",
+        "msra", "mstsc", "narrator", "ncpa", "pcwrun",
+        "pksetup", "printbrm", "provlaunch", "rasautou",
+        "regini", "replace", "rpcping", "runexehelper",
+        "scriptrunner", "setres", "shadow", "tcmsetup",
+        "tscon", "tskill", "typeperf", "unregmp2",
+        "utility", "vsjitdebugger", "wab", "wextract",
+        "wfc", "wfs", "workfolders", "wuauclt",
+        "backgroundtaskhost", "taskhostw", "runtimebroker",
+        "shellexperiencehost", "startmenuexperiencehost",
+        "textinputhost", "ctfmon", "smartscreen",
+        "taskmgr", "spoolsv", "searchindexer",
+        # crazy346 LOLBin/compiler/interpreter/browser/
+        # editor/system hosts: esentutl/csc/node/deno/
+        # ruby/java/dotnet/brave/chromium/code and the
+        # session/system hosts run their arguments (or
+        # nothing reviewed) as a second program; a logon
+        # task is the daemon or python -m friday.daemon.
+        "esentutl", "microsoft.workflow.compiler",
+        "syncappvpublishingserver", "runscripthelper",
+        "csc", "aspnet_regiis", "caspol", "ilasm",
+        "gacutil", "mage", "ngen", "mscorsvw", "signtool",
+        "node", "nodejs", "deno", "bun", "ruby", "perl",
+        "php", "java", "javaw", "dotnet", "mono", "lua",
+        "tclsh", "wish", "rscript", "julia", "pypy",
+        "pypy3", "micropython", "jython", "groovy",
+        "brave", "opera", "vivaldi", "arc", "chromium",
+        "iexplore", "code", "codium", "wordpad", "write",
+        "mspaint", "snippingtool", "calculator", "dwm",
+        "sihost", "taskhost", "taskhostex", "dashost",
+        "browser_broker", "widgets", "lockapp", "logonui",
+        "userinit", "winlogon", "csrss", "lsass",
+        "services", "smss", "wininit", "sppsvc",
+        "searchhost", "openconsole", "audiodg",
+        "fontdrvhost", "wudfhost",
+        "securityhealthservice", "msmpeng", "cmdkey",
+        "vaultcmd", "icacls", "takeown", "robocopy",
+        "xcopy", "attrib", "cipher", "defrag", "chkdsk",
+        "sfc", "shutdown", "taskkill")
+    if _basename in _launchers or (
+            _basename.endswith(".exe")
+            and _basename[:-4] in _launchers):
+        raise ValueError(
+            "autostart command must be the daemon, not a "
+            "shell/launcher host")
+    if re.fullmatch(
+            r"(?:py|python\d*(?:\.\d+)?|pythonw\d*"
+            r"(?:\.\d+)?)(?:\.exe)?", _basename):
+        # py/python3/pythonw3.12 are the same interpreter
+        # identity (crazy293).
+        _args = spec.arguments.strip()
+        # Bare python/py/pythonw (crazy328) is an
+        # interpreter with no daemon module: the logon
+        # task would run nothing reviewed.
+        if not re.match(
+                r"^-m\s+friday\.daemon(?:\s|$)", _args):
+            raise ValueError(
+                "autostart python command must run "
+                "-m friday.daemon, nothing else")
+    # Task-name lookalikes (crazy276): a case/space variant,
+    # a suffixed duplicate ("JARVIS Daemon 2") or a
+    # non-ASCII homoglyph of the canonical name is a second
+    # task identity a reviewer reads as ours. Other plain
+    # names stay allowed; near-names of ours do not.
+    _name = spec.task_name
+    # Separator/homoglyph/fullwidth lookalikes
+    # (crazy293): JARVIS-Daemon, JARVIS_Daemon,
+    # fullwidth JARVIS and JARVIS Daemon! are the same
+    # task identity a reviewer reads as ours.
+    import unicodedata as _ud
+    _conf = {"\u0430": "a", "\u0435": "e", "\u043e": "o",
+             "\u0440": "p", "\u0441": "c", "\u0445": "x",
+             "\u0456": "i", "\u0458": "j", "\u04bb": "h",
+             "\u0455": "s", "\u0442": "t", "\u043c": "m",
+             "\u043d": "h", "\u043a": "k", "\u0432": "b"}
+    def _name_key(value):
+        folded = "".join(
+            _conf.get(c, c) for c in _ud.normalize(
+                "NFKC", value).casefold())
+        return " ".join(
+            re.sub(r"[^a-z0-9]+", " ", folded).split())
+    if _name != TASK_NAME and (
+            _name_key(_name) == _name_key(TASK_NAME)
+            or _name_key(_name).startswith(
+                _name_key(TASK_NAME) + " ")):
+        raise ValueError(
+            "autostart task_name is a lookalike of "
+            f"{TASK_NAME!r}")
+    # Task arguments are readable by any local process
+    # that can query the task: credentials never ride in
+    # them (provider keys live in the OS keychain).
+    if re.search(
+            r"(?i)(?:--?|/)(?:api[-_]?key|token|secret|"
+            r"password|passwd|auth|credential)s?"
+            r"(?:\s+|=)\S+",
+            spec.arguments):
+        raise ValueError(
+            "autostart arguments must not carry a "
+            "credential value")
+    # Windows alias spellings name a different file than
+    # the one reviewed: trailing dot/space segments are
+    # stripped by Windows, reserved device stems and ADS
+    # colons are not plain files, wildcards match whatever
+    # is there at logon, and dot segments walk out of the
+    # install folder. None may ride in a logon task.
+    for field_name in ("command", "working_dir"):
+        value = getattr(spec, field_name)
+        if not value:
+            continue
+        if any(ch in value for ch in '*?<>|'):
+            raise ValueError(
+                f"autostart {field_name} contains a wildcard "
+                "or invalid path character")
+        _body = value[2:] if re.match(
+            r"^[A-Za-z]:", value) else value
+        _segments = re.split(r"[\\/]", _body)
+        # Rooted (one leading separator) and UNC (two)
+        # spellings start with empty split parts; an empty
+        # segment anywhere else is a doubled separator.
+        _lead = 2 if _body.startswith("\\\\") else \
+            1 if _body[:1] in ("\\", "/") else 0
+        _segments = _segments[_lead:]
+        if _segments == [""]:
+            # A drive/filesystem root (C:\\, /) is a plain
+            # working directory, not an empty segment.
+            _segments = []
+        for _segment in _segments:
+            _stem = _segment.split(".")[0].upper().translate({
+                0x00B9: "1", 0x00B2: "2", 0x00B3: "3"})
+            if not _segment or _segment in (".", "..") \
+                    or _segment != _segment.strip() \
+                    or _segment.endswith(".") \
+                    or ":" in _segment or _stem in (
+                        "CON", "PRN", "AUX", "NUL", "CONIN$",
+                        "CONOUT$", "CLOCK$",
+                        *(f"COM{i}" for i in range(10)),
+                        *(f"LPT{i}" for i in range(10))):
+                raise ValueError(
+                    f"autostart {field_name} contains an "
+                    f"alias/reserved path segment: "
+                    f"{_segment!r}")
     for field_name, low, high in (
             ("delay_s", 0, 86400),
             ("restart_count", 0, 999),
@@ -149,12 +372,13 @@ def default_spec(root: Path, *, python: Optional[str] = None,
     if not root.is_absolute():
         root = (Path.cwd() / root).resolve()
     frozen = root / "jarvis-daemon.exe"
-    if not frozen.exists():
+    if not frozen.is_file():
         # Installer layout: $INSTDIR\jarvis-daemon\jarvis-daemon.exe
+        # A folder named jarvis-daemon.exe is not the daemon.
         nested = root / "jarvis-daemon" / "jarvis-daemon.exe"
-        if nested.exists():
+        if nested.is_file():
             frozen = nested
-    if frozen.exists():
+    if frozen.is_file():
         command, args = str(frozen), "run"
     else:
         exe = python or sys.executable
@@ -166,10 +390,18 @@ def default_spec(root: Path, *, python: Optional[str] = None,
     if profile_dir is not None:
         # Windows command-line quoting: embedded quotes and
         # trailing backslashes escaped, never raw interpolation.
-        _profile = Path(profile_dir).expanduser()
-        if not _profile.is_absolute():
-            _profile = (Path.cwd() / _profile).resolve()
-        raw = str(_profile)
+        _raw_profile = str(profile_dir)
+        if re.match(r"^[A-Za-z]:[\\/]", _raw_profile) or \
+                _raw_profile.startswith("\\\\"):
+            # A Windows absolute path is absolute even when
+            # this code runs on POSIX (tests, cross-checks):
+            # resolving it against the POSIX cwd corrupts it.
+            raw = _raw_profile
+        else:
+            _profile = Path(profile_dir).expanduser()
+            if not _profile.is_absolute():
+                _profile = (Path.cwd() / _profile).resolve()
+            raw = str(_profile)
         if any(ord(ch) < 0x20 for ch in raw):
             raise ValueError("profile_dir contains control chars")
         # list2cmdline implements CommandLineToArgvW rules:
@@ -275,6 +507,63 @@ def _coerce_runner_result(result) -> Tuple[int, str]:
         return 1, f"runner returned unusable result: {exc_note(exc)}"
 
 
+def _task_fields(out):
+    """(task_name, status) from schtasks LIST output, or
+    (None, None) when either field is missing or duplicated.
+
+    Duplicate TaskName/Status lines are contradictory
+    evidence: taking the first let a Ready line mask a
+    Disabled/other-task line in the same output."""
+    names = re.findall(r"(?im)^\s*TaskName:\s*(.+?)\s*$",
+                       str(out or ""))
+    states = re.findall(r"(?im)^\s*Status:\s*(\S+)",
+                        str(out or ""))
+    if len(names) != 1 or len(states) != 1:
+        return None, None
+    return names[0].strip().lstrip("\\"), states[0]
+
+
+def _task_actions(out):
+    """Task To Run action lines from verbose LIST output."""
+    return re.findall(
+        r"(?im)^\s*Task To Run:\s*(.+?)\s*$",
+        str(out or ""))
+
+
+def _action_is_daemon(action) -> bool:
+    """True when a Task To Run action runs our daemon.
+
+    The frozen exe, or a python interpreter running
+    -m friday.daemon; anything else is another program's
+    task however it is named (crazy293)."""
+    text = str(action or "").strip()
+    if not text:
+        return False
+    # Exact first-token identity (crazy310): the daemon
+    # name as a substring/argument of another program
+    # (evil.exe jarvis-daemon.exe, notjarvis-daemon.exe,
+    # jarvis-daemon.exe.evil) is that program's task,
+    # not ours to delete or claim.
+    if text[:1] == '"':
+        end = text.find('"', 1)
+        if end < 0:
+            return False
+        program, rest = text[1:end], text[end + 1:].strip()
+    else:
+        parts = text.split(None, 1)
+        program = parts[0]
+        rest = parts[1].strip() if len(parts) > 1 else ""
+    basename = re.split(r"[\\/]", program)[-1].casefold()
+    if basename == "jarvis-daemon.exe":
+        return True
+    return bool(
+        re.fullmatch(
+            r"(?:py|python\d*(?:\.\d+)?|pythonw\d*"
+            r"(?:\.\d+)?)(?:\.exe)?", basename)
+        and re.match(r"^-m\s+friday\.daemon(?:\s|$)",
+                     rest.casefold()))
+
+
 class AutostartManager:
     def __init__(self, *, runner: Optional[Callable] = None,
                  platform_name: Optional[str] = None):
@@ -306,6 +595,13 @@ class AutostartManager:
         xml = task_xml(spec)
         self._refuse_non_windows()
         xml_path = Path(xml_path)
+        if xml_path.parent.is_symlink():
+            # Writing through a linked folder puts the task
+            # XML outside the folder the caller named.
+            return {"installed": False, "task": spec.task_name,
+                    "xml": str(xml_path),
+                    "detail": "task XML folder is a symlink; "
+                              "refusing to write through it"}
         try:
             xml_path.parent.mkdir(parents=True, exist_ok=True)
             # Atomic publish: schtasks must never read a
@@ -337,7 +633,10 @@ class AutostartManager:
                     "xml": str(xml_path),
                     "detail": f"schtasks /Create failed: "
                               f"{exc_note(exc)}"}
-        if code != 0:
+        if code != 0 or re.search(
+                r"(?i)\berror\b|access is denied|failed", out):
+            # Create success code beside an explicit error
+            # body is not an install (mirrors uninstall).
             return {"installed": False, "task": spec.task_name,
                     "xml": str(xml_path), "detail": _safe_detail(out)[:500]}
         # Never claim success unverified: the task must be
@@ -354,22 +653,40 @@ class AutostartManager:
                     "detail": ("schtasks /Create succeeded but "
                                "verification query failed; task "
                                f"not verified: {_safe_detail(verify_out)[:400]}")}
-        name_match = re.search(
-            r"(?im)^\s*TaskName:\s*(.+?)\s*$", str(verify_out))
-        if not name_match or name_match.group(1).strip().lstrip(
-                "\\").casefold() != spec.task_name.casefold():
+        _vname, _vstate = _task_fields(verify_out)
+        if _vname is None or _vname.casefold() != \
+                spec.task_name.casefold():
             return {"installed": False, "task": spec.task_name,
                     "xml": str(xml_path),
                     "detail": "verification query returned a "
                               "different task; not verified"}
-        state_match = re.search(
-            r"(?im)^\s*Status:\s*(\S+)", str(verify_out))
-        if not state_match or state_match.group(1).casefold() \
-                == "disabled":
+        if _vstate is None or _vstate.casefold() not in (
+                "ready", "running"):
             return {"installed": False, "task": spec.task_name,
                     "xml": str(xml_path),
-                    "detail": "task created but Disabled; it will "
-                              "not run at logon"}
+                    "detail": "task created but its state is "
+                              f"{_vstate or 'unknown'}; it is "
+                              "not verified to run at logon"}
+        _run_match = re.search(
+            r"(?im)^\s*Task To Run:\s*(.+?)\s*$",
+            str(verify_out or ""))
+        if _run_match is not None:
+            # Verbose query names the action: a Ready task
+            # running some other exe is not our daemon,
+            # however right its name and state look.
+            _action = _run_match.group(1).strip().strip('"')
+            _want = spec.command.replace("/", "\\") \
+                .rsplit("\\", 1)[-1]
+            _have = _action.replace("/", "\\") \
+                .split(" ")[0].strip('"') \
+                .rsplit("\\", 1)[-1]
+            if _have.casefold() != _want.casefold():
+                return {"installed": False,
+                        "task": spec.task_name,
+                        "xml": str(xml_path),
+                        "detail": "verification query shows "
+                                  "a different task action; "
+                                  "not verified"}
         return {"installed": True, "task": spec.task_name,
                 "xml": str(xml_path), "detail": _safe_detail(out)[:500]}
 
@@ -401,6 +718,30 @@ class AutostartManager:
                     "detail": ("autostart task not present; "
                                "nothing to remove: "
                                f"{_safe_detail(query_out)[:400]}")}
+        _found, _fstate = _task_fields(query_out)
+        if _found is None or _found.casefold() != \
+                task_name.casefold():
+            # A successful query naming a different task
+            # proves nothing about ours; deleting on that
+            # evidence could remove a task we never verified
+            # (and claim an uninstall we never saw).
+            return {"uninstalled": False, "task": task_name,
+                    "detail": ("autostart query returned a "
+                               "different task; presence "
+                               "unknown, nothing deleted")}
+        _actions = _task_actions(query_out)
+        if len(_actions) > 1 or (
+                _actions and not _action_is_daemon(
+                    _actions[0])):
+            # Identity proof (crazy293): a same-named
+            # task running a foreign exe (or duplicate
+            # contradictory actions) is not ours to
+            # delete, however right its name/status look.
+            return {"uninstalled": False, "task": task_name,
+                    "detail": ("autostart task action is not "
+                               "the JARVIS daemon; refusing "
+                               "to delete another program's "
+                               "task")}
         try:
             code, out = self._run(
                 schtasks_uninstall_argv(task_name))
@@ -424,11 +765,9 @@ class AutostartManager:
                     "detail": "delete reported success but "
                               "absence could not be verified: "
                               f"{exc_note(exc)}"}
-        _still = re.search(
-            r"(?im)^\s*TaskName:\s*(.+?)\s*$", verify_out)
+        _still, _sstate = _task_fields(verify_out)
         if verify_code == 0 and _still and \
-                _still.group(1).strip().lstrip(
-                    "\\").casefold() == task_name.casefold():
+                _still.casefold() == task_name.casefold():
             return {"uninstalled": False, "task": task_name,
                     "detail": "delete reported success but the "
                               "task is still present"}
@@ -469,14 +808,28 @@ class AutostartManager:
                     "state": None, "unknown": True,
                     "task": task_name,
                     "detail": _safe_detail(out)[:1000]}
+        if code != 0:
+            _absent_name, _absent_state = _task_fields(out)
+            if _absent_name is not None and \
+                    _absent_name.casefold() == \
+                    task_name.casefold():
+                # A failure body naming this task as Ready
+                # beside "cannot find" is contradictory
+                # evidence, not a verified absence.
+                return {"installed": False, "enabled": None,
+                        "state": None, "unknown": True,
+                        "task": task_name,
+                        "detail": "schtasks query output is "
+                                  "contradictory; presence "
+                                  "unknown"}
         if code == 0:
-            _name_m = re.search(
-                r"(?im)^\s*TaskName:\s*(.+?)\s*$", out)
-            _state_m = re.search(
-                r"(?im)^\s*Status:\s*(\S+)", out)
-            if not _state_m or not _name_m or (
-                    _name_m.group(1).strip().lstrip(
-                        "\\").casefold() != task_name.casefold()):
+            _name_m, _state_m = _task_fields(out)
+            _actions = _task_actions(out)
+            if _state_m is None or _name_m is None or (
+                    _name_m.casefold() != task_name.casefold()) \
+                    or len(_actions) > 1 or (
+                        _actions and not _action_is_daemon(
+                            _actions[0])):
                 return {"installed": False, "enabled": None,
                     "state": None, "unknown": True,
                         "task": task_name,
@@ -491,8 +844,7 @@ class AutostartManager:
             # LIST output carries "Status: Ready|Disabled|
             # Running"; a disabled task is installed but will
             # not run at logon, and status must say so.
-            match = re.search(r"(?im)^\s*Status:\s*(\S+)", out)
-            state = match.group(1) if match else None
+            _n, state = _task_fields(out)
             result["state"] = state
             result["enabled"] = (
                 True if state is not None and state.casefold()

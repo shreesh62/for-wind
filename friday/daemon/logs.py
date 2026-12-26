@@ -939,3 +939,29 @@ def setup_daemon_logging(log_dir: Path, *, max_bytes: int = 2_000_000,
                    for f in root_handler.filters):
             root_handler.addFilter(RedactingFilter())
     return logger
+
+
+def close_daemon_logging() -> None:
+    """Close and detach the daemon.log file handler.
+
+    Windows cannot delete/rename a profile directory while
+    daemon.log is open (WinError 32); POSIX masks that.
+    Daemon stop and panel close call this so restart,
+    upgrade and temp-profile cleanup work on Windows.
+    Foreign handlers are never touched.
+    """
+    for owner in (logging.getLogger("jarvis.daemon"),
+                  logging.getLogger("jarvis")):
+        for existing in list(owner.handlers):
+            ours = getattr(
+                existing, "_jarvis_daemon_log",
+                False) is True
+            legacy = isinstance(
+                existing, RotatingFileHandler) and \
+                existing.baseFilename.endswith("daemon.log")
+            if ours or legacy:
+                owner.removeHandler(existing)
+                try:
+                    existing.close()
+                except Exception:  # noqa: BLE001
+                    pass

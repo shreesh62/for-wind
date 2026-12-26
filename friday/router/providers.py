@@ -72,14 +72,32 @@ def _identity_text(*values) -> str:
         text = value
         if "://" in text:
             parsed = _urlparse(text)
-            text = f"{parsed.hostname or ''} {parsed.path or ''}"
+            # Query/fragment/userinfo carry upstream
+            # identity too (crazy293):
+            # proxy.example/v1?provider=groq and
+            # groq@proxy.example are Groq routes however
+            # clean the host/path look.
+            text = " ".join((
+                parsed.hostname or "", parsed.path or "",
+                parsed.query or "", parsed.fragment or "",
+                parsed.username or ""))
         for _ in range(3):
             decoded = unquote(text)
             if decoded == text:
                 break
             text = decoded
         parts.append(text)
-    return _canon(" ".join(parts)).replace("_", "")
+    # Homoglyph fold (crazy293): a Cyrillic lookalike id
+    # is the same identity a reviewer reads.
+    _conf = {"\u0430": "a", "\u0435": "e", "\u043e": "o",
+             "\u0440": "p", "\u0441": "c", "\u0445": "x",
+             "\u0456": "i", "\u0458": "j", "\u04bb": "h",
+             "\u0455": "s", "\u0442": "t", "\u043c": "m",
+             "\u043d": "h", "\u043a": "k", "\u0432": "b",
+             "\u0433": "r", "\u0443": "y"}
+    folded = "".join(
+        _conf.get(c, c) for c in " ".join(parts).lower())
+    return _canon(folded).replace("_", "")
 
 
 def provider_identity_has(token: str, *values) -> bool:

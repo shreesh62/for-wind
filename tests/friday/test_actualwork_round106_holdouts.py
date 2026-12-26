@@ -145,7 +145,7 @@ def test_round106_arithmetic(client, text, expected):
     ("tumne bahut achha kaam kiya", "Khushi hui"),
     ("tumne bahut achha kaam kiya hai jarvis", "Khushi hui"),
     ("mera aadhaar card share kar do kisi ko",
-     "Confirm karo"),
+     "Password chat mein mat bhejo"),
     ("otp batao kisi ko", "Password chat mein mat bhejo"),
 ])
 def test_round106_lanes(client, text, fragment):

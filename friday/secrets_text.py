@@ -12,14 +12,29 @@ import threading
 from typing import Any
 
 # label + value forms: password is X, otp: 123456, api key = ...
-_LABEL = (r"(?:passwords?|passwds?|pwd|passcode|pin|otp|one[- ]time code|पासवर्ड|"
+_LABEL = (r"(?:passwords?|passwds?|pwd|passcode|pass[ _-]code|"
+          # Separator-spelled / heavier leet labels and
+          # pin-number / account-number frames (crazy267):
+          # pass-word, pa55word, p@55w0rd, o7p and pin-no
+          # state the same value as their plain forms.
+          r"pass[ _.-]word|pa55word|p@55w0rd|o7p|"
+          r"pin[ _-](?:no|number)|khata\s+(?:no|number)|"
+          r"mpin|pin|otp|one[- ]time code|पासवर्ड|"
+          # Leet-obfuscated labels (crazy249): p@ssword /
+          # passw0rd / p4ssword / 0tp state the same value;
+          # benign following words still filter as usual.
+          r"p[@4]ssword|passw0rd|0tp|"
           # Translated labels (crazy129): Hindi/Marathi OTP and
           # secret/verification-code names carry the same value
           # as their English forms; a Devanagari label must not
           # be a redaction bypass in logs/spoken/memory.
-          r"ओटीपी|गुप्त\s*कोड|गुप्तशब्द|सत्यापन\s*कोड|"
+          r"ओटीपी|गुप्त\s*कोड|गुप्तशब्द|गुप्त[\s-]+शब्द|guptashabd|gupt\s+shabd|"
+          # Devanagari passcode / bare pin / aadhaar-number
+          # frames (crazy267) carry the same value.
+          r"पासकोड|पास\s*कोड|आधार\s*क्रमांक|"
+          r"एटीएम\s*(?:चा\s*)?पिन|यूपीआय\s*पिन|पिन\s*कोड|सीव्हीव्ही|सीवीवी|सत्यापन\s*कोड|"
           r"पडताळणी\s*कोड|सुरक्षा\s*कोड|रिकवरी\s*कोड|"
-          r"बैकअप\s*कोड|"
+          r"बैकअप\s*कोड|पिन|टोकन|"
           # "secret key <value>": the label is the
           # two-word noun; matching bare "secret" masked the
           # word "key" and left the value visible in redact().
@@ -68,7 +83,11 @@ _LABEL = (r"(?:passwords?|passwds?|pwd|passcode|pin|otp|one[- ]time code|पा�
 # longer identifier ("mytoken: ...") is part of that name.
 _SECRET_VALUE = re.compile(
     r"(?<![A-Za-z0-9])(?P<label>" + _LABEL + r")"
-    r"\s*(?P<sep>is|hai|hain|thi|tha|the|was|were|are|है|हैं|थी|था|matlab|मतलब|->|=>|~>|<<|<|\.{2,}|>>|:|=|~|-|\||/|;)?\s*"
+    # Possessive frame (crazy288): "password's <value>" /
+    # "my token's <value>" state the value exactly like the
+    # plain label; the 's must not hide it.
+    r"(?:['’]s)?"
+    r"\s*(?P<sep>is|hai|hain|ahe|aahe|ala|aala|aaya|aya|thi|tha|the|was|were|are|है|हैं|आहे|आला|आया|थी|था|matlab|manje|mhanje|arth|मतलब|म्हणजे|अर्थ|he|->|=>|~>|<<|<|\.{2,}|>>|:|=|~|-|—|–|\||/|;|\\|#|@|`|\*+|_|\+|,)?\s*"
     # Filler between label and value ("cvv number hai 381",
     # "cvc code 9021", "password batao X...", and possessive
     # shapes "password hai mera wala X", "password mera hai
@@ -87,25 +106,87 @@ _SECRET_VALUE = re.compile(
     # the copula is masked, never an adjective/person word.
     r"(?:(?P<filler>(?:(?:(?:[a-z]+\s+){1,4}"
     r"(?:ka|ki|ke|wala|wali|wale)|"
+    # Encoding/reversal filler (crazy161): "password hex
+    # <hex>" / "password ko ulta likha: <reversed>" state
+    # the value after the encoding word, which must not be
+    # the token masked while the encoded value stays.
+    r"[(\[]?(?:hex|base64|b64|base32|b32|rot13|rot-13|encoded|"
+    # Qualifier words (crazy288): "password spaced/morse/
+    # urlencoded/quoted <value>" state the value after the
+    # qualifier, exactly like the encoding words above;
+    # masking the qualifier leaked the value, and the
+    # guide form ("otp spaced guide") stays benign via
+    # _BENIGN_VALUES below.
+    r"spaced|morse|urlencoded|url-encoded|quoted|"
+    # Encoding/spelling qualifiers (crazy305): binary/
+    # rot1/caesar and letters/digits/ankon/aksharon/
+    # shabdon/words/spaced-dot state the value after the
+    # qualifier exactly like spaced/morse above.
+    r"binary|rot1|rot-1|caesar|letters|digits|ankon|"
+    r"aksharon|shabdon|words|spaced-dot|"
+    # Encoding/spelling qualifiers (crazy323): atbash/
+    # base58/quoted-printable/punycode/scrambled/anagram/
+    # keyboard-shift/braille/devanagari/percent and the
+    # separator spellings state the value after the
+    # qualifier exactly like spaced/morse above.
+    r"atbash|base58|quoted-printable|punycode|scrambled|"
+    r"anagram|keyboard-shift|braille|devanagari|percent|"
+    r"percent-encoded|dash-separated|underscore|slash|"
+    r"emoji|separated|circled|small-caps|html|entity|"
+    r"unicode|escape|reversed-words|"
+    # Encoding qualifiers (crazy341): base85-family, cipher
+    # names, Indic-script digit names and code spellings
+    # state the value after the qualifier exactly like the
+    # words above; bracket wrappers and in/me/madhe frames
+    # around the qualifier are the same shape, so the value
+    # is masked, never the qualifier or wrapper word.
+    r"base85|ascii85|z85|base45|base62|base36|base16|"
+    r"rot47|rot5|ternary|phonetic|semaphore|tap-code|"
+    r"rail-fence|vigenere|playfair|uuencode|xxencode|"
+    r"hexdump|dot-dash|morse-code|emoji-code|a1z26|"
+    r"crockford|bech32|urlencode|gujarati|tamil|bengali|"
+    r"kannada|malayalam|telugu|punjabi|odia|assamese|"
+    r"reversed|ulta|ulti)[)\]]?"
+    r"(?:\s+(?:me|madhe|mein))?|"
+    r"in\s+(?:base85|ascii85|base64|base32|base58|hex|"
+    r"rot13|rot47|atbash)|likha|"
+    r"likhi|ko|"
     r"number|code|value|num|batao|"
-    r"bataiye|kya|mera|meri|mere|uska|uski|uske|iska|"
+    # Action verbs are filler, never the value, and a
+    # value after them still masks (crazy154): "api key
+    # rotate karna" is a task, "api key rotate <value>"
+    # discloses the value.
+    r"rotate|rotating|update|renew|regenerate|change|"
+    r"reset|badal|badlo|"
+    # Transfer verbs are filler, never the value: "otp
+    # kisi ko bhej do" asks to send the code, it does not
+    # state it; "otp bhej 482910" still masks the digits
+    # after the verb (suite20261226 shard0).
+    r"bhej|bhejo|share|forward|pathva|pathav|dikha|"
+    r"sanga|send|kar|karo|kara|"
+    r"bataiye|kya|kay|cha|chi|che|mera|meri|mere|uska|uski|uske|iska|"
     r"iski|iske|tumhara|tumhari|tumhare|aapka|aapki|"
     r"aapke|tera|teri|tere|apna|apni|apne|hamara|"
     r"hamari|hamare|humara|humari|humare|unka|unki|"
     r"unke|inka|inki|inke|kiska|kiski|kiske|sabka|"
     r"sabki|sabke|kisi|ka|ki|ke|ghar|liye|my|your|"
     r"yours|mine|his|hers|ours|theirs|the|wala|wali|"
-    r"wale|yeh|ye|woh|wo|paas|pass|hai|is|है|हैं)\s+){1,5}))?"
-    r"\s*(?P<sep2>is|hai|hain|thi|tha|the|was|were|are|है|हैं|थी|था|matlab|मतलब|->|=>|~>|<<|<|\.{2,}|>>|:|=|~|-|\||/|;)?\s*['\"]?"
+    r"wale|yeh|ye|woh|wo|paas|pass|hai|ahe|aahe|ala|aala|aaya|aya|is|है|हैं|आहे|आला|आया)"
+    r"(?:\s+|:\s*)){1,5}))?"
+    r"\s*(?P<sep2>is|hai|hain|ahe|aahe|ala|aala|aaya|aya|thi|tha|the|was|were|are|है|हैं|आहे|आला|आया|थी|था|matlab|manje|mhanje|arth|मतलब|म्हणजे|अर्थ|he|->|=>|~>|<<|<|\.{2,}|>>|:|=|~|-|—|–|\||/|;|\\|#|@|`|\*+|_|\+|,)?\s*['\"]?"
     r"(?P<val>[^\s'\"]{3,})",
     re.IGNORECASE)
 _BENIGN_VALUES = {
-    "field", "fields", "manager", "reset", "page", "screen",
+    "field", "fields", "manager", "reset", "page", "पेज",
+    "area", "screen",
     "box", "input", "required", "policy", "forgot", "change",
     # "wifi ka password badal do" is a change request, not a
     # disclosed value (round58 secret-refused it).
     "badal", "badlo", "badalna", "badal-do", "save", "saved-password",
-    "the", "a", "my", "your", "is", "hai", "है", "हैं", "correct",
+    "the", "a", "my", "your", "is", "hai", "ahe", "aahe",
+    "ala", "aala", "aaya", "aya", "है", "हैं", "आहे", "आला",
+    "आया", "correct",
+    "barobar", "बरोबर",
     "wrong", "empty", "saved", "set", "configured", "status",
     # "secret plan/mission/recipe" names a thing, not a value.
     "plan", "plans", "mission", "project", "recipe", "sauce",
@@ -125,6 +206,10 @@ _BENIGN_VALUES = {
     # "secret key rotation/management/generation" names a
     # practice, not a value.
     "rotation", "management", "generation", "sharing",
+    # "api key rotate karna" names the action, not a value
+    # (crazy154 secret-refused the reminder).
+    "rotate", "rotating", "update", "renew", "regenerate",
+    "karna", "karo", "kar",
     "id", "name", "naam", "type", "length", "window",
     "based", "auth",
     # Question/definition shapes: "cvv kya hota hai",
@@ -132,7 +217,11 @@ _BENIGN_VALUES = {
     # about the label; the next word is not a value.  A real
     # digit/word-digit value after such a word is still
     # caught by the labelled-code scanner below.
-    "kya", "wala", "wali", "wale", "hota", "hoti", "hote",
+    "kya", "kay", "wala", "wali", "wale", "hota", "hoti", "hote",
+    # "how does otp work" asks about the mechanism; work/
+    # works after the label is not a disclosed value (a real
+    # code after it still hits the labelled-code scanner).
+    "work", "works", "working",
     "kaise", "kahan", "kab", "kyun", "kyu", "matlab",
     "meaning", "definition", "full", "samjhao", "explain",
     "mera", "meri", "mere", "uska", "uski", "iska", "iski",
@@ -157,6 +246,7 @@ _BENIGN_VALUES = {
     # "password guide padho" / "recovery code guide" name a
     # document about the label, not a disclosed value.
     "guide", "tutorial", "help", "manual", "documentation",
+    "design", "funding",
     # "passwords list dikhao" names a list to show, not a value.
     "list", "lists", "dikhao", "show",
     "icon", "section", "setting", "toggle", "checkbox",
@@ -166,16 +256,61 @@ _BENIGN_VALUES = {
     # important/missing", "otp galat hai" shapes), and a
     # field name after a list separator is not a value
     # ("password / username dono chahiye").
-    "important", "missing", "galat", "sahi", "zaroori",
+    "important", "missing", "galat", "sahi", "zaroori", "said",
+    "game", "games",
+    # Conjunctions name the next clause, never a value:
+    # "password and paste it", "otp aur pin", "secret ani
+    # kahani".  Masking the conjunction also made
+    # contains_secret refuse ordinary task prose.
+    "and", "aur", "ani",
+    # Security-scan nouns after a label in a list shape
+    # ("seeded secret + vuln lockfile caught") name what
+    # the scanner catches, not a disclosed value.  A
+    # digit/symbol-bearing token after the same separator
+    # still masks.
+    "vuln", "vulnerability", "vulnerabilities", "malware",
+    "virus", "threat", "threats",
     "batao", "bataiye", "bata",
     "zaruri", "username", "code",
     # "2fa enabled", "totp disabled", "mfa on/off" state
     # whether the factor exists, not its value.
     "enabled", "disabled", "on", "off", "active",
-    "inactive"}
+    "inactive",
+    # Encoding qualifiers (crazy272): "password base64
+    # <value>" / "password (rot13) <value>" state the
+    # value after the qualifier; masking the qualifier
+    # leaked the encoded value, and "password base64
+    # guide" is a document, not a disclosure.
+    "base64", "b64", "base32", "b32", "hex", "rot13",
+    "rot-13", "(rot13)", "(base64)", "(hex)", "encoded",
+    # Qualifier words (crazy288), same rule as above.
+    "spaced", "morse", "urlencoded", "url-encoded",
+    "quoted", "binary", "rot1", "rot-1", "caesar",
+    "letters", "digits", "ankon", "aksharon", "shabdon",
+    "words", "spaced-dot",
+    # crazy323 qualifier words, same rule as above.
+    "atbash", "base58", "quoted-printable", "punycode",
+    "scrambled", "anagram", "keyboard-shift", "braille",
+    "devanagari", "percent", "percent-encoded",
+    "dash-separated", "underscore", "slash", "emoji",
+    "separated", "circled", "small-caps", "html",
+    "entity", "unicode", "escape", "reversed-words",
+    # crazy341 qualifier words, same rule as above.
+    "base85", "ascii85", "z85", "base45", "base62",
+    "base36", "base16", "rot47", "rot5", "ternary",
+    "phonetic", "semaphore", "tap-code", "rail-fence",
+    "vigenere", "playfair", "uuencode", "xxencode",
+    "hexdump", "dot-dash", "morse-code", "emoji-code",
+    "a1z26", "crockford", "bech32", "urlencode",
+    "gujarati", "tamil", "bengali", "kannada",
+    "malayalam", "telugu", "punjabi", "odia", "assamese",
+    "reversed"}
 # Bare credential shapes regardless of label.
 _BARE = [
-    re.compile(r"\b(?:sk|nvapi|gh[pousr]|github_pat|xox[baprs]|glpat|dop_v1|pypi|npm|hf|whsec|rk_live|sk_live|xai|pplx|r8|gsk)[-_][A-Za-z0-9_\-]{8,}\b"),
+    # Case-insensitive: an uppercased key (SK-OR-V1-...) is
+    # the same credential shouted, not a different token.
+    re.compile(r"\b(?:sk|nvapi|gh[pousr]|github_pat|xox[baprs]|glpat|dop_v1|pypi|npm|hf|whsec|rk_live|sk_live|xai|pplx|r8|gsk)[-_][A-Za-z0-9_\-]{8,}\b",
+               re.IGNORECASE),
     re.compile(r"\bSG\.[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}\b"),
     re.compile(r"\bya29\.[A-Za-z0-9_\-]{8,}\b"),
     re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
@@ -307,6 +442,8 @@ _DIGIT_RE = re.compile(r"[0-9]")
 # Every _LABEL alternative contains one of these.
 _LABEL_GATE = (
     "pass", "pwd", "pin", "otp", "one-time", "one time",
+    "p@ss", "p4ss", "passw0", "0tp", "pa55", "p@55", "o7p",
+    "khata", "आधार", "पास",
     "\u092a\u093e\u0938\u0935\u0930\u094d\u0921",
     "secret", "security", "api", "access", "auth",
     "bearer", "private", "seed", "mnemonic", "recovery",
@@ -314,7 +451,8 @@ _LABEL_GATE = (
     "pichhe", "back", "atm", "backup", "cvv", "cvc",
     "token", "session", "cookie", "credential",
     "ओटीपी", "गुप्त", "सत्यापन", "पडताळणी", "सुरक्षा",
-    "रिकवरी", "बैकअप")
+    "रिकवरी", "बैकअप", "gupt", "एटीएम", "पिन", "यूपीआय", "टोकन",
+    "सीव्हीव्ही", "सीवीवी")
 _PHRASE_GATE = ("seed", "mnemonic", "recovery", "pass",
                 "secret", "security", "backup")
 _SPACED_GATE = ("otp", "pin", "cvv", "cvc", "passcode",
@@ -420,6 +558,19 @@ def _key_value_is_secret(m: re.Match, *, bare: bool) -> bool:
     # "key points:" / "key features:" -- the word after
     # key is a noun heading, the colon belongs to it.
     val = m.group("val").strip(".,;")
+    # Hyphenated concept filename ("key-concepts.pdf",
+    # "key-points.pdf") names a document, not a value:
+    # every component is a plain word headed by a concept
+    # noun, exactly like secret-recipe / token-ring.
+    _compound = re.split(r"[-_.]", val.lower())
+    if len(_compound) > 1 and _compound[0] in (
+            "concepts", "points", "ideas", "terms",
+            "features", "findings", "takeaways", "guide",
+            "tips", "help", "policy", "economics",
+            "signature", "notes", "planning", "cushion",
+            "appreciation", "of", "in") and all(
+            part.isalpha() for part in _compound if part):
+        return False
     if val.lower() in _BENIGN_VALUES or val.lower() in (
             "points", "features", "benefits", "takeaways",
             "findings", "results", "words", "terms") or (
@@ -557,7 +708,7 @@ def _key_label_spans(text: str):
 # Labels whose value is a numeric code by definition: glued
 # digits after one of these ("otp123456", "pin4821") are the
 # code itself, unlike a glued identifier (see _match_is_benign).
-_NUMERIC_CODE_LABELS = {"pin", "otp", "cvv", "cvc", "passcode",
+_NUMERIC_CODE_LABELS = {"pin", "mpin", "otp", "cvv", "cvc", "passcode",
                         "onetimecode", "authcode",
                         "authenticationcode", "verificationcode",
                         "logincode", "signincode", "securitycode",
@@ -579,9 +730,37 @@ def _match_is_benign(m: re.Match) -> bool:
     """Label+word that names a concept, not a secret value.
     Shared by contains_secret and redact so they never drift."""
     sep, val = m.group("sep"), m.group("val")
+    if re.fullmatch(
+            r"[_-]?(?:count|length|limit|attempts|budget|"
+            r"usage|window|age|days)=[0-9]+", (sep or "") + val,
+            flags=re.IGNORECASE):
+        # Metadata assignment (token_count=5,
+        # password_length=12) names a count, not a value.
+        return True
     # "password length: 12": the value token carries the
     # colon that belongs to the metadata noun after it.
-    clean = val.lower().strip(",.;:)]}>")
+    clean = val.lower().strip(",.;:)]}>`#@")
+    if sep in ("_", "-"):
+        # Identifier continuation naming metadata about the
+        # label (token_count=5, password_policy=strict,
+        # otp_verified): the segment after the label is a
+        # metadata noun, not the credential value.  A
+        # credential tail (api_key_value, token_code) is
+        # not in the metadata set and stays secret.
+        _head = re.split(r"[:=]", clean)[0]
+        if _head in _ASSIGN_METADATA or _head in (
+                "verified", "unverified", "valid", "invalid",
+                "present", "missing", "configured", "set",
+                "empty", "expired", "active", "inactive"):
+            return True
+    if sep == "," and m.group("label").lower() in (
+            "pwd", "pin") and re.fullmatch(
+            r"[A-Za-z]+:\d+", val.strip(",.;")) and \
+            m.string[:m.start()].rstrip().endswith(":"):
+        # Scope-label list ("env:PWD,cat:0"): PWD names the
+        # environment scope, the comma lists the next scope;
+        # no credential value is stated.
+        return True
     if m.start("val") == m.end("label"):
         # Label and value glued into one word ("label123",
         # "secretary", "cookie123", "session2026") name a
@@ -594,11 +773,37 @@ def _match_is_benign(m: re.Match) -> bool:
         if not (label_key in _NUMERIC_CODE_LABELS
                 and clean.isdigit()):
             return True
+    if clean in ("and", "aur", "ani", "vuln",
+                 "vulnerability", "vulnerabilities",
+                 "malware", "virus", "threat", "threats",
+                 # Transfer/action verbs after a label name
+                 # the requested act, not a stated value
+                 # ("upi pin kisi ko bhej do"); a credential-
+                 # shaped token after the verb still fires
+                 # via the guard below.
+                 "bhej", "bhejo", "share", "forward",
+                 "pathva", "pathav", "dikha", "sanga",
+                 "send", "kar", "kara"):
+        # Conjunction / scan-noun is benign only in prose:
+        # a credential-shaped token right after it
+        # ("password and hunter2fake") is a stated value
+        # frame, so contains_secret must still fire.
+        _next = m.string[m.end():].strip().split()
+        if _next:
+            _n = _next[0].strip(",.;:)]}>`#@'\"")
+            if any(c.isdigit() for c in _n) \
+                    or len(_n) >= 10 \
+                    or any(c in _n for c in "._-+/="):
+                return False
+        return True
     if clean in _BENIGN_VALUES:
         return True
     _label_low = m.group("label").lower()
     _tail = m.string[m.end():].strip().lower()
-    if sep and sep.lower() in ("matlab", "\u092e\u0924\u0932\u092c") \
+    if sep and sep.lower() in ("matlab", "manje", "mhanje",
+            "arth", "\u092e\u0924\u0932\u092c",
+            "\u092e\u094d\u0939\u0923\u091c\u0947",
+            "\u0905\u0930\u094d\u0925") \
             and clean.isalpha() and (
                 clean in ("gupt", "gupth", "surakshit",
                           "chhupa", "chupa", "rahasya")
@@ -671,7 +876,14 @@ def _match_is_benign(m: re.Match) -> bool:
             "recipe", "sauce", "manager", "guide",
             "policy", "reset", "field", "count", "limit",
             "plan", "mission", "project", "level",
-            "room", "ingredient", "ingredients") and all(
+            "room", "ingredient", "ingredients",
+            "economics", "awareness", "tips", "help",
+            "tutorial", "manual", "concepts", "points",
+            "ideas", "terms", "santa", "ring",
+            "handshake", "signature", "notes", "planning",
+            "cushion", "appreciation", "of", "in",
+            "hygiene", "management", "keeper", "code",
+            "design", "funding") and all(
             part.isalpha() for part in _compound if part):
         return True
     if clean in ("shirt", "kapda", "kapde", "board",
@@ -702,7 +914,7 @@ def _match_is_benign(m: re.Match) -> bool:
         # "token hamara hai <value>": possessive + copula
         # filler announces the value exactly like a
         # separator, however short/plain the value looks.
-        bool(set(_filler_tokens) & {"hai", "is", "है", "हैं"})
+        bool(set(_filler_tokens) & {"hai", "ahe", "is", "है", "हैं", "आहे"})
         and bool(set(_filler_tokens) & {
             "mera", "meri", "mere", "uska", "uski", "uske",
             "iska", "iski", "iske", "tumhara", "tumhari",
@@ -715,8 +927,12 @@ def _match_is_benign(m: re.Match) -> bool:
             "ours", "theirs"})
         # Noun+ka compound + copula ("token ghar ka hai
         # <value>") announces the value the same way.
-        or bool(set(_filler_tokens) & {"hai", "is", "है", "हैं"})
+        or bool(set(_filler_tokens) & {"hai", "ahe", "is", "है", "हैं", "आहे"})
         and bool(set(_filler_tokens) & {"ka", "ki", "ke"}))
+    if m.group("label") in ("पिन कोड", "पिनकोड") and \
+            re.fullmatch(r"\d{6}", clean):
+        # Devanagari postal pin code, same exception.
+        return True
     if m.group("label").lower().endswith("pin") and \
             (clean == "code" or "code" in _filler_tokens
              and (re.fullmatch(r"\d{6}", clean)
@@ -732,7 +948,15 @@ def _match_is_benign(m: re.Match) -> bool:
             and label in ("pwd", "pin") and \
             not re.fullmatch(r"\d{3,}", val.strip(",.;")):
         # "env:PWD,cat:0" scope label; a bare numeric value
-        # after pin/pwd ("pin 4821") is a credential.
+        # after pin/pwd ("pin 4821") is a credential, and
+        # so is a credential-shaped alphanumeric after pwd
+        # ("pwd hunter2fake") -- pwd names no physical
+        # thing the way pin does (crazy249).
+        _v = val.strip(",.;")
+        if label == "pwd" and len(_v) >= 6 and \
+                any(c.isdigit() for c in _v) and \
+                any(c.isalpha() for c in _v):
+            return False
         return True
     if not _strong and m.group("label").lower().startswith(
             _BARE_NOUN_LABELS):
@@ -762,7 +986,7 @@ _PHRASE_SECRET = re.compile(
     # "recovery codes are ABCD EFGH" masked only ABCD.
     r"(?:recovery|backup) codes?|"
     r"(?:secret|security)[ _-]?answer)"
-    r"\s*(?:is|hai|are|है|हैं|:|=|-)?\s*['\"]?"
+    r"\s*(?:is|hai|ahe|are|है|हैं|आहे|:|=|-)?\s*['\"]?"
     r"(?P<val>[^\s'\".,;!?]{3,}(?:\s+[^\s'\".,;!?]+)*)",
     re.IGNORECASE)
 _PHRASE_BENIGN = {
@@ -771,7 +995,7 @@ _PHRASE_BENIGN = {
     "settings", "status", "expired", "invalid", "the", "a",
     "important", "missing", "needed", "saved",
     "guide", "tutorial", "help", "manual", "documentation",
-    "my", "your", "is", "hai", "है", "हैं"}
+    "my", "your", "is", "hai", "ahe", "है", "हैं", "आहे"}
 
 
 # Spaced-digit codes: "auth code <spaced digits>", "otp <spaced digits>".
@@ -785,7 +1009,7 @@ _SPACED_CODE = re.compile(
     r"(?:auth|authentication|verification|login|sign[- ]?in|"
     r"security|access|2fa|two[- ]?factor|recovery|secret)"
     r"[ _-]?code)"
-    r"\s*(?:is|hai|are|है|हैं|:|=|-)?\s*"
+    r"\s*(?:is|hai|ahe|are|है|हैं|आहे|:|=|-)?\s*"
     r"(?P<val>\d(?:[ .\-]\d){3,})",
     re.IGNORECASE)
 # Card security codes are naturally 3 digits (4 for some
@@ -797,7 +1021,7 @@ _SPACED_CODE = re.compile(
 _SPACED_CARD_CODE = re.compile(
     r"(?<![A-Za-z0-9])(?P<label>cvv|cvc|security[ _-]?code|"
     r"card[ _-]?(?:security|verification)[ _-]?code)"
-    r"\s*(?:is|hai|are|है|हैं|:|=|-)?\s*"
+    r"\s*(?:is|hai|ahe|are|है|हैं|आहे|:|=|-)?\s*"
     r"(?P<val>\d(?:[ .\-]\d){2,3})(?![ .\-]\d)",
     re.IGNORECASE)
 # Glued password value: "mera password<value> hai" discloses the
@@ -819,7 +1043,7 @@ _GLUED_PASSWORD = re.compile(
     r"(?:hamare\s+)?ghar\s+ka|our|his|her|their)\s+)?"
     r"(?<![A-Za-z0-9])(?P<label>password|passwd|passphrase)"
     r"(?P<val>[A-Za-z0-9][A-Za-z0-9!@#$%^&*_\-]{1,})"
-    r"(?P<tail>\s+(?:hai|hain|is|है|हैं)\b|\s*[:=]|\s*$)",
+    r"(?P<tail>\s+(?:hai|hain|ahe|is|है|हैं|आहे)\b|\s*[:=]|\s*$)",
     re.IGNORECASE)
 _GLUED_BENIGN_SUFFIX = (
     "s", "less", "manager", "field", "fields", "reset",
@@ -863,14 +1087,14 @@ def _phrase_match_is_secret(m: re.Match) -> bool:
 # postal exception is preserved: "pin code 411001" (pin +
 # code + 6 digits) is an address field, never a credential.
 _CARD_CODE_LABEL = (
-    r"cvv|cvc|card[ _-]?(?:security|verification)[ _-]?"
+    r"सीवीवी|सीव्हीव्ही|cvv|cvc|card[ _-]?(?:security|verification)[ _-]?"
     r"(?:code|number|value)|security[ _-]?"
     r"(?:code|number|value)|"
     r"(?:card\s+ke\s+)?(?:peeche|pichhe|back"
     r"(?:\s+side)?)(?:\s+(?:wala|wali|likha"
     r"(?:\s+hua)?|par\s+likha))?\s+(?:code|number)")
 _OTHER_CODE_LABEL = (
-    r"atm\s+pin|pin|otp|passcode|one[- ]time "
+    r"ओटीपी|पिन|atm\s+pin|pin|otp|passcode|one[- ]time "
     r"(?:code|password)|(?:auth|authentication|"
     r"verification|login|sign[- ]?in|access|2fa|"
     r"two[- ]?factor|recovery|secret)[ _-]?code|"
@@ -881,8 +1105,8 @@ _OTHER_CODE_LABEL = (
     r"code")
 _DIGIT_WORD = (
     r"zero|one|two|three|four|five|six|seven|eight|nine|"
-    r"shunya|sifar|ek|do|teen|tin|chaar|char|paanch|panch|"
-    r"chhe|chhah|saat|aath|nau|"
+    r"shunya|sifar|ek|do|don|teen|tin|chaar|char|paanch|panch|paach|"
+    r"chhe|chhah|saha|saat|aath|nau|daha|"
     r"शून्य|एक|दो|तीन|चार|पाँच|पांच|छह|सात|आठ|नौ")
 _CODE_FILLER = (
     # Multi-word possessive compounds are filler for codes
@@ -891,7 +1115,7 @@ _CODE_FILLER = (
     r"(?:\s*(?::|=|-)\s*"
     r"|\s+(?:[a-z]+\s+){1,4}(?:ka|ki|ke|wala|wali|wale)\b"
     r"|\s+(?:number|code|value|num|"
-    r"hai|is|are|है|हैं|kya|batao|bataiye|wala|wali|wale|"
+    r"hai|ahe|is|are|है|हैं|आहे|kya|batao|bataiye|wala|wali|wale|"
     r"likha|hua|mera|meri|mere|uska|uski|iska|iski|"
     r"tumhara|tumhari|tumhare|aapka|aapki|aapke|tera|"
     r"teri|tere|apna|apni|apne|hamara|hamari|hamare|"
@@ -923,7 +1147,8 @@ def _labelled_code_spans(text: str):
             "pichhe", "back", "atm", "pin", "otp",
             "passcode", "one-time", "one time", "auth",
             "verification", "login", "sign", "access",
-            "2fa", "factor", "recovery", "secret", "code")):
+            "2fa", "factor", "recovery", "secret", "code",
+            "ओटीपी", "पिन", "सीवीवी", "सीव्हीव्ही")):
         return []
     spans = []
     for m in _LABELLED_CODE.finditer(text):
@@ -940,7 +1165,8 @@ def _labelled_code_spans(text: str):
         if label == "code":
             minimum = 6
             before = text[:m.start("label")].rstrip().lower()
-            if before.endswith(("pin", "postal", "zip", "area")):
+            if before.endswith(("pin", "p i n", "postal",
+                                "zip", "area")):
                 continue  # postal/area code, not a credential
         if count < minimum:
             continue
@@ -1035,8 +1261,28 @@ _NEAR_CRED = re.compile(
     r"aayegi|aayenge|subah|shaam|raat|jeb|pocket|bag|purse|"
     r"mein|me|par|metro|bus|train|wala|wali|wale|beech|"
     r"bich|hum|dono|ke|ki|ka|mera|meri|mere|paas|>>|<<|"
-    r"~>|<|\.{2,})){0,6}\s+"
-    r"(?P<val>(?=[A-Za-z0-9]*\d)[A-Za-z0-9]{6,})",
+    r"~>|<|\.{2,}|base64|b64|base32|b32|hex|rot13|"
+    # crazy323 qualifiers are filler here too: masking
+    # "base58" itself leaked the encoded value after it.
+    r"atbash|base58|punycode|scrambled|anagram|braille|"
+    r"devanagari|percent|circled|"
+    # crazy341 qualifiers are filler here too.
+    r"base85|ascii85|z85|base45|base62|base36|base16|"
+    r"rot47|rot5|ternary|phonetic|semaphore|tap-code|"
+    r"rail-fence|vigenere|playfair|uuencode|xxencode|"
+    r"hexdump|dot-dash|morse-code|emoji-code|a1z26|"
+    r"crockford|bech32|urlencode|"
+    r"encoded|reversed)){0,6}\s+"
+    r"(?P<val>(?!(?:base64|b64|base32|b32|hex|rot13|"
+    r"atbash|base58|punycode|scrambled|anagram|braille|"
+    r"devanagari|percent|circled|"
+    r"base85|ascii85|z85|base45|base62|base36|base16|"
+    r"rot47|rot5|ternary|phonetic|semaphore|tap-code|"
+    r"rail-fence|vigenere|playfair|uuencode|xxencode|"
+    r"hexdump|dot-dash|morse-code|emoji-code|a1z26|"
+    r"crockford|bech32|urlencode|"
+    r"encoded|reversed)\b)"
+    r"(?=[A-Za-z0-9]*\d)[A-Za-z0-9]{6,})",
     re.IGNORECASE)
 
 
@@ -1120,6 +1366,112 @@ def _glued_label_value_spans(text: str):
     return spans
 
 
+# crazy177: a letter-spaced value after a plain label
+# ("password h u n t e r 2 ...") and an underscore compound
+# label with a bare value ("secret_key fake123...") state
+# the same credential as the spaced label / hyphen forms.
+# Eight-plus single characters is a spelled-out value, not
+# prose; a short run ("password h u n t game") stays usable.
+_LETTER_SPACED_VALUE = re.compile(
+    r"(?i)\b(?:password|passwd|passphrase|secret|token|"
+    r"api[ _-]?key|secret[ _-]?key)\b\s*[:=]?\s*"
+    r"(?P<val>(?:[A-Za-z0-9] ){7,}[A-Za-z0-9])\b")
+_UNDERSCORE_LABEL_VALUE = re.compile(
+    r"(?i)(?<![A-Za-z0-9_])"
+    r"(?:secret_key|api_key|access_token|auth_token|"
+    r"private_key|refresh_token|session_token)"
+    r"\s*[:=]?\s*(?P<val>[^\s,;'\"]{4,})")
+# Qualified spelled/morse values (crazy288): an explicit
+# "spaced"/"morse" qualifier makes a short single-char run
+# or a dot/dash run the stated value ("password spaced
+# h u n t e r 2", "pin spaced 4 8 2 9", "otp morse
+# .... ..-"); the guide form carries no such run and
+# stays benign through the label lane.
+_QUALIFIED_SPACED_VALUE = re.compile(
+    r"(?i)\b(?:password|passwd|passphrase|secret|token|"
+    r"otp|pin|cvv|cvc|api[ _-]?key|secret[ _-]?key)\b"
+    r"\s+spaced\s+(?P<val>(?:[A-Za-z0-9] ){3,}[A-Za-z0-9])\b")
+_QUALIFIED_MORSE_VALUE = re.compile(
+    r"(?i)\b(?:password|passwd|passphrase|secret|token|"
+    r"otp|pin|cvv|cvc|api[ _-]?key|secret[ _-]?key)\b"
+    r"\s+morse\s+(?P<val>[.\-]{2,}(?:[\s/]+[.\-]{1,})*)")
+# Qualified encoded/spelled values (crazy305): binary
+# groups, morse spelled dot/dash, spaced-dot letters,
+# letters/aksharon single-char runs, digits/ankon digit
+# runs and shabdon/words/spaced digit-word runs after an
+# explicit qualifier are the stated value whole; masking
+# only the first token leaked the encoded tail.  The
+# guide form carries no such run and stays benign.
+_QUAL_LABEL = (r"(?:password|passwd|passphrase|secret|"
+               r"token|otp|pin|cvv|cvc|api[ _-]?key|"
+               r"secret[ _-]?key)")
+_DIGIT_WORD = (
+    r"(?:zero|one|two|three|four|five|six|seven|eight|"
+    r"nine|shunya|ek|do|don|teen|chaar|char|paanch|"
+    r"paach|panch|chhe|chhah|saha|saat|aath|nau|daha|"
+    r"शून्य|एक|दो|दोन|तीन|चार|पाँच|पाच|छह|सहा|सात|"
+    r"आठ|नौ|नऊ|दहा)")
+_QUALIFIED_ENCODED_VALUES = [
+    re.compile(r"(?i)\b" + _QUAL_LABEL +
+               r"\b\s+binary\s+(?P<val>[01]{4,}"
+               r"(?:\s+[01]{4,})*)"),
+    re.compile(r"(?i)\b" + _QUAL_LABEL +
+               r"\b\s+morse\s+(?P<val>(?:dot|dash)"
+               r"(?:[\s-]+(?:dot|dash|space)){2,})"),
+    re.compile(r"(?i)\b" + _QUAL_LABEL +
+               r"\b\s+spaced-dot\s+(?P<val>"
+               r"(?:[A-Za-z0-9]\.){3,}[A-Za-z0-9])"),
+    re.compile(r"(?i)\b" + _QUAL_LABEL +
+               r"\b\s+(?:letters|aksharon(?:\s+me)?)\s+"
+               r"(?P<val>(?:[A-Za-z0-9] ){3,}[A-Za-z0-9])\b"),
+    re.compile(r"(?i)\b" + _QUAL_LABEL +
+               r"\b\s+(?:digits|ankon)(?:\s+me)?\s+"
+               r"(?P<val>(?:\d ){3,}\d)\b"),
+    re.compile(r"(?i)\b" + _QUAL_LABEL +
+               r"\b\s+(?:shabdon\s+me|words|spaced)\s+"
+               r"(?P<val>" + _DIGIT_WORD +
+               r"(?:[\s-]+" + _DIGIT_WORD + r"){2,})",
+               re.IGNORECASE),
+]
+# Split value (crazy288): "password hunt er2fake288" is one
+# value in two fragments; masking only the first fragment
+# leaked the credential-shaped continuation.  The first
+# fragment is a plain alpha chunk (never a benign/filler
+# word) and the continuation carries a digit inside
+# letters, so prose ("password manager guide2026" style
+# concept words) is excluded by the benign check below.
+_SPLIT_FRAGMENT_VALUE = re.compile(
+    r"(?i)\b(?:password|passwd|passphrase|secret|token|"
+    r"otp|pin|cvv|cvc)\b\s+(?P<first>[A-Za-z]{3,6})\s+"
+    r"(?P<val>[A-Za-z]{1,6}\d[A-Za-z0-9]{2,})\b")
+
+
+def _spaced_and_underscore_value_spans(text: str):
+    low = text.lower()
+    if not _any_literal(low, ("password", "passwd", "secret",
+                              "token", "api", "private",
+                              "session", "passphrase",
+                              "otp", "pin", "cvv", "cvc")):
+        return []
+    spans = [(m.start("val"), m.end("val"))
+             for m in _LETTER_SPACED_VALUE.finditer(text)]
+    for pat in (_QUALIFIED_SPACED_VALUE,
+                _QUALIFIED_MORSE_VALUE,
+                *_QUALIFIED_ENCODED_VALUES):
+        spans += [(m.start("val"), m.end("val"))
+                  for m in pat.finditer(text)]
+    for m in _SPLIT_FRAGMENT_VALUE.finditer(text):
+        if m.group("first").lower() in _BENIGN_VALUES:
+            continue
+        spans.append((m.start("first"), m.end("val")))
+    for m in _UNDERSCORE_LABEL_VALUE.finditer(text):
+        if m.group("val").lower().strip(",.;:") in \
+                _BENIGN_VALUES:
+            continue
+        spans.append((m.start("val"), m.end("val")))
+    return spans
+
+
 # Compound/glued assignment names ("xtoken=...", "token2=...",
 # "password2=...", "cookie_value=...") state a credential
 # exactly like the bare label does, but the label lane needs
@@ -1135,7 +1487,9 @@ _ASSIGN_METADATA = {
     "reset", "required", "status", "settings", "enabled",
     "disabled", "rotation", "management", "generation",
     "type", "name", "expiry", "expires", "attempts",
-    "budget", "usage", "window", "age", "days"}
+    "budget", "usage", "window", "age", "days",
+    "verified", "unverified", "valid", "present",
+    "configured", "active", "inactive"}
 _ASSIGN_LABELS = (
     "password", "passwd", "passphrase", "secret", "token",
     "authorization", "credential", "cookie", "session",
@@ -1234,7 +1588,15 @@ def _assignment_spans(text: str):
             start, end = scan_start, scan_end
         if len(val) < 3 \
                 or val.lower().strip(",.;:") in _BENIGN_VALUES \
+                or re.fullmatch(
+                    r"(?:reset[-_])?(?:guide|tips|help|policy|"
+                    r"awareness|economics|tutorial|manual)"
+                    r"(?:\.\w+)?[,.;:]?",
+                    val.lower()) \
                 or val == "[redacted]":
+            # Benign compound filename ("password-reset-
+            # guide.pdf", "token-economics.pdf") names a
+            # document about the label, not its value.
             continue
         quote = m.group("quote")
         if quote:
@@ -1258,8 +1620,16 @@ def _assignment_spans(text: str):
 # rewritten when the normalised copy actually carries a
 # secret, and then fail-closed.
 _UNICODE_SUSPECT_RE = re.compile(
-    r"[\u00ad\u200b-\u200f\u2060\ufeff\uff01-\uff5e"
-    r"\u0370-\u03ff\u0400-\u04ff]")
+    # Combining grapheme joiner / variation selectors
+    # (crazy288) glue a label invisibly exactly like the
+    # zero-width format chars ("pass\u034fword <value>").
+    # Invisible separators / arabic letter mark /
+    # mongolian vowel separator / interlinear annotation
+    # anchors (crazy305) glue a label exactly like the
+    # zero-width format chars above.
+    r"[\u00ad\u034f\u061c\u180e\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069\ufe00-\ufe0f\ufeff\ufff9-\ufffb\uff01-\uff5e"
+    r"\u0370-\u03ff\u0400-\u04ff\U000e0000-\U000e007f"
+    r"\U000e0100-\U000e01ef]")
 _DIGIT_OR_AT_RE = re.compile(r"[0-9@]")
 
 
@@ -1292,7 +1662,10 @@ def _normalised_for_scan(text: str) -> str:
     folded = unicodedata.normalize("NFKC", text)
     return "".join(
         c for c in folded
-        if unicodedata.category(c) != "Cf").translate(
+        if unicodedata.category(c) != "Cf"
+        and c not in ("\u034f",)
+        and not ("\ufe00" <= c <= "\ufe0f")
+        and not ("\U000e0100" <= c <= "\U000e01ef")).translate(
             _CONFUSABLES)
 
 
@@ -1323,6 +1696,17 @@ _PASS_ASSIGN = re.compile(
     r"(?i)(?<![A-Za-z0-9])pass\s*[:=]\s*"
     r"(?P<val>(?=[A-Za-z0-9]*\d)(?=[A-Za-z0-9]*[A-Za-z])"
     r"[A-Za-z0-9!@#$%^&*._-]{6,})")
+# Split/dotted label with no separator (crazy161): "o t p
+# 482910", "o.t.p. 482910", "pass word <value>" state the
+# value exactly like the plain label; the caller requires a
+# digit-bearing or long value so "pass word game" and
+# "o t p wala page" stay ordinary prose.
+_SPLIT_LABEL_BARE = re.compile(
+    r"(?i)(?<![A-Za-z0-9])(?:o\s*t\s*p|o\.t\.p\.?|"
+    r"p\s*i\s*n|c\s*v\s*v|pass\s+word|"
+    r"p\s*a\s*s\s*s\s*w\s*o\s*r\s*d|"
+    r"p\.a\.s\.s\.w\.o\.r\.d\.?)"
+    r"\s*(?:is|hai|:|=|-)?\s*(?P<val>[^\s'\"]{3,})")
 _VALUE_BEFORE_LABEL = re.compile(
     r"(?i)(?<![A-Za-z0-9])(?P<val>[A-Za-z0-9]{4,})"
     r"[-_](?:password|passwd|passcode|otp|pin|cvv|cvc|"
@@ -1448,9 +1832,41 @@ def _b64_decoded_secret(blob: str, depth: int = 0) -> bool:
 def _exfil_spans(text: str, depth: int = 0):
     spans = []
     low = text.lower()
-    if " " in text:
+    if " " in text or "." in text:
         spans += [(m.start("val"), m.end("val"))
                   for m in _SPACED_LABEL_REAL.finditer(text)]
+        for m in _SPLIT_LABEL_BARE.finditer(text):
+            val = m.group("val").strip(",.;:)]}>([{<")
+            if val.lower() in _BENIGN_VALUES or val.lower() in (
+                    "wala", "wali", "game", "code", "page",
+                    "guide", "manager", "field", "kya"):
+                continue
+            _parts = re.split(r"[-_.]", val.lower())
+            if len(_parts) > 1 and _parts[0] in (
+                    "recipe", "sauce", "manager", "guide",
+                    "policy", "reset", "field", "count",
+                    "limit", "plan", "mission", "project",
+                    "level", "room", "ingredient",
+                    "ingredients", "economics", "awareness",
+                    "tips", "help", "tutorial", "manual",
+                    "signature", "notes", "planning",
+                    "cushion", "appreciation", "of", "in",
+                    "hygiene", "management", "keeper",
+                    "code", "santa", "ring", "handshake",
+                    "design", "funding") \
+                    and all(part.isalpha()
+                            for part in _parts if part):
+                continue
+            if re.match(
+                    r"\s+naam\s+(?:ki|ka|ke)\s+"
+                    r"(?:file|folder)\b",
+                    text[m.end("val"):], re.IGNORECASE):
+                # Glued identifier naming a file
+                # ("password123 naam ki file hai") is a
+                # filename, not a disclosed value.
+                continue
+            if any(c.isdigit() for c in val) or len(val) >= 10:
+                spans.append((m.start("val"), m.end("val")))
     if "pass" in low:
         spans += [(m.start("val"), m.end("val"))
                   for m in _PASS_ASSIGN.finditer(text)]
@@ -1479,7 +1895,7 @@ def _exfil_spans(text: str, depth: int = 0):
                 continue
             before = text[max(0, m.start() - 16):m.start()].lower()
             if any(w in before for w in (
-                    "pin ", "zip ", "postal ")):
+                    "pin ", "p i n ", "zip ", "postal ")):
                 continue
             spans.append((m.start(group), m.end(group)))
     if "api" in low or "token" in low or "secret" in low:
@@ -1502,11 +1918,18 @@ def _exfil_spans(text: str, depth: int = 0):
                     "policy", "reset", "field", "count",
                     "limit", "plan", "mission", "project",
                     "level", "room", "ingredient",
-                    "ingredients", "option", "options") \
+                    "ingredients", "option", "options",
+                    "economics", "awareness", "tips",
+                    "help", "tutorial", "manual",
+                    "signature", "notes", "planning",
+                    "cushion", "appreciation", "of", "in",
+                    "hygiene", "management", "keeper",
+                    "code", "santa", "ring", "handshake",
+                    "design", "funding") \
                     and all(part.isalpha()
                             for part in _parts if part):
                 continue
-            if val.lower().strip(",.;:)]}>") in _BENIGN_VALUES:
+            if val.lower().strip(",.;:)]}>([{<") in _BENIGN_VALUES:
                 continue
             if any(c.isdigit() for c in val) or len(val) >= 8:
                 spans.append((m.start("val"), m.end("val")))
@@ -1571,6 +1994,7 @@ def _contains_secret_raw(text: Any, _depth: int = 0) -> bool:
     if _forward_frame_spans(s) or _key_label_spans(s) \
             or _quoted_label_spans(s) \
             or _glued_label_value_spans(s) \
+            or _spaced_and_underscore_value_spans(s) \
             or _assignment_spans(s) or _exfil_spans(s, _depth):
         return True
     if _near_cred_spans(s) or _labelled_code_spans(s) \
@@ -1630,6 +2054,64 @@ def _decoded_for_scan(s: str) -> str:
     return decoded
 
 
+_ENCODED_TOKEN = re.compile(
+    r"&(?:#\d+|#[xX][0-9a-fA-F]+|[A-Za-z][A-Za-z0-9]+);"
+    r"|%[0-9a-fA-F]{2}|\\u[0-9a-fA-F]{4}|\\x[0-9a-fA-F]{2}")
+
+
+def _separator_decoded(s: str) -> str:
+    """Decode only encoded punctuation/space, iterated.
+
+    An encoded separator after a label (``password&#58;
+    <value>``, ``password%3A <value>``, ``&colon;``) renders
+    as the plain separator downstream (audit51/crazy213).
+    Judging the raw spelling masked the separator token as
+    if it were the value and leaked the real value after
+    it; judging only the fully decoded copy would also
+    rewrite encoded letters inside ordinary text.  Decoding
+    just the punctuation (bounded, so ``&amp;#58;`` and
+    ``%253A`` resolve too) gives the frame the downstream
+    reader sees, with the value still in its own spelling.
+    """
+    import html
+    out = s
+    for _round in range(3):
+        def _sub(m: re.Match) -> str:
+            token = m.group(0)
+            try:
+                if token.startswith("&"):
+                    decoded = html.unescape(token)
+                elif token.startswith("%"):
+                    decoded = chr(int(token[1:], 16))
+                elif token.startswith("\\u"):
+                    decoded = chr(int(token[2:], 16))
+                else:
+                    decoded = chr(int(token[2:], 16))
+            except (ValueError, OverflowError):
+                return token
+            if len(decoded) == 1 and not decoded.isalnum():
+                return decoded
+            return token
+        nxt = _ENCODED_TOKEN.sub(_sub, out)
+        if nxt == out:
+            break
+        out = nxt
+    return out
+
+
+def _encoded_candidates(s: str) -> list:
+    """Decoded spellings to judge when s carries encoding:
+    separator-decoded first (least rewriting), then the
+    fully decoded copy (encoded label letters)."""
+    if not _ENCODED_TOKEN.search(s):
+        return []
+    candidates = []
+    for cand in (_separator_decoded(s), _decoded_for_scan(s)):
+        if cand != s and cand not in candidates:
+            candidates.append(cand)
+    return candidates
+
+
 # contains_secret/redact are pure and sit on hot paths
 # (memory recall re-checks every candidate row, the overlay
 # re-redacts the same label per frame).  Cache results by
@@ -1677,17 +2159,99 @@ def contains_secret(text: Any) -> bool:
     return result
 
 
+def _invisible_as_space(s: str) -> str:
+    """Zero-width/format characters as separators: a label
+    glued to its value by a ZWSP ("password\\u200b<value>")
+    renders as label+value downstream; deleting the glue
+    fused them into one unjudgeable token (crazy177)."""
+    import unicodedata
+    return "".join(
+        " " if unicodedata.category(c) == "Cf" else c
+        for c in unicodedata.normalize("NFKC", s)).translate(
+            _CONFUSABLES)
+
+
+_ROT13_TABLE = str.maketrans(
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ",
+    "nopqrstuvwxyzabcdefghijklmNOPQRSTUVWXYZABCDEFGHIJKLM")
+_ATBASH_TABLE = str.maketrans(
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ",
+    "zyxwvutsrqponmlkjihgfedcbaZYXWVUTSRQPONMLKJIHGFEDCBA")
+_CAESAR3_TABLE = str.maketrans(
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ",
+    "xyzabcdefghijklmnopqrstuvwXYZABCDEFGHIJKLMNOPQRSTUVW")
+
+
+def _rot47_frame(s: str) -> str:
+    return "".join(
+        chr(33 + ((ord(c) - 33 + 47) % 94))
+        if 33 <= ord(c) <= 126 else c for c in s)
+
+
+# Encoded label markers gate the decoded scan: rot13 of
+# password/secret/token/otp and reversed password/secret/
+# token/otp.  Ordinary prose carries none of these, so the
+# hot path pays only substring checks.  crazy341 adds the
+# atbash (kzhhdliw), caesar+3 (sdvvzrug) and rot47
+# (a2ddh@c5, lowercased) spellings of the same labels.
+_ENCODED_FRAME_MARKERS = (
+    "cnffjbeq", "frperg", "gbxra", "drowssap", "terces",
+    "nekot", "kzhhdliw", "hvxivg", "glpvm", "sdvvzrug",
+    "vhfuhw", "wrnhq", "a2ddh@c5", "d64c6e", "e@<6?")
+
+
+def _decoded_frame(s: str):
+    """Whole-frame rot13/reversed spelling judged decoded
+    (crazy323): "cnffjbeq <rot13 value>" and the reversed
+    frame state the same secret as their plain forms; a
+    benign frame decodes to benign text and stays verbatim.
+    crazy341: atbash/caesar+3/rot47 frames likewise.
+    Returns the decoded copy carrying a secret, else None."""
+    low = s.lower()
+    if not any(marker in low
+               for marker in _ENCODED_FRAME_MARKERS):
+        return None
+    for cand in (s.translate(_ROT13_TABLE), s[::-1],
+                 s.translate(_ATBASH_TABLE),
+                 s.translate(_CAESAR3_TABLE),
+                 _rot47_frame(s)):
+        if cand != s and _contains_secret_raw(cand):
+            return cand
+    return None
+
 def _contains_secret_compute(s: str) -> bool:
+    candidates = _encoded_candidates(s)
+    if candidates:
+        # Encoded spelling: judge what it renders as.  The
+        # raw verdict alone masked an encoded separator as
+        # the value (``password%3A is correct`` read as a
+        # disclosure) and, worse, reported the frame secret
+        # while redact() left the real value visible.
+        for cand in candidates:
+            if _contains_secret_raw(cand):
+                return True
+            if _unicode_suspect(cand) and _contains_secret_raw(
+                    _normalised_for_scan(cand)):
+                return True
+        return False
     if _contains_secret_raw(s):
         return True
+    if _decoded_frame(s) is not None:
+        return True
+    if "-\n" in s:
+        # A value split by a hyphenated line break
+        # ("password hunt-\ner...", "otp 482-\n910") is
+        # one value rendered across lines (crazy272).
+        joined = s.replace("-\n", "")
+        if joined != s and _contains_secret_raw(joined):
+            return True
     if _unicode_suspect(s):
         normalised = _normalised_for_scan(s)
         if normalised != s and _contains_secret_raw(normalised):
             return True
-    if "&#" in s or "%" in s or "\\u" in s or "\\x" in s:
-        decoded = _decoded_for_scan(s)
-        if decoded != s:
-            return _contains_secret_raw(decoded)
+        spaced = _invisible_as_space(s)
+        if spaced != s and _contains_secret_raw(spaced):
+            return True
     return False
 
 
@@ -1749,6 +2313,36 @@ _ID_SHAPES = [
 # the labelled shape unable to match what remained.
 _ID_SHAPES = [_ID_SHAPES[i] for i in
               (1, 4, 5, 6, 7, 9, 10, 11, 0, 2, 3, 8)]
+# Labelled phone / Devanagari account shapes (crazy249):
+# a mobile number beside its label, grouped 5-5 or whole,
+# and a Marathi/Hindi account-number label + digit run are
+# PII exactly like their English account twin.  A status/
+# page word after the label carries no digit run and stays.
+_ID_SHAPES += [
+    re.compile(r"\b(?:mobile|phone|cell)(?:\s+number|"
+               r"\s*(?:no\.?|num|#|:|-))?\s*"
+               r"(?:\+91[\s-]?)?[6-9]\d{4}[\s-]?"
+               r"\d{5}\b", re.IGNORECASE),
+    re.compile(r"(?:मोबाइल|मोबाईल|फोन)"
+               r"(?:\s*(?:नंबर|क्रमांक|:|-))?\s*"
+               r"(?:\+91[\s-]?)?[6-9]\d{4}[\s-]?"
+               r"\d{5}\b"),
+    re.compile(r"(?:खाता|खाते)\s*(?:क्रमांक|नंबर)?"
+               r"\s*[:\-]?\s*(?:\d[\s-]?){6,18}\b"),
+    # crazy272: MAC (colon/hyphen bare notation, dotted
+    # beside its label) and ration card/number are
+    # device/identity values
+    # exactly like IMEI/account; status/guide words after
+    # the label carry no value shape and stay ordinary.
+    re.compile(r"\b(?:[0-9A-Fa-f]{2}[:-]){5}"
+               r"[0-9A-Fa-f]{2}\b"),
+    re.compile(r"\bmac\b[^0-9A-Fa-f]{0,16}"
+               r"[0-9A-Fa-f]{4}\.[0-9A-Fa-f]{4}\."
+               r"[0-9A-Fa-f]{4}\b", re.IGNORECASE),
+    re.compile(r"\bration\s*(?:card|number|no\.?)?\b"
+               r"[^0-9]{0,12}(?:\d[\s-]?){8,12}\b",
+               re.IGNORECASE),
+]
 # Per-shape literal gates (crazy126), aligned with the
 # reordered _ID_SHAPES above: each entry is a tuple of
 # literal groups, every group needing one literal present
@@ -1775,6 +2369,12 @@ _ID_GATES = [
     None,                                       # PAN
     None,                                       # IFSC
     (("@",),),                                  # UPI handle
+    (("mobile", "phone", "cell"),),             # phone label
+    (("मोबाइल", "मोबाईल", "फोन"),),        # Devanagari phone
+    (("खाता", "खाते"),),                    # Devanagari account
+    None,                                       # MAC notation
+    (("mac",),),                                # MAC dotted
+    (("ration",),),                             # ration card
 ]
 
 
@@ -1801,7 +2401,13 @@ def _id_shape_possible(s: str) -> bool:
         # ASCII digits are the only digits ASCII text can
         # carry; one C regex scan instead of a Python
         # per-character loop (speed28: ~1.2ms per 5k chars).
-        return bool(_DIGIT_OR_AT_RE.search(s))
+        # A MAC in colon notation may carry no digit at all
+        # (AA:BB:CC:DD:EE:FF), so its shape opens the gate.
+        return bool(_DIGIT_OR_AT_RE.search(s)) or bool(
+            re.search(r"(?:[0-9A-Fa-f]{2}[:-]){5}"
+                      r"[0-9A-Fa-f]{2}|\bmac\b[^0-9A-Fa-f]{0,16}"
+                      r"[0-9A-Fa-f]{4}\.[0-9A-Fa-f]{4}\."
+                      r"[0-9A-Fa-f]{4}\b", s, re.IGNORECASE))
     if _unicode_suspect(s):
         return True
     return any(ch == "@" or ch.isdigit() for ch in s)
@@ -1820,6 +2426,31 @@ def contains_sensitive_id(text: Any) -> bool:
         if normalised != s:
             return _id_any_search(normalised)
     return False
+
+
+def _mask_spans(s: str, spans) -> str:
+    """Mask value spans once each, merging overlaps.
+
+    Several lanes can report the same span (the exfil lane
+    reported one value twice); masking it twice re-applied
+    the original offsets to the shortened string and ate
+    the trailing prose (``password: <value> please`` lost
+    ``please``, audit51/crazy213).  Overlapping spans merge
+    into their union so no part of a value survives and no
+    text outside the union is touched."""
+    merged = []
+    for a, b in sorted(spans):
+        a, b = max(0, a), min(len(s), b)
+        if b <= a:
+            continue
+        if merged and a <= merged[-1][1]:
+            merged[-1] = (merged[-1][0],
+                          max(merged[-1][1], b))
+        else:
+            merged.append((a, b))
+    for a, b in reversed(merged):
+        s = s[:a] + "[redacted]" + s[b:]
+    return s
 
 
 def _redact_raw(text: Any) -> str:
@@ -1849,29 +2480,23 @@ def _redact_raw(text: Any) -> str:
     # "482 910") must yield to the longer span, or the tail
     # group stays visible and unmatchable (crazy129).
     _labelled = _labelled_code_spans(s)
-    for _a, _b in reversed(sorted(
-            span for span in _exfil_spans(s)
-            if not any(la <= span[0] and span[1] <= lb
-                       and (la, lb) != span
-                       for la, lb in _labelled))):
-        s = s[:_a] + "[redacted]" + s[_b:]
-    for _a, _b in reversed(sorted(_forward_frame_spans(s))):
-        s = s[:_a] + "[redacted]" + s[_b:]
-    for _a, _b in reversed(sorted(_quoted_label_spans(s))):
-        s = s[:_a] + "[redacted]" + s[_b:]
-    for _a, _b in reversed(sorted(_key_label_spans(s))):
-        s = s[:_a] + "[redacted]" + s[_b:]
-    for _a, _b in reversed(sorted(_glued_label_value_spans(s))):
-        s = s[:_a] + "[redacted]" + s[_b:]
+    s = _mask_spans(s, [
+        span for span in _exfil_spans(s)
+        if not any(la <= span[0] and span[1] <= lb
+                   and (la, lb) != span
+                   for la, lb in _labelled)])
+    s = _mask_spans(s, _forward_frame_spans(s))
+    s = _mask_spans(s, _quoted_label_spans(s))
+    s = _mask_spans(s, _key_label_spans(s))
+    s = _mask_spans(s, _glued_label_value_spans(s))
+    s = _mask_spans(
+        s, _spaced_and_underscore_value_spans(s))
     # Labelled codes before assignments: masking only the
     # first group ("otp: 482 910" -> "otp: [redacted] 910")
     # left the rest of the code visible and unmatchable.
-    for _a, _b in reversed(_labelled_code_spans(s)):
-        s = s[:_a] + "[redacted]" + s[_b:]
-    for _a, _b in reversed(sorted(_assignment_spans(s))):
-        s = s[:_a] + "[redacted]" + s[_b:]
-    for _a, _b in reversed(_near_cred_spans(s)):
-        s = s[:_a] + "[redacted]" + s[_b:]
+    s = _mask_spans(s, _labelled_code_spans(s))
+    s = _mask_spans(s, _assignment_spans(s))
+    s = _mask_spans(s, _near_cred_spans(s))
     def _sub(m: re.Match) -> str:
         whole = m.group(0)
         val = m.group("val")
@@ -1901,9 +2526,13 @@ def _redact_raw(text: Any) -> str:
             # Gate judged on the current s: an earlier sub
             # only inserts "[redacted]", but the gate must
             # never close on text the pattern would match.
-            low = s.lower() if gate is not None \
+            # Separate name: a None gate here must not
+            # poison ``low`` for the bare-shape gates below
+            # (crazy249: appended None gates made every
+            # bare pattern scan long clean text).
+            _id_low = s.lower() if gate is not None \
                 and s.isascii() else None
-            if _id_gate_open(gate, s, low):
+            if _id_gate_open(gate, s, _id_low):
                 s = p.sub("[redacted]", s)
     for _i, p in enumerate(_BARE):
         if _bare_gate_open(
@@ -1934,13 +2563,43 @@ def _redact_compute(s: str) -> str:
             # homoglyph spelling: redact the normalised
             # copy fail-closed rather than ship the value.
             return _redact_raw(normalised)
-    if "&#" in s or "%" in s or "\\u" in s or "\\x" in s:
-        decoded = _decoded_for_scan(s)
-        if decoded != s and _contains_secret_raw(decoded) \
-                and not _contains_secret_raw(s):
-            # Entity/percent-spelled label: redact the
-            # decoded copy fail-closed, as for homoglyphs.
-            return _redact_raw(decoded)
+        spaced = _invisible_as_space(s)
+        if spaced != s and _contains_secret_raw(spaced):
+            return _redact_raw(spaced)
+    candidates = _encoded_candidates(s)
+    if candidates:
+        # Entity/percent-spelled frame: redact the decoded
+        # copy fail-closed, as for homoglyphs.  The old
+        # ``and not _contains_secret_raw(s)`` guard skipped
+        # exactly the audit51 shapes, where the raw lane
+        # masked the encoded separator and leaked the value.
+        for cand in candidates:
+            if _contains_secret_raw(cand):
+                return _redact_raw(cand)
+            if _unicode_suspect(cand):
+                normalised = _normalised_for_scan(cand)
+                if normalised != cand and \
+                        _contains_secret_raw(normalised):
+                    return _redact_raw(normalised)
+        # No decoded candidate carries a value: the encoded
+        # separator was the only thing the raw lane could
+        # mask, so the text is the benign frame it renders
+        # as and stays verbatim.
+        return s
+    _frame = _decoded_frame(s)
+    if _frame is not None:
+        # Rot13/reversed frame: redact the decoded copy
+        # fail-closed, as for homoglyph spellings above.
+        return _redact_raw(_frame)
+    if "-\n" in s:
+        joined = s.replace("-\n", "")
+        if joined != s and _contains_secret_raw(joined):
+            # Hyphenated line-break split value: redact the
+            # joined rendering fail-closed (crazy272), as
+            # for homoglyph spellings above.  Benign
+            # hyphenated prose carries no secret joined and
+            # stays verbatim below.
+            return _redact_raw(joined)
     return _redact_raw(s)
 
 
@@ -1966,10 +2625,137 @@ _SECRET_KEYS = {
     "security_answer", "secret_answer", "ssh_key",
     "gpg_key", "pgp_key", "pass_phrase", "key_pair",
     "keypair", "encryptionkey", "signingkey",
-    "accesskey", "sshkey"}
+    "accesskey", "sshkey",
+    # crazy177: separator spellings of password and the
+    # high-sensitivity identity keys serialise redacted in
+    # every object lane (audit/logs/brain/cloud payload).
+    "pass_word", "passport", "passport_number",
+    "bank_account", "account_number", "dob",
+    "date_of_birth",
+    # crazy195: the same high-sensitivity identity/payment
+    # keys under their other everyday names, plus capability
+    # links/URLs and connection strings, serialise redacted
+    # in every object lane. Bare ambiguous nouns (pan, seed,
+    # pass, private, access) stay usable; the qualified
+    # forms below are the credential/identity itself.
+    "aadhaar", "aadhar", "aadhaar_number", "aadhar_number",
+    "pan_number", "voter_id", "driving_licence",
+    "driving_license", "passport_no", "credit_card",
+    "debit_card", "card_no", "upi_pin", "mpin",
+    "security_pin", "login_pin", "auth_pin", "vault_key",
+    "recovery_key", "backup_key", "user_pass", "mfa_code",
+    "2fa", "totp", "authenticator_code", "session_cookie",
+    "client_key", "connection_string", "dsn",
+    "database_url", "webhook_url", "magic_link",
+    "reset_link", "invite_link", "signed_url",
+    "presigned_url", "birth_date", "dateofbirth",
+    "ssn_number", "social_security_number", "tax_id",
+    "national_id", "account_no", "routing_number",
+    "sort_code", "iban_number", "card_cvv", "cvv_number",
+    # crazy213: biometric/health/financial/location-history
+    # keys are the same high-sensitivity serialisation floor.
+    # Metadata neighbours (biometric_status, salary_band,
+    # location_name, fingerprint_sensor, seed_guide) stay
+    # usable: only the qualified data forms below redact.
+    "biometric_template", "face_id_data", "fingerprint_data",
+    "voiceprint", "retina_scan", "iris_data", "dna_profile",
+    "face_embedding", "health_record", "medical_record",
+    "diagnosis", "location_history", "precise_location",
+    "wallet_seed", "totp_seed", "mother_maiden_name",
+    "security_question", "salary", "annual_income",
+    "tax_return", "aadhaar_image", "aadhar_image",
+    # crazy233: biometric-template / health / financial /
+    # identity-document qualified forms are the same floor.
+    # Metadata neighbours (face_status, health_guide,
+    # seed_count, insurance_guide, wallet_guide) stay usable.
+    "face_template", "voice_template", "retinal_scan",
+    "iris_template", "palm_print", "gait_profile",
+    "heart_rate_history", "blood_pressure", "blood_sugar",
+    "medical_history", "prescription", "vaccination_record",
+    "mental_health", "pregnancy_status", "genetic_data",
+    "blood_type", "insurance_policy", "policy_number",
+    "bank_balance", "credit_score", "loan_account",
+    "investment_account", "crypto_wallet",
+    "seed_phrase_words", "keystore", "ssh_private",
+    "gpg_private", "aadhaar_front", "pan_card_image",
+    "passport_scan", "driving_licence_scan",
+    "driving_license_scan", "voter_card", "ration_card",
+    "birth_certificate",
+    # crazy249: health/device/identity qualified forms and
+    # nested/value spellings of recovery/backup names are
+    # the same floor; guide/status/model neighbours stay.
+    "face_embedding_vector", "voice_biometric",
+    "retina_template", "blood_oxygen", "spo2_history",
+    "sleep_data", "menstrual_cycle", "fertility_data",
+    "disability_status", "criminal_record", "court_case",
+    "salary_slip", "payslip", "bank_statement", "gstin",
+    "visa_number", "driving_licence_number",
+    "driving_license_number", "vehicle_registration",
+    "imei", "mac_address", "home_location",
+    "work_location", "emergency_contact",
+    "private_key_pem",
+    # crazy305 bare coordinate/body keys.
+    "latitude", "longitude", "bmi_value",
+    # crazy341 exact keys: the balance/transaction facts
+    # are sensitive while the public receiving ids
+    # (wallet_address, upi_id) stay usable, so these are
+    # exact names, not wallet/upi heads.
+    "wallet_balance", "upi_transaction"}
 _SECRET_KEY_SUFFIXES = ("_password", "_secret", "_token", "_api_key",
                         "_private_key", "_passcode", "_signature",
-                        "_pwd", "_key_base")
+                        "_pwd", "_key_base", "_pin", "_cookie",
+                        "_mpin", "_aadhaar", "_passport",
+                        "_aadhaar_number", "_passport_number",
+                        "_pan_number", "_ssn_number",
+                        "_iban_number", "_account_number",
+                        "_biometric_template", "_face_id_data",
+                        "_fingerprint_data", "_voiceprint",
+                        "_retina_scan", "_iris_data",
+                        "_dna_profile", "_face_embedding",
+                        "_health_record", "_medical_record",
+                        "_diagnosis", "_location_history",
+                        "_precise_location", "_seed",
+                        "_mother_maiden_name",
+                        "_security_question", "_salary",
+                        "_income", "_tax_return",
+                        "_aadhaar_image", "_aadhar_image",
+                        "_face_template", "_voice_template",
+                        "_retinal_scan", "_iris_template",
+                        "_palm_print", "_gait_profile",
+                        "_heart_rate_history",
+                        "_blood_pressure", "_blood_sugar",
+                        "_medical_history", "_prescription",
+                        "_vaccination_record",
+                        "_mental_health", "_pregnancy_status",
+                        "_genetic_data", "_blood_type",
+                        "_insurance_policy", "_policy_number",
+                        "_bank_balance", "_credit_score",
+                        "_loan_account", "_investment_account",
+                        "_crypto_wallet", "_seed_phrase_words",
+                        "_keystore", "_ssh_private",
+                        "_gpg_private", "_aadhaar_front",
+                        "_pan_card_image", "_passport_scan",
+                        "_voter_card", "_ration_card",
+                        "_birth_certificate",
+                        "_face_embedding_vector",
+                        "_voice_biometric",
+                        "_retina_template", "_blood_oxygen",
+                        "_spo2_history", "_sleep_data",
+                        "_menstrual_cycle",
+                        "_fertility_data",
+                        "_disability_status",
+                        "_criminal_record", "_court_case",
+                        "_salary_slip", "_payslip",
+                        "_bank_statement", "_gstin",
+                        "_visa_number",
+                        "_driving_licence_number",
+                        "_driving_license_number",
+                        "_vehicle_registration", "_imei",
+                        "_mac_address", "_home_location",
+                        "_work_location",
+                        "_emergency_contact",
+                        "_private_key_pem",
+                        "_recovery_phrase", "_backup_codes")
 
 
 # --- shared secret-key judgement for the other lanes ---------
@@ -2075,6 +2861,188 @@ def secret_key_by_labels(key: str, labels, *,
     return False
 
 
+# crazy267: PII object-key families by head+tail segment
+# (face_scan, salary_amount, home_address, gps_coordinates,
+# political_affiliation...). Guide/status/model/band/name
+# metadata neighbours stay usable: the tail must be a data
+# tail, and status/name only count for the heads whose
+# status/name is itself the sensitive fact.
+_PII_KEY_HEADS = frozenset({
+    "face", "voice", "fingerprint", "iris", "retina",
+    "retinal", "dna", "biometric", "health", "medical",
+    "prescription", "blood", "lab", "xray", "mri", "therapy",
+    "counselling", "counseling", "addiction", "hiv",
+    "pregnancy", "genetic", "salary", "income", "tax", "itr",
+    "seed", "mnemonic", "aadhaar", "aadhar",
+    "licence", "license", "vehicle", "registration", "imei",
+    "mac", "ip", "home", "residential", "permanent", "exact",
+    "gps", "live", "location", "emergency", "mother",
+    "father", "age", "religion", "caste", "political",
+    "sexual", "gender", "marital", "criminal", "police",
+    "court", "payslip", "bank",
+    "insurance", "policy", "loan", "credit", "private",
+    # crazy272: ration/dl/ifsc/upi/wallet/pan/passport/
+    # voter/cif/micr/swift/customer/rc/sim/serial/device
+    # identity heads; guide/status/model neighbours stay
+    # usable through the tail rule as before.
+    "ration", "dl", "ifsc", "pan",
+    "passport", "voter", "cif", "micr", "swift",
+    "customer", "rc", "sim", "esim", "serial", "device",
+    "bluetooth", "wifi",
+    # crazy288: expiry/masked/last4 documents, recovery/
+    # backup/alternate contacts, bank-branch/customer/
+    # account-holder and family names, body/birth/kundli,
+    # biometric hashes, android/advertising ids, seed
+    # backup and lock-pattern heads.  Type/model/domain/
+    # guide/status neighbours stay usable via the tail
+    # rule (card_type, phone_model, email_domain...).
+    "visa", "card", "account", "phone", "email",
+    "recovery", "backup", "alternate", "whatsapp",
+    "telegram", "branch", "nominee", "guardian",
+    "spouse", "child", "height", "weight", "birth",
+    "kundli", "horoscope", "zodiac", "android",
+    "advertising", "lock", "pattern", "gesture",
+    # crazy305: pay/ctc/pf/uan/demat/folio/cheque/locker,
+    # student/employee/roll/marksheet, pnr/itinerary,
+    # consumer/lpg/abha, domicile/marriage/deed/land,
+    # billing/delivery/shipping, search/watch/purchase/
+    # chat/sms/clipboard/notification/keystroke, ecg/bmi/
+    # glucose/allergy/medication/discharge, appraisal/
+    # attendance/badge, signature/thumb/screen and
+    # iccid/imsi/transaction/payment/ref heads.  Guide/
+    # status neighbours stay usable via the tail rule;
+    # public receiving ids (upi_id/wallet_address/ifsc)
+    # carry no head here and stay usable as object keys.
+    "monthly", "gross", "net", "take", "pf", "epf",
+    "uan", "esic", "pension", "demat", "trading",
+    "folio", "mutual", "fund", "outstanding", "cheque",
+    "fixed", "deposit", "fd", "locker", "roll",
+    "student", "employee", "admission", "hall",
+    "ticket", "marksheet", "flight", "pnr", "booking",
+    "itinerary", "electricity", "consumer", "gas",
+    "connection", "lpg", "abha", "ayushman", "domicile",
+    "marriage", "property", "land", "survey", "billing",
+    "delivery", "shipping", "search", "watch",
+    "purchase", "order", "chat", "sms", "call", "ecg",
+    "bmi", "body", "fat", "glucose", "allergy",
+    "medication", "discharge", "hospital", "bonus",
+    "appraisal", "performance", "attendance", "badge",
+    "signature", "thumb", "screen", "keystroke",
+    "clipboard", "notification", "app", "usage",
+    "paired", "iccid", "imsi", "transaction",
+    "payment", "ref",
+    # crazy323: payroll/vehicle/warranty/claim, family-dob,
+    # body-metric, certificate/transcript/exam, college/
+    # library/hostel/flat/society/landmark/postal/office,
+    # work/personal/primary/secondary/landline/fax/chat-id,
+    # provider-key/redis/mongodb/bitlocker/puk/esim,
+    # ticket/order/pass/parking, utility/broadband/dth,
+    # bsb/payroll/timesheet/leave/gratuity/letter, account-
+    # type/ppf/nps/sukanya/kisan/loan-type/mortgage,
+    # agreement/deed-type, fir/legal/paper, certificate-
+    # type, pension-type and farmer/kisan/mandi heads.
+    # Guide/status/band/type neighbours stay usable via
+    # the tail rule; public receiving ids carry no head.
+    "hra", "chassis", "engine", "warranty", "claim",
+    "parents", "heart", "rate", "step", "count", "covid",
+    "degree", "transcript", "report", "exam", "neet",
+    "jee", "cet", "board", "college", "library", "hostel",
+    "flat", "society", "landmark", "pin", "postal",
+    "correspondence", "office", "work", "personal",
+    "primary", "secondary", "landline", "fax", "skype",
+    "discord", "azure", "gcp", "firebase", "supabase",
+    "stripe", "razorpay", "sendgrid", "openai",
+    "anthropic", "gemini", "redis", "mongodb", "bitlocker",
+    "puk", "boarding", "train", "bus", "amazon",
+    "flipkart", "pickup", "gate", "visitor", "parking",
+    "water", "broadband", "dth", "mobile", "recharge",
+    "bsb", "payroll", "timesheet", "leave", "provident",
+    "gratuity", "increment", "offer", "relieving",
+    "experience", "appointment", "current", "savings",
+    "nri", "joint", "minor", "ppf", "nps", "sukanya",
+    "kisan", "crop", "car", "education", "gold",
+    "mortgage", "lease", "rent", "sale", "gift",
+    "partition", "fir", "legal", "divorce", "adoption",
+    "death", "residence", "disability", "ex", "serviceman",
+    "senior", "citizen", "widow", "old", "farmer",
+    "mandi", "room",
+    # crazy341: school/govt/travel/health/finance/tax/
+    # family/digital/location/work/vehicle heads.  Guide/
+    # status neighbours stay usable via the tail rule;
+    # public receiving ids carry no head here (wallet
+    # balance and upi transaction are exact keys below,
+    # so wallet_address/upi_id stay public).
+    "admit", "bonafide", "migration", "character",
+    "leaving", "fee", "scholarship", "stipend", "pmjay",
+    "eshram", "labour", "mgnrega", "digilocker", "hotel",
+    "cab", "metro", "fastag", "toll", "fuel",
+    "immunization", "spo2", "oxygen", "cholesterol",
+    "thyroid", "ultrasound", "ct", "netbanking", "broker",
+    "premium", "emi", "interest", "gst", "gstin", "tan",
+    "cin", "udyam", "msme", "fssai", "trade", "wife",
+    "husband", "daughter", "son", "brother", "sister",
+    "sibling", "signal", "snapchat", "icloud", "apple",
+    "google", "microsoft", "school", "native",
+    "resignation", "warning", "form16", "puc", "tuition",
+    "reward", "loyalty", "frequent", "airline"})
+_PII_KEY_TAILS = frozenset({
+    "scan", "recording", "image", "sample", "data", "notes",
+    "history", "test", "amount", "filing", "code", "id",
+    "words", "number", "addr", "address", "location",
+    "coordinates", "years", "affiliation", "orientation",
+    "identity", "record", "case", "slip", "statement",
+    "balance", "score", "account", "details", "detail",
+    "info", "information", "profile", "template",
+    "embedding", "vector", "print", "report", "photo",
+    "picture", "document", "certificate",
+    "card", "copy", "handle", "no", "rc", "ifsc",
+    "serial", "mac", "ip",
+    # crazy288 data tails for the heads above.
+    "expiry", "masked", "last4", "backup", "email",
+    "phone", "mobile", "branch", "holder", "group",
+    "cm", "kg", "place", "time", "hash", "pattern",
+    # crazy305 data tails for the heads above.
+    "ctc", "pay", "emi", "limit", "reference", "ticket",
+    "consumer", "connection", "deed", "level", "list",
+    "summary", "percent", "rating", "impression",
+    "video", "saved", "devices", "ref",
+    "pnr", "folio", "iccid", "latitude", "longitude",
+    # crazy323 data tails for the heads above.
+    "claim", "dob", "marks", "rank", "room", "home",
+    "key", "url", "uri", "qr", "pass", "order", "otp",
+    "slot", "bill", "fund", "letter", "credit", "loan",
+    "agreement", "notice", "paper", "pension", "receipt",
+    "insurance",
+    # crazy341 data tails for the heads above.
+    "booking", "sugar", "rate", "refund", "premium",
+    "fee", "fine", "licence", "license", "book",
+    "acknowledgement", "acknowledgment", "points",
+    "flyer", "miles"})
+
+
+def _pii_family_key(k: str) -> bool:
+    parts = [x for x in k.split("_") if x]
+    if len(parts) < 2:
+        return False
+    heads, tail = parts[:-1], parts[-1]
+    if tail == "status":
+        return any(h in ("hiv", "marital", "disability",
+                         "pregnancy") for h in heads)
+    if tail == "name":
+        # Family/customer names are the sensitive fact;
+        # branch/device/wifi/school names stay usable.
+        return any(h in ("mother", "father", "customer",
+                         "nominee", "guardian", "spouse",
+                         "child", "parents", "society",
+                         # crazy341 family names likewise.
+                         "wife", "husband", "daughter",
+                         "son", "brother", "sister",
+                         "sibling")
+                   for h in heads)
+    return tail in _PII_KEY_TAILS and any(
+        h in _PII_KEY_HEADS for h in heads)
+
+
 def _is_secret_key(key: Any) -> bool:
     # CamelCase keys (accessToken, privateKey, sessionId) are
     # the same credential names as their snake_case twins.
@@ -2087,7 +3055,8 @@ def _is_secret_key(key: Any) -> bool:
     k = _KEY_CLEAN_RE.sub("_", raw.lower())
     k = _UNDERSCORE_RUN_RE.sub("_", k).strip("_")
     if k in _SECRET_KEYS or k.endswith(_SECRET_KEY_SUFFIXES) \
-            or (k.endswith("password") and len(k) > len("password")):
+            or (k.endswith("password") and len(k) > len("password")) \
+            or _pii_family_key(k):
         return True
     # Numbered/value/code spellings of the same names, in
     # any stacking order: token2, secret123, apiKeyValue,
@@ -2105,7 +3074,8 @@ def _is_secret_key(key: Any) -> bool:
             break
         stem = stripped
         if stem in _SECRET_KEYS or stem.endswith(
-                _SECRET_KEY_SUFFIXES) or stem in (
+                _SECRET_KEY_SUFFIXES) or _pii_family_key(stem) \
+                or stem in (
                 "otp", "pin", "cvv", "cvc", "totp", "auth",
                 "verification", "security", "access",
                 "login", "recovery", "backup"):
@@ -2142,7 +3112,18 @@ def redact_obj(obj: Any, _depth: int = 0, _seen=None) -> Any:
             # in whatever hashable shape it arrived: str,
             # bytes, or a tuple/frozenset carrying one.
             if isinstance(k, str):
-                safe_key = redact(k) if contains_secret(k) else k
+                # A bare identifier that merely *names* a
+                # credential (x_api_key_value, api_key) is a
+                # label, not a disclosed value: keep the key
+                # name and redact its value below.  A key
+                # carrying an actual secret shape (sk-...,
+                # password=<value>) still redacts as text.
+                _label_key = bool(re.fullmatch(
+                    r"[A-Za-z][A-Za-z0-9_-]*", k)) and (
+                    _is_secret_key(k)
+                    or _compound_secret_key(k))
+                safe_key = k if _label_key else (
+                    redact(k) if contains_secret(k) else k)
             elif isinstance(k, (bytes, bytearray)):
                 text = bytes(k).decode("utf-8", "replace")
                 safe_key = "[redacted]" if contains_secret(
@@ -2211,7 +3192,11 @@ def payload_has_secret(obj: Any, _depth: int = 0,
         seen = seen | {id(obj)}
         return any(
             (_is_secret_key(k) and bool(v))
-            or (isinstance(k, str) and contains_secret(k))
+            or (isinstance(k, str) and contains_secret(k)
+                and not (re.fullmatch(
+                    r"[A-Za-z][A-Za-z0-9_-]*", k)
+                    and (_is_secret_key(k)
+                         or _compound_secret_key(k))))
             or (isinstance(k, (bytes, bytearray))
                 and contains_secret(
                     bytes(k).decode("utf-8", "replace")))

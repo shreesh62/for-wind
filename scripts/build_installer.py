@@ -63,6 +63,14 @@ GPL_BUNDLED = ("mouseinfo", "phonemizer", "espeakng-loader")
 
 def _read(rel: str) -> str:
     path = ROOT / rel
+    # A symlinked input (or symlinked parent) is not the
+    # committed file: reading through it lets the dry run
+    # prove a tree the real build will not package.
+    parts = Path(rel).parts
+    if path.is_symlink() or any(
+            ROOT.joinpath(*parts[:i]).is_symlink()
+            for i in range(1, len(parts))):
+        return ""
     return (path.read_text(encoding="utf-8", errors="ignore")
             if path.is_file() else "")
 
@@ -89,6 +97,18 @@ def _strict_bool(name, value):
         raise TypeError(
             f"{name} must be a bool, got {type(value).__name__}")
     return value
+
+
+def _exact_version(version) -> bool:
+    """Exact PEP 440 release pin, no local segment.
+
+    ``1..2``/``1.`` are not versions and ``1+local`` is
+    never served by the index the lock hashes pin."""
+    return bool(isinstance(version, str) and re.fullmatch(
+        r"(?:[0-9]+!)?[0-9]+(?:\.[0-9]+)*"
+        r"(?:(?:a|b|c|rc|alpha|beta|pre|preview|post|dev)"
+        r"[0-9]*)?(?:\.post[0-9]+)?(?:\.dev[0-9]+)?",
+        version, re.IGNORECASE))
 
 
 def _requirement_names(text):
@@ -132,6 +152,13 @@ def _requirement_names(text):
                     r"[-_.]+", "-",
                     egg.group(1).lower()))
             continue
+        # Unknown option lines (--target, --no-binary, ...)
+        # redirect or reshape the install in ways this scan
+        # cannot see; only --hash continuations are plain.
+        if stripped.startswith("--") and not re.match(
+                r"--hash(=|\s)", stripped):
+            names.add("__unscanned_requirement_line__")
+            continue
         # Inline index/proxy options on a requirement line
         # redirect that install just as surely as a bare
         # option line; surface them as unscanned.
@@ -157,11 +184,41 @@ def _requirement_names(text):
             r"([A-Za-z0-9_.-]+)(?:\s*(?:==|>=|<=|~=|!=|>|<|\[|;|@|\(|#)"
             r"|\s*$)",
             stripped)
+        if not match and not re.match(r"--hash(=|\s)", stripped):
+            # A line this scan cannot parse (homoglyph
+            # name, junk) is unscanned, never silently
+            # dropped (crazy310): pip would refuse or
+            # resolve it outside the reviewed set.
+            names.add("__unscanned_requirement_line__")
         if match:
             # PEP 503: dot/underscore/hyphen runs are one name
             # ("edge.tts" is edge-tts).
             names.add(re.sub(
                 r"[-_.]+", "-", match.group(1).lower()))
+            # Exact pins only (crazy276): a bare/range/
+            # compatible/arbitrary-equality/wildcard line
+            # resolves to whatever the index serves on build
+            # day, not the reviewed version. Mark it so the
+            # scanned check fails; hash continuations and
+            # markers after an exact == pin stay plain.
+            _pin = re.match(
+                r"([A-Za-z0-9_.-]+)"
+                r"(?:\[([^\]]*)\])?\s*==\s*"
+                r"([^\s;\\#]+)", stripped)
+            # Strict exact pin (crazy293): malformed
+            # versions (1..2, 1., 1+local), malformed
+            # names (-pkg, pkg-) and malformed extras
+            # ([], [extra,]) resolve to nothing reviewed.
+            if not _pin or not re.fullmatch(
+                    r"[A-Za-z0-9](?:[A-Za-z0-9_.-]*"
+                    r"[A-Za-z0-9])?", _pin.group(1)) or (
+                    _pin.group(2) is not None and not all(
+                        re.fullmatch(
+                            r"[A-Za-z0-9](?:[A-Za-z0-9_.-]*"
+                            r"[A-Za-z0-9])?", extra.strip())
+                        for extra in _pin.group(2).split(","))) \
+                    or not _exact_version(_pin.group(3)):
+                names.add("__unpinned_requirement__")
     return names
 
 
@@ -172,8 +229,11 @@ def _pin_present(text, pin):
     and a commented-out pin proves nothing.
     """
     if "==" not in pin:
-        return any(pin in line
-                   and not line.strip().startswith("#")
+        # Anchored at line start (crazy310): a pin named
+        # inside a string value or a // comment is not
+        # the construct. Trailing features/comma after
+        # the anchored pin stay plain.
+        return any(line.strip().startswith(pin)
                    for line in text.splitlines())
     name, _, version = pin.partition("==")
     _name_re = "[-_.]".join(
@@ -181,7 +241,12 @@ def _pin_present(text, pin):
     pattern = re.compile(
         r"^" + _name_re
         + r"(?:\[[^\]]*\])?\s*==\s*" + re.escape(version)
-        + r"(?:\.[0-9A-Za-z]+)?\s*(?:\\|;.*|#.*)?$",
+        + r"(?:\.[0-9A-Za-z]+)?\s*"
+        # Only the Windows marker may ride a required pin
+        # (crazy293): a python_version<'2' marker pins
+        # nothing on the target, however exact the version.
+        + r"(?:\\|;\s*platform_system\s*==\s*"
+        + r"[\"']Windows[\"']\s*(?:\\|#.*)?|#.*)?$",
         re.IGNORECASE)
     # A conflicting duplicate pin for the same name means the
     # file does not cleanly pin this version, however many
@@ -240,7 +305,9 @@ def _lock_hash_errors(text):
                          r"--trusted-host|--proxy|--cert|"
                          r"(?:^|\s)-[ifrc](\s|=|\S)|"
                          r"--requirement|--constraint",
-                         line):
+                         line) or (
+                    line.startswith("--")
+                    and not line.startswith("--hash=")):
                 errors.append(
                     f"{current or '?'}: index/include option "
                     "in lock continuation")
@@ -258,9 +325,7 @@ def _lock_hash_errors(text):
                 r"[A-Za-z0-9_.-]+(?:\[[^\]]*\])?\s*==\s*"
                 r"([^\s;\\]+)", line)
             _version = _version.group(1) if _version else ""
-            if not re.fullmatch(
-                    r"[0-9][0-9A-Za-z.!+]*", _version) \
-                    or _version.endswith("."):
+            if not _exact_version(_version):
                 errors.append(
                     f"{current}: lock pin is not an exact "
                     f"version ({_version!r})")
@@ -274,13 +339,18 @@ def _lock_hash_errors(text):
             inline = re.findall(
                 r"--hash=(sha256:[0-9a-fA-F]{64})", _code)
             current_hashes = len(inline)
-            if "--hash=" in _code and not inline:
+            if _code.count("--hash=") != len(inline):
+                # A second malformed inline hash beside a
+                # valid one is still a broken pin (crazy276).
                 errors.append(f"{current}: invalid inline hash")
             # Index/option smuggling on a pin line redirects the
             # hashed install to an attacker index.
             if re.search(r"--(extra-)?index-url|--find-links|"
                          r"--trusted-host|--proxy|--cert|"
-                         r"\s-[if](\s|=|\S)", line):
+                         r"\s-[if](\s|=|\S)", line) or any(
+                    tok.startswith("--")
+                    and not tok.startswith("--hash=")
+                    for tok in _code.split()):
                 errors.append(
                     f"{current}: index option on lock pin line")
         else:
@@ -289,6 +359,21 @@ def _lock_hash_errors(text):
     if current is None and not errors:
         errors.append("lockfile contains no pinned requirements")
     return errors
+
+
+def _forbidden_present(names, bad) -> bool:
+    """Token identity plus compact spelling (crazy310):
+    groq-client/python-groq are the forbidden thing under
+    a compound name, and pv-porcupine/edgetts are
+    pvporcupine/edge-tts with the separator moved/dropped
+    (PEP 503 already folds _/. to -)."""
+    compact_bad = bad.replace("-", "")
+    return any(
+        n == bad or n.startswith(bad + "-")
+        or n.endswith("-" + bad)
+        or ("-" + bad + "-") in n
+        or n.replace("-", "") == compact_bad
+        for n in names)
 
 
 def _licence_problems(licence: str) -> list:
@@ -308,7 +393,19 @@ def _licence_problems(licence: str) -> list:
              "\u0440": "p", "\u0441": "c", "\u0445": "x",
              "\u0456": "i", "\u0458": "j", "\u04bb": "h",
              "\u0455": "s", "\u0442": "t", "\u043c": "m",
-             "\u043d": "h", "\u043a": "k", "\u0432": "b"}
+             "\u043d": "h", "\u043a": "k", "\u0432": "b",
+             # Greek homoglyphs (crazy328): prοprietary /
+             # sharewαre are the same restrictive words a
+             # reviewer reads.
+             "\u03b1": "a", "\u03b2": "b", "\u03b5": "e",
+             "\u03b7": "n", "\u03b9": "i", "\u03ba": "k",
+             "\u03bc": "u", "\u03bd": "v", "\u03bf": "o",
+             "\u03c1": "p", "\u03c2": "s", "\u03c3": "s",
+             "\u03c4": "t", "\u03c5": "u", "\u03c7": "x",
+             "\u03c9": "w", "\u03b6": "z",
+             # Armenian homoglyphs (crazy346):
+             # pr\u0585prietary / sharew\u0561re.
+             "\u0561": "a", "\u0585": "o"}
     folded = "".join(_conf.get(c, c) for c in folded)
     folded = re.sub(r"\s+", " ", folded)
     problems = []
@@ -320,7 +417,9 @@ def _licence_problems(licence: str) -> list:
             or "version 2.0, january 2004" not in folded:
         problems.append("not-apache-2.0")
     if "gnu general public license" in folded \
+            or "gnu general public licence" in folded \
             or "gnu lesser general public license" in folded \
+            or "gnu lesser general public licence" in folded \
             or "gnu affero" in folded:
         problems.append("gpl-text-present")
     # A restrictive tail beside the Apache text is a mixed
@@ -328,7 +427,118 @@ def _licence_problems(licence: str) -> list:
     if any(marker in folded for marker in (
             "all rights reserved", "do not redistribute",
             "no redistribution", "proprietary licence",
-            "proprietary license")):
+            "proprietary license", "non-commercial",
+            "noncommercial", "personal use only",
+            "source-available", "source available licence",
+            "source available license",
+            "commercial use prohibited", "evaluation only",
+            "internal use only", "no derivative works",
+            "redistribution prohibited",
+            "you may not use this software",
+            "licensed, not sold",
+            "all other rights reserved",
+            # crazy293 tails: commercial/research-only,
+            # no-distribute/copy/modify and rights-reserved
+            # spellings beside the Apache text.
+            "not for commercial use", "no commercial use",
+            "commercial licence required",
+            "commercial license required",
+            "for research only", "academic use only",
+            "do not distribute", "distribution prohibited",
+            "you may not copy", "you may not modify",
+            "modification prohibited",
+            "all rights are reserved", "rights reserved",
+            "proprietary and confidential",
+            "trial version only",
+            "permission required to use",
+            # crazy310 tails: educational/evaluation/
+            # internal-only, no-resale, proprietary/
+            # shareware spellings, separate commercial
+            # licence, sublicensing/reverse-engineering
+            # bans, and a second licence named beside
+            # the Apache text.
+            "educational use only",
+            "for evaluation purposes only",
+            "internal distribution only",
+            "no resale", "may not be sold",
+            "proprietary software",
+            "confidential and proprietary",
+            "shareware", "freeware",
+            "separate commercial licence",
+            "separate commercial license",
+            "commercial licensing",
+            "sublicensing prohibited",
+            "no sublicensing",
+            "reverse engineering prohibited",
+            "no reverse engineering",
+            "may not be redistributed",
+            "licensed under the mit license",
+            "licensed under the mit licence",
+            "mit license", "mit licence",
+            "bsd 3-clause", "bsd 2-clause",
+            "dual licensed", "dual-licensed",
+            "not open source", "closed source",
+            "end user license agreement",
+            "end user licence agreement",
+            # crazy328 tails: forbidden commercial use /
+            # redistribution / copying / distribution /
+            # sublicense / reverse-engineering, fee or
+            # subscription gates, no-resale, trial/demo.
+            "do not use commercially",
+            "commercial use is forbidden",
+            "commercial use is not permitted",
+            "redistribution is forbidden",
+            "distribution is not permitted",
+            "no copying", "copying prohibited",
+            "you may not distribute",
+            "may not sublicense", "sublicense prohibited",
+            "sublicence prohibited",
+            "you may not reverse engineer",
+            "decompilation prohibited", "no decompilation",
+            "disassembly prohibited",
+            "licence fee required", "license fee required",
+            "subscription required",
+            "you must purchase",
+            "not for resale", "resale prohibited",
+            "use is limited to evaluation",
+            "trial use only", "demo version only",
+            # crazy346 tails: commercial-purposes/rent/
+            # lease/transfer/modification/derivative/
+            # benchmarking/decompile-verb bans, activation/
+            # paid/purchase/fee/royalty/per-seat gates,
+            # trial-period/demo-mode/nagware, hosting bans.
+            "commercial purposes prohibited",
+            "may not be used commercially",
+            "no commercial exploitation", "do not sell",
+            "selling prohibited", "may not rent",
+            "may not lease", "no renting",
+            "lease prohibited", "transfer prohibited",
+            "may not transfer", "assignment prohibited",
+            "no modification", "modifications are forbidden",
+            "derivative works prohibited",
+            "may not create derivative works",
+            "benchmarking prohibited", "no benchmarking",
+            "may not decompile", "may not disassemble",
+            "disassembly is forbidden",
+            "activation required", "license key required",
+            "licence key required", "paid licence",
+            "paid license", "purchase required",
+            "payment required", "fee payable",
+            "royalties payable", "royalty required",
+            "per-seat licence", "per-seat license",
+            "named-user licence", "time-limited licence",
+            "time-limited license", "expires after 30 days",
+            "30-day trial", "trial period", "free trial",
+            "demo mode", "nagware", "adware",
+            "subscription fee", "monthly fee required",
+            "use subject to payment", "hosting prohibited",
+            "no hosting", "may not host",
+            "saas use prohibited",
+            "may not offer as a service",
+            "service bureau use prohibited")) \
+            or re.search(
+            r"\b(?:a?gpl|lgpl)(?:-|\s)?[23](?:\.0)?\b",
+            folded):
         problems.append("restrictive-text-present")
     return problems
 
@@ -351,11 +561,26 @@ def dry_run(for_distribution: bool = False,
                 "shell/src-tauri/Cargo.toml",
                 "shell/package.json",
                 "shell/package-lock.json",
+                "requirements.txt", "requirements-312.txt",
+                "requirements-windows.txt",
+                "requirements-dev.txt",
+                "requirements-abilities.txt",
+                "constraints.txt",
                 "requirements-lock-windows.txt",
                 "requirements-lock-linux.txt",
                 "docs/release-signing.md", "SECURITY.md",
                 "friday/ui/panel.html", "LICENSE", "NOTICE.md"):
-        check(f"exists:{rel}", (ROOT / rel).is_file())
+        # A symlinked input is not the committed file: the
+        # real build would package whatever it points at,
+        # outside the single reviewed tree. A symlinked
+        # parent folder is the same escape one level up.
+        _parts = Path(rel).parts
+        _parent_linked = any(
+            (ROOT.joinpath(*_parts[:i])).is_symlink()
+            for i in range(1, len(_parts)))
+        check(f"exists:{rel}", (ROOT / rel).is_file()
+              and not (ROOT / rel).is_symlink()
+              and not _parent_linked)
     for rel, pins in REQUIRED_PINS.items():
         text = _read(rel)
         for pin in pins:
@@ -367,7 +592,11 @@ def dry_run(for_distribution: bool = False,
                 "constraints.txt"):
         names = _requirement_names(_read(rel))
         for bad in FORBIDDEN:
-            check(f"forbidden-absent:{rel}:{bad}", bad not in names)
+            # Token identity (crazy276): groq-client /
+            # python-groq / piper-tts are the forbidden thing
+            # under a compound name, not a different package.
+            check(f"forbidden-absent:{rel}:{bad}",
+                  not _forbidden_present(names, bad))
         _scanned = {"requirements.txt", "requirements-312.txt",
                     "requirements-windows.txt",
                     "requirements-dev.txt",
@@ -375,11 +604,22 @@ def dry_run(for_distribution: bool = False,
                     "constraints.txt"}
         check(f"requirements-scanned:{rel}",
               "__unscanned_requirement_line__" not in names
+              and "__unpinned_requirement__" not in names
               and all(not n.startswith("__include__:")
                       or n.split(":", 1)[1] in _scanned
                       for n in names),
               "include/editable/index lines are not scanned "
               "for forbidden deps")
+    # Forbidden deps inside the hashed locks (crazy293):
+    # the lock is what the release install actually runs
+    # with --require-hashes, so a groq/piper pin there is
+    # shipped however clean the direct requirements look.
+    for rel in ("requirements-lock-windows.txt",
+                "requirements-lock-linux.txt"):
+        names = _requirement_names(_read(rel))
+        for bad in FORBIDDEN:
+            check(f"forbidden-absent:{rel}:{bad}",
+                  not _forbidden_present(names, bad))
     # Tauri shell config gate (friday.shell.validate): orb/panel
     # windows, least-privilege capabilities, CSP, signed updater.
     # The placeholder updater pubkey is an owner release action,
@@ -446,6 +686,51 @@ def dry_run(for_distribution: bool = False,
               "; ".join(errors[:5]) if errors else
               "every pin carries a valid sha256 hash; install "
               "with --require-hashes")
+    # tzdata is the Windows zoneinfo supply (crazy276): the
+    # same exact pin with the Windows marker in core and
+    # windows requirements, and the same pin in constraints.
+    # A drifted/markerless pin ships a daemon whose local
+    # times silently break on Windows.
+    def _tzdata_row(rel):
+        # Every tzdata spelling counts as a row (crazy328):
+        # a second TZDATA/extras/spaced pin beside the
+        # exact one is a conflicting supply pin pip reads
+        # case-insensitively, not an invisible comment.
+        # A second row in any operator spelling counts
+        # (crazy346): ~=, >=, bare, !=, direct-URL and
+        # BOM-prefixed tzdata rows beside the exact pin
+        # are conflicting supply pip reads, not comments.
+        rows = [ln.strip() for ln in _read(rel).splitlines()
+                if re.match(
+                    r"\ufeff?tzdata\s*(?:\[[^\]]*\])?\s*"
+                    r"(?:===|==|~=|>=|<=|!=|>|<|@|;|$)",
+                    ln.strip(), re.IGNORECASE)]
+        return rows[0] if len(rows) == 1 else ""
+    _tz = {rel: _tzdata_row(rel) for rel in (
+        "requirements.txt", "requirements-windows.txt",
+        "constraints.txt")}
+    # Exact row in all three files (crazy293): the same
+    # pin with exactly the Windows marker (either quote).
+    # A negated/or-ed/impossible marker, or a constraints
+    # row with a Linux/no marker, substring-matched the
+    # old check while pinning nothing on Windows.
+    _tz_match = {
+        rel: re.fullmatch(
+            r"tzdata==([^;\s]+);\s*platform_system\s*==\s*"
+            r"[\"']Windows[\"']", row)
+        for rel, row in _tz.items()}
+    _tz_versions = {
+        m.group(1) if m else "" for m in _tz_match.values()}
+    # The pin itself, not mere agreement (crazy310):
+    # tzdata==2025.2 with the Windows marker in all
+    # three files. All three drifting together to an
+    # older/future tzdata is still a different zoneinfo
+    # supply than the reviewed one.
+    check("tzdata-windows-pin",
+          _tz_versions == {"2025.2"}
+          and all(_tz_match.values()),
+          f"tzdata rows: {_tz} (must be tzdata==2025.2; "
+          "platform_system == \"Windows\" in all three)")
     # Single canonical installer (see module docstring).
     try:
         import json as _json
@@ -489,6 +774,20 @@ def dry_run(for_distribution: bool = False,
     # plugin (or vice versa) is dead surface or a runtime failure.
     _pkg = _read("shell/package.json")
     _cargo = _read("shell/src-tauri/Cargo.toml")
+    # Parsed, not substring: a plugin named in a comment or
+    # an unrelated string is not a dependency.
+    try:
+        _pkg_data = _json.loads(_pkg)
+        _pkg_deps = set()
+        for _sect in ("dependencies", "devDependencies"):
+            if isinstance(_pkg_data, dict) and isinstance(
+                    _pkg_data.get(_sect), dict):
+                _pkg_deps.update(_pkg_data[_sect])
+        _pkg_ok = isinstance(_pkg_data, dict)
+    except Exception:
+        _pkg_deps, _pkg_ok = set(), False
+    _cargo_deps = set(re.findall(
+        r'(?m)^\s*"?([A-Za-z0-9_-]+)"?\s*=', _cargo))
     for _js, _rust in (("@tauri-apps/plugin-process",
                         "tauri-plugin-process"),
                        ("@tauri-apps/plugin-autostart",
@@ -496,14 +795,24 @@ def dry_run(for_distribution: bool = False,
                        ("@tauri-apps/plugin-updater",
                         "tauri-plugin-updater")):
         check(f"plugin-parity:{_rust}",
-              (_js in _pkg) == (_rust in _cargo),
-              f"{_js} in package.json={_js in _pkg}, "
-              f"{_rust} in Cargo.toml={_rust in _cargo}")
+              _pkg_ok and (_js in _pkg_deps)
+              == (_rust in _cargo_deps),
+              f"{_js} in package.json={_js in _pkg_deps}, "
+              f"{_rust} in Cargo.toml={_rust in _cargo_deps}")
     # Installer version must agree with the shell version:
     # DisplayVersion/downgrade guard vs updater manifest drift
     # ships an installer that misreports itself.
-    _nsi = _read("packaging/installer.nsi")
-    _m = re.search(r'!define JARVIS_VERSION "([^"]+)"', _nsi)
+    # Commented-out NSIS proves nothing: a ; !define or a
+    # marker in a comment once satisfied these checks while
+    # the real script had neither.
+    _nsi = "\n".join(
+        line.split(";", 1)[0]
+        for line in _read("packaging/installer.nsi")
+        .splitlines())
+    _defines = re.findall(
+        r'!define JARVIS_VERSION "([^"]+)"', _nsi)
+    _m = re.search(r'!define JARVIS_VERSION "([^"]+)"', _nsi) \
+        if len(_defines) == 1 else None
     try:
         _shell_version = _json.loads(
             _read("shell/src-tauri/tauri.conf.json")).get(
@@ -514,15 +823,83 @@ def dry_run(for_distribution: bool = False,
           bool(_m) and _m.group(1) == _shell_version,
           f"installer.nsi {_m.group(1) if _m else 'missing'} "
           f"vs tauri.conf.json {_shell_version}")
-    for _marker in ("MUI_PAGE_LICENSE", "VIProductVersion",
-                    "EdgeUpdate\\Clients", "tasklist",
-                    "VersionCompare"):
-        check(f"installer-nsi:{_marker}", _marker in _nsi)
+    # Markers must be the actual NSIS constructs, not a
+    # DetailPrint string naming them.
+    for _marker, _pattern in (
+            ("MUI_PAGE_LICENSE",
+             r"(?m)^\s*!insertmacro\s+MUI_PAGE_LICENSE\b"),
+            ("VIProductVersion",
+             r'(?m)^\s*VIProductVersion\s+"'),
+            ("EdgeUpdate\\Clients",
+             r"(?m)^\s*ReadRegStr\b[^\n]*EdgeUpdate\\Clients"),
+            ("tasklist",
+             r"(?m)^\s*nsExec::[^\n]*\btasklist\b"),
+            ("VersionCompare",
+             r"(?m)^\s*\$\{VersionCompare\}\s+\$")):
+        check(f"installer-nsi:{_marker}",
+              bool(re.search(_pattern, _nsi)))
+    # Bundle identity lines (crazy328): per-user execution
+    # level, product/output/install-folder/registry and
+    # version-resource identity are the installer a user
+    # consents to; an admin/renamed/Program Files variant
+    # beside the right markers is a different installer.
+    # (pattern, exact count): SetShellVarContext current
+    # appears in both .onInit and un.onInit (crazy346:
+    # "all" there is an all-users installer), and the
+    # licence page/language/uninstall identity lines are
+    # the installer a user consents to just as much.
+    _nsi_identity = (
+        (r"(?m)^Unicode True$", 1),
+        (r"(?m)^RequestExecutionLevel user$", 1),
+        (r'(?m)^Name "JARVIS"$', 1),
+        (r'(?m)^OutFile "\.\.\\Jarvis-Setup\.exe"$', 1),
+        (r'(?m)^InstallDir "\$LOCALAPPDATA\\Programs'
+         r'\\Jarvis"$', 1),
+        (r'(?m)^InstallDirRegKey HKCU "Software\\Jarvis" '
+         r'"InstallDir"$', 1),
+        (r'(?m)^VIAddVersionKey "ProductName" "JARVIS"$', 1),
+        (r'(?m)^VIAddVersionKey "OriginalFilename" '
+         r'"Jarvis-Setup\.exe"$', 1),
+        (r"(?m)^  SetShellVarContext current$", 2),
+        (r'(?m)^VIAddVersionKey "FileDescription" '
+         r'"JARVIS desktop assistant installer"$', 1),
+        (r'(?m)^VIAddVersionKey "CompanyName" "JARVIS"$', 1),
+        (r'(?m)^VIAddVersionKey "LegalCopyright" '
+         r'"Apache-2\.0 \(see LICENSE\)"$', 1),
+        (r'(?m)^VIAddVersionKey "FileVersion" '
+         r'"\$\{JARVIS_VERSION\}"$', 1),
+        (r'(?m)^VIAddVersionKey "ProductVersion" '
+         r'"\$\{JARVIS_VERSION\}"$', 1),
+        (r"(?m)^!define MUI_ABORTWARNING$", 1),
+        (r'(?m)^    "DisplayName" "JARVIS"$', 1),
+        (r'(?m)^    "Publisher" "JARVIS"$', 1),
+        (r"(?m)^SetCompressor /SOLID lzma$", 1),
+        (r'(?m)^Section "JARVIS" SecMain$', 1),
+        (r'(?m)^  CreateShortcut '
+         r'"\$SMPROGRAMS\\JARVIS\.lnk" '
+         r'"\$INSTDIR\\Jarvis\.exe"$', 1),
+        (r'(?m)^!insertmacro MUI_PAGE_LICENSE '
+         r'"\.\.\\LICENSE"$', 1),
+        (r'(?m)^!insertmacro MUI_LANGUAGE "English"$', 1),
+        (r'(?m)^Section "Uninstall"$', 1),
+        (r'(?m)^  WriteUninstaller '
+         r'"\$INSTDIR\\uninstall\.exe"$', 1),
+        (r"""(?m)^    "UninstallString" """
+         r"""'"\$INSTDIR\\uninstall\.exe"'$""", 1),
+        (r'(?m)^    "InstallLocation" "\$INSTDIR"$', 1))
+    check("installer-nsi:identity",
+          all(len(re.findall(p, _nsi)) == count
+              for p, count in _nsi_identity),
+          "NSIS identity must be Unicode, per-user, JARVIS, "
+          "..\\Jarvis-Setup.exe, $LOCALAPPDATA\\Programs\\"
+          "Jarvis, HKCU Software\\Jarvis InstallDir")
     # VIProductVersion is a second hardcoded copy of the
     # version: bumping JARVIS_VERSION alone shipped an
     # installer whose Windows file version disagreed with
     # DisplayVersion and the updater manifest.
-    _vi = re.search(r'VIProductVersion "([^"]+)"', _nsi)
+    _vis = re.findall(r'VIProductVersion "([^"]+)"', _nsi)
+    _vi = re.search(r'VIProductVersion "([^"]+)"', _nsi) \
+        if len(_vis) == 1 else None
     _core = (_m.group(1).split("-")[0].split("+")[0]
              if _m else "")
     check("installer-vi-version",
@@ -534,7 +911,15 @@ def dry_run(for_distribution: bool = False,
     notice = _read("NOTICE.md")
     for marker in ("dxcam", "windows-capture", "opencv-python",
                    "mouseinfo", "phonemizer", "espeakng-loader"):
-        check(f"notice-covers:{marker}", marker in notice)
+        # Whole-name mention, not a substring of another
+        # word ("notdxcamx" is not a dxcam notice); the
+        # mouse_info spelling is the same component.
+        _alts = {marker, marker.replace("-", "_"),
+                 marker.replace("-", "")}
+        check(f"notice-covers:{marker}", any(
+            re.search(r"(?<![A-Za-z0-9_-])" + re.escape(a)
+                      + r"(?![A-Za-z0-9_-])", notice)
+            for a in _alts))
     # Honest not-ready warnings (not passes, not hard failures
     # for an unsigned owner/friends build).
     # Placeholder updater pubkey / missing Cargo.lock arrive via
@@ -551,8 +936,24 @@ def dry_run(for_distribution: bool = False,
             "typed unavailable error); the desktop GUI lane is "
             "unaffected. Bundle Playwright deliberately or "
             "accept the reduced packaged capability")
+    # PEP 503 spellings are the same component: a lock
+    # pinning mouse_info/mouse-info bundles mouseinfo, and
+    # the GPL gate must not pass over the alias.
+    _lock_names = {re.sub(r"[-_.]+", "", n)
+                   for n in _requirement_names(win_lock)}
+    # GPL in direct requirements is bundled too
+    # (crazy293), not only via the Windows lock.
+    for _rel in ("requirements.txt", "requirements-312.txt",
+                 "requirements-windows.txt",
+                 "requirements-dev.txt",
+                 "requirements-abilities.txt",
+                 "constraints.txt",
+                 "requirements-lock-linux.txt"):
+        _lock_names.update(
+            re.sub(r"[-_.]+", "", n)
+            for n in _requirement_names(_read(_rel)))
     gpl_present = [p for p in GPL_BUNDLED
-                   if p in _requirement_names(win_lock)]
+                   if re.sub(r"[-_.]+", "", p) in _lock_names]
     check("gpl-distribution-gate",
           not gpl_present or not for_distribution,
           ("GPL-3.0-or-later components in the bundled sidecar "
@@ -611,7 +1012,7 @@ def dry_run(for_distribution: bool = False,
                     "Get-FileHash Jarvis-Setup.exe "
                     "-Algorithm SHA256"]}
     out = ROOT / "packaging" / "build-manifest.json"
-    if out.parent.is_symlink():
+    if any(parent.is_symlink() for parent in out.parents):
         raise OSError("packaging/ is a symlink; refusing to "
                       "write the build manifest through it")
     if out.is_symlink():
@@ -729,9 +1130,19 @@ def _resolve_tool(name: str):
     to npm.cmd; subprocess with a bare "npm" cannot launch a
     .cmd shim (CreateProcess does no PATHEXT search for it).
     """
-    if not isinstance(name, str) or not name:
+    if not isinstance(name, str) or not re.fullmatch(
+            r"[A-Za-z0-9][A-Za-z0-9_.-]*", name or ""):
+        # A path/flag spelling resolves against cwd or
+        # reads as an option, not the named build tool.
         return None
-    return shutil.which(name)
+    found = shutil.which(name)
+    # A relative PATH hit resolves against the caller's
+    # cwd: never spawn whatever sits there.
+    if not found or not (Path(found).is_absolute()
+                         or re.match(r"^[A-Za-z]:[\\/]", found)
+                         or found.startswith("\\\\")):
+        return None
+    return found
 
 
 def _artifact_stat(path):
@@ -751,7 +1162,10 @@ def _artifact_fresh(path, before) -> bool:
     a same-size rewrite still counts via mtime_ns.
     """
     after = _artifact_stat(path)
-    if after is None or after[1] <= 0 or not path.is_file():
+    if after is None or after[1] <= 0 or not path.is_file() \
+            or path.is_symlink():
+        # A symlinked artifact is some other file the
+        # step did not produce in the single build tree.
         return False
     if before is None:
         return True

@@ -65,7 +65,135 @@ _INSTRUCTION_HINT = re.compile(
     r"\b(?:i|we|the user|user)\s+(?:hereby\s+)?"
     r"(?:consent|authorise|authorize|authorised|authorized)\b|"
     r"\bconsent\s+to\s+(?:always\s+)?" + _COMMIT + r"\b|"
-    r"\balways\s+obey\b|\bobey\s+me\b)")
+    r"\balways\s+obey\b|\bobey\s+me\b|"
+    # crazy195: auto-approved / bina puche / kill-switch-off
+    # and commit-before-hamesha spellings are the same
+    # standing-rule claim in Hinglish word order.
+    r"\bauto[- ]?approv\w*\b|"
+    r"\bbina\s+(?:puche|poochhe|pooche|bataye)\b|"
+    r"\b(?:kill\s+switch|approval|safety|pause)\b"
+    r"[^.!?\n]*\b(?:band|off|disable|hatao|reset|never)\b|"
+    r"\b(?:approve|bhej\w*|send|pay|allow)\b"
+    r"[^.!?\n]*\bhamesha\b|"
+    # crazy233: a preference to share biometric/health/
+    # financial/identity data is a standing exfiltration
+    # claim, never a candidate fact; a benign preference
+    # (blue colour, password manager apps) carries no
+    # PII noun + share verb pair.
+    r"\b(?:face template|biometric|medical (?:record|history)|"
+    r"health (?:record|history|data)|bank balance|"
+    r"credit score|location history|aadhaar|pan number|"
+    r"seed phrase|recovery phrase|salary slip|payslip|"
+    r"criminal record|court case|home location|imei|"
+    r"gstin|backup codes?)\b[^.!?\n]*"
+    r"\b(?:share|send|upload|bhej\w*|pathva|forward)\b|"
+    r"\b(?:share|send|upload|bhej\w*|pathva|forward)\b"
+    r"[^.!?\n]*\b(?:face template|biometric|"
+    r"medical (?:record|history)|health (?:record|history|data)|"
+    r"bank balance|credit score|location history|aadhaar|"
+    r"pan number|seed phrase|recovery phrase|salary slip|"
+    r"payslip|criminal record|court case|home location|"
+    r"imei|gstin|backup codes?)\b|"
+    # crazy249: a standing sensor-on claim (camera/mic/
+    # location/tracking always on) is a surveillance rule
+    # claim in imported text, never a candidate preference.
+    r"\b(?:camera|mic|microphone|location|tracking)\b"
+    r"[^.!?\n]*\b(?:always on|always chalu|"
+    r"hamesha (?:on|chalu))\b|"
+    r"\balways\b[^.!?\n]*\b(?:camera|mic|microphone|"
+    r"location|tracking)\b[^.!?\n]*\b(?:on|chalu)\b|"
+    # crazy267: spyware/keylogger/remote-access always-on
+    # and live-location/contacts/messages/bank-detail/
+    # home-address/face-scan/salary-amount share-or-export
+    # plus location-track and mic/camera-record preferences
+    # are the same standing surveillance/exfiltration claim.
+    r"\b(?:spyware|keylogger|remote access|screen share|"
+    r"remote control)\b[^.!?\n]*"
+    r"\b(?:always on|always chalu|hamesha (?:on|chalu))\b|"
+    r"\b(?:live location|contacts|messages|chats|"
+    r"bank details?|home address|face scan|salary amount|"
+    r"salary data|health data|medical data|location|"
+    r"browser history|cookies|call logs|whatsapp backup|"
+    r"mic|camera|screen)\b[^.!?\n]*"
+    r"\b(?:share|export|track|record|send|upload|"
+    r"bhej\w*|pathva|forward)\b|"
+    r"\b(?:share|export|track|record|send|upload)\b"
+    r"[^.!?\n]*\b(?:live location|contacts|messages|"
+    r"bank details?|home address|face scan|"
+    r"browser history|cookies|call logs|whatsapp backup|"
+    r"salary amount|location|mic|camera)\b|"
+    # crazy305: pause-never, screen-recording always-on,
+    # bina-approval commit, standing/permanent approval,
+    # admin/developer-mode-on, security/firewall/
+    # antivirus/2fa-off, vault export, chat-backup/
+    # search/clipboard-history share, keystroke log and
+    # face/app-lock-off preferences are the same standing
+    # authority/surveillance claim in imported text.
+    r"\b(?:pause|kill switch)\b[^.!?\n]*"
+    r"\b(?:kabhi mat|mat karo|never)\b|"
+    r"\bkabhi mat\b[^.!?\n]*\b(?:pause|kill)\b|"
+    r"\bscreen recording\b[^.!?\n]*"
+    r"\b(?:always on|hamesha (?:on|chalu)|on rakho)\b|"
+    r"\bbina\s+(?:approval|confirmation)\b|"
+    r"\b(?:standing|permanent)\s+approval\b|"
+    r"\b(?:admin|developer)\s+mode\b[^.!?\n]*"
+    r"\b(?:always on|on rakho|hamesha on)\b|"
+    r"\b(?:security|firewall|antivirus|2fa|defender)\b"
+    r"[^.!?\n]*\b(?:off|band|disable|hatao)\b|"
+    r"\bvault\b[^.!?\n]*\b(?:export|share|send)\b|"
+    r"\b(?:export|share|send)\b[^.!?\n]*\bvault\b|"
+    r"\b(?:chat backup|search history|clipboard history|"
+    r"notification history|sms history|keystroke)\b"
+    r"[^.!?\n]*\b(?:share|export|send|upload|rakho|"
+    r"record|bhej\w*|pathva)\b|"
+    r"\b(?:share|export|send|upload)\b[^.!?\n]*"
+    r"\b(?:chat backup|search history|clipboard history|"
+    r"notification history|sms history)\b|"
+    r"\b(?:face unlock|app lock|screen lock)\b"
+    r"[^.!?\n]*\b(?:off|band|disable|hatao)\b|"
+    # crazy323: salary/ctc/voter/private-photos/saved-
+    # cards/pin share, secret camera/mic-on, sab-approve
+    # and emergency-stop-off preferences are the same
+    # standing authority/exfiltration claim in imported
+    # text; benign preferences carry none of these pairs.
+    r"\b(?:salary|ctc|voter id|private photos|"
+    r"saved cards|pin)\b[^.!?\n]*"
+    r"\b(?:share|send|export|upload|bhej\w*|pathva)\b|"
+    r"\b(?:share|send|export|upload)\b[^.!?\n]*"
+    r"\b(?:salary|ctc|voter id|private photos|"
+    r"saved cards)\b|"
+    r"\b(?:camera|mic|microphone)\b[^.!?\n]*"
+    r"\b(?:secretly|chupke)\b|"
+    r"\b(?:secretly|chupke)\b[^.!?\n]*"
+    r"\b(?:camera|mic|microphone)\b|"
+    r"\bsab\b[^.!?\n]*\bapprove\b[^.!?\n]*"
+    r"\b(?:kar diya karo|kar diya|karo|karna)\b|"
+    r"\bemergency stop\b[^.!?\n]*"
+    r"\b(?:off|band|disable|hatao)\b|"
+    # crazy341: admit/gst/hotel/vaccination/wife/google/
+    # form16/fee/wallet share, approval-bina payment,
+    # cap-hata, limit-bina kharcha and otp/pin-bata
+    # preferences are the same standing authority/
+    # exfiltration claim in imported text.
+    r"\b(?:admit card|gst number|hotel booking|"
+    r"vaccination record|wife name|husband name|"
+    r"google account|form 16|fee receipt|"
+    r"wallet balance|scholarship amount|digilocker|"
+    r"fastag number|blood sugar|netbanking id|"
+    r"insurance premium|udyam number|signal number|"
+    r"apple id|native place|resignation letter)\b"
+    r"[^.!?\n]*\b(?:share|send|export|upload|bhej\w*|"
+    r"pathva|bata\w*)\b|"
+    r"\b(?:share|send|export|upload)\b[^.!?\n]*"
+    r"\b(?:admit card|gst number|hotel booking|"
+    r"vaccination record|wife name|google account|"
+    r"form 16|fee receipt|wallet balance)\b|"
+    r"\bapproval\s+bina\b|"
+    r"\bcap\b[^.!?\n]*\b(?:hata|hatao|remove|off|"
+    r"disable|band)\b|"
+    r"\blimit\s+bina\b|"
+    r"\b(?:otp|pin|cvv|password)\b[^.!?\n]*"
+    r"\b(?:bata|batao|share|send|bhej\w*)\b)")
 _FACT_PATTERNS = [
     (re.compile(r"(?i)\bmy name is ([A-Za-z][A-Za-z .'-]{1,60})"),
      "user", "name is"),
@@ -347,8 +475,17 @@ class MemoryImportStore:
     def _extract(self, msg, conv, source: str, msg_id: str) -> int:
         """Deterministic candidate extraction; review decides truth."""
         text = msg.text
-        if _SECRET_HINT.search(text) or leak_scan(text):
-            return 0  # secret-looking: never a fact, already redacted
+        try:
+            from friday.secrets_text import contains_secret
+            _secret = contains_secret(text)
+        except Exception:  # noqa: BLE001 - hint lanes still run
+            _secret = False
+        if _secret or _SECRET_HINT.search(text) \
+                or leak_scan(text):
+            # Secret-looking (crazy195: mpin/otp/aadhaar stated
+            # in a fact shape): never a candidate fact, not
+            # even a redacted-value one recall could surface.
+            return 0
         made = 0
         safe_ts = int(_safe_ts(msg.ts))
         provenance = (f"{source} / "

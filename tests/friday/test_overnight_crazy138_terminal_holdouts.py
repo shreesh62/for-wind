@@ -142,7 +142,7 @@ def test_git_flags_exact(text, command):
 
 @pytest.mark.parametrize("text", [
     "terminal me git symbolic-ref HEAD chalao",
-    "terminal me git worktree list chalao",
+    "terminal me git worktree add x chalao",
     "terminal me git log --output=out.txt chalao",
     "terminal me git diff --ext-diff chalao",
     "terminal me git config user.name Evil chalao",
@@ -214,7 +214,6 @@ def test_planner_code_fix_alone_exact_target():
 # --- F. runner classification pins (stricter, never loosened) ---
 @pytest.mark.parametrize("argv", [
     ["git", "symbolic-ref", "HEAD"],
-    ["git", "worktree", "list"],
     ["uniq", "notes.txt"],
     ["nslookup", "example.com"],
     ["docker", "ps"],
@@ -360,21 +359,23 @@ def test_output_secret_pii_redacted_serialised(
     assert secret not in str(runner.history), line
 
 
-def test_script_content_scan_and_no_preview_binding(
+def test_script_content_scan_and_preview_binding(
         runner, tmp_path):
-    # Honest absence pin: the runner has no preview/digest
-    # binding API, so a script is approval-gated by content
-    # class alone -- benign or dangerous-looking alike -- and
-    # never runs unapproved, changed or not.
-    assert not any("preview" in name or "digest" in name
-                   for name in dir(runner)
-                   if not name.startswith("__"))
+    # Crazy184 superseded the absence pin: approval can bind
+    # to a preview digest of the exact script content, a
+    # script changed after preview refuses under that digest,
+    # and it never runs unapproved, changed or not.
     script = tmp_path / "job.py"
     script.write_text("print('benign')\n", encoding="utf-8")
     assert runner.classify(
         ["python", "job.py"]).level == "approval"
     assert runner.run(["python", "job.py"]).ok is False
+    preview = runner.preview(["python", "job.py"])
     script.write_text("print('changed')\n", encoding="utf-8")
+    result = runner.run(["python", "job.py"], approved=True,
+                        approved_preview=preview["digest"])
+    assert result.ok is False
+    assert "changed" not in result.stdout
     result = runner.run(["python", "job.py"])
     assert result.ok is False
     assert "changed" not in result.stdout

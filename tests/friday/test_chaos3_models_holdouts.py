@@ -286,7 +286,7 @@ def test_nvidia_availability_reacts_to_key_change(monkeypatch):
     provider = nv.NvidiaProvider(
         config=nv.NvidiaConfig(api_key=""))
     assert provider.available is False
-    provider._config.api_key = "nvapi-fake-test-key-123456"
+    provider._config.api_key = "nvapi-9f8e7d6c5b4a3210fedcba9876543210"
     assert provider.available is True
     provider._config.api_key = ""
     assert provider.available is False
@@ -295,7 +295,7 @@ def test_nvidia_availability_reacts_to_key_change(monkeypatch):
 def test_nvidia_corrupt_200_and_timeout_are_not_retried(monkeypatch):
     import friday.models.providers.nvidia_provider as nv
     provider = nv.NvidiaProvider(config=nv.NvidiaConfig(
-        api_key="nvapi-fake-test-key-123456", max_retries=3))
+        api_key="nvapi-9f8e7d6c5b4a3210fedcba9876543210", max_retries=3))
     calls = []
     monkeypatch.setattr(nv, "_post_capped", _fake_post(
         [(200, {}, b"{not json")] * 3, calls))
@@ -316,7 +316,7 @@ def test_nvidia_410_is_not_retried_and_429_recovers(monkeypatch):
 
     import friday.models.providers.nvidia_provider as nv
     provider = nv.NvidiaProvider(config=nv.NvidiaConfig(
-        api_key="nvapi-fake-test-key-123456", max_retries=3))
+        api_key="nvapi-9f8e7d6c5b4a3210fedcba9876543210", max_retries=3))
     calls = []
     monkeypatch.setattr(nv, "_post_capped", _fake_post(
         [(410, {}, b"gone")] * 3, calls))

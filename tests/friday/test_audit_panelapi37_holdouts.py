@@ -274,9 +274,11 @@ def test_download_entry_percent_unknown_not_zero(tmp_path):
 
 
 def test_model_state_empty_required_member_not_installed(tmp_path):
-    spec = _spec(extract_to="sub",
+    spec = _spec(filename="m.zip",
+                 url="https://example.com/m.zip",
+                 extract_to="sub",
                  required_member="sub/cli.exe")
-    (tmp_path / "m.bin").write_bytes(b"x" * 10)
+    (tmp_path / "m.zip").write_bytes(b"x" * 10)
     (tmp_path / "sub").mkdir()
     (tmp_path / "sub" / "cli.exe").write_bytes(b"")
     state = ModelDownloader(tmp_path).state(spec)

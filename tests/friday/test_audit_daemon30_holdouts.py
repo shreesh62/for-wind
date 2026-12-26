@@ -519,7 +519,7 @@ def _spec(**kw):
     from friday.onboarding.models import ModelSpec
     base = dict(id="m", role="tts", filename="m.bin",
                 url="https://example.com/m.bin", licence="MIT",
-                approx_bytes=4, exact_bytes=4, sha256=None,
+                approx_bytes=4, exact_bytes=4, sha256="a" * 64,
                 hash_verified=True, pinned=True)
     base.update(kw)
     return ModelSpec(**base)

@@ -350,9 +350,10 @@ def test_model_spec_to_dict_retyped_and_url_secret_withheld():
 def test_zero_byte_model_is_corrupt_not_missing(tmp_path):
     from friday.onboarding.models import ModelDownloader, ModelSpec
     spec = ModelSpec(id="m", role="tts", filename="m.bin",
-                     url="https://e.com/m", licence="MIT",
+                     url="https://e.com/m.bin", licence="MIT",
                      approx_bytes=100, exact_bytes=100,
-                     sha256="0" * 64, hash_verified=True)
+                     sha256="0" * 64, hash_verified=True,
+                     pinned=True)
     (tmp_path / "m.bin").write_bytes(b"")
     state = ModelDownloader(tmp_path).state(spec)
     assert state["status"] == "corrupt"

@@ -427,7 +427,7 @@ def _messages_contain_secret(messages, tools=None) -> bool:
                                   value)
                     yield _re.sub(
                         r"(?<![A-Za-z0-9])([A-Za-z0-9])"
-                        r"([.\-_ \t]+)"
+                        r"([.\-_ \t/]+)"
                         r"(?=[A-Za-z0-9](?![A-Za-z0-9]))",
                         _collapse, value)
                     yield _re.sub(r"(?<=\w)\.(?=\w)", "", value)
@@ -531,17 +531,189 @@ def _messages_contain_personal(messages, tools=None) -> bool:
         r"|\b\d{4}[\s-]\d{4}[\s-]\d{4}(?:[\s-]\d{4})?\b"
         r"|\b[\w.+-]{1,64}@(?:ok|paytm|ybl|upi|axl|ibl|sbi|"
         r"hdfc|icici)[\w.-]{0,32}\b"          # UPI handle
-        r"|\b(?:date of birth|dob|born on)\b[^.\n]{0,24}\d"
+        r"|\b(?:date of birth|dob|born on|born)\b[^.\n]{0,24}\d"
         r"|\bmy (?:home )?address is\b"
+        r"|\b(?:home )?address\s*[:\-]\s*\d"
+        r"|\bhome address\s+\d"
+        r"|\b[A-Z]{5}\d{4}[A-Z]\b"  # PAN shape
+        r"|\bpassport\s*(?:number|no\.?|#)?\s*(?:is\s*)?"
+        r"[A-Z]\d{7}\b"
+        r"|\+\d{1,3}[\s-]\d{3}[\s-]\d{3}[\s-]\d{4}\b"
+        r"|\b[6-9]\d[\s-]\d{4}[\s-]\d{4}\b"
+        r"|\(\d{3}\)\s*\d{3}-\d{4}\b"
+        r"|\b[\w.+-]{1,64}\s+at\s+[\w-]{1,63}\s+dot\s+"
+        r"(?:com|in|org|net|co|io|edu|gov)\b"
+        r"|\b(?:aadhaar|aadhar)\b[^.\n]{0,20}\d{12}\b"
+        r"|\bvoter\s*(?:id|card)?\b[^.\n]{0,16}"
+        r"[A-Z]{3}\d{7}\b"
+        r"|\bdriving\s+licen[cs]e\b[^.\n]{0,16}"
+        r"[A-Z]{2}\d{2}[\s-]?\d{6,}\b"
+        r"|\b(?:bank\s+)?account\s*(?:number|no\.?|#)?"
+        r"\s*(?:is\s*)?[:\-]?\s*\d{9,18}\b"
+        r"|\bifsc\b[^.\n]{0,16}[A-Z]{4}0[A-Z0-9]{6}\b"
+        r"|\+\d{1,3}[\s-]\d{2,4}[\s-]\d{3,4}"
+        r"[\s-]\d{3,4}\b"
+        r"|\b(?:i\s+live\s+at|my\s+(?:flat|home|house)"
+        r"\s+is)\b"
+        r"|\bpin\s?code\s*(?:is\s*)?[:\-]?\s*\d{6}\b"
+        r"|\bbc1[ac-hj-np-z02-9]{11,71}\b"   # BTC wallet
+        r"|\b0x[0-9a-f]{40}\b"               # ETH wallet
+        r"|\b[a-z]{2}\d{2}[a-z]{1,2}\d{4}\b"  # IN plate
+        r"|-?\d{1,3}\.\d{3,}\s*,\s*-?\d{1,3}\.\d{3,}"
+        r"|\b(?:card\s+)?(?:expiry|expires|valid thru)\b"
+        r"[^.\n]{0,12}\b\d{2}/\d{2}\b"
+        r"|\bi\s+take\s+\w+(?:\s+\w+)?\s+"
+        r"(?:daily|every day|twice|once)\b"
+        r"|\b(?:kiraya|bhada|rent|salary|pagar)\b"
+        r"[^.\n]{0,20}\d{3,}\b"
+        r"|\bblood group\b[^.\n]{0,16}"
+        r"(?:\b(?:a|b|ab|o)\s*(?:\+|-)"
+        r"|\b(?:a|b|ab|o)\s+(?:positive|negative)\b"
+        r"|\bpositive\b|\bnegative\b)"
+        r"|\b(?:i have|i've got|mujhe|mala|diagnosed with)\b"
+        r"[^.\n]{0,24}\b(?:diabetes|asthma|thyroid|cancer|"
+        r"epilepsy|hypertension|blood pressure|depression|"
+        r"anxiety|allergy)\b"
+        r"|\b(?:my weight|mera wazan|meri wazan|weight is|"
+        r"wazan)\b[^.\n]{0,16}\d"
+        r"|\b(?:employee id|emp id|roll number|roll no\.?)\b"
+        r"[^.\n]{0,16}[a-z0-9]*\d"
+        r"|\b(?:mera|meri|majha|majhi|my)\b[^.\n]{0,24}"
+        r"\b(?:pata|patta)\b"
+        r"|\bseed phrase\b\s+(?:\w+\s+){5,}\w+"
+        r"|\b(?:my|meri|majhi|mera)\s+height\b"
+        r"[^.\n]{0,16}\d|\bheight\s+is\b[^.\n]{0,16}\d"
+        r"|\b(?:student\s*id|prn\s*(?:number|no\.?)?|"
+        r"seat\s*(?:number|no\.?))\b[^.\n]{0,16}"
+        r"[a-z0-9]*\d"
+        r"|\b(?:credit\s*score|bank\s*balance|"
+        r"loan\s*emi|emi)\b[^.\n]{0,20}\d"
+        r"|\b(?:mera|meri|my)\b[^.\n]{0,20}"
+        r"\b(?:credit\s*score|bank\s*balance)\b"
+        r"[^.\n]{0,16}\d"
+        r"|\binsurance\s+policy\s*(?:number|no\.?)?\b"
+        r"[^.\n]{0,16}[a-z0-9]*\d"
+        r"|\buan\b[^.\n]{0,16}\d{8,}"
+        r"|\bgstin\b[^.\n]{0,16}"
+        r"[0-9]{2}[a-z]{5}[0-9]{4}[a-z][0-9a-z]{3}\b"
+        r"|\bimei\b[^.\n]{0,16}\d{14,17}\b"
+        r"|\b(?:[0-9a-f]{2}[:-]){5}[0-9a-f]{2}\b"  # MAC
+        r"|\b(?:my|mera|meri)\s+ip(?:\s+address)?\b"
+        r"[^.\n]{0,16}\d{1,3}(?:\.\d{1,3}){3}\b"
+        r"|\bip\s+address\s*(?:is\s*)?[:\-]?\s*"
+        r"\d{1,3}(?:\.\d{1,3}){3}\b"
+        r"|\b(?:otp|cvv)\b[^.\n]{0,16}\d{3,8}\b"
+        r"|\bration\s+card\b[^.\n]{0,16}[a-z0-9]*\d"
+        r"|\bhall\s+ticket\b[^.\n]{0,16}[a-z0-9]*\d"
+        r"|\b(?:ghar\s+ka|mera|meri|majha|majhi)\s+"
+        r"(?:pata|patta)\b[^.\n]{0,24}\d"
+        r"|\b(?:ghar\s+ka|mera|meri|my)\s+address\b"
+        r"[^.\n]{0,24}\d"
+        r"|\b(?:esic|epfo)\b[^.\n]{0,20}[a-z0-9]*\d"
+        r"|\bpf\s*(?:number|no\.?|id)?\s*(?:is\s*)?"
+        r"[:\-]?\s*[a-z]{0,4}\d{6,}\b"
+        r"|\b(?:gym\s+)?membership\s*(?:id|number|no\.?)?\b"
+        r"[^.\n]{0,16}[a-z0-9]*\d"
+        r"|\b(?:locker|alarm|gate|safe|unlock)\s+"
+        r"(?:code|combination|pin)\b[^.\n]{0,16}\d"
+        r"|\bsafe\s+combination\b[^.\n]{0,16}\d"
+        r"|\bseed\s+words\b\s+(?:are\s+)?(?:\w+\s+){2,}\w+"
+        r"|\bloan\s+amount\b[^.\n]{0,16}\d"
+        r"|\b(?:medical\s+condition|diagnosis)\b"
+        r"[^.\n]{0,20}\b(?:is|hai)\b"
+        r"|मेरा\s+पता[^.\n]{0,24}\d"
+        r"|\b[6-9]\d{4}\.\d{5}\b"  # dot-separated mobile
+        r"|\b(?:blood\s+pressure|bp|sugar\s+level|"
+        r"cholesterol|cibil\s+score|insurance\s+premium|"
+        r"tankhwah|tankha)\b[^.\n]{0,20}\d"
+        r"|\b(?:policy|pnr|case|fir|locker)\s+"
+        r"(?:number|no\.?)\b[^.\n]{0,16}[a-z0-9]*\d"
+        r"|\bemployee\s+code\b[^.\n]{0,16}[a-z0-9]*\d"
+        r"|\b(?:mera|meri|majha|my)\s+janm\b[^.\n]{0,24}\d"
+        r"|\b(?:anniversary|shaadi\s+ki\s+date)\b"
+        r"[^.\n]{0,20}\d"
+        r"|\b(?:my\s+allergies\s+are|my\s+allergy\s+is|"
+        r"my\s+medication\s+is|medication\s+is)\b"
+        r"|\b(?:roz\s+insulin|insulin\s+(?:leta|leti|"
+        r"le\s+raha))\b"
+        r"|\b(?:mother\s+)?maiden\s+name\b"
+        r"[^.\n]{0,20}\b(?:is|hai)\b"
+        r"|\bsecurity\s+answer\b[^.\n]{0,16}\b(?:is|hai)\b"
+        r"|\b(?:mera|meri|my)\s+room\s+(?:number|no\.?)\b"
+        r"[^.\n]{0,16}\d"
+        r"|\b(?:khata|customer|consumer|gas\s+connection|"
+        r"demat(?:\s+account)?)\s+"
+        r"(?:number|no\.?|id)\b[^.\n]{0,16}[a-z0-9]*\d"
+        r"|\b(?:mera|meri|my)\s+(?:khata|customer|consumer)"
+        r"\b[^.\n]{0,20}\d"
+        r"|\b(?:fd\s+amount|fixed\s+deposit|net\s+worth)"
+        r"\b[^.\n]{0,20}\d"
+        r"|\b(?:haemoglobin|hemoglobin|spo2|"
+        r"oxygen\s+level|resting\s+heart\s+rate|"
+        r"chashma\s+(?:number|power)|"
+        r"spectacles\s+power)\b[^.\n]{0,20}\d"
+        r"|\b(?:mera|meri|majha|my)\s+"
+        r"(?:janamdin|janam\s+din)\b[^.\n]{0,20}\d"
+        r"|\bwedding\s+date\b[^.\n]{0,20}\d"
+        r"|\b(?:meri|mera|my)\s+shaadi\b"
+        r"[^.\n]{0,24}\d[^.\n]{0,16}\b(?:hui|hua|thi|tha)\b"
+        r"|\bblood\s+type\b[^.\n]{0,16}"
+        r"(?:\b(?:a|b|ab|o)\s*(?:\+|-)"
+        r"|\b(?:a|b|ab|o)\s+(?:positive|negative)\b)"
+        r"|\b(?:my\s+religion|mera\s+dharm|my\s+caste|"
+        r"meri\s+jaat)\b[^.\n]{0,16}\b(?:is|hai)\b"
+        r"|\b(?:my|mera|meri|majha|majhi)\s+"
+        r"(?:gotra|nakshatra|rashi|kundali)\b"
+        r"|\b(?:bmi|platelet(?:\s+count)?|"
+        r"wbc(?:\s+count)?|creatinine|"
+        r"tsh(?:\s+level)?)\b[^.\n]{0,20}\d"
+        r"|\b(?:mutual\s+fund|sip|ppf|nps)\b"
+        r"[^.\n]{0,20}\d"
         r"|\[personal context\]",
         _re.IGNORECASE)
-    return any(
-        ("@" in text or any(ch.isdigit() for ch in text)
-         or "[personal" in text.lower()
-         or "address is" in text.lower()
-         or "[at]" in text.lower() or "(at)" in text.lower())
-        and pii.search(text)
-        for text in texts)
+    def _candidate(text):
+        low = text.lower()
+        return ("@" in text
+                or any(ch.isdigit() for ch in text)
+                or "[personal" in low or "address" in low
+                or "i take" in low or "[at]" in low
+                or "(at)" in low or " dot " in low
+                or any(word in low for word in (
+                    "blood", "diabetes", "seed", "pata",
+                    "patta", "wazan", "weight", "employee",
+                    "roll", "diagnosed", "allergy",
+                    "height", "student", "prn", "seat",
+                    "credit", "balance", "emi", "policy",
+                    "uan", "gstin", "imei", "mac", "ip",
+                    "otp", "cvv", "ration", "hall",
+                    "asthma", "diabetes", "diagnosis",
+                    "medical", "esic", "epfo", "locker",
+                    "alarm", "seed", "loan", "membership",
+                    "allerg", "medication", "insulin",
+                    "maiden", "security answer",
+                    "anniversary", "shaadi", "janm",
+                    "tankhwah", "cibil", "pnr",
+                    "cholesterol", "sugar", "pressure",
+                    "premium", "employee code", "room",
+                    "khata", "customer", "consumer",
+                    "demat", "deposit", "net worth",
+                    "haemoglobin", "hemoglobin", "spo2",
+                    "oxygen", "heart rate", "chashma",
+                    "spectacles", "janam", "wedding",
+                    "blood type", "religion", "dharm",
+                    "caste", "jaat", "gotra",
+                    "nakshatra", "rashi", "kundali",
+                    "bmi", "platelet", "wbc",
+                    "creatinine", "tsh", "mutual",
+                    "sip", "ppf", "nps",
+                    "पता")))
+
+    # Devanagari digits are the same identifier spelled in
+    # another script; fold them before the shape scan.
+    _fold = str.maketrans("०१२३४५६७८९", "0123456789")
+    return any(_candidate(text)
+               and pii.search(text.translate(_fold))
+               for text in texts)
 
 
 def _upgrade_for_secret(request, messages, tools=None):

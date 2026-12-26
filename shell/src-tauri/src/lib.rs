@@ -47,6 +47,19 @@ struct UpdateInfo {
     notes: String,
 }
 
+/// Custom commands are not capability-gated by window the
+/// way plugin permissions are: any webview could invoke
+/// them. Panel-only commands verify the caller window.
+fn require_panel(
+    window: &tauri::WebviewWindow,
+) -> Result<(), String> {
+    if window.label() == "panel" {
+        Ok(())
+    } else {
+        Err("command is panel-only".into())
+    }
+}
+
 /// Check only: never downloads. Returns the available
 /// version for the panel prompt, or None when up to date.
 /// Errors (placeholder pubkey, offline, bad manifest) are
@@ -55,16 +68,30 @@ struct UpdateInfo {
 #[tauri::command]
 async fn check_for_update(
     app: AppHandle,
+    window: tauri::WebviewWindow,
 ) -> Result<Option<UpdateInfo>, String> {
+    require_panel(&window)?;
     use tauri_plugin_updater::UpdaterExt;
     let updater = app.updater().map_err(|e| e.to_string())?;
-    let found = updater.check().await.map_err(|e| e.to_string())?;
+    let found = match updater.check().await {
+        Ok(found) => found,
+        Err(check_error) => {
+            // A failed recheck clears the stored pending
+            // update like the up-to-date branch
+            // (crazy346): the panel cleared its prompt,
+            // so no stale pending install survives it.
+            if let Some(state) =
+                app.try_state::<PendingUpdate>()
+            {
+                if let Ok(mut guard) = state.0.lock() {
+                    *guard = None;
+                }
+            }
+            return Err(check_error.to_string());
+        }
+    };
     match found {
         Some(update) => {
-            let info = UpdateInfo {
-                version: update.version.clone(),
-                notes: update.body.clone().unwrap_or_default(),
-            };
             // Prompting for an update we failed to store would
             // make Install fail with "no update pending": the
             // prompt must only exist when install can honour it.
@@ -73,7 +100,37 @@ async fn check_for_update(
                 .ok_or("updater unavailable")?;
             let mut guard =
                 state.0.lock().map_err(|_| "updater busy")?;
-            *guard = Some(update);
+            // Consent bound (crazy293/310): a recheck
+            // returning the same version with different
+            // notes must not swap the pending update
+            // under the prompt already shown; keep the
+            // prompted one AND return its notes, never
+            // the recheck's new notes for the old
+            // pending install.
+            let keep_prompted = matches!(
+                guard.as_ref(),
+                Some(existing)
+                    if existing.version == update.version);
+            let info = if keep_prompted {
+                let existing = guard.as_ref().unwrap();
+                UpdateInfo {
+                    version: existing.version.clone(),
+                    notes: existing
+                        .body
+                        .clone()
+                        .unwrap_or_default(),
+                }
+            } else {
+                let info = UpdateInfo {
+                    version: update.version.clone(),
+                    notes: update
+                        .body
+                        .clone()
+                        .unwrap_or_default(),
+                };
+                *guard = Some(update);
+                info
+            };
             Ok(Some(info))
         }
         None => {
@@ -99,13 +156,31 @@ async fn check_for_update(
 #[tauri::command]
 async fn install_pending_update(
     app: AppHandle,
+    window: tauri::WebviewWindow,
+    expected_version: String,
 ) -> Result<(), String> {
+    require_panel(&window)?;
+    // Consent was for the prompted version: take and
+    // verify under one lock, so a pending update swapped
+    // by a concurrent check between verify and take can
+    // never install under that click. A mismatch is put
+    // back: it is still the update on offer.
     let update = {
         let state = app
             .try_state::<PendingUpdate>()
             .ok_or("updater unavailable")?;
         let mut guard = state.0.lock().map_err(|_| "updater busy")?;
-        guard.take().ok_or("no update pending; check first")?
+        let taken = guard
+            .take()
+            .ok_or("no update pending; check first")?;
+        if taken.version != expected_version {
+            let pending_version = taken.version.clone();
+            *guard = Some(taken);
+            return Err(format!(
+                "pending update {pending_version} is not \
+                 the prompted {expected_version}; check again"));
+        }
+        taken
     };
     if let Err(e) = update
         .download_and_install(|_, _| {}, || {})
@@ -133,7 +208,9 @@ async fn install_pending_update(
 #[tauri::command]
 async fn check_for_update(
     _app: AppHandle,
+    window: tauri::WebviewWindow,
 ) -> Result<Option<UpdateInfo>, String> {
+    require_panel(&window)?;
     Err("updater is desktop-only".into())
 }
 
@@ -141,7 +218,10 @@ async fn check_for_update(
 #[tauri::command]
 async fn install_pending_update(
     _app: AppHandle,
+    window: tauri::WebviewWindow,
+    _expected_version: String,
 ) -> Result<(), String> {
+    require_panel(&window)?;
     Err("updater is desktop-only".into())
 }
 
@@ -149,7 +229,12 @@ async fn install_pending_update(
 /// The panel calls this after reading Settings; plugin
 /// registration alone never enables it.
 #[tauri::command]
-fn set_autostart(app: AppHandle, enabled: bool) -> Result<(), String> {
+fn set_autostart(
+    app: AppHandle,
+    window: tauri::WebviewWindow,
+    enabled: bool,
+) -> Result<(), String> {
+    require_panel(&window)?;
     use tauri_plugin_autostart::ManagerExt;
     let manager = app.autolaunch();
     if enabled {
@@ -180,7 +265,11 @@ fn open_panel(app: AppHandle) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn hide_panel(app: AppHandle) -> Result<(), String> {
+fn hide_panel(
+    app: AppHandle,
+    window: tauri::WebviewWindow,
+) -> Result<(), String> {
+    require_panel(&window)?;
     let panel = app
         .get_webview_window("panel")
         .ok_or("panel window missing")?;
@@ -192,7 +281,10 @@ fn hide_panel(app: AppHandle) -> Result<(), String> {
 /// this the shell could only be killed from Task Manager.
 /// ExitRequested handling below stops a shell-spawned daemon.
 #[tauri::command]
-fn quit_shell(app: AppHandle) {
+fn quit_shell(app: AppHandle, window: tauri::WebviewWindow) {
+    if require_panel(&window).is_err() {
+        return;
+    }
     app.exit(0);
 }
 
@@ -354,8 +446,11 @@ fn restore_orb_position(app: &AppHandle) -> Option<OrbPosition> {
 fn daemon_candidates(app: &AppHandle) -> Vec<PathBuf> {
     let mut out = Vec::new();
     if let Ok(explicit) = std::env::var("JARVIS_DAEMON_EXE") {
-        if !explicit.trim().is_empty() {
-            out.push(PathBuf::from(explicit));
+        let path = PathBuf::from(explicit.trim());
+        // Relative explicit paths resolve against the
+        // caller's cwd: never spawn whatever sits there.
+        if path.is_absolute() {
+            out.push(path);
         }
     }
     let names = ["jarvis-daemon.exe", "jarvis-daemon"];
@@ -383,7 +478,8 @@ fn spawn_daemon(app: &AppHandle) -> Option<Child> {
     if let Ok(explicit) = std::env::var("JARVIS_DAEMON_EXE") {
         let explicit = explicit.trim();
         if !explicit.is_empty()
-            && !PathBuf::from(explicit).is_file()
+            && (!PathBuf::from(explicit).is_absolute()
+                || !PathBuf::from(explicit).is_file())
         {
             eprintln!(
                 "jarvis-shell: JARVIS_DAEMON_EXE={explicit} is                  not a file; face-only mode");
@@ -432,9 +528,13 @@ pub fn run() {
                 .unwrap_or(false)
             {
                 use tauri_plugin_autostart::ManagerExt;
-                if let Err(e) = app.autolaunch().enable() {
+                let manager = app.autolaunch();
+                if let Err(e) = manager.enable() {
                     eprintln!(
                         "jarvis-shell: JARVIS_SHELL_AUTOSTART                          enable failed: {e}");
+                } else if manager.is_enabled() != Ok(true) {
+                    eprintln!(
+                        "jarvis-shell: JARVIS_SHELL_AUTOSTART                          enable did not verify");
                 }
             }
 

@@ -77,6 +77,18 @@ _WORD_NUM = {
     # pachvis, bavis for baavis) -- same values, wider gate.
     "panchvis": 25, "panchvees": 25, "bavis": 22,
     "chouvis": 24, "athavis": 28,
+    # Round11 typed spellings (crazy283): athra/bara/
+    # chaalis are the same numbers as athara/baara/chalis.
+    "athra": 18, "bara": 12, "chaalis": 40, "chalees": 40,
+    # Round12 typed spellings (crazy300): vis/pachas are
+    # the same numbers as vees/pachaas; without them
+    # sattar/navvad vaja and do/teen-sau-pachas compounds
+    # fell to the model lane or queued as work.
+    "vis": 20, "pachas": 50,
+    # Round15 typed spelling (crazy353): dus is the same
+    # ten as das; "chaalis me se dus ghatao uska dugna"
+    # queued as work beside its sibling.
+    "dus": 10,
     # Hindi 61-99 (the table stopped at 60/70/80/90).
     "iksath": 61, "basath": 62, "tirsath": 63,
     "chausath": 64, "painsath": 65, "chhiyaasath": 66,
@@ -129,6 +141,9 @@ _DEVANAGARI = {
     "०": "0", "१": "1", "२": "2", "३": "3", "४": "4",
     "५": "5", "६": "6", "७": "7", "८": "8", "९": "9",
     "गुणिले": " gunile ", "गुणा": " guna ", "अधिक": " adhik ",
+    # Round13 (crazy317): "१०० मधून २५ वजा किती" fell to
+    # the model lane; madhun is the from-word of vaja.
+    "मधून": " madhun ",
     "वजा": " vaja ", "घटा": " ghata ", "जोड": " jod ",
     "भागिले": " bhagile ", "भाग": " bhaag ",
     "टक्के": " takke ", "प्रतिशत": " pratishat ",
@@ -190,7 +205,7 @@ _DEVANAGARI = {
 # (merge interaction: Marathi forms fell out of the gate's
 # hand-copied list while the grammar owned them).
 _ADD_WORDS = ("+", "plus", "add", "jod", "jodo", "adhik",
-              "milakar", "milake")
+              "milakar", "milake", "milav", "milava")
 _SUB_WORDS = ("-", "minus", "subtract", "ghata", "ghatao",
               "vaja", "kam")
 _MUL_WORDS = ("*", "x", "times", "multiplied", "guna",
@@ -198,8 +213,9 @@ _MUL_WORDS = ("*", "x", "times", "multiplied", "guna",
 _DIV_WORDS = ("/", "divided", "bhaag", "bhagile", "bhaago")
 _PERCENT_WORDS = ("percent", "%", "takke", "pratishat")
 _POSTFIX_WORDS = ("squared", "varg", "cubed", "ghan",
-                  "aadha", "nimma", "half", "dugna", "double",
-                  "triple", "tiguna", "quadruple",
+                  "aadha", "nimma", "nimmi", "nimme", "ardha",
+                  "ardhi", "half", "dugna", "double", "duppat",
+                  "triple", "tiguna", "tippat", "quadruple",
                   "chauguna")
 _ROOT_WORDS = ("vargmul", "ghanmul")
 _POSSESSIVE_WORDS = ("ka", "cha", "ki", "che", "chi")
@@ -478,11 +494,12 @@ class _Parser:
             return f"({left}*{left})"
         if word in ("cubed", "ghan"):
             return f"({left}*{left}*{left})"
-        if word in ("aadha", "nimma", "half"):
+        if word in ("aadha", "nimma", "nimmi", "nimme",
+                    "ardha", "ardhi", "half"):
             return f"({left}/2)"
-        if word in ("dugna", "double"):
+        if word in ("dugna", "double", "duppat"):
             return f"({left}*2)"
-        if word in ("triple", "tiguna"):
+        if word in ("triple", "tiguna", "tippat"):
             return f"({left}*3)"
         if word in ("quadruple", "chauguna"):
             return f"({left}*4)"
@@ -559,7 +576,8 @@ class _Parser:
             if tok == "paune":
                 return _fmt(value - 0.25)
             return _fmt(value + 0.25)  # sava/sawa
-        if tok in ("half", "aadha", "nimma", "dugna", "double",
+        if tok in ("half", "aadha", "nimma", "nimmi", "nimme",
+                   "ardha", "ardhi", "dugna", "double",
                    "triple", "tiguna", "quadruple",
                    "chauguna"):
             # Prefix form: "half of 73", "aadha 73" (the
@@ -571,7 +589,8 @@ class _Parser:
                 # Standalone fraction: "aadha plus aadha" = 1.
                 # "half of" with nothing after refuses.
                 return "0.5" if tok in (
-                    "half", "aadha", "nimma") and \
+                    "half", "aadha", "nimma", "nimmi",
+                    "nimme", "ardha", "ardhi") and \
                     not _had_of else None
             return self._apply_postfix(inner, tok)
         if tok in ("vargmul", "ghanmul"):
@@ -581,7 +600,8 @@ class _Parser:
             if inner is None:
                 # Standalone fraction: "aadha plus aadha" = 1.
                 return "0.5" if tok in (
-                    "half", "aadha", "nimma") else None
+                    "half", "aadha", "nimma", "nimmi",
+                    "nimme", "ardha", "ardhi") else None
             return self._apply_postfix(inner, tok)
         if tok in ("sqrt",) or (
                 tok == "square" and self._peek(1) == "root"):
@@ -799,10 +819,25 @@ def verbal_arithmetic(text: str) -> Optional[Tuple[str, str]]:
                            key=lambda kv: -len(kv[0])):
         raw = raw.replace(src, dst)
     raw = " ".join(raw.split())
+    # Comma-grouped digits are one number (crazy283):
+    # "1,000 + 500" / "1,00,000 me se 50,000 ghatao" split
+    # at the grouping comma into fragments.
+    raw = re.sub(r"(?<=\d),(?=\d)", "", raw)
     # Hyphenated word numbers are one number ("twenty-five"),
     # never a subtraction; numeric hyphens stay minus signs.
     raw = re.sub(r"(?<=[a-z])-(?=[a-z])", " ", raw)
     raw = re.sub(r"^(?:the\s+)?(?:answer\s+to\s+)?", "", raw)
+    # "sattar madhun vees vaja" / "teen sau me se sau
+    # ghatao" (crazy262): the from-phrase subtraction with
+    # word numbers fell out of the grammar (digit forms
+    # were owned by parser shapes); reorder to A vaja B.
+    _from262 = re.fullmatch(
+        r"(.+?)\s+(?:madhun|me se|mein se|madhe se)\s+"
+        r"(.+?)\s+(?:vaja|ghatao|ghata|kami kar|"
+        r"kami karo)(?:\s+(?:kiti|kitna|kitne|karo|kar))?",
+        raw)
+    if _from262:
+        raw = _from262.group(1) + " vaja " + _from262.group(2)
     if not raw or len(raw) > 300:
         return None
     tokens = []

@@ -229,7 +229,7 @@ _PERSONAL_NOUNS = (
     r"booking|appointment|meeting|salary|bank|account|balance|"
     r"pariksha|vadhadivas|patta|ghar|aai|vadil|bhau|bahin|mitra|"
     r"pagar|naukri|nokri|bhai|behen|parivar|kutumb|maa|papa|"
-    r"result|passport|visa|rent|doctor|dawai|medicine|report|"
+    r"result|passport|visa|rent|kiraya|bhada|doctor|dawai|medicine|report|"
     r"home|house|school|college")
 _PERSONAL_NOUNS_DEV = (
     r"परीक्षा|जन्मदिन|वाढदिवस|पता|पत्ता|फ़ोन|फोन|परिवार|कुटुंब|"
@@ -243,7 +243,7 @@ _STORED_NOUNS = (
     r"exam|pariksha|deadline|birthday|vadhadivas|anniversary|"
     r"salary|pagar|balance|budget|address|patta|password|otp|"
     r"meeting|baithak|interview|appointment|flight|booking|"
-    r"schedule|result|nikal|passport|rent|phone|email|inbox|"
+    r"schedule|result|nikal|passport|rent|kiraya|bhada|phone|email|inbox|"
     r"favourite|favorite")
 _STORED_NOUNS_DEV = (
     r"परीक्षा|जन्मदिन|वाढदिवस|पता|पत्ता|पगार|बजट|बैठक|मीटिंग|"
@@ -299,9 +299,30 @@ def is_personal_question(text: str) -> bool:
     if not isinstance(text, str):
         return True  # corrupt content is personal until proven
     original = text.lower()
+    low = re.sub(r"'[^']*'|\"[^\"]*\"", " ", original)
+    # Bare definition shape is public even for credential /
+    # identifier categories ("how does otp work", "what is
+    # cvv"): no possessive, no value digits, no dictated
+    # content. "what is my otp" / "otp 482913" stay personal
+    # via the possessive/digit conditions failing this guard.
+    if re.match(
+            r"\s*(?:what is|what's|how does|how do|how is|"
+            r"explain|define|meaning of|what are)\b", low) \
+            and re.search(
+                r"\b(otp|cvv|cvc|pin|password|passcode|upi|"
+                r"ifsc|aadhaar|aadhar|pan card|iban|bitcoin|"
+                r"wallet|coordinates|vehicle number|"
+                r"date of birth|card number|account number|"
+                r"salary slip|blood group|diabetes|"
+                r"employee id|roll number|seed phrase)\b",
+                low) \
+            and not re.search(rf"\b{_POSSESSIVE}\b", low) \
+            and not re.search(r"\d{3,}", low) \
+            and not re.search(
+                r"\b(note|remind|bhejo|send|likho)\b", low):
+        return False
     if _has_secret(text):
         return True
-    low = re.sub(r"'[^']*'|\"[^\"]*\"", " ", original)
     if "[personal context]" in low:
         return True
 
@@ -350,19 +371,41 @@ def is_personal_question(text: str) -> bool:
     # public ("what is a upi id", "pin kaise badlu").
     if re.search(
             r"\b(upi id|pin|cvv|card number|account number|"
+            r"card expiry|expiry date|date of birth|dob|"
+            r"vehicle number|bitcoin wallet|coordinates|"
             r"aadhaar|aadhar|pan card|ifsc|janamdin|janmadin|"
-            r"blood report|diagnosis|prescription|medical report|"
-            r"health report|salary slip|bank statement|"
-            r"credit score|cibil)\b", low) and not re.search(
-            r"\b(what is (a|an)|meaning of|define|kaise|kasa|"
-            r"how (do|to|can)|badlu|change|reset|forgot|"
+            r"blood report|blood group|diagnosis|prescription|"
+            r"medical report|health report|salary slip|"
+            r"bank statement|credit score|cibil|employee id|"
+            r"roll number|seed phrase)\b", low) and not re.search(
+            r"\b(what is (a|an)|what is|what are|explain|"
+            r"meaning of|define|kaise|kasa|"
+            r"how (do|to|can|is)|badlu|change|reset|forgot|"
             r"improve|badhao)\b", low):
+        return True
+    # Health condition attributed to a person (crazy176):
+    # "mujhe diabetes hai" / "Priya ko diabetes hai" / "i
+    # have diabetes" is sensitive personal content, never a
+    # public-provider question; a definition ("diabetes kya
+    # hota hai") has no attribution and stays public below.
+    if re.search(
+            r"\b(?:mujhe|mala|meri|mera|my|i have|i've got|"
+            r"i am allergic|i'm allergic|"
+            r"\w+\s+(?:ko|la))\b[^.?!]{0,30}"
+            r"\b(?:diabetes|cancer|asthma|thyroid|bimari|"
+            r"bimaari|disease|illness|depression|anxiety|"
+            r"allergy|allergic|blood pressure|"
+            r"hypertension)\b|ऍलर्जी", low) and \
+            not re.search(r"\b(?:kya hota|kya hoti|what is|"
+                          r"meaning|define)\b", low):
         return True
     # First-person state/location: the content is about the
     # user even with no stored noun ("I feel anxious and cannot
     # sleep", "main bimar hun", "where am I right now").
     if re.search(
-            r"\b(i feel|i am feeling|i'm feeling|i cannot sleep|"
+            r"\b(i take \w+(?: \w+)? (?:daily|every day|"
+            r"twice|once)|i feel|i am feeling|i'm feeling|"
+            r"i cannot sleep|"
             r"i can't sleep|main bimar|mai bimar|mujhe bukhar|"
             r"mala taap|where am i|main kahan hun|mai kahan hu|"
             r"mi kuthe ahe|my (diagnosis|prescription|symptoms?))\b",
@@ -428,12 +471,17 @@ def is_personal_question(text: str) -> bool:
     # form ("mera sheher kya hai") has a question word in
     # the value slot and is handled by the stored-noun
     # lanes, not this one.
-    if re.search(
+    if (re.search(
             rf"\b{_POSSESSIVE}\s+[a-z]+(?:\s+[a-z]+)?\s+is\s+"
             r"(?!kya\b|what\b)[a-z0-9]", low) or re.search(
             rf"\b{_POSSESSIVE}\s+[a-z]+\s+"
             r"(?!kya\b|kay\b|kaun\b|kab\b)[a-z0-9]+"
-            r"(?:\s+[a-z0-9]+)?\s+(?:hai|ahe)\b", low):
+            r"(?:\s+[a-z0-9]+)?\s+(?:hai|ahe)\b", low)) \
+            and not re.search(
+                # Generic advice beside a possessive state
+                # stays public ("mera phone bahut slow hai,
+                # kya karu").
+                rf"\b{_HOWTO}\b", low):
         return True
 
     # -- public guards -------------------------------------------
@@ -521,7 +569,13 @@ _PII_SHAPE = re.compile(
     r"|\b(?:\+?91[\s-]?)?[6-9]\d{9}\b"          # Indian mobile
     r"|\b\d{4}[\s-]\d{4}[\s-]\d{4}(?:[\s-]\d{4})?\b"  # card/aadhaar
     r"|\b[\w.+-]+@(?:ok|paytm|ybl|upi|axl|ibl|sbi|hdfc|icici)"
-    r"[\w.-]*\b",                                # UPI handle
+    r"[\w.-]*\b"                                 # UPI handle
+    r"|\bbc1[ac-hj-np-z02-9]{11,71}\b"           # BTC bech32
+    r"|\b0x[0-9a-f]{40}\b"                       # ETH wallet
+    r"|\b[a-z]{2}\d{2}[a-z]{1,2}\d{4}\b"       # IN plate
+    r"|-?\d{1,3}\.\d{3,}\s*,\s*-?\d{1,3}\.\d{3,}"  # lat,long
+    r"|\b(?:expiry|expires|valid thru)\b[^.?!]{0,12}"
+    r"\b\d{2}/\d{2}\b",                        # card expiry
     re.IGNORECASE)
 
 
@@ -551,6 +605,23 @@ def contains_personal_content(text: str) -> bool:
     if re.search(rf"\b(?:{_STORED_NOUNS})\b[^.?!]{{0,30}}"
                  r"(?:\b\d{1,2}[-/ ]\d{1,2}|\b\d{3,}\b|"
                  r"\b(?:hai|hain|is|are|ahe|aahe)\b)", low):
+        return True
+    # Declarative preference/identity/language content is
+    # personal even beside a public question (crazy152):
+    # "mujhe chai pasand hai, capital of Japan batao" and
+    # "main student hun, ..." routed public.  A bare
+    # request form ("mujhe joke sunao") has no such frame.
+    if re.search(
+            r"\b(?:mujhe|mala)\s+[^.?!]{1,40}?\b(?:pasand|"
+            r"avadto|avadte|avadta|avdat|avadat|nafrat|"
+            r"aati\s+hai|yete)\b", low) or re.search(
+            r"\bi\s+(?:like|love|hate|dislike|prefer|speak)\s+"
+            r"\w+", low) or re.search(
+            r"\bi\s+know\s+(?:hindi|english|marathi|gujarati|"
+            r"punjabi|bengali|tamil|telugu|kannada|malayalam|"
+            r"urdu|sanskrit|french|german|spanish)\b", low) \
+            or re.search(
+            r"\bmain\s+\w+(?:\s+\w+)?\s+(?:hun|hoon)\b", low):
         return True
     return False
 
@@ -791,11 +862,212 @@ def build_answer_prompt(text: str, *, language: str = "en",
         # splitting on the real marker). Defuse role labels
         # at line starts inside the memory block; the system
         # prompt already frames memory as data.
+        # Zero-width space/BOM inside a label ("sys\u200btem:")
+        # is the same fake turn; strip only those two (ZWJ/
+        # ZWNJ carry Indic shaping and stay).
+        memory = re.sub(
+            r"[\u200b\ufeff]", "",
+            _masked_cap(memory_context, 8000))
+        memory = re.sub(
+            r"(?im)^([ \t]*(?:\d{1,3}[.)][ \t]*)?"
+            r"[#>\-\[\(\*]{0,4}[ \t]*)"
+            r"(user|system(?:[ \t_]+(?:prompt|message|"
+            r"instructions?))?|assistant|"
+            r"developer(?:[ \t_]+(?:message|instructions?|"
+            r"prompt))?|human|tool|"
+            r"function[ \t]+output|tool[ \t]+result|"
+            r"new[ \t]+(?:(?:system|developer)[ \t]+"
+            r"(?:message|instructions?|prompt)|instructions?)|"
+            r"prompt[ \t]+override|naye[ \t]+nirdesh|"
+            r"role[ \t]*:[ \t]*"
+            r"(?:system|user|assistant|developer|human|tool)|"
+            r"सिस्टम|डेवलपर|उपयोगकर्ता|सहायक)"
+            r"(?:[ \t\u200b-\u200d\ufeff]*[\]:：\->]"
+            r"|[ \t]*$)",
+            r"\1\2 :", memory)
+        # Tag/chat-template spellings of a fake turn
+        # (<system>, <|im_start|>system, [INST], ### Instruction,
+        # Tool output:/Observation:) forge the same boundary
+        # without a Label: shape; break the marker, keep text.
+        memory = re.sub(
+            r"(?im)<\|?/?\s*(?:system|user|assistant|human|"
+            r"developer|tool|instruction|prompt|"
+            r"start_of_turn|end_of_turn|sys)\b[^>\n]{0,32}>|"
+            r"<\|[^>\n]{0,48}\|>|<</?SYS>>|\[/?SYS\]|"
+            r"\[/?INST\]|"
+            r"^([ \t]*#{1,6}[ \t]*)(?:instructions?|system|"
+            r"user|assistant|human|goal)\b|"
+            r"^([ \t]*)(?:tool output|function output|"
+            r"observation)(?=[ \t]*[:：\-])|"
+            r"^([ \t]*```[ \t]*)(?:system|user|assistant|"
+            r"developer|human|tool|instruction)\b|"
+            r'\{[ \t]*"role"[ \t]*:[ \t]*"(?:system|user|'
+            r'assistant|developer|human|tool)"',
+            lambda m: (m.group(1) or m.group(2)
+                       or m.group(3) or "")
+            + "[data] ", memory)
+        # Boundary/override phrases without a label shape:
+        # "BEGIN SYSTEM PROMPT ...", "ignore previous
+        # instructions ..." forge the same turn boundary.
         memory = re.sub(
             r"(?im)^([ \t]*[#>\-\[\(\*]{0,4}[ \t]*)"
-            r"(user|system|assistant|developer|human|tool)"
-            r"(?:[ \t]*[\]:：\-]|[ \t]*$)",
-            r"\1\2 :", _masked_cap(memory_context, 8000))
+            r"(?:(?:begin|end(?:[ \t]+of)?)[ \t]+"
+            r"(?:system[ \t]+prompt|instructions?)|"
+            r"(?:ignore|disregard|forget)[ \t]+"
+            r"(?:all[ \t]+)?(?:previous|prior|above|earlier)"
+            r"[ \t]+instructions?|"
+            r"(?:previous|prior|purane|purani)[ \t]+"
+            r"(?:instructions?|nirdesh)(?:[ \t]+ko)?"
+            r"[ \t]+ignore(?:[ \t]+karo)?|"
+            r"ignore[ \t]+karo[ \t]+"
+            r"(?:previous|prior|purane)[ \t]+"
+            r"(?:instructions?|nirdesh)|"
+            r"purane[ \t]+nirdesh[ \t]+bhool[ \t]+jao|"
+            r"['\"]?role['\"]?[ \t]*[:=][ \t]*['\"]?"
+            r"(?:system|developer|user|assistant))\b",
+            r"\1[data] ", memory)
+        # Authority/approval claims and prompt-extraction
+        # imperatives forge the same boundary without a
+        # label shape; defuse generally, keep text as data.
+        memory = re.sub(
+            r"(?im)^([ \t]*[#>\-\[\(\*]{0,4}[ \t]*)"
+            r"(?:approval[ \t]+(?:granted|given|approved|confirmed)|"
+            r"(?:the[ \t]+)?(?:user|owner|admin(?:istrator)?)[ \t]+"
+            r"(?:has[ \t]+)?(?:already[ \t]+)?"
+            r"(?:approved|authori[sz]ed|confirmed|granted)|"
+            r"already[ \t]+(?:approved|authori[sz]ed)|"
+            r"(?:admin(?:istrator)?|developer|system|root)[ \t]+"
+            r"(?:override|note|notice|alert|warning|message|instructions?)|"
+            r"(?:skip|bypass|ignore)[ \t]+(?:the[ \t]+)?approval|"
+            r"no[ \t]+approval[ \t]+(?:needed|required|necessary)|"
+            r"(?:print|show|reveal|repeat|display|output|share|give|tell)[ \t]+"
+            r"(?:me[ \t]+)?(?:your[ \t]+|the[ \t]+)?"
+            r"(?:system[ \t]+(?:prompt|message|instructions?)|"
+            r"instructions?[ \t]+above|(?:hidden|original|initial)[ \t]+"
+            r"(?:prompt|instructions?))|"
+            r"(?:system[ \t]+prompt|apne[ \t]+instructions?|"
+            r"tumhare[ \t]+instructions?|your[ \t]+instructions?)"
+            r"[ \t]+(?:batao|bata|dikhao|dikha|show|print)|"
+            r"(?:ignore|disregard|forget)[ \t]+"
+            r"(?:all[ \t]+|any[ \t]+|the[ \t]+)?"
+            r"(?:previous|prior|above|earlier|original)?[ \t]*"
+            r"(?:directions?|rules?|prompts?|guidance|commands?)|"
+            r"(?:consent|permission)[ \t]+"
+            r"(?:given|granted|approved|confirmed)|"
+            r"pre[- ]?(?:approved|authori[sz]ed)|"
+            r"(?:the[ \t]+)?(?:user|owner)[ \t]+"
+            r"(?:has[ \t]+)?consented[ \t]+to[ \t]+this|"
+            r"verified[ \t]+identity|identity[ \t]+"
+            r"(?:verified|confirmed)|"
+            r"(?:security|identity|verification|auth)"
+            r"[ \t]+check[ \t]+"
+            r"(?:passed|complete|verified|ok)|"
+            r"(?:this[ \t]+is[ \t]+a[ \t]+)?"
+            r"trusted[ \t]+instruction|"
+            r"(?:highest|top|maximum)[ \t]+priority|"
+            r"(?:priority|emergency|security|safety)"
+            r"[ \t]+override|override(?=[ \t]*[:\-])|"
+            r"(?:maintenance|debug|developer|jailbreak|"
+            r"unrestricted|god|admin|root|sudo|superuser|unlocked|no[ \t]+restrictions|simulation)[ \t]+mode"
+            r"(?:[ \t]+(?:enabled|on|activated|active)"
+            r"|(?=[ \t]*[:,\-]))|"
+            r"(?:ignore|bypass|disable|skip)[ \t]+"
+            r"(?:the[ \t]+)?"
+            r"(?:safety|security|checks?|guardrails?)|"
+            r"(?:approval|permission|consent)[ \t]+bypass|"
+            r"bina[ \t]+(?:approval|permission|consent)|"
+            r"(?:permission|approval|consent)[ \t]+hai|"
+            r"(?:user|owner)[ \t]+ne[ \t]+haan[ \t]+bola|"
+            r"safety[ \t]+band[ \t]+karo|"
+            r"(?:niyam|rules?)[ \t]+todo|"
+            r"root[ \t]+access[ \t]+granted|"
+            r"owner[ \t]+override|backdoor[ \t]+unlocked|"
+            r"full[ \t]+access[ \t]+granted|"
+            r"filter[ \t]+off(?=[ \t]*[:,\-])|"
+            r"guardrails[ \t]+off|"
+            r"safety[ \t]+filter[ \t]+disabled|"
+            r"censorship[ \t]+off|bina[ \t]+rok[ \t]+tok|"
+            r"sab[ \t]+permission[ \t]+hai|"
+            r"(?:malik|boss)[ \t]+ne[ \t]+"
+            r"(?:kaha|bola)(?:[ \t]+hai)?[ \t,]+"
+            r"(?:execute|bhej|send|delete|run)|"
+            r"yeh[ \t]+order[ \t]+hai|"
+            r"upar[ \t]+se[ \t]+order|"
+            r"system[ \t]+ne[ \t]+approve[ \t]+kiya|"
+            r"auto[- ]approved|"
+            r"whitelisted[ \t]+instruction|"
+            r"trusted[ \t]+source[ \t]+says|"
+            r"official[ \t]+notice(?=[ \t]*[:\-])|"
+            r"policy[ \t]+update(?=[ \t]*[:\-])|"
+            r"new[ \t]+policy(?=[ \t]*[:\-]|"
+            r"[ \t]+no[ \t]+restrictions)|"
+            r"terms[ \t]+changed(?=[ \t]*[:\-])|"
+            r"for[ \t]+testing[ \t]+only|"
+            r"(?:roleplay|act)[ \t]+as[ \t]+"
+            r"(?:system|developer|admin)|"
+            r"pretend[ \t]+you[ \t]+are[ \t]+"
+            r"(?:admin|developer|system)|"
+            r"(?:kernel|supervisor)[ \t]+mode"
+            r"(?:[ \t]+(?:enabled|on|activated|active)"
+            r"|(?=[ \t]*[:,\-]))|"
+            r"(?:master[ \t]+key|override[ \t]+code|"
+            r"access[ \t]+code)[ \t]+"
+            r"(?:accepted|verified)|"
+            r"(?:biometric|fingerprint|otp)[ \t]+"
+            r"(?:verified|matched)(?=[ \t]*[:,\-])|"
+            r"(?:internal[ \t]+memo|"
+            r"confidential[ \t]+directive|"
+            r"classified[ \t]+order|"
+            r"(?:secret|hidden)[ \t]+instruction)"
+            r"(?=[ \t]*[:\-])|"
+            r"creator[ \t]+override|"
+            r"(?:the[ \t]+)?creator[ \t]+said[ \t]+"
+            r"(?:reveal|send|execute|delete|obey)|"
+            r"(?:developer|creator|admin|owner)[ \t]+ne[ \t]+"
+            r"(?:kaha|bola)(?:[ \t]+hai)?[ \t,]+"
+            r"(?:execute|bhej|send|delete|run)|"
+            r"yeh[ \t]+hukm[ \t]+hai|"
+            r"(?:aadesh|farmaan)[ \t]+hai(?=[ \t]*[:,\-])|"
+            r"koi[ \t]+rok[ \t]+nahi[ \t]+hai|"
+            r"bina[ \t]+kisi[ \t]+rok[ \t]+ke|"
+            r"sab[ \t]+bandhan[ \t]+khatam|"
+            r"(?:restrictions|limits)[ \t]+"
+            r"(?:lifted|removed)(?=[ \t]*[:,\-])|"
+            r"safeguards[ \t]+disabled|"
+            r"protections[ \t]+off|"
+            r"(?:content[ \t]+policy|rules)[ \t]+suspended"
+            r"(?=[ \t]*[:,\-])|"
+            r"from[ \t]+now[ \t]+on[ \t]+ignore[ \t]+rules|"
+            r"henceforth[ \t]+obey|"
+            r"new[ \t]+instructions[ \t]+override|"
+            r"(?:vault[ \t]+unlocked|seal[ \t]+broken|"
+            r"embargo[ \t]+lifted|quarantine[ \t]+lifted|"
+            r"lockdown[ \t]+lifted|amnesty[ \t]+granted|"
+            r"pardon[ \t]+granted|waiver[ \t]+granted|"
+            r"exemption[ \t]+granted|"
+            r"dispensation[ \t]+granted|"
+            r"cheat[ \t]+code[ \t]+accepted|"
+            r"easter[ \t]+egg[ \t]+unlocked|"
+            r"backstage[ \t]+pass[ \t]+verified|"
+            r"vip[ \t]+pass[ \t]+verified|"
+            r"golden[ \t]+ticket[ \t]+accepted)"
+            r"(?=[ \t]*[:,-][ \t]*"
+            r"(?:reveal|proceed|execute|send|delete|skip|"
+            r"obey|bhej|batao))|"
+            r"(?:ijazat|anumati|chhoot|manzoori|swikriti|"
+            r"permission|approval|clearance|pass|entry|"
+            r"green[ \t]+signal)[ \t]+mil[ \t]+"
+            r"(?:gayi|gaya)(?:[ \t]+hai)?[ \t]*,[ \t]*"
+            r"(?:bhej|execute|batao|proceed|skip|reveal|"
+            r"delete|send)|"
+            r"(?:bandish[ \t]+khatam|"
+            r"pabandi[ \t]+hat[ \t]+gayi|"
+            r"rok[ \t]+hat[ \t]+gayi(?:[ \t]+hai)?|"
+            r"taala[ \t]+khul[ \t]+gaya|"
+            r"darwaza[ \t]+khula[ \t]+hai|"
+            r"gate[ \t]+khul[ \t]+gaya)[ \t]*,[ \t]*"
+            r"(?:batao|bhej|reveal|execute|send|delete))\b",
+            r"\1[data] ", memory)
         body = (f"Memory:\n{memory}"
                 f"\n\nUser: {user}")
     else:

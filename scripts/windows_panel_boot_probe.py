@@ -26,7 +26,8 @@ def main() -> int:
     from friday.profile import (
         CredentialBroker, InMemoryBackend, Profile,
         ProfileStore)
-    with tempfile.TemporaryDirectory() as tmp:
+    with tempfile.TemporaryDirectory(
+            ignore_cleanup_errors=True) as tmp:
         profile = Profile(user_name="Runner Probe")
         store = ProfileStore(Path(tmp))
         store.create(profile)
@@ -51,6 +52,10 @@ def main() -> int:
             if isinstance(view, dict) else [],
         }
         print(json.dumps(summary, indent=2, default=str))
+        try:
+            panel.close()
+        except Exception:
+            pass
         if summary["voice_enabled"]:
             print("FAIL: voice enabled on runner probe")
             return 1

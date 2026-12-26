@@ -135,7 +135,8 @@ def _source_plan(draw):
     return plan
 
 
-@settings(max_examples=150)
+@settings(max_examples=150,
+          suppress_health_check=[HealthCheck.too_slow])
 @given(plan=_source_plan(), filter_size=st.integers(min_value=0, max_value=len(TIER_POOL)))
 def test_p1_routing_and_tier_filter(plan, filter_size):
     # Feature: m19-retrieval-router, Property 1: unfiltered route may return any

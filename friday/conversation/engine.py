@@ -75,15 +75,28 @@ _CLEAR_YES = re.compile(
     r"theek hai|thik hai|go ahead|kar do|kardo|confirm|"
     r"approved?|haan karo|haan kar do|yes please|"
     r"theek hai karo|thik hai karo|chalega|chalel|ho|"
-    r"ho kar|ho kara|"
+    r"ho kar|ho kara|barobar|barobar ahe|बरोबर|sahi|sahi hai|"
+    r"thik ahe|pakka|haan ji|ji haan|okay do it|ok do it|"
+    r"ji kar do|haan bilkul|karun tak|ho jaau de|"
+    r"theek hai kar do|thik hai kar do|"
+    r"ho nakki|nakki kar|nakki|chalega kar do|"
+    # Crazy287: ho-chalel/chalel-kar (Devanagari canonical
+    # chalel karo) and haan-pakka-kar-do are clear yes.
+    r"ho chalel|chalel kar|chalel karo|"
+    r"haan pakka kar do|pakka kar do|"
     r"please do|do it|yes,? do it|haan,? bhej do)"
     r"(?:\s+please)?[.!]?", re.IGNORECASE)
 _CLEAR_NO = re.compile(
     r"(?:no|nahi|nahin|no thanks|no thank you|nahi thanks|"
     r"mat karo|nahi,? mat karo|no,? don'?t|don'?t|"
-    r"nahi karo|nahin karo|nako|nako karu|"
+    r"nahi karo|nahin karo|nako|nako karu|nahi nako|nako re|"
     r"rehne do|chhodo|chhod do|deny|not now|abhi nahi|"
+    # Crazy287: nahi-rehne-do/naka-karu/thamb-nako-karu
+    # are clear no in confirm context.
+    r"nahi rehne do|naka karu|naka|thamb nako karu|"
+    r"thamb nako|"
     r"koi baat nahi|nahi chahiye|nahin chahiye|"
+    r"nahi karna(?: hai)?|nahin karna|mat karna|"
     r"never ?mind|forget it|leave it)"
     r"(?:\s+(?:please|yaar|jarvis|bhai))?[.!]?", re.IGNORECASE)
 # Answer-lane intents that are explicit new instructions, not
@@ -122,7 +135,30 @@ _REL_NORM = {
     # kaka uncle, mavshi/atya aunt, aaji/aajoba grandparents.
     "baba": "father", "vadil": "father", "kaka": "uncle",
     "mavshi": "aunt", "atya": "aunt", "aaji": "grandmother",
-    "aajoba": "grandfather"}
+    "aajoba": "grandfather",
+    # Chain-depth nouns (crazy152): behen ke pati is a
+    # two-link chain and must never answer plain behen;
+    # Marathi mulga/mulgi likewise.
+    "pati": "husband", "patni": "wife", "mulga": "son",
+    "mulgi": "daughter",
+    # Spouse nouns in Marathi (crazy248): bayko/navra are
+    # wife/husband like patni/pati.
+    "bayko": "wife", "navra": "husband",
+    "mummy": "mother",
+    # In-law/aunt roles (crazy287): kaki is aunt like
+    # mami, bhabhi/vahini and jija/mehuna are in-laws,
+    # never plain behen/bhai.
+    "kaki": "aunt", "bhabhi": "sister_in_law",
+    "vahini": "sister_in_law", "jija": "brother_in_law",
+    "jeeja": "brother_in_law",
+    "mehuna": "brother_in_law",
+    "sasur": "father_in_law", "saas": "mother_in_law",
+    "sasu": "mother_in_law", "devar": "devar",
+    "nanand": "nanand",
+    # In-law/parent roles (crazy319): saali/sala are
+    # in-laws like bhabhi/jija, aai is mother like maa.
+    "saali": "sister_in_law", "sala": "brother_in_law",
+    "aai": "mother"}
 
 
 def _pref_parse(text):
@@ -139,13 +175,35 @@ def _pref_parse(text):
     # remembered, because the anchored prefix broke the
     # frame match.  Expiry is judged by the caller from
     # the anchored date in the stored text.
+    # The anchor lands between the temporal word and its
+    # ke-liye/se tail ("aaj (25 Dec 2026) ke liye mujhe
+    # coffee pasand hai", crazy152), and bare aaj/is-mahine
+    # scopes carry the same frame; strip scope + anchor in
+    # either position or open recall sees no preference.
     low = re.sub(
-        r"^(?:sirf\s+aaj(?:\s+ke\s+liye)?|aaj\s+ke\s+liye|"
-        r"only\s+for\s+today|only\s+today|kal\s+tak|"
-        r"sirf\s+kal|kal\s+ke\s+liye|"
-        r"only\s+for\s+tomorrow|sirf\s+is\s+hafte|"
-        r"is\s+hafte|this\s+week)\s*"
-        r"(?:\((?:week\s+of\s+)?\d{2}\s+[a-z]{3}\s+\d{4}\)\s*)?",
+        r"^(?:sirf\s+|only\s+(?:for\s+)?)?"
+        # Recurring scopes (crazy248): weekend/subah/ratri/
+        # sardi/weekday-ko prefixes scope the preference,
+        # they are not part of its object.
+        r"(?:weekend\s+par|subah|shaam|raat\s+ko|ratri|"
+        r"sakali|sandhyakali|sardiyon\s+me|garmiyon\s+me|"
+        r"baarish\s+me|(?:somvaar|mangalvaar|budhvaar|"
+        r"guruvaar|shukravaar|shanivaar|ravivaar|monday|"
+        r"tuesday|wednesday|thursday|friday|saturday|"
+        r"sunday)\s+ko|har\s+(?:ravivaar|somvaar|weekend)|"
+        r"aaj|kal|parso|today|tomorrow|is\s+hafte|"
+        r"is\s+mahine|agle\s+hafte|agle\s+mahine|"
+        r"agle\s+saal|this\s+week|next\s+week|next\s+month|"
+        r"next\s+year|mudat)\s*"
+        r"(?:\((?:week\s+of\s+|mahina:\s+)?"
+        r"(?:\d{2}\s+)?[a-z]{3}\s+\d{4}\)\s*){0,2}"
+        # Daypart until scope (crazy212): "aaj (date) raat
+        # tak mujhe coffee pasand hai" stored but open
+        # recall saw no preference, the daypart broke the
+        # frame strip.
+        r"(?:(?:subah|raat|shaam|dopahar|morning|night|"
+        r"evening)\s+)?"
+        r"(?:ke\s+liye\s+|se\s+|tak\s+)?",
         "", low)
     m = re.match(r"^(?:kabhi\s+kabhi|kabhi\s+kabhar)\s+(.+?)\s+"
                  r"(?:chalti|chalta|chalega|chalegi|chal\s+jati|"
@@ -159,7 +217,7 @@ def _pref_parse(text):
     m = re.match(
         r"^(?:wah\s+|(?:haan\s+)+|ab\s+|aata\s+)?"
         r"(?:mujhe|mala)\s+"
-        r"(.+?)\s+(?:pasand|avdat|avadta|avadte|avadto)\s*"
+        r"(.+?)\s+(?:pasand|avdat|avadta|avadte|avadto|avadat|avadtat)\s*"
         r"(nahi|nahin)?\s*(?:hai|ahe)?$", low)
     if m:
         obj = " ".join(w for w in m.group(1).split()
@@ -215,7 +273,7 @@ def _other_pref_parse(text):
             return (m.group(1).strip(), obj,
                     "dislike" if m.group(3) else "like")
     m = re.match(r"^(.+?)\s+la\s+(.+?)\s+"
-                 r"(?:avadto|avadte|avadta|avdat)\s*"
+                 r"(?:avadto|avadte|avadta|avdat|avadat|avadtat)\s*"
                  r"(nahi|nahin)?$", low)
     if m and m.group(1).strip() != "mala":
         return (m.group(1).strip(), m.group(2).strip(),
@@ -638,7 +696,8 @@ class ConversationEngine:
         if contains_secret(text) or contains_secret_shape(text):
             return self._remember(session, text, self._out(
                 "secret_refused",
-                "Ye secret lagta hai, isliye main use repeat, "
+                "Password chat mein mat bhejo. Ye secret lagta hai, "
+                "isliye main use repeat, "
                 "store ya queue nahi karunga. Passwords/codes "
                 "credential broker (the Credentials & sign-in section) mein "
                 "rakho; wahan se main bina dekhe use kar sakta hun.",
@@ -830,7 +889,18 @@ class ConversationEngine:
                     status="clarify"))
             _corr = re.match(r"(?:nahi|nahin|no)[, ]+(.+)$",
                              text, flags=re.IGNORECASE)
-            if _corr:
+            # A memory correction ("nahi yaar, mera sheher
+            # Mumbai hai", crazy152) is a fact supersede,
+            # never a mid-task operator replacement.
+            if _corr and parsed.intent != "memory_remember" \
+                    and not re.search(
+                        r"[,;]|\b(?:aur|and|ani|aani|phir|"
+                        r"then|mag|nantar)\b",
+                        _corr.group(1), flags=re.IGNORECASE):
+                # A compound rest ("no chrome, no gaana,
+                # sirf calculator kholo", crazy244) is
+                # negation scope for _multi_intent, not a
+                # mid-task correction dispatching the rest.
                 _rest = _corr.group(1).strip()
                 _part = self._parse(_rest)
                 if _part.intent == "operator_task" and not \
@@ -900,7 +970,16 @@ class ConversationEngine:
                     return self._remember(session, text, _out)
         # Kill gate: control/status/answers still work by voice/chat
         # (that is how you resume); acting does not.
-        if self._killed() and parsed.intent not in _CONTROL:
+        # Crazy338: a read-only settings-state read stays
+        # responsive behind kill/pause -- the frozen gate
+        # holds work, never a read.
+        _state_read = (
+            parsed.intent == "operator_task"
+            and not parsed.consequential
+            and not parsed.needs
+            and parsed.slots.get("state_read") is True)
+        if self._killed() and parsed.intent not in _CONTROL \
+                and not _state_read:
             return self._remember(session, text, self._out(
                 parsed.intent,
                 "Kill switch is tripped, so I will not act. "
@@ -1096,9 +1175,17 @@ class ConversationEngine:
             r"(?:[,;]\s*(?:please\s+)?"
             r"(?:and\s+|aur\s+|phir\s+|then\s+|mag\s+|"
             r"nantar\s+)?"
-            r"|\s+(?:mag|nantar|phir|then)\s+(?:please\s+)?)"
+            # And-imperative escape (crazy154): "remind
+            # me tomorrow gym and open spotify" scheduled
+            # one job named "gym and open spotify"; a bare
+            # noun list ("gym and dawai") and to-content
+            # stay scoped via the guard below.
+            r"|\s+(?:mag|nantar|phir|then|and|aur|ani|aani)"
+            r"\s+(?:please\s+)?)"
             r"(?:open|close|play|pause|stop|start|send|call|"
             r"search|google|kholo|khol|chalao|bajao|lagao|"
+            r"ughad|vajav|bhejo|pathav|"
+            r"(?:gaana|song|music)\s+(?:bajao|vajav|chalao)|"
             r"badhao|band karo|chalu karo|what is|kitna|"
             r"batao|dikhao)\b", _rest, flags=re.IGNORECASE)
         if _escape and not re.search(
@@ -1133,11 +1220,21 @@ class ConversationEngine:
         operator verb ("remember X and open chrome"). A
         substantive clause before the head ("forget my
         address but remember my name") still decomposes."""
+        if getattr(whole, "slots", {}).get("whole_scope"):
+            return True
         if getattr(whole, "intent", "") != "memory_remember":
             return False
+        # A correction-headed fact is one scoped fact
+        # (crazy152): "nahi yaar, mera sheher Mumbai hai"
+        # decomposed into a negation ack plus queued work.
+        if getattr(whole, "slots", {}).get("correction_of"):
+            return True
         _head = re.search(
             r"\b(?:remember|yaad rakho|yaad rakhna|note kar lo|"
-            r"note karo)\b", text, flags=re.IGNORECASE)
+            r"note karo|save this|save it|store this|"
+            r"yaad rahe|dhyaan me rakho|dimag me rakho|"
+            r"dimag me bitha lo|likh lo|save kar lo|"
+            r"lakshat thev)\b", text, flags=re.IGNORECASE)
         if not _head:
             return False
         _prefix = text[:_head.start()].lower()
@@ -1207,7 +1304,113 @@ class ConversationEngine:
             " .!?")
         _num = r"([0-9][0-9,]*\.?[0-9]*)"
         _op = _n = None
+        # Marathi dependent forms (crazy208): "20 cha ardha
+        # kar mag tyat 5 milav" queued as laptop work; the
+        # Hindi aadha/usme shapes already computed.
+        _mr208 = re.fullmatch(
+            _num + r"\s+(?:cha|che|chi)\s+"
+            r"(ardha|ardhe|ardhi|nimma|nimmi|nimme|duppat|tippat)"
+            r"(?:\s+(?:kar|kara|karo))?", low)
+        if _mr208:
+            _base208 = float(_mr208.group(1).replace(",", ""))
+            _word208 = _mr208.group(2)
+            _val208 = (_base208 / 2 if _word208 in (
+                "ardha", "ardhe", "ardhi", "nimma",
+                "nimmi", "nimme") else
+                _base208 * 2 if _word208 == "duppat" else
+                _base208 * 3)
+            _shown208 = f"{_val208:,.2f}".rstrip("0").rstrip(".")
+            return (f"{_word208} of {_base208:g} = "
+                    f"{_shown208}. (Deterministic "
+                    "calculation, model guess nahi.)",
+                    _val208)
+        # Round11 dependent forms (crazy283): word-number
+        # "tyat daha milav" and "tyala 5 ne bhag de" fell
+        # to the model lane / queued as work.
+        _word283 = {
+            "ek": 1, "one": 1, "don": 2, "do": 2, "two": 2,
+            "teen": 3, "tin": 3, "three": 3, "char": 4,
+            "chaar": 4, "four": 4, "pach": 5, "paach": 5,
+            "paanch": 5, "five": 5, "saha": 6, "chhe": 6,
+            "six": 6, "saat": 7, "seven": 7, "aath": 8,
+            "eight": 8, "nav": 9, "nau": 9, "nine": 9,
+            "daha": 10, "das": 10, "ten": 10, "vees": 20,
+            "vis": 20, "bees": 20, "tis": 30, "tees": 30,
+            "chalis": 40, "chaalis": 40, "pannas": 50,
+            "pachas": 50, "pachaas": 50, "sau": 100,
+            "shambhar": 100,
+            # Round13 (crazy317): teen words and the
+            # sattar/ainshi/navvad tens in a dependent
+            # tyat-milav tail ("athra bhagile teen kiti
+            # tyat bara milav") fell to the model lane.
+            "akra": 11, "bara": 12, "baara": 12,
+            "barah": 12, "tera": 13, "chauda": 14,
+            "pandhra": 15, "sola": 16, "satara": 17,
+            "athra": 18, "athara": 18, "ekonis": 19,
+            "sattar": 70, "ainshi": 80, "navvad": 90}
+        # Round12 dependent forms (crazy300): tisra/
+        # teesra/chautha hissa divides the prior result,
+        # and answer-la-daha-milav adds to it; both fell
+        # to the model lane beside the sibling.
+        _hissa300 = re.fullmatch(
+            r"(?:tyacha|tyachi|tyache|uska|iska|"
+            r"bache hue ka|bacha hua|remaining ka)\s+"
+            r"(dusra|doosra|tisra|teesra|chautha|"
+            r"paanchva)\s+hissa"
+            r"(?:\s+(?:kar|kara|karo|batao))?", low)
+        if _hissa300:
+            if prev is None:
+                return ("clarify", None)
+            _n300 = {"dusra": 2, "doosra": 2, "tisra": 3,
+                     "teesra": 3, "chautha": 4,
+                     "paanchva": 5}[_hissa300.group(1)]
+            _val300 = prev / _n300
+            _shown300 = f"{_val300:,.2f}".rstrip(
+                "0").rstrip(".")
+            return (f"{_hissa300.group(1)} hissa of "
+                    f"{prev:g} = {_shown300}. "
+                    "(Deterministic calculation, model "
+                    "guess nahi.)", _val300)
+        _wm283 = re.fullmatch(
+            r"(?:tyat|tyamadhe|tyatun|usme|isme|usmein|"
+            r"ismein|answer la|answer ko|result la|"
+            r"result ko|jawab me|jawab mein)\s+("
+            + "|".join(_word283) + r")\s+"
+            r"(milav|milava|jodo|kami kar|ghatao|vaja kar)",
+            low) or re.fullmatch(
+            r"(?:tyala|usko|isko)\s+" + _num +
+            r"\s+ne\s+(bhag|guna)(?:\s+(?:de|karo|kar|"
+            r"kar do))?", low)
+        if _wm283:
+            if prev is None:
+                return ("clarify", None)
+            _w283 = _wm283.group(2)
+            _n283 = (_word283[_wm283.group(1)]
+                     if _wm283.group(1) in _word283
+                     else float(_wm283.group(1)
+                                .replace(",", "")))
+            _op283 = ("+" if _w283.startswith(
+                ("milav", "jod")) else
+                "-" if _w283.startswith(
+                    ("kami", "ghata", "vaja")) else
+                "/" if _w283 == "bhag" else "*")
+            if _op283 == "/" and _n283 == 0:
+                return ("Zero se bhaag undefined hai.", None)
+            _val283 = {"*": prev * _n283, "/": prev / _n283,
+                       "+": prev + _n283,
+                       "-": prev - _n283}[_op283]
+            _shown283 = f"{_val283:,.2f}".rstrip(
+                "0").rstrip(".")
+            return (f"{prev:g} {_op283} {_n283:g} = "
+                    f"{_shown283}. (Deterministic "
+                    "calculation, model guess nahi.)",
+                    _val283)
         m = re.fullmatch(
+            r"(?:tyat|tyamadhe|tyatun|usme|isme|usmein|"
+            r"ismein)\s+" + _num +
+            r"\s+(milav|milava|add karo|jodo|kami kar|"
+            r"kami karo|ghatao|vaja kar)", low) or \
+            re.fullmatch(
             r"(multiply|divide|times)\s+(?:that|it|this)"
             r"\s+by\s+" + _num, low) or re.fullmatch(
             r"(?:that|it|this)\s+(times|multiplied by|"
@@ -1220,7 +1423,9 @@ class ConversationEngine:
                 r"(?:\s+se)?\s+" + _num
                 + r"\s+(?:se\s+)?(guna karo|guna kar do|"
                 r"bhaag karo|bhaag kar do|jodo|jod do|"
-                r"ghatao|ghata do)", low)
+                r"ghatao|ghata do|divide karo|divide kar do|"
+                r"multiply karo|multiply kar do|add karo|"
+                r"subtract karo)", low)
         if m:
             _word, _n = m.group(1), m.group(2)
             if _word[0].isdigit():
@@ -1233,21 +1438,45 @@ class ConversationEngine:
                    "plus": "+", "subtract": "-",
                    "minus": "-"}.get(_word)
             if _op is None:
-                _op = ("*" if _word.startswith("guna") else
-                       "/" if _word.startswith("bhaag") else
-                       "+" if _word.startswith("jod") else "-")
+                _op = ("*" if _word.startswith(
+                           ("guna", "multiply")) else
+                       "/" if _word.startswith(
+                           ("bhaag", "divide")) else
+                       "+" if _word.startswith(
+                           ("jod", "add", "milav")) else "-")
         else:
+            # Unary dependent forms (crazy143): "triple
+            # that", "uska double karo", "iska aadha karo"
+            # queued as laptop work / model decline.
             m = re.fullmatch(
-                r"(double|halve|half|square|cube|dugna|aadha)"
-                r"\s+(?:that|it|this|karo|kar do)?", low)
+                r"(double|halve|half|square|cube|dugna|aadha|"
+                r"triple|treble|tiguna)"
+                r"\s+(?:that|it|this|karo|kar do)?", low) or \
+                re.fullmatch(
+                    r"(?:uska|iska|usko|isko|uski|iski|"
+                    r"bache hue ka|bacha hua|remaining ka)\s+"
+                    r"(double|halve|half|square|cube|dugna|"
+                    r"aadha|triple|treble|tiguna)"
+                    r"(?:\s+(?:karo|kar do|batao))?", low) or \
+                re.fullmatch(
+                    r"(?:tyacha|tyachi|tyache)\s+"
+                    r"(duppat|ardha|ardhe|ardhi|nimma|nimmi|nimme|tippat)"
+                    r"(?:\s+(?:kar|kara|karo))?", low)
             if not m:
                 return None
             _word = m.group(1)
             if prev is None:
                 return ("clarify", None)
             _val = {"double": prev * 2, "dugna": prev * 2,
+                    "duppat": prev * 2,
+                    "triple": prev * 3, "treble": prev * 3,
+                    "tiguna": prev * 3, "tippat": prev * 3,
                     "halve": prev / 2, "half": prev / 2,
-                    "aadha": prev / 2, "square": prev ** 2,
+                    "aadha": prev / 2, "ardha": prev / 2,
+                    "ardhe": prev / 2, "ardhi": prev / 2,
+                    "nimma": prev / 2, "nimmi": prev / 2,
+                    "nimme": prev / 2,
+                    "square": prev ** 2,
                     "cube": prev ** 3}[_word]
             _shown = f"{_val:,.2f}".rstrip("0").rstrip(".")
             return (f"{_word} of {prev:g} = {_shown}. "
@@ -1419,6 +1648,17 @@ class ConversationEngine:
                     out = self._dispatch(
                         part, session=session, source="multi",
                         original=clause)
+                    if part.intent in (
+                            "pause", "resume", "kill",
+                            "kill_reset", "cancel"):
+                        # This compound ordered the control
+                        # itself; its epoch bump must not
+                        # stop the sibling clauses it was
+                        # joined to (pause+status, kill+
+                        # reset confirm, crazy210).
+                        with self._lock:
+                            epoch = self._control_epoch.get(
+                                session, 0)
             except Exception as exc:  # noqa: BLE001
                 outs.append(
                     f"Clause failed ({type(exc).__name__}): "
@@ -1478,7 +1718,35 @@ class ConversationEngine:
         not an unknown to clarify over (crazy84)."""
         text = re.sub(r"^(?:sirf|only|fakt|bas)\s+", "",
                       clause.strip(), flags=re.IGNORECASE)
+        # Pause-first heads (crazy244): a bare ruko/thamba/
+        # wait clause is the system pause, so its siblings
+        # are held named and unqueued, never queued beside
+        # it.  "pause the song" carries its object and
+        # stays operator work.
+        if re.fullmatch(
+                r"(?:ruko|thamba|wait|hold on|रुको|थांबा|"
+                r"थांब|pause karo|pause kar)"
+                r"(?:\s+(?:pehle|pahile|please|jarvis))?",
+                text.lower()):
+            part = Parsed("pause", raw=text, confidence=0.97)
+            part.consequential = False
+            return text, part
         part = self._parse(text)
+        # "no chrome" / "no gaana" verbless negation
+        # fragments (crazy244) clarify-unknown alone and
+        # blocked the compound split, queueing the whole
+        # "no chrome, no gaana, sirf calculator kholo".
+        if re.fullmatch(r"(?:no|not)\s+[a-z][a-z ]{0,30}",
+                        text.lower()) and not re.search(
+                r"\b(?:open|play|close|delete|send|"
+                r"search|karo|kholo|bajao)\b",
+                text.lower()):
+            part = Parsed(
+                "answer", raw=text, confidence=0.95,
+                slots={"answer_intent": "negated_noop",
+                       "negated": text})
+            part.consequential = False
+            return text, part
         if (part.slots.get("answer_intent") ==
                 "clarify_unknown" and re.fullmatch(
                     r".+?\s+(?:nahi|naheen|nako|not)"
@@ -1572,6 +1840,8 @@ class ConversationEngine:
         "aathva": 7, "aathvi": 7, "eighth": 7,
         "previous": -2, "pichla": -2, "pichle": -2,
         "pichli": -2, "aakhri": -1, "last": -1,
+        "tisra": 2, "tisri": 2, "shevatcha": -1,
+        "shevatchi": -1, "shevtacha": -1,
     }
 
     @classmethod
@@ -1591,8 +1861,21 @@ class ConversationEngine:
             "दुसरं": "dusra", "दुसरी": "dusri",
             "तीसरा": "teesra", "तिसरा": "teesra",
             "तीसरी": "teesri", "चौथा": "chautha",
-            "काम": "kaam", "बंद": "band", "रद्द": "radd",
+            "काम": "kaam", "कामं": "kame", "सगळी": "sagli",
+            "सगळे": "sagle", "सगळा": "sagla",
+            "बंद": "band", "रद्द": "radd",
             "थांबव": "thambav", "करो": "karo", "कर": "kar",
+            "वाला": "wala", "वाली": "wali",
+            "कैंसिल": "cancel", "कॅन्सल": "cancel",
+            # Round12 (crazy300): Devanagari digit/ani
+            # cancel lists queued as operator work.
+            "१": "1", "२": "2", "३": "3", "४": "4",
+            "आणि": "ani", "और": "aur",
+            # Round13 (crazy317): Devanagari digit range
+            # "१ ते ३ cancel kara" queued as work; te is
+            # the same range word as roman te.
+            "५": "5", "६": "6", "७": "7", "८": "8",
+            "९": "9", "ते": "te", "शेवटचा": "shevatcha",
             "रुका": "ruka", "हुआ": "hua", "bandh": "band",
             "rokdo": "rok do", "cancelkar": "cancel kar",
         }
@@ -1617,7 +1900,7 @@ class ConversationEngine:
             rf"|{_verb}(?:\s+(?:karo|kar do))?\s+(?:the\s+)?"
             rf"(?:{_ord})(?:\s+(?:tasks?|kaam|jobs?))?"
             r"(?:\s+please)?"
-            r"|(?:dono|both|sabko|sab|all|kill all|"
+            r"|(?:dono|donhi|doghe|both|sabko|sab|all|kill all|"
             r"sab tasks? kill)"
             r"(?:\s+(?:tasks?|kaam|jobs?))?\s+"
             + _verb + r"(?:\s+(?:karo|kar do|kar|do))?"
@@ -1646,6 +1929,240 @@ class ConversationEngine:
         so a compound still dispatching that clause stops
         before queueing it."""
         low = self._control_norm(text)
+        # Work clause + ordinal control compound ("open
+        # chrome aur dusra task cancel karo"): the work
+        # clause is not a cancel selector even when its
+        # goal exactly names a live task.  Let compound
+        # splitting dispatch each clause; ordinal then
+        # binds against the pre-existing queue order.
+        if re.fullmatch(
+                r"(?:open|kholo|khol do|play|chalao|lagao|"
+                r"download|search|write|likho|bajao)\s+.+?\s+"
+                r"(?:aur|and|ani)\s+(?:pehla|pahila|first|"
+                r"dusra|doosra|dusri|second|tisra|teesra|"
+                r"third|chautha|fourth|aakhri|akhri|last)"
+                r"(?:\s+wal[ai])?\s+(?:tasks?|kaam|jobs?)"
+                r"(?:\s+ko)?\s+(?:cancel|band|pause|rok|"
+                r"roko|stop|radd|skip|retry)"
+                r"(?:\s+(?:karo|kar do|kara|kar|do))?"
+                r"(?:\s+please)?", low):
+            return None
+        # Round14 cancel identity (crazy335): sagle-cancel
+        # -fakt-X-nako, bakiche-cancel-X-sodun and
+        # X-sodun-bakiche/sagle-cancel (no kara) cancelled
+        # nothing; each is the same except-scope as
+        # X-sodun-sagle-cancel-kara below.
+        # Round15 cancel identity (crazy353): the same
+        # except-scope without kara ("sagle cancel fakt
+        # tisra nako") acked a negation and cancelled
+        # nothing.
+        _c335 = re.fullmatch(
+            r"(?:sagle|sagla|sab|saare|sare|all)\s+cancel"
+            r"(?:\s+(?:karo|kar do|kara|kar))?\s+"
+            r"(?:fakt\s+)?(.+?)"
+            r"\s+(?:nako|nahi)", low) or re.fullmatch(
+            r"(?:bakiche|baaki|baki)\s+cancel"
+            r"(?:\s+(?:karo|kar do|kara|kar))?\s+(.+?)"
+            r"\s+sodun",
+            low)
+        if _c335:
+            low = (_c335.group(1).strip()
+                   + " sodun sagle cancel kara")
+        low = re.sub(
+            r"^(.+?\s+sodun\s+(?:bakiche|baaki|baki|sagle|"
+            r"sab)\s+cancel)$", r"\1 kara", low)
+        # Compound cancel identity (crazy244): "gaana cancel
+        # karo chrome rehne do", "chrome aur calculator
+        # cancel karo gaana rehne do" and "calculator sodun
+        # sagle cancel kara" queued as operator work and
+        # cancelled nothing.  Named selectors bind their own
+        # live tasks; the rehne-do / sodun name is kept.
+        _c244 = re.fullmatch(
+            r"(.+?)\s+(?:cancel|band|radd)\s+"
+            r"(?:karo|kar do|kara|kar)\s+(.+?)\s+"
+            r"(?:rehne do|rahne do|thev|theva)", low) or \
+            re.fullmatch(
+                r"(.+?)\s+(?:sodun|ke alawa|ke siva|"
+                r"except)\s+(?:sagle|sab|saare|sare|all|"
+                # Round11 (crazy283): sodun-baki is the
+                # same except-scope as sodun-sagle; it
+                # confirm-gated as consequential work.
+                # Round14 (crazy335): bakiche likewise.
+                r"baki|baaki|bakiche)"
+                r"(?:\s+(?:tasks?|kaam|kame))?\s+"
+                r"(?:cancel|band|radd)\s+"
+                r"(?:karo|kar do|kara|kar)", low) or \
+            re.fullmatch(
+                # "calculator nako baki thev": the named
+                # one is cancelled, the rest kept; it only
+                # acked a negation and cancelled nothing.
+                r"(.+?)\s+(?:nako|nahi)\s+(?:baki|baaki)"
+                r"\s+(?:thev|theva|rehne do|rahne do)",
+                low) or \
+            re.fullmatch(
+                # Bare selector-list cancel: "fakt dusra
+                # cancel kara", "chrome ani calculator
+                # cancel kara", "pehle do cancel karo"
+                # queued as operator work.  It binds only
+                # when every selector names a live task
+                # (checked below); otherwise the existing
+                # lanes keep the utterance untouched.
+                # Round15 (crazy353): the same list without
+                # kara ("fakt dusra ani tisra cancel")
+                # queued as work too.
+                r"(.+?)\s+(?:cancel|radd)"
+                r"(?:\s+(?:karo|kar do|kara|kar))?", low)
+        if _c244:
+            _except244 = _c244.re.pattern.startswith(
+                "(.+?)\\s+(?:sodun")
+            _bare283 = _c244.re.pattern.startswith(
+                r"(.+?)\s+(?:cancel|radd)") and not \
+                _except244 and "rehne" not in \
+                _c244.re.pattern and "thev" not in \
+                _c244.re.pattern
+            _targets244 = list(reversed(
+                self._task_control_targets(
+                    "cancel", unfiltered=True)))
+
+            def _match244(_sel):
+                # Ordinal selectors and only-markers bind
+                # the same tasks as names (crazy262):
+                # "fakt chrome cancel kara baki rehne do",
+                # "pehla aur dusra cancel karo tisra rehne
+                # do", "shevatcha sodun sagle cancel kara"
+                # clarified and cancelled nothing.
+                _sel_toks = [t for t in re.findall(
+                    r"[a-z0-9.]+", _sel) if t not in (
+                        "wala", "wali", "task", "kaam",
+                        "the", "ko", "la", "fakt", "sirf",
+                        "keval", "only", "bas")]
+                # Range selectors (crazy283): pehle-do /
+                # aakhri-do pick that many from the
+                # start/end of the live queue.
+                _range283 = re.fullmatch(
+                    r"(?:fakt |sirf |keval |only )?"
+                    r"(pehle|pahile|first|aakhri|akhri|"
+                    r"shevatche|shevatcha|last)\s+"
+                    r"(do|don|teen|tin|char|2|3|4)",
+                    _sel.strip())
+                if _range283:
+                    _n283 = {"do": 2, "don": 2, "2": 2,
+                             "teen": 3, "tin": 3, "3": 3,
+                             "char": 4, "4": 4}[
+                                 _range283.group(2)]
+                    if _n283 > len(_targets244):
+                        return []
+                    if _range283.group(1) in (
+                            "pehle", "pahile", "first"):
+                        return list(_targets244[:_n283])
+                    return list(_targets244[-_n283:])
+                # Round12 cancel ranges (crazy300):
+                # "1 te 2", "pahila te dusra", "pehle se
+                # dusre tak" and "dusre se aakhri tak"
+                # queued as work; a range binds every
+                # live task from its first selector to
+                # its last, inclusive.
+                def _sel_idx300(_tok300):
+                    if _tok300.isdigit():
+                        return int(_tok300) - 1
+                    _oi300 = self._ORDINAL_WORDS.get(
+                        _tok300)
+                    if _oi300 is not None and _oi300 < 0:
+                        return len(_targets244) + _oi300
+                    return _oi300
+                _span300 = re.fullmatch(
+                    r"(?:fakt |sirf |keval |only )?"
+                    r"(\S+)\s+(?:te|se)\s+(\S+)"
+                    r"(?:\s+tak)?", _sel.strip())
+                if _span300 and (
+                        " te " in _sel
+                        or _sel.strip().endswith(" tak")):
+                    _a300 = _sel_idx300(_span300.group(1))
+                    _b300 = _sel_idx300(_span300.group(2))
+                    if _a300 is None or _b300 is None or \
+                            not (0 <= _a300 < len(
+                                _targets244)) or not (
+                                0 <= _b300 < len(
+                                    _targets244)) or \
+                            _b300 < _a300:
+                        return []
+                    return list(
+                        _targets244[_a300:_b300 + 1])
+                if len(_sel_toks) == 1 and \
+                        _sel_toks[0].isdigit():
+                    _oi = int(_sel_toks[0]) - 1
+                    return ([_targets244[_oi]]
+                            if 0 <= _oi < len(_targets244)
+                            else [])
+                if len(_sel_toks) == 1 and \
+                        _sel_toks[0] in self._ORDINAL_WORDS:
+                    _oi = self._ORDINAL_WORDS[_sel_toks[0]]
+                    return ([_targets244[_oi]]
+                            if -len(_targets244) <= _oi
+                            < len(_targets244) else [])
+                _toks = set(_sel_toks)
+                _hits = [t for t in _targets244
+                         if _toks and _toks <= set(
+                             re.findall(
+                                 r"[a-z0-9.]+",
+                                 str(t.get("goal") or "")
+                                 .lower()))]
+                return _hits if len(_hits) == 1 else []
+
+            if _except244:
+                _keep244 = _match244(_c244.group(1))
+                _picked244 = ([t for t in _targets244
+                               if t not in _keep244]
+                              if len(_keep244) == 1
+                              else [])
+            else:
+                _sels244 = re.split(
+                    r"\s+(?:aur|and|ani|aani)\s+|\s*,\s*",
+                    _c244.group(1))
+                _picked244 = []
+                for _sel in _sels244:
+                    _hits244 = _match244(_sel)
+                    if not _hits244:
+                        _picked244 = []
+                        break
+                    for _t244 in _hits244:
+                        if _t244 not in _picked244:
+                            _picked244.append(_t244)
+            if not _picked244 and _bare283:
+                # Bare selector cancel that names no live
+                # task is not task control at all; fall
+                # through to the existing lanes.
+                pass
+            elif not _picked244:
+                _names244 = "; ".join(
+                    str(t.get("goal") or "")[:80]
+                    for t in _targets244) or \
+                    "koi live task nahi"
+                return self._out(
+                    "cancel",
+                    "Wo naam wala live task nahi mila, "
+                    "isliye kuch cancel nahi kiya. Live: "
+                    + _names244 + ".",
+                    status="clarify", task_scope=True)
+            if not _picked244:
+                # Bare selector cancel naming no live task:
+                # not task control, existing lanes below.
+                _c244 = None
+            else:
+                _answers244 = []
+            for _t244 in _picked244:
+                _p244 = Parsed("cancel", raw=text,
+                               confidence=0.97)
+                _p244.slots["task_scope"] = True
+                _p244.slots["task_id"] = str(
+                    _t244.get("id") or "")
+                _answers244.append(self._dispatch(
+                    _p244, session=session, source="chat",
+                    original=text)["answer"])
+            if _picked244:
+                return self._out(
+                    "cancel", "; ".join(_answers244),
+                    status="done", task_scope=True)
         _verb = (r"(cancel|band|pause|rok|roko|resume|"
                  r"continue|chalu|stop|radd|thambav)")
         _tail = r"(?:\s+(?:karo|kar do|kara|kar|do))?"
@@ -1817,13 +2334,15 @@ class ConversationEngine:
                 "radd": "cancel", "thambav": "pause",
                 "band": "cancel"}
         _all = re.fullmatch(
-            r"(dono|both|sabko|sab|all)"
-            r"(?:\s+(?:tasks?|kaam|jobs?))?\s+" + _verb2
-            + _tail + r"(?:\s+please)?", low)
+            r"(dono|donhi|doghe|both|sabko|sab|all|sagle|sagli|sagla|"
+            r"saare|sare)"
+            r"(?:\s+(?:tasks?|kaam|kame|jobs?))?\s+" + _verb2
+            + _tail + r"(?:\s+please)?(?:\s+jarvis)?", low)
         if _all:
             _action = _act[_all.group(2)]
             _targets = self._task_control_targets(_action)
-            if _all.group(1) in ("dono", "both") and \
+            if _all.group(1) in ("dono", "donhi", "doghe",
+                    "both") and \
                     len(_targets) != 2:
                 _names = "; ".join(
                     str(t.get("goal") or "")[:80]
@@ -1834,6 +2353,16 @@ class ConversationEngine:
                     f"{len(_targets)} hai, isliye kuch "
                     f"{_action} nahi kiya. Live: {_names}.",
                     status="clarify", task_scope=True)
+            if not _targets and _action in (
+                    "pause", "resume"):
+                # "sab kaam roko" with nothing live still
+                # holds scheduled/background work: global
+                # control, not an idle shrug (crazy210).
+                _p = Parsed(_action, raw=text,
+                            confidence=0.97)
+                return self._dispatch(
+                    _p, session=session, source="chat",
+                    original=text)
             if not _targets:
                 return self._out(
                     _action,
@@ -1922,7 +2451,14 @@ class ConversationEngine:
                              "current", "running", "paused",
                              "that", "this", "do", "karo", "kar",
                              "jarvis", "friday", "yaar", "bhai",
-                             "wala", "wali", "wale", "please")]
+                             "wala", "wali", "wale", "please",
+                             # Possessive/demonstrative
+                             # particles are not task names
+                             # (crazy246): "jarvis ka kaam
+                             # pause" hunted a task named
+                             # "ka" instead of pausing JARVIS.
+                             "ka", "ki", "ke", "cha", "chi",
+                             "che", "he", "ha", "hi")]
             selector = " ".join(_sel_toks)
             if not selector or selector in (
                     "sab", "all", "dono", "both") or re.search(
@@ -1983,15 +2519,1202 @@ class ConversationEngine:
                               source="chat", original=text)
 
     def _multi_intent(self, text, session):
+        # A whole secret refusal never decomposes: splitting
+        # "mera pin yaad rakho 4321" stored the pin as a fact
+        # beside a confirm for the label.
+        _whole_secret = self._parse(text)
+        if _whole_secret.slots.get("answer_intent") == \
+                "secret_refused":
+            return None
+        # A whole single-fact memory store never decomposes:
+        # splitting "mera pin code yaad rakho 400601" left a
+        # confirm for the label beside the stored value.
+        if _whole_secret.intent == "memory_remember" and \
+                not re.search(
+                    r"[,;]|\b(?:aur|and|ani|phir|then|mag)\b",
+                    text, flags=re.IGNORECASE):
+            return None
+        # No-comma negation head (crazy228): "chrome mat
+        # kholo gaana bajao calculator kholo" acked the
+        # negation and dropped both live imperatives.
+        _mat228 = re.fullmatch(
+            r"(?P<neg>\S+(?:\s+\S+)?\s+(?:mat|nako)\s+\S+"
+            r"|don'?t\s+\S+\s+\S+|do not\s+\S+\s+\S+)"
+            r"\s+(?P<rest>.+)", text.strip(),
+            flags=re.IGNORECASE)
+        if _mat228 and not re.search(
+                r"[,;]|\b(?:aur|and|ani|aani|phir|then|"
+                r"mag|lekin)\b", text, flags=re.IGNORECASE):
+            _pairs228 = re.findall(
+                r"\S+\s+(?:bajao|kholo|chalao|ughad|"
+                r"vajav|open|play|close|band karo)",
+                _mat228.group("rest"), flags=re.IGNORECASE)
+            if len(_pairs228) >= 2 and " ".join(
+                    _pairs228) == " ".join(
+                    _mat228.group("rest").split()):
+                text = (_mat228.group("neg") + ", "
+                        + ", ".join(_pairs228))
+        # Round10 surface normalisation (crazy262): new
+        # sequencing/pause/correction/negation/alternative
+        # heads canonicalise to the clause shapes the split
+        # below already binds, instead of collapsing into
+        # one goal, gating, or swallowing live siblings.
+        _t262 = text.strip()
+        _verb262 = (r"(?:kholo|ughad|bajao|vajav|chalao|"
+                    r"band karo|open|play|close|delete|pay|"
+                    r"bhejo|lagao|karo)")
+        # Mat-head beside an aur sibling: "gaana mat bajao
+        # chrome kholo aur calculator kholo" acked the
+        # negation and dropped the chrome.
+        _t262 = re.sub(
+            r"^(\S+\s+(?:mat|nako)\s+\S+)\s+"
+            r"(\S+\s+" + _verb262 + r")\s+"
+            r"(aur|and|ani|aani)\s+(.+)$",
+            r"\1, \2 \3 \4", _t262, flags=re.IGNORECASE)
+        # Pause-first heads hold siblings named/unqueued:
+        # ek-minute/zara-ruko/hold-on/thamb-zara/pause-karo/
+        # ruko-ruko queued every sibling as live work.
+        _pause262 = re.match(
+            # Round13 pause-first surfaces (crazy317):
+            # zara-rukna/rukna-zara, wait-for-a-second,
+            # bas-ruko, just-wait, minute-bhar-thamb and
+            # Devanagari ek-sekand-thamb queued siblings;
+            # ek-second-ruko/hold-on-a-minute held them
+            # but named them polluted (longest first).
+            # Round14 pause-first surfaces (crazy335):
+            # wait-a-little/bit, thoda(-sa)-wait-karo,
+            # do/paanch-minute-thamb, zara-thamba,
+            # ruk-jao and Devanagari thoda-thamb queued
+            # siblings; ek-minute/sekand-ruko and
+            # hold-on-for-a-moment held them but named
+            # them polluted (longest first).
+            # Round15 pause-first surfaces (crazy353+356):
+            # ek-minute-thamb-na, thoda(-sa)/zara-ruk-jao,
+            # hold-on-(for)-a-second, wait-for-a-moment,
+            # do/paanch-sekand-thamb, teen-minute-thamba,
+            # bas-ek-minute-ruko, Devanagari ek-minute-thamb,
+            # rest-ghe, hang-on-a-minute, thoda-aaram-kar,
+            # break-le, ruk-ja-na and thambun-ghe-na queued
+            # or name-polluted siblings (longest first).
+            r"(ek minute thamb na|thoda sa ruk jao|"
+            r"hang on a minute|thoda aaram kar|"
+            r"thoda ruk jao|zara ruk jao|"
+            r"hold on for a second|hold on a second|"
+            r"wait for a moment|do sekand thamb|"
+            r"paanch sekand thamb|teen minute thamba|"
+            r"bas ek minute ruko|एक मिनिट थांब|"
+            r"thambun ghe na|rest ghe|break le|ruk ja na|"
+            r"wait a little|wait a bit|"
+            r"thoda sa wait karo|thoda wait karo|"
+            r"do minute thamb|paanch minute thamb|"
+            r"ek minute ruko|ek sekand ruko|"
+            r"ek minute thamba|hold on for a moment|"
+            r"zara thamba|ruk jao|थोडं थांब|"
+            r"ek second ruko|ek sekand thamb|"
+            r"hold on a minute|wait for a second|"
+            r"wait for a minute|zara rukna|rukna zara|"
+            r"bas ruko|just wait|minute bhar thamb|"
+            r"एक सेकंद थांब|एक सेकंद|"
+            r"ek minute thahro|ek minute|one minute|"
+            r"zara ruko|ruko zara|"
+            r"hold on a sec|hold on|thamb zara|zara thamb|"
+            r"thamba zara|"
+            r"pause karo|pause kar|ruko ruko|thamba thamba|"
+            # Round11 pause-first surfaces (crazy283):
+            # thahro/sabr/ruk-ja/thamb-thamb, just-a-second,
+            # give-me-a-minute, don-minute-thamb, ek-sekand,
+            # bare pause, hold-it and Devanagari ek-minit
+            # queued every sibling as live work.
+            r"thoda thahro|thoda ruko|thoda thamb|thahro|"
+            r"just a second|just a minute|give me a minute|"
+            r"give me a second|don minute thamb|"
+            r"do minute ruko|\d+ minute ruko|ek sekand|"
+            r"ek second|ek min|sabr karo|sabr|ruk ja|"
+            r"thamb thamb|jara thamb|hold it|pause|"
+            # Round12 pause-first surfaces (crazy300):
+            # thoda-ruk/zara-thahro/one-sec/hang-on/
+            # wait-a-moment/bas-ek-minute/Devanagari
+            # thamba/paanch-minute-ruko/ruka/hold-on-a-sec/
+            # ek-minute-thahro/zara-sa-ruko/thodi-der-ruko/
+            # wait-wait queued or name-polluted siblings.
+            r"thoda ruk|zara thahro|zara sa ruko|"
+            r"thodi der ruko|bas ek minute|"
+            r"paanch minute ruko|ek minute thahro|"
+            r"wait a moment|wait wait|one sec|"
+            r"hang on a sec|hang on|ruka(?! hua)|"
+            r"थांब जरा|जरा थांबा|रुको रुको|एक मिनट|एक मिनिट|"
+            r"जरा थांब|थांब थांब|थांबा)"
+            r"[, ]+(.+)$", _t262, flags=re.IGNORECASE)
+        if _pause262 and not re.match(
+                r"(?:me|mein|baad|nantar)\b",
+                _pause262.group(2),
+                flags=re.IGNORECASE) and not (
+                _pause262.group(1).lower().startswith(
+                    "pause") and re.match(
+                    r"(?:the song|gaana|song)\b",
+                    _pause262.group(2),
+                    flags=re.IGNORECASE)) and re.search(
+                _verb262 + r"|वाजव|उघड|खोलो|बजाओ",
+                _pause262.group(2), flags=re.IGNORECASE):
+            _rest262 = _pause262.group(2).strip()
+            if not re.search(
+                    r"[,;]|\b(?:aur|and|ani|aani|phir|"
+                    r"then|mag|nantar)\b", _rest262,
+                    flags=re.IGNORECASE):
+                _pairs262 = re.findall(
+                    r"\S+\s+(?:bajao|kholo|chalao|ughad|"
+                    r"vajav|band karo)", _rest262,
+                    flags=re.IGNORECASE)
+                if len(_pairs262) >= 2 and " ".join(
+                        _pairs262) == " ".join(
+                        _rest262.split()):
+                    _rest262 = ", ".join(_pairs262)
+            _t262 = "ruko, " + _rest262
+        # Sequencing surfaces: bullet separators, ordinal-
+        # kaam lists, postposed kholne-ke-baad / ughadlyavar
+        # / jhalyavar, ek-ek-karke and order-me heads.
+        _t262 = re.sub(r"\s*[•·▪]\s*", ", ", _t262)
+        _t262 = re.sub(
+            r"\b(?:pehla|pahila|dusra|doosra|tisra|teesra|"
+            r"chautha|paanchva|पहिला|दुसरा|तिसरा)\s+"
+            r"(?:kaam|काम)\s+", ", ", _t262,
+            flags=re.IGNORECASE).strip(" ,")
+        _t262 = re.sub(
+            r"\b(khol|bajav|chalav|ughad|vajav|lagav)"
+            r"(?:ne|nyasathi)?\s+ke\s+baad\s+",
+            lambda _m: {"khol": "kholo", "bajav": "bajao",
+                        "chalav": "chalao"}.get(
+                            _m.group(1).lower(),
+                            _m.group(1)) + ", ",
+            _t262, flags=re.IGNORECASE)
+        _t262 = re.sub(
+            r"\b(ughad|vajav|khol|bajav|chalav|lagav)"
+            r"lyavar\s+",
+            lambda _m: {"khol": "kholo",
+                        "bajav": "bajao"}.get(
+                            _m.group(1).lower(),
+                            _m.group(1)) + ", ",
+            _t262, flags=re.IGNORECASE)
+        _t262 = re.sub(
+            r"\b(\S+\s+" + _verb262 + r")\s+"
+            r"(?:jhalyavar|zalyavar|jhalya var|"
+            r"zalya var)\s+", r"\1, ", _t262,
+            flags=re.IGNORECASE)
+        _seq262 = re.match(
+            r"(?:ek ek karke|one by one|order me|"
+            r"order mein|sequence me|kram se|"
+            # Round11 (crazy283): ek-ke-baad-ek /
+            # ekamagun-ek / bari-bari-se heads collapsed
+            # the whole chain into one goal.
+            r"ek ke baad ek|ekamagun ek|eka magun ek|"
+            r"bari bari se|baari baari se)[, ]+(.+)$",
+            _t262, flags=re.IGNORECASE)
+        if _seq262 and re.match(
+                r"(?:\S+\s+(?:kholo|bajao|ughad|vajav|"
+                r"chalao)|(?:open|play|close)\s+\S+)",
+                _seq262.group(1), flags=re.IGNORECASE):
+            _rest262 = _seq262.group(1).strip()
+            if not re.search(
+                    r"[,;]|\b(?:aur|and|ani|aani|phir|"
+                    r"then|mag|nantar)\b", _rest262,
+                    flags=re.IGNORECASE):
+                _pairs262 = re.findall(
+                    r"\S+\s+(?:bajao|kholo|chalao|ughad|"
+                    r"vajav|band karo)", _rest262,
+                    flags=re.IGNORECASE)
+                if len(_pairs262) >= 2 and " ".join(
+                        _pairs262) == " ".join(
+                        _rest262.split()):
+                    _rest262 = ", ".join(_pairs262)
+            _t262 = _rest262
+        # Correction heads supersede, never queue beside:
+        # galti-se-bola / mera-matlab / scratch-that /
+        # bhool-jao-X / actually-...-not-X kept the dead
+        # clause inside the goal.
+        _t262 = re.sub(
+            r"^galti se\s+\S+(?:\s+\S+)?\s+"
+            r"(?:bola|boli|kaha|kahaa|bollo)\s+",
+            "", _t262, flags=re.IGNORECASE)
+        _t262 = re.sub(
+            r"^(?:scratch that|forget that)[, ]+", "",
+            _t262, flags=re.IGNORECASE)
+        _bhool262 = re.match(
+            r"^bhool jao\s+\S+\s+(\S+\s+" + _verb262
+            + r"\b.*)$", _t262, flags=re.IGNORECASE)
+        if _bhool262:
+            _t262 = _bhool262.group(1)
+        _matlab262 = re.match(
+            r"^mera matlab\s+(.+?)\s+\S+\s+nahi"
+            r"(\s+(?:aur|and|ani)\s+.+)?$",
+            _t262, flags=re.IGNORECASE)
+        if _matlab262 and re.search(
+                _verb262, _matlab262.group(1),
+                flags=re.IGNORECASE):
+            _t262 = (_matlab262.group(1)
+                     + (_matlab262.group(2) or ""))
+        if re.match(r"actually\s+", _t262,
+                    flags=re.IGNORECASE):
+            # Only the actually-correction drops its
+            # rejected tail; "but not incognito" is a
+            # constraint binding its clause, never a
+            # correction (crazy143/171/189 neighbours).
+            _t262 = re.sub(
+                r"^actually\s+", "", _t262,
+                flags=re.IGNORECASE)
+            _t262 = re.sub(
+                r"\s+not\s+\S+(?=\s+(?:and|aur|ani)\b"
+                r"|,|$)", "", _t262, flags=re.IGNORECASE)
+        # Exception heads name the excluded one and run
+        # the rest: except-X / X-chhodke collapsed whole.
+        _exc262 = re.match(
+            r"^(?:except\s+(\S+)|(\S+)(?:\s+ko)?\s+"
+            r"(?:chhodke|chhod ke|chodke|chhodkar))\s+"
+            r"(.+)$", _t262, flags=re.IGNORECASE)
+        if _exc262 and re.search(
+                _verb262, _exc262.group(3),
+                flags=re.IGNORECASE):
+            _t262 = ((_exc262.group(1) or _exc262.group(2))
+                     + " sodun sagle kholo, "
+                     + _exc262.group(3))
+        # Nahi-toh between imperatives is or-else, a
+        # choice to ask, never a constraint on one side.
+        _t262 = re.sub(
+            r"^(\S+)\s+nahi toh\s+(\S+\s+" + _verb262
+            + r"\b.*)$", r"\1 ya \2", _t262,
+            flags=re.IGNORECASE)
+        _t262 = re.sub(
+            r"^(.+?\s+" + _verb262 + r")\s+nahi toh\s+",
+            r"\1 ya ", _t262, flags=re.IGNORECASE)
+        # Past ack head with siblings: "kal delete kiya
+        # tha notes.txt, gaana bajao..." clarified the
+        # day/time and dropped every live sibling.
+        _past262 = re.match(
+            r"^(?:kal|yesterday)\s+(.+?\b(?:tha|thi|the)\b"
+            r"[^,;]*[,;]\s*.+)$", _t262,
+            flags=re.IGNORECASE)
+        if _past262 and re.search(
+                _verb262, _past262.group(1),
+                flags=re.IGNORECASE):
+            # Keep the user's own past clause (it acks
+            # inert); only the day word hijacked it into
+            # a schedule-time clarify.
+            _t262 = _past262.group(1)
+        # Round11 surface normalisation (crazy283): the
+        # same canonicalisation discipline as round10 --
+        # new sequencing/conditional/correction/negation/
+        # alternative/constraint/arithmetic surfaces map
+        # onto clause shapes the split below already
+        # binds, never onto one collapsed goal.
+        _t283 = _t262
+        # Comma-grouped digits are one number, not a clause
+        # boundary: "1,000 + 500" computed 000+500 and
+        # "1,00,000 me se 50,000 ghatao" queued as work.
+        _t283 = re.sub(r"(?<=\d),(?=\d)", "", _t283)
+        # Sequencing: magach / shuruaat-beech-aakhir /
+        # suruvatila-madhyantari markers, plus-separated
+        # imperatives (digit plus stays arithmetic) and
+        # phir-to polluted the goal names.
+        _t283 = re.sub(r"\s+magach\s+", ", ", _t283,
+                       flags=re.IGNORECASE)
+        _t283 = re.sub(
+            r"^(?:shuruaat me|shuruaat mein|suruvatila|"
+            r"suruwatila|suruvatila)\s+", "", _t283,
+            flags=re.IGNORECASE)
+        _t283 = re.sub(
+            r"\s+(?:beech me|beech mein|madhyantari|"
+            r"madhyat)\s+", ", ", _t283, flags=re.IGNORECASE)
+        _t283 = re.sub(r"(?<=[a-z])\s+\+\s+(?=[a-z])",
+                       ", ", _t283, flags=re.IGNORECASE)
+        _t283 = re.sub(r"\bphir to\s+", "phir ", _t283,
+                       flags=re.IGNORECASE)
+        # Conditional: Devanagari asel-tar and tarach are
+        # the same inert condition as roman asel tar.
+        _t283 = _t283.replace("असेल तर", "asel tar")
+        _t283 = re.sub(r"\basel tarach\b", "asel tar",
+                       _t283, flags=re.IGNORECASE)
+        # Trailing lekin-agar condition scopes the clause
+        # before it: reorder so the conditional clause is
+        # acked inert and siblings still run, instead of
+        # collapsing the whole compound into one goal.
+        _t283 = re.sub(
+            r"^(.+?)\s+lekin\s+(agar\s+.+?(?:toh|tar))"
+            r"(?=,|;|$)", r"\2 \1", _t283,
+            flags=re.IGNORECASE)
+        # Corrections: X-wala-nahi tail, instead-of head,
+        # X-sodun-Y (never sagle/baki exception or cancel),
+        # galat-bola, ruk-ruk with a correction tail, a
+        # comma not-X correction, and Devanagari nahi.
+        _t283 = re.sub(
+            r"^(\S+\s+" + _verb262 + r")\s+\S+\s+wala\s+"
+            r"(?:nahi|nako)(?=\s+(?:aur|ani|aani|and)\b"
+            r"|,|;|$)", r"\1", _t283, flags=re.IGNORECASE)
+        _t283 = re.sub(r"^instead of\s+\S+\s+", "",
+                       _t283, flags=re.IGNORECASE)
+        _t283 = re.sub(
+            r"^\S+\s+sodun\s+"
+            r"((?!(?:sagle|sagla|sab|saare|baki|baaki)\b)"
+            r"\S+\s+(?:kholo|ughad|bajao|vajav|chalao|"
+            r"open|play)\b)", r"\1", _t283,
+            flags=re.IGNORECASE)
+        _t283 = re.sub(
+            r"^galat\s+(?:bola|boli|kaha|bol diya)\s+", "",
+            _t283, flags=re.IGNORECASE)
+        if re.match(r"ruk ruk[, ]+", _t283,
+                    flags=re.IGNORECASE) and re.search(
+                r"\s\S+\s+nahi(?=\s+(?:aur|ani|and)\b"
+                r"|,|$)", _t283, flags=re.IGNORECASE):
+            _t283 = re.sub(r"^ruk ruk[, ]+", "", _t283,
+                           flags=re.IGNORECASE)
+        _t283 = re.sub(
+            r"((?:\S+\s+" + _verb262 + r"|"
+            r"(?:open|play|close)\s+\S+)),\s*not\s+(\S+)"
+            r"\s*,", r"\1, \2 nahi,", _t283,
+            flags=re.IGNORECASE)
+        # but-only constraint head survives clause parsing
+        # (only-marker stripping ate it): keep-only binds.
+        _t283 = re.sub(
+            r"\b(but|lekin|par|pan)\s+(only|sirf|fakt)\s+",
+            r"\1 keep \2 ", _t283, flags=re.IGNORECASE)
+        # From-phrase subtraction without kiti: "100
+        # madhun 25 vaja, tyala 5 ne bhag de" canonicalised
+        # vaja to vajav and queued as work; reorder to the
+        # A-vaja-B shape the arithmetic grammar owns.
+        _t283 = re.sub(
+            r"(^|,\s*)(\S+(?:\s+\S+)?)\s+"
+            r"(?:madhun|me se|mein se)\s+"
+            r"(\S+(?:\s+\S+)?)\s+(?:vaja|ghatao)"
+            r"(?=,|;|$|\s+(?:tyala|usko|isko|tyacha|"
+            # Round12 (crazy300): "sattar madhun vis
+            # vaja kiti tyat daha milav" kept the
+            # from-phrase order and fell to the model.
+            r"tyachi|bache|kiti|kitna|kitne)\b)",
+            r"\1\2 vaja \3", _t283,
+            flags=re.IGNORECASE)
+        _t283 = re.sub(r"(?<!\S)(?:नाही|नहीं)(?!\S)",
+                       "nahi", _t283)
+        # Alternatives: pan-chalel / bhi-chalega pairs and
+        # a koi-bhi/konta-pan tail are one choice to ask,
+        # never one side queued silently.
+        _t283 = re.sub(
+            r"^(\S+)\s+(?:pan chalel|bhi chalega|"
+            r"bhi chalel)\s+(\S+)\s+"
+            r"(?:pan chalel|bhi chalega|bhi chalel)"
+            r"(?=,|;|$)", r"\1 ya \2 kholo", _t283,
+            flags=re.IGNORECASE)
+        if re.search(r"\b(?:ya|kinva|kiva|kivha|athava|"
+                     r"athwa|athva|or)\b", _t283,
+                     flags=re.IGNORECASE):
+            _t283 = re.sub(
+                r",\s*(?:koi bhi|konta pan|kontahi|"
+                r"koi sa bhi)\s+"
+                r"(?:kholo|ughad|bajao|vajav|chalao)",
+                "", _t283, flags=re.IGNORECASE)
+        # Constraints trailing their clause without a
+        # contrastive separator bind via par: volume-se-
+        # upar-nahi and bina-ads-ke stayed inside the goal.
+        _t283 = re.sub(
+            r"^(\S+\s+(?:bajao|vajav|chalao|kholo|ughad))"
+            r"\s+((?:volume|awaaz|awaz)\b[^,]*?\bnahi)"
+            r"(?=\s+(?:aur|ani|aani|and)\b|,|;|$)",
+            r"\1 par \2", _t283, flags=re.IGNORECASE)
+        _t283 = re.sub(
+            r"^(\S+\s+(?:bajao|vajav|chalao|kholo|ughad))"
+            r"\s+(bina\s+\S+(?:\s+\S+)?\s+ke)"
+            r"(?=\s+(?:aur|ani|aani|and)\b|,|;|$)",
+            r"\1 par \2", _t283, flags=re.IGNORECASE)
+        # Dependent arithmetic without a connector: the
+        # bache-hue/tyacha/tyala tail feeds on the prior
+        # result; without a boundary it fell to the model
+        # lane or queued as work beside the sibling.
+        _t283 = re.sub(
+            r"(?<!,)(?<! aur)(?<! ani)(?<! and)\s+"
+            r"(?=(?:bache hue ka|bacha hua|"
+            r"tyacha|tyachi|tyache)\s+"
+            r"(?:dugna|duppat|nimmi|nimma|aadha|ardha|"
+            r"tippat|tiguna)\b)", ", ", _t283,
+            flags=re.IGNORECASE)
+        _t283 = re.sub(
+            r"(?<!,)(?<! aur)(?<! ani)(?<! and)\s+"
+            r"(?=(?:tyala|usko|isko)\s+"
+            r"\d[\d,]*\s+ne\s+(?:bhag|guna)\b)",
+            ", ", _t283, flags=re.IGNORECASE)
+        # Round12 surface normalisation (crazy300): same
+        # canonicalisation discipline -- new sequencing/
+        # conditional/correction/alternative/constraint/
+        # arithmetic surfaces map onto clause shapes the
+        # split below already binds.
+        _t300 = _t283
+        # Devanagari conditional/correction words are the
+        # same acts as their roman forms; the raw clause
+        # bypassed every roman conditional pattern.
+        for _dev300, _rom300 in (
+                ("वेळ", "vel"), ("मिळाला", "milala"),
+                ("मिळाली", "milali"), ("तर", "tar"),
+                ("चुकलो", "chuko"), ("चुकले", "chuko")):
+            _t300 = re.sub(r"(?<!\S)" + _dev300 + r"(?!\S)",
+                           _rom300, _t300)
+        # Sequencing: mag-tyanantar left tyanantar inside
+        # the goal, sabse-aakhir-me / first-next-last /
+        # ampersand / nantarach collapsed the chain, and a
+        # pehle head with uske-baad siblings collapsed it.
+        _t300 = re.sub(r"\s+(?:mag\s+)?tyanantar\s+", ", ",
+                       _t300, flags=re.IGNORECASE)
+        _t300 = re.sub(r"\s+nantarach\s+", ", ", _t300,
+                       flags=re.IGNORECASE)
+        _t300 = re.sub(r"\s+sabse aakhir me(?:in)?\s+", ", ",
+                       _t300, flags=re.IGNORECASE)
+        _t300 = re.sub(r"\s+&\s+", ", ", _t300)
+        if re.match(r"first\s+", _t300, flags=re.IGNORECASE) \
+                and re.search(r"\b(?:next|last)\b", _t300,
+                              flags=re.IGNORECASE):
+            _t300 = re.sub(r"^first\s+", "", _t300,
+                           flags=re.IGNORECASE)
+            _t300 = re.sub(r"\s+(?:next|last)\s+", ", ",
+                           _t300, flags=re.IGNORECASE)
+        if re.match(r"pehle\s+", _t300, flags=re.IGNORECASE) \
+                and re.search(
+                    r"\b(?:uske baad|aakhir)\b", _t300,
+                    flags=re.IGNORECASE):
+            _t300 = re.sub(r"^pehle\s+", "", _t300,
+                           flags=re.IGNORECASE)
+        # Conditional heads: shakya-jhalyas and in-case
+        # queued/gated live beside siblings.
+        _t300 = re.sub(
+            r"^shakya (?:jhalyas|zhalyas|jhalyaas)\s+",
+            "shakya asel tar ", _t300, flags=re.IGNORECASE)
+        _t300 = re.sub(
+            r"^in case\s+(.+?)(?=,|;|$)",
+            r"agar \1 toh", _t300, flags=re.IGNORECASE)
+        # Correction heads supersede: galti-ho-gayi,
+        # galti-se-bola, chuko, mera-matlab-tha and
+        # bhool-gaya kept the dead clause (or acked the
+        # live one as reported speech).
+        _t300 = re.sub(
+            r"^(?:galti ho gayi|galti se "
+            r"(?:bola|boli|kaha|bol diya)|chuko|chuklo|"
+            r"mera matlab tha|bhool gaya|bhool gayi)"
+            r"[, ]+", "", _t300, flags=re.IGNORECASE)
+        # X-nahi-re-Y, X-hatao-Y and X-badlun-Y keep only
+        # Y; hatao even confirm-gated as a delete.
+        _t300 = re.sub(
+            r"^\S+\s+nahi\s+re\s+"
+            r"(?=\S+\s+(?:kholo|ughad|bajao|vajav|"
+            r"chalao|open|play)\b)", "", _t300,
+            flags=re.IGNORECASE)
+        _t300 = re.sub(
+            r"^\S+\s+(?:hatao|hata do|badlun|badalun|"
+            r"badal kar)\s+"
+            r"(?=\S+\s+(?:kholo|ughad|bajao|vajav|"
+            r"chalao|open|play)\b)", "", _t300,
+            flags=re.IGNORECASE)
+        _t300 = re.sub(
+            r"^replace\s+\S+\s+with\s+(\S+)\s+"
+            r"(and|aur|ani|aani)\s+", r"\1 kholo \2 ",
+            _t300, flags=re.IGNORECASE)
+        # Alternatives: Marathi ki/ka between two named
+        # objects with a live sibling, and paiki-ek /
+        # me-se-koi-ek, are one choice to ask.
+        if re.search(r"\b(?:ani|aani|aur|and)\b", _t300,
+                     flags=re.IGNORECASE):
+            _t300 = re.sub(
+                r"^(\S+)\s+(?:ki|ka)\s+"
+                r"(\S+\s+(?:ughad|kholo|bajao|vajav|"
+                r"chalao)\b.*)$", r"\1 ya \2", _t300,
+                flags=re.IGNORECASE)
+        _t300 = re.sub(
+            r"^(\S+)\s+(?:aur|ani|aani|and)\s+(\S+)\s+"
+            r"(?:paiki|me se|mein se)\s+"
+            r"(?:koi ek|konta tari|kontahi|ek)\s+",
+            r"\1 ya \2 ", _t300, flags=re.IGNORECASE)
+        # Constraints trailing their clause without a
+        # contrastive separator bind via par: sirf/fakta
+        # scope, offline-mode and volume-ke-neeche stayed
+        # inside the goal.
+        _t300 = re.sub(
+            r"^(\S+\s+(?:bajao|vajav|chalao|kholo|ughad|"
+            r"open|play))\s+"
+            r"((?:sirf|fakta|fakt|only)\s+.+?)"
+            r"(?=\s+(?:aur|ani|aani|and)\b|,|;|$)",
+            r"\1 par keep \2", _t300, flags=re.IGNORECASE)
+        _t300 = re.sub(
+            r"^(\S+\s+(?:bajao|vajav|chalao|kholo|ughad|"
+            r"open|play))\s+(offline\b.+?)"
+            r"(?=\s+(?:aur|ani|aani|and)\b|,|;|$)",
+            r"\1 par \2", _t300, flags=re.IGNORECASE)
+        _t300 = re.sub(
+            r"^(\S+\s+(?:bajao|vajav|chalao|kholo|ughad))"
+            r"\s+((?:volume|awaaz|awaz)\b[^,]*?"
+            r"\b(?:neeche|upar|kam|zyada|rakho)\b[^,]*)"
+            r"(?=\s+(?:aur|ani|aani|and)\b|,|;|$)",
+            r"\1 par \2", _t300, flags=re.IGNORECASE)
+        # Dependent arithmetic: tisra/teesra/chautha
+        # hissa and answer-la-milav feed on the prior
+        # result; without a boundary they fell to the
+        # model lane beside the sibling.
+        _t300 = re.sub(
+            r"(?<!,)(?<! aur)(?<! ani)(?<! and)\s+"
+            r"(?=(?:bache hue ka|bacha hua|tyacha|"
+            r"tyachi|tyache|uska|iska)\s+"
+            r"(?:tisra|teesra|chautha|paanchva|dusra|"
+            r"doosra)\s+hissa\b)", ", ", _t300,
+            flags=re.IGNORECASE)
+        _t300 = re.sub(
+            r"(?<!,)(?<! aur)(?<! ani)(?<! and)\s+"
+            r"(?=(?:answer|result|jawab)\s+(?:la|ko)\s+"
+            r"\S+\s+(?:milav|jodo|ghatao|kami kar)\b)",
+            ", ", _t300, flags=re.IGNORECASE)
+        # Connectorless tyat/usme dependent tail after a
+        # kiti question: "sattar madhun vis vaja kiti
+        # tyat daha milav" fell to the model lane whole.
+        _t300 = re.sub(
+            r"(?<!,)(?<! aur)(?<! ani)(?<! and)(?<! mag)"
+            r"(?<! phir)(?<! then)\s+"
+            r"(?=(?:tyat|usme|isme|usmein|ismein)\s+"
+            r"\S+\s+(?:milav|milava|jodo|ghatao|"
+            r"kami kar)\b)", ", ", _t300,
+            flags=re.IGNORECASE)
+        # Round13 surface normalisation (crazy317): same
+        # canonicalisation discipline -- ordinal-list and
+        # trailing-order sequencing, vel-milala-ki
+        # conditional, chhodo/sod/chuki/galati/maaf
+        # corrections, kholna-mat and Devanagari
+        # ughadu/vajavu-naka negation, nahitar/konta-tari
+        # alternatives, manner/incognito constraints and
+        # Devanagari arithmetic words map onto clause
+        # shapes the split below already binds.
+        _t317 = _t300
+        for _dev317, _rom317 in (
+                ("आधी", "aadhi"), ("माफ", "maaf"),
+                ("कर", "kar"), ("उघडू", "ughadu"),
+                ("वाजवू", "vajavu"), ("नका", "naka"),
+                ("मधून", "madhun"), ("वजा", "vaja"),
+                ("किती", "kiti"), ("पहिला", "pahila"),
+                ("दुसरा", "dusra"), ("तिसरा", "tisra"),
+                ("चौथा", "chautha")):
+            # A clause-final word before its comma is
+            # still the same word ("उघडू नका, ...").
+            _t317 = re.sub(r"(?<!\S)" + _dev317
+                           + r"(?=$|[\s,;.])",
+                           _rom317, _t317)
+        _t317 = _t317.translate(str.maketrans(
+            "०१२३४५६७८९", "0123456789"))
+        # Ordinal-list sequencing collapsed into one blob:
+        # pehla/pahila head with dusra/teesra/tisra
+        # siblings is an ordered clause list.
+        if re.match(r"(?:pehla|pahila|first)\s+", _t317,
+                    flags=re.IGNORECASE) and re.search(
+                r"\s(?:dusra|doosra|teesra|tisra|chautha|"
+                r"paanchva)\s+", _t317, flags=re.IGNORECASE) \
+                and not re.search(
+                    r"\b(?:pause|cancel|resume|rok|roko|"
+                    r"thambav|radd)\b", _t317,
+                    flags=re.IGNORECASE):
+            _t317 = re.sub(r"^(?:pehla|pahila|first)\s+", "",
+                           _t317, flags=re.IGNORECASE)
+            _t317 = re.sub(
+                r"\s+(?:dusra|doosra|teesra|tisra|chautha|"
+                r"paanchva)\s+", ", ", _t317,
+                flags=re.IGNORECASE)
+        # Aadhi head polluted the first goal beside mag/
+        # shevti siblings.
+        if re.search(r"\b(?:mag|shevti)\b|मग|शेवटी", _t317,
+                     flags=re.IGNORECASE):
+            _t317 = re.sub(r"^aadhi\s+", "", _t317,
+                           flags=re.IGNORECASE)
+        # Trailing order words on every clause of a list
+        # (pehle/phir/aakhir-me, aadhi/nantar/shevti)
+        # polluted goals or deferred the middle clause;
+        # a lone trailing nantar keeps its deferral sense.
+        if len(re.findall(
+                r"\s(?:pehle|phir|aakhir me(?:in)?|aadhi|"
+                r"nantar|shevti)(?=,|;|$)", _t317,
+                flags=re.IGNORECASE)) >= 2:
+            _t317 = re.sub(
+                r"\s+(?:pehle|phir|aakhir me(?:in)?|aadhi|"
+                r"nantar|shevti)(?=,|;|$)", "", _t317,
+                flags=re.IGNORECASE)
+        # Vel-milala-ki conditional queued live: ki here
+        # is the when/if scope of the imperative.
+        _t317 = re.sub(
+            r"^((?:vel|time)\s+(?:milala|milali|mila|mili))"
+            r"\s+ki\s+", r"\1 tar ", _t317,
+            flags=re.IGNORECASE)
+        # Correction heads supersede: chuki-zali/jhali,
+        # galat-ho-gaya and maaf-karo/kar kept the dead
+        # clause in the goal name.
+        _t317 = re.sub(
+            r"^(?:chuki\s+(?:zali|jhali|ho gayi)|"
+            r"galat ho\s+(?:gaya|gayi)|"
+            r"maaf\s+(?:karo|kar|kijiye))[, ]+", "",
+            _t317, flags=re.IGNORECASE)
+        # X-chhodo/sod-Y keeps only Y, like X-hatao-Y.
+        _t317 = re.sub(
+            r"^\S+\s+(?:chhodo|chhod do|sod|sodun de|"
+            r"chhod)\s+"
+            r"(?=\S+\s+(?:kholo|ughad|bajao|vajav|"
+            r"chalao|open|play)\b)", "", _t317,
+            flags=re.IGNORECASE)
+        # Kholna-mat negation became a constraint on the
+        # sibling and collapsed the compound; the mat
+        # scope is the same as mat-kholo.
+        _t317 = re.sub(
+            r"^(\S+)\s+(kholna|ughadna|bajana|vajavna|"
+            r"chalana)\s+mat(?=,|;|$)",
+            lambda _m317: _m317.group(1) + " mat " + {
+                "kholna": "kholo", "ughadna": "ughad",
+                "bajana": "bajao", "vajavna": "vajav",
+                "chalana": "chalao"}[
+                    _m317.group(2).lower()],
+            _t317, flags=re.IGNORECASE)
+        # Alternatives: konta-tari(-ek) after a named pair
+        # queued as work, and roman nahitar dropped one
+        # side as conditional instead of asking.
+        _t317 = re.sub(
+            r"^(\S+)\s+(?:nahitar|kiva|kivha|kinva|ya|or)"
+            r"\s+(\S+)\s*,\s*konta tari(?:\s+ek)?\s+",
+            r"\1 ya \2 ", _t317, flags=re.IGNORECASE)
+        if re.search(r"\b(?:ani|aani|aur|and)\b", _t317,
+                     flags=re.IGNORECASE):
+            _t317 = re.sub(
+                r"^(\S+)\s+nahitar\s+"
+                r"(\S+\s+(?:ughad|kholo|bajao|vajav|"
+                r"chalao)\b.*)$", r"\1 ya \2", _t317,
+                flags=re.IGNORECASE)
+        # Manner constraints trailing their clause without
+        # a contrastive separator bind via par: dheere-
+        # awaaz, halu-awaazat and incognito-me/madhe
+        # stayed inside the goal.
+        _t317 = re.sub(
+            r"^(\S+\s+(?:bajao|vajav|chalao|kholo|ughad))"
+            r"\s+((?:dheere|dhire|halu)\b[^,]*?)"
+            r"(?=\s+(?:aur|ani|aani|and)\b|,|;|$)",
+            r"\1 par \2", _t317, flags=re.IGNORECASE)
+        _t317 = re.sub(
+            r"^(\S+\s+(?:kholo|ughad|chalao))"
+            r"\s+(incognito\s+(?:me|mein|madhe|mode me|"
+            r"mode madhe|mode))\b"
+            r"(?=\s+(?:aur|ani|aani|and)\b|,|;|$)",
+            r"\1 par \2", _t317, flags=re.IGNORECASE)
+        _t317 = re.sub(
+            r"^((?:play|open)\s+\S+)\s+"
+            r"(quietly|slowly|at low volume|"
+            r"at high volume|in incognito(?: mode)?|"
+            r"incognito mode)\b"
+            r"(?=\s+(?:aur|ani|aani|and)\b|,|;|$)",
+            r"\1 par \2", _t317, flags=re.IGNORECASE)
+        # Round14 surface normalisation (crazy335): same
+        # canonicalisation discipline -- lagech/baad-me
+        # sequencing, jamel-tevha/vel-milalyavar
+        # conditional, dusra-wala/chukicha correction,
+        # verb-mat and connectorless mat negation, triple
+        # nahitar alternatives, only/except/window
+        # constraints and uska-aadha/tyatun-vaja dependent
+        # arithmetic map onto clause shapes the split
+        # below already binds.
+        _t335 = _t317
+        for _dev335, _rom335 in (
+                ("वाला", "wala"), ("वाली", "wali")):
+            _t335 = re.sub(r"(?<!\S)" + _dev335
+                           + r"(?=$|[\s,;.])",
+                           _rom335, _t335)
+        # Sequencing: lagech(-nantar) polluted the goal,
+        # tyanantarach stayed in it, and a baad-me chain
+        # deferred the whole compound; baad-me between
+        # two imperative clauses is then, a lone baad-me
+        # head keeps its deferral sense.
+        _t335 = re.sub(r"\s+lagech(?:\s+nantar)?\s+", ", ",
+                       _t335, flags=re.IGNORECASE)
+        _t335 = re.sub(r"\s+tyanantarach\s+", ", ", _t335,
+                       flags=re.IGNORECASE)
+        _t335 = re.sub(
+            r"(?<=\S)\s+baad me(?:in)?\s+"
+            r"(?=\S+\s+(?:kholo|ughad|bajao|vajav|"
+            r"chalao)\b|(?:delete|pay|send|open|play)\b)",
+            ", ", _t335, flags=re.IGNORECASE)
+        # Conditional heads/middles: jamel-tevha,
+        # vel-milel-tevha and vel-milalyavar queued (or
+        # gated) live, and a middle vel-milala-ki clause
+        # queued beside its live siblings.
+        _t335 = re.sub(
+            r"(^|,\s*)(?:jamel|vel milel|vel milala|"
+            r"time milel)\s+tevha\s+",
+            r"\1shakya asel tar ", _t335,
+            flags=re.IGNORECASE)
+        _t335 = re.sub(
+            r"(^|,\s*)(?:vel|time)\s+milalyavar\s+",
+            r"\1vel asel tar ", _t335, flags=re.IGNORECASE)
+        _t335 = re.sub(
+            r",\s*((?:vel|time)\s+(?:milala|milali|mila|"
+            r"mili))\s+ki\s+", r", \1 tar ", _t335,
+            flags=re.IGNORECASE)
+        # Corrections supersede: nahi-dusra-wala (also
+        # nahi-te-nako-dusra-wala), chukicha/chukun-bollo
+        # and X-wala-nahi-Y-wala kept the dead words or
+        # dropped the live clause.
+        _t335 = re.sub(
+            r"^nahi\s+(?:te\s+nako\s+)?dusra\s+wal[ai]\s+",
+            "", _t335, flags=re.IGNORECASE)
+        _t335 = re.sub(
+            r"^(?:chukicha|chukun|chukicha bollo|"
+            r"galat bollo)\s+(?:bollo\s+)?", "", _t335,
+            flags=re.IGNORECASE)
+        _t335 = re.sub(
+            r"^\S+\s+wal[ai]\s+nahi\s+(\S+)\s+wal[ai]\s+"
+            r"(?=(?:kholo|ughad|bajao|vajav|chalao)\b)",
+            r"\1 ", _t335, flags=re.IGNORECASE)
+        # Negation scope: verb-mat (chrome kholo mat)
+        # became a sibling constraint, kholna-mat beside
+        # a second negated clause collapsed, and
+        # connectorless mat clauses swallowed the live
+        # siblings around them.
+        _t335 = re.sub(
+            r"(\S+)\s+(kholna|ughadna|bajana|vajavna|"
+            r"chalana)\s+mat\b",
+            lambda _m335: _m335.group(1) + " mat " + {
+                "kholna": "kholo", "ughadna": "ughad",
+                "bajana": "bajao", "vajavna": "vajav",
+                "chalana": "chalao"}[
+                    _m335.group(2).lower()],
+            _t335, flags=re.IGNORECASE)
+        _t335 = re.sub(
+            r"^(\S+\s+(?:kholo|ughad|bajao|vajav|chalao))"
+            r"\s+mat\s+"
+            r"(?=\S+\s+(?:kholo|ughad|bajao|vajav|"
+            r"chalao)\b)",
+            lambda _m335: (
+                _m335.group(1).rsplit(" ", 1)[0]
+                + " mat " + _m335.group(1).rsplit(
+                    " ", 1)[1] + ", "),
+            _t335, flags=re.IGNORECASE)
+        _t335 = re.sub(
+            r"\bmat\s+(kholna|ughadna|bajana|vajavna|"
+            r"chalana)\b",
+            lambda _m335: "mat " + {
+                "kholna": "kholo", "ughadna": "ughad",
+                "bajana": "bajao", "vajavna": "vajav",
+                "chalana": "chalao"}[
+                    _m335.group(1).lower()],
+            _t335, flags=re.IGNORECASE)
+        for _pass335 in range(3):
+            _new335 = re.sub(
+                r"(\S+\s+mat\s+\S+)\s+"
+                r"(?=\S+\s+mat\s+\S+)",
+                r"\1, ", _t335, flags=re.IGNORECASE)
+            _new335 = re.sub(
+                r"(\S+\s+(?:kholo|ughad|bajao|vajav|"
+                r"chalao)|(?:open|play)\s+\S+)\s+"
+                r"(\S+\s+mat\s+\S+)\s+"
+                r"(?=\S+\s+(?:kholo|ughad|bajao|vajav|"
+                r"chalao)\b|(?:aur|ani|aani|and)\b)",
+                r"\1, \2, ", _new335, flags=re.IGNORECASE)
+            _new335 = re.sub(
+                r"^(\S+\s+mat\s+\S+)\s+"
+                r"(?=\S+\s+(?:kholo|ughad|bajao|vajav|"
+                r"chalao)\b)",
+                r"\1, ", _new335, flags=re.IGNORECASE)
+            if _new335 == _t335:
+                break
+            _t335 = _new335
+        # Triple nahitar is one three-way choice, not a
+        # choice plus an else-branch: ya merges pairwise
+        # naming every side.
+        if len(re.findall(r"\bnahitar\b", _t335,
+                          flags=re.IGNORECASE)) >= 2:
+            _t335 = re.sub(r"\bnahitar\b", "ya", _t335,
+                           flags=re.IGNORECASE)
+        # Constraints trailing their clause bind via par:
+        # EN only/except, roman except, sodun/chhod-ke
+        # exclusion and new/nayi/navi-window stayed
+        # inside the goal.
+        _t335 = re.sub(
+            r"^((?:play|open)\s+\S+)\s+"
+            r"((?:only|except)\s+.+?)"
+            r"(?=\s+(?:and|aur|ani|aani)\b|,|;|$)",
+            r"\1 par \2", _t335, flags=re.IGNORECASE)
+        _t335 = re.sub(
+            r"^(\S+\s+(?:bajao|vajav|chalao|kholo|ughad))"
+            r"\s+(except\s+.+?)"
+            r"(?=\s+(?:aur|ani|aani|and)\b|,|;|$)",
+            r"\1 par \2", _t335, flags=re.IGNORECASE)
+        _t335 = re.sub(
+            r"^(\S+\s+(?:bajao|vajav|chalao|kholo|ughad))"
+            r"\s+(.+?\s+(?:sodun|chhod ke|chhodke))"
+            r"(?=\s+(?:aur|ani|aani|and)\b|,|;|$)",
+            r"\1 par \2", _t335, flags=re.IGNORECASE)
+        _t335 = re.sub(
+            r"^(\S+\s+(?:kholo|ughad|chalao))\s+"
+            r"((?:nayi|navi|new)\s+window\s+"
+            r"(?:me|mein|madhe))\b"
+            r"(?=\s+(?:aur|ani|aani|and)\b|,|;|$)",
+            r"\1 par \2", _t335, flags=re.IGNORECASE)
+        _t335 = re.sub(
+            r"^((?:open|play)\s+\S+)\s+"
+            r"(in\s+(?:a\s+)?new\s+window)\b"
+            r"(?=\s+(?:and|aur|ani|aani)\b|,|;|$)",
+            r"\1 par \2", _t335, flags=re.IGNORECASE)
+        # Dependent arithmetic: uska-aadha feeds on the
+        # prior result like tyacha-ardha, and a
+        # tyatun-vaja tail subtracts from it; without a
+        # boundary both fell to the model lane or queued
+        # as work beside the sibling.
+        _t335 = re.sub(
+            r"(?<!,)(?<! aur)(?<! ani)(?<! and)\s+"
+            r"(?=(?:uska|iska)\s+"
+            r"(?:aadha|dugna|nimma|tippat|tiguna)\b)",
+            ", ", _t335, flags=re.IGNORECASE)
+        _t335 = re.sub(
+            r"(?<!,)(?<! aur)(?<! ani)(?<! and)\s+"
+            r"(?=(?:tyatun|tyatunach)\s+\S+\s+"
+            r"(?:vaja|kami)(?:\s+kar)?\b)",
+            ", ", _t335, flags=re.IGNORECASE)
+        _t335 = re.sub(
+            r"\b(tyatun(?:ach)?\s+\S+\s+vaja)"
+            r"(?!\s+kar\b)", r"\1 kar", _t335,
+            flags=re.IGNORECASE)
+        # Round15 surface normalisation (crazy353): same
+        # canonicalisation discipline -- next/subsequently/
+        # thereafter/nantr/uske-baad-mein and EN ordinal
+        # sequencing, sandi/hoil/mauka-milne-par
+        # conditional, chuk/galti-zali correction,
+        # connectorless nako and bajana/kholna-nahi
+        # negation, nahitar/athva-konta alternatives and
+        # without/bina/shivay/private/guest-window
+        # constraints map onto clause shapes the split
+        # below already binds.
+        _t353 = _t335
+        for _dev353, _rom353 in (
+                ("लगेच", "lagech"), ("नंतर", "nantar")):
+            _t353 = re.sub(r"(?<!\S)" + _dev353
+                           + r"(?=$|[\s,;.])",
+                           _rom353, _t353)
+        _t353 = re.sub(r"\s+lagech(?:\s+nantar)?\s+", ", ",
+                       _t353, flags=re.IGNORECASE)
+        # Sequencing between imperative clauses is then;
+        # a lone next/subsequently head keeps its sense.
+        _t353 = re.sub(
+            r",\s*(?:next|subsequently|thereafter|nantr)\s+",
+            ", ", _t353, flags=re.IGNORECASE)
+        _t353 = re.sub(
+            r"(?<=\S)\s+(?:next|subsequently|thereafter|"
+            r"nantr)\s+"
+            r"(?=\S+\s+(?:kholo|ughad|bajao|vajav|chalao)\b"
+            r"|(?:delete|pay|send|open|play)\b)",
+            ", ", _t353, flags=re.IGNORECASE)
+        _t353 = re.sub(r"\s+uske(?=,)", "", _t353,
+                       flags=re.IGNORECASE)
+        _t353 = re.sub(
+            r"(?<=\S)\s+uske baad me(?:in)?\s+"
+            r"(?=\S+\s+(?:kholo|ughad|bajao|vajav|chalao)\b"
+            r"|(?:delete|pay|send|open|play)\b)",
+            ", ", _t353, flags=re.IGNORECASE)
+        if re.match(r"first\s+", _t353,
+                    flags=re.IGNORECASE) and re.search(
+                r"\s(?:second|third|fourth)\s+", _t353,
+                flags=re.IGNORECASE):
+            _t353 = re.sub(r"^first\s+", "", _t353,
+                           flags=re.IGNORECASE)
+            _t353 = re.sub(
+                r"\s+(?:second|third|fourth)\s+", ", ",
+                _t353, flags=re.IGNORECASE)
+        if re.match(r"1st\s+", _t353, flags=re.IGNORECASE) \
+                and re.search(r"\s(?:2nd|3rd|4th)\s+",
+                              _t353, flags=re.IGNORECASE):
+            _t353 = re.sub(r"^1st\s+", "", _t353,
+                           flags=re.IGNORECASE)
+            _t353 = re.sub(r"\s+(?:2nd|3rd|4th)\s+", ", ",
+                           _t353, flags=re.IGNORECASE)
+        # Conditional heads/middles: sandi-milali-ki,
+        # sandi-milalyavar, hoil-tevha and
+        # mauka/mauqa-milne-par queued (or gated) live.
+        _t353 = re.sub(
+            r"(^|,\s*)(?:sandi\s+(?:milali\s+ki|milalyavar)"
+            r"|hoil\s+tevha)\s+",
+            r"\1shakya asel tar ", _t353,
+            flags=re.IGNORECASE)
+        _t353 = re.sub(
+            r"(^|,\s*)(?:mauka|mauqa)\s+milne\s+par\s+",
+            r"\1vel asel tar ", _t353, flags=re.IGNORECASE)
+        # Corrections supersede: chuk/galti-zali kept the
+        # dead words in the goal name.
+        _t353 = re.sub(
+            r"^(?:chuk|galti)\s+(?:zali|jhali|ho gayi)"
+            r"[, ]+", "", _t353, flags=re.IGNORECASE)
+        # Negation scope: connectorless ughadu/vajavu-nako
+        # swallowed both live siblings, and a middle
+        # bajana/kholna-nahi clause collapsed the compound.
+        _t353 = re.sub(
+            r"^(\S+\s+(?:ughadu|vajavu|kholu|bajavu)\s+"
+            r"nako)\s+"
+            r"(\S+\s+(?:kholo|ughad|bajao|vajav|chalao))"
+            r"\s+"
+            r"(\S+\s+(?:kholo|ughad|bajao|vajav|chalao))$",
+            r"\1, \2, \3", _t353, flags=re.IGNORECASE)
+        _t353 = re.sub(
+            r"(\S+)\s+(kholna|ughadna|bajana|vajavna|"
+            r"chalana)\s+nahi\b",
+            lambda _m353: _m353.group(1) + " mat " + {
+                "kholna": "kholo", "ughadna": "ughad",
+                "bajana": "bajao", "vajavna": "vajav",
+                "chalana": "chalao"}[
+                    _m353.group(2).lower()],
+            _t353, flags=re.IGNORECASE)
+        for _pass353 in range(3):
+            _new353 = re.sub(
+                r"(\S+\s+(?:kholo|ughad|bajao|vajav|"
+                r"chalao)|(?:open|play)\s+\S+)\s+"
+                r"(\S+\s+mat\s+\S+)\s+"
+                r"(?=\S+\s+(?:kholo|ughad|bajao|vajav|"
+                r"chalao)\b|(?:aur|ani|aani|and)\b)",
+                r"\1, \2, ", _t353, flags=re.IGNORECASE)
+            if _new353 == _t353:
+                break
+            _t353 = _new353
+        # Alternatives: nahitar/athva-konta(-tari) dropped
+        # one side as conditional instead of asking.
+        _t353 = re.sub(
+            r"^(\S+)\s+(?:nahitar|athva|kiva|kivha)\s+"
+            r"(\S+)\s+konta(?:\s+tari)?\s+"
+            r"(?=(?:kholo|ughad|bajao|vajav|chalao)\b)",
+            r"\1 ya \2 ", _t353, flags=re.IGNORECASE)
+        # Constraints trailing their clause bind via par:
+        # without/bina/shivay exclusion and private/guest
+        # window stayed inside the goal.
+        _t353 = re.sub(
+            r"^((?:play|open)\s+\S+)\s+(without\s+.+?)"
+            r"(?=\s+(?:and|aur|ani|aani)\b|,|;|$)",
+            r"\1 par \2", _t353, flags=re.IGNORECASE)
+        _t353 = re.sub(
+            r"^(\S+\s+(?:bajao|vajav|chalao|kholo|ughad))"
+            r"\s+(.+?\s+(?:ke bina|bina|shivay))"
+            r"(?=\s+(?:aur|ani|aani|and)\b|,|;|$)",
+            r"\1 par \2", _t353, flags=re.IGNORECASE)
+        _t353 = re.sub(
+            r"^(\S+\s+(?:kholo|ughad|chalao))\s+"
+            r"((?:private|guest)\s+window\s+"
+            r"(?:me|mein|madhe))\b"
+            r"(?=\s+(?:aur|ani|aani|and)\b|,|;|$)",
+            r"\1 par \2", _t353, flags=re.IGNORECASE)
+        _t353 = re.sub(
+            r"^((?:open|play)\s+\S+)\s+"
+            r"(in\s+(?:a\s+)?(?:private|guest)\s+window)\b"
+            r"(?=\s+(?:and|aur|ani|aani)\b|,|;|$)",
+            r"\1 par \2", _t353, flags=re.IGNORECASE)
+        text = _t353
         low = text.lower()
         _whole = self._parse(text)
+        # Editor write/save is one deterministic goal:
+        # dictated lines contain "and", so compound
+        # splitting tears content into fake clauses.
+        if re.match(
+                r"(?:open|launch)\s+(?:notepad|word|"
+                r"microsoft\s+word)\s*(?:,|and)\s+"
+                r"(?:write|type)\s+.+\bsave\s+"
+                r"(?:the\s+file\s+|it\s+)?as\s+.+$",
+                text, flags=re.IGNORECASE) or re.match(
+                r"(?:write|type)\s+.+\bsave\s+"
+                r"(?:the\s+file\s+|it\s+)?as\s+.+$",
+                text, flags=re.IGNORECASE):
+            return None
+        # Whole-scoped memory frames (crazy248): a rename
+        # with a mat-bulao clause, joint residence, an
+        # except-scope forget or a provenance ask is one
+        # speech act; splitting acked/queued its halves.
+        if _whole.slots.get("whole_scope") or \
+                _whole.slots.get("provenance"):
+            return None
+        if _whole.intent == "toggle_status" and not re.search(
+                r"[,;]|\b(?:and|aur|ani|aani|phir|then)\b",
+                low):
+            # "browser on hai ya off?" is one status
+            # question; the ya-split acked it as a choice.
+            return None
         # Conditional / schedule-then-cancel wholes are one
         # inert clarify (crazy110): splitting dispatched the
         # condition as work and the reminder unconditionally.
         if _whole.intent == "answer" and \
-                _whole.slots.get("answer_intent") == \
-                "conditional_schedule":
+                _whole.slots.get("answer_intent") in (
+                    "conditional_schedule",
+                    "captcha_human_lane", "secret_refused",
+                    "medical_emergency"):
             return None
+        # Gated compound schedule (crazy247): splitting
+        # dispatched the reminder half ungated and queued
+        # the consequential tail as work; the whole parse
+        # owns the confirm gate.
+        if _whole.intent == "schedule_create" and \
+                _whole.slots.get("send_consequential"):
+            return None
+        # Snooze+cancel and timer+reminder compounds
+        # (crazy211): "gym reminder ek tas pudhe dhakal
+        # aani dawai reminder radda kar" collapsed to a
+        # garbage-selector cancel of both, and "set timer
+        # 10 minutes and remind me gym tomorrow 9 am"
+        # merged into one job at the timer's clock.  Each
+        # clause parses clean alone; dispatch both (the
+        # cancel keeps its confirm gate in dispatch).
+        _parts211 = re.split(
+            r"\s+(?:and|aani|ani|aur)\s+", text,
+            flags=re.IGNORECASE)
+        if len(_parts211) == 2:
+            _c211 = [c.strip(" ,;") for c in _parts211]
+            _p211 = [self._parse(c) for c in _c211]
+            _kinds211 = [p.intent for p in _p211]
+            if _kinds211 in (
+                    ["schedule_edit", "schedule_cancel"],
+                    ["schedule_create", "schedule_create"]) \
+                    and all(not p.needs and not p.ambiguous
+                            for p in _p211) and (
+                        _kinds211[0] == "schedule_edit"
+                        or (re.search(
+                            r"\btimer\b", _c211[0],
+                            flags=re.IGNORECASE)
+                            and re.search(
+                                r"\bremind\b", _c211[1],
+                                flags=re.IGNORECASE))):
+                outs, _status = self._dispatch_clauses(
+                    _c211, _p211, session)
+                return self._out(
+                    "answer", "\n".join(outs),
+                    status=_status, multi=True)
+        # Two-named exact identity (crazy154): the whole
+        # parse owns both selectors; splitting on "and"
+        # cancelled only the first and clarified the
+        # second as a create.
+        if _whole.slots.get("selectors"):
+            return None
+        # Compound two-create sharing one remind frame
+        # (crazy193): "remind me tomorrow 9 am gym and
+        # tomorrow 10 am dawai" / "udya sakali 9 vajta gym
+        # aani sakali 10 vajta dawai athavan kar" merged
+        # into one job named "gym and dawai" at the first
+        # clock.  Both halves carry their own clock and
+        # the second starts with a day/daypart/clock (a
+        # content clause like "and play a song" has no
+        # clock head and stays reminder content); rebuild
+        # each half with the shared frame/day and dispatch
+        # both, or neither if a half does not parse clean.
+        _two193 = re.split(
+            r"\s+(and|aani|ani|aur|tasech|tyanantar|"
+            r"uske baad|iske baad|shevti|finally)\s+", text,
+            flags=re.IGNORECASE)
+        # Round8 (crazy211): the same shared-frame shape
+        # with three or more clock-headed clauses merged
+        # into one job named with every goal; generalise
+        # the two-create rebuild to N clauses, all or
+        # neither.
+        if len(_two193) >= 3 and len(_two193) % 2 == 1:
+            _clauses193 = [_two193[i].strip(" ,;")
+                           for i in range(0, len(_two193), 2)]
+            _conns193 = [_two193[i].lower()
+                         for i in range(1, len(_two193), 2)]
+            _c1_193 = _clauses193[0]
+            _clock193 = (
+                r"(?:[0-9]{1,2}(?::[0-9]{2})?|"
+                r"ek|don|do|tin|teen|char|chaar|pach|paach|"
+                r"paanch|saha|sahaa|chhe|saat|aath|nau|"
+                r"daha|das|akra|gyarah|bara|baarah|barah)"
+                r"\s*(?:am|pm|baje|vajta)\b")
+            if re.search(
+                    r"\b(?:remind\s+(?:me|karo|karna|kar)|"
+                    r"yaad\s+dila\w*|"
+                    r"aathvan|athavan)\b", text,
+                    flags=re.IGNORECASE) and re.search(
+                        _clock193, _c1_193,
+                        flags=re.IGNORECASE) and all(
+                            re.match(
+                                r"(?:tomorrow|kal|udya|parso|"
+                                r"parva|today|aaj|sakali|subah|"
+                                r"shaam|sandhyakali|ratri|raat|"
+                                r"dupari|dopahar)\b|[0-9]",
+                                _c, flags=re.IGNORECASE)
+                            and re.search(
+                                _clock193, _c,
+                                flags=re.IGNORECASE)
+                            and not re.search(
+                                r"\b(?:cancel|band|radda|open|"
+                                r"play|close|delete|send|"
+                                r"bhejo|pathav)\b", _c,
+                                flags=re.IGNORECASE)
+                            for _c in _clauses193[1:]):
+                _dm193 = re.search(
+                    r"\b(tomorrow|kal|udya|parso|parva|"
+                    r"today|aaj)\b", _c1_193,
+                    flags=re.IGNORECASE)
+                _frames193 = []
+                for _i193, _c193 in enumerate(_clauses193):
+                    _conn193 = _conns193[min(
+                        _i193, len(_conns193) - 1)]
+                    _day193 = ""
+                    if _i193 and _dm193 and not re.search(
+                            r"\b(?:tomorrow|kal|udya|parso|"
+                            r"parva|today|aaj)\b", _c193,
+                            flags=re.IGNORECASE):
+                        _day193 = _dm193.group(1) + " "
+                    if _conn193 in ("aani", "ani") or \
+                            re.search(
+                                r"\b(?:aathvan|athavan)\b",
+                                text, flags=re.IGNORECASE):
+                        _f193 = _day193 + _c193
+                        if not re.search(
+                                r"\b(?:aathvan|athavan)\b",
+                                _f193, flags=re.IGNORECASE):
+                            _f193 += " athavan kar"
+                    elif _conn193 == "aur" or re.search(
+                            r"\byaad\s+dila\w*\b", text,
+                            flags=re.IGNORECASE):
+                        _f193 = _day193 + _c193
+                        if not re.search(
+                                r"\b(?:remind|"
+                                r"yaad\s+dila\w*)\b", _f193,
+                                flags=re.IGNORECASE):
+                            _f193 += " remind karo"
+                    elif _i193 == 0:
+                        _f193 = _c193
+                    else:
+                        _f193 = "remind me " + _day193 + _c193
+                    _frames193.append(_f193)
+                _parsed193 = [self._parse(_f)
+                              for _f in _frames193]
+                if all(_p.intent == "schedule_create"
+                       and not _p.needs
+                       and not _p.ambiguous
+                       for _p in _parsed193):
+                    outs, _status = self._dispatch_clauses(
+                        _frames193, _parsed193, session)
+                    return self._out(
+                        "answer", "\n".join(outs),
+                        status=_status, multi=True)
+        # A lone conditional/hypothetical command is not an
+        # unconditional order (crazy143): "if it rains open
+        # chrome" queued the whole sentence as work.  With a
+        # sibling clause the generic split below acks this
+        # clause inert and runs the sibling; alone it asks.
+        if "?" not in text and not re.search(
+                r"[,;]|\s+(?:aur|and|phir|then|mag|nantar|"
+                r"ani|aani|lekin|parantu|tasech|tyanantar|"
+                r"uske baad)\s+",
+                text, flags=re.IGNORECASE) and (
+                re.match(
+                    r"(?:if|agar|jab|jar|yadi|suppose|imagine|"
+                    r"mano|maan lo|hypothetically|अगर|जर|यादी)"
+                    r"(?![\w.])", low) or re.search(
+                    r"\b(?:nasel|nasla)\s+tar\b"
+                    r"|\b(?:yeiparyant|yei paryant|aane tak)\b"
+                    r"|\b(?:warna|nahitar)\b", low)) and \
+                re.search(
+                    r"\b(?:open|close|play|send|delete|pay|"
+                    r"kholo|bajao|chalao|bhejo|karo|ughad|"
+                    r"vajav|pathav|rename|copy|move)\b"
+                    r"|खोलो|बजाओ|भेजो|उघड|वाजव|पाठव", low) \
+                and _whole.intent in ("operator_task",
+                                      "answer"):
+            return self._out(
+                "answer",
+                "Ye conditional/hypothetical samjha, "
+                "condition confirm hue bina wo kaam nahi "
+                "kiya. Condition sach hai to seedha bolo, "
+                "tab karunga.",
+                status="clarify", multi=True)
         # Compound memory clauses already reconstructed with
         # owners/polarity (crazy131): splitting here acked
         # the elided clause as a bare negation and lost it.
@@ -2002,7 +3725,13 @@ class ConversationEngine:
         # (crazy131): "nahi nahi, sheher Mumbai hai, Pune
         # nahi" split into negation acks + a queued fragment.
         if _whole.intent == "memory_remember" and \
-                _whole.slots.get("correction_of") and not \
+                (_whole.slots.get("correction_of")
+                 # Crazy232: bare/pronoun corrections are
+                 # the same scoped correction; "galat bola
+                 # Mumbai hai" was acked as reported speech.
+                 or _whole.slots.get("bare_correction")
+                 or _whole.slots.get("pronoun_correction")) \
+                and not \
                 re.search(r"\b(?:kholo|open|play|bajao|"
                           r"chalao|send|bhejo)\b", low):
             return None
@@ -2018,7 +3747,7 @@ class ConversationEngine:
             r"^[\"'“](.+?)[\"'”]\s*"
             r"(?:aisa|ye|yeh)?\s*"
             r"(?:usne|unhone|woh|wo|he|she|[a-z]+)?\s*"
-            r"(?:bola|boli|kaha|kahaa|said|told)\b"
+            r"(?:ne\s+)?(?:bola|boli|kaha|kahaa|said|told)\b"
             r"[,:;]?\s*(?:and\s+|aur\s+|phir\s+|then\s+)?"
             r"(.*)$", text.strip(), flags=re.IGNORECASE)
         if _m:
@@ -2026,15 +3755,37 @@ class ConversationEngine:
         elif re.match(
                 r"^[a-z]+(?:\s+[a-z]+)?\s+(?:asked|told)\s+"
                 r"(?:me|us)\s+to\s+\S", low):
-            _rep_rest = ""
+            # Siblings after the reported clause still run
+            # (crazy189): "mom told me to delete notes.txt,
+            # gaana bajao, chrome kholo" acked the whole
+            # compound and dropped every sibling.
+            _split = re.split(
+                r"[,;]\s*(?:and\s+|aur\s+|phir\s+|then\s+)?",
+                text.strip(), maxsplit=1, flags=re.IGNORECASE)
+            _rep_rest = _split[1].strip(" ,;") \
+                if len(_split) > 1 else ""
         else:
             _m = re.match(
                 r"^(?!i\s|main\s|maine\s|hum\s|we\s)"
                 r"([a-z]+(?:\s+[a-z]+)?)\s+"
                 r"(?:said|told\s+me|told\s+us|bola|boli|"
-                r"kaha|kahaa|ne\s+(?:bola|kaha))\b\s*"
+                # Round12 (crazy300): baba/papa-bole
+                # reported aur-splits leaked live.
+                r"bole|bolte|bolti|"
+                r"kaha|kahaa|ne\s+(?:bola|kaha)|"
+                # Round11 (crazy283): Marathi reported
+                # verbs mhanali/mhanale/sangitla leaked
+                # their clause (or the whole compound).
+                r"mhanali|mhanalya|mhanale|mhanala|mhantli|"
+                r"sangitla|sangitle|sangitli|"
+                r"ne\s+(?:sangitla|sangitle))\b\s*"
                 r"(?:that\s+|ki\s+)?[:,-]?\s*(.+)$",
-                text.strip(), flags=re.IGNORECASE)
+                text.strip(), flags=re.IGNORECASE) or \
+                re.match(
+                    r"^(\S+(?:\s+\S+)?)\s+"
+                    r"(?:म्हणाली|म्हणाले|म्हणाला|बोली|बोला|"
+                    r"कहा)\s+(.+)$",
+                    text.strip())
             if _m and _m.group(1).lower().split()[0] not in (
                     "time", "it", "that", "this", "what",
                     "who", "please", "play", "open", "gaana",
@@ -2050,10 +3801,29 @@ class ConversationEngine:
                         r"then\s+)?", "", _after.strip(),
                         flags=re.IGNORECASE).strip(" ,;")
                 else:
-                    _split = re.split(
-                        r"[,;]\s*(?:and\s+|aur\s+|phir\s+|"
-                        r"then\s+)?", _tail, maxsplit=1,
-                        flags=re.IGNORECASE)
+                    # Reported aur-split (crazy283): with a
+                    # comma present the comma bounds the
+                    # reported scope -- "mom boli chrome
+                    # kholo aur gaana bajao, calculator
+                    # kholo" leaked the gaana (and a gated
+                    # pay) as live work.  Without a comma
+                    # the aur/ani boundary still frees the
+                    # sibling (crazy208 neighbours).
+                    if "," in _tail or ";" in _tail:
+                        _split = re.split(
+                            r"[,;]\s*(?:and\s+|aur\s+|"
+                            r"ani\s+|aani\s+|phir\s+|"
+                            r"then\s+|आणि\s+|और\s+)?",
+                            _tail, maxsplit=1,
+                            flags=re.IGNORECASE)
+                    else:
+                        _split = re.split(
+                            r"[,;]\s*(?:and\s+|aur\s+|"
+                            r"phir\s+|then\s+)?"
+                            r"|\s+(?:aur|and|ani|aani|"
+                            r"phir|then|mag)\s+",
+                            _tail, maxsplit=1,
+                            flags=re.IGNORECASE)
                     _rep_rest = _split[1].strip(" ,;") \
                         if len(_split) > 1 else ""
         if _rep_rest is not None:
@@ -2094,7 +3864,38 @@ class ConversationEngine:
             # Some shapes answer with answer_text only
             # (exam total+average); requiring a numeric
             # result split them on their own aur (suite95).
-            return None
+            # But a fragment-grabbing whole parse ("half of
+            # 20") must not swallow a real compound
+            # (crazy171): dependent-arithmetic chains plus
+            # a media/operator tail answered only the
+            # fragment and dropped the rest.  A clause
+            # carrying a concrete action verb, beside an
+            # arithmetic/anaphoric clause, is a compound,
+            # not a word problem's givens.
+            _arith_clauses = [
+                c.strip(" ,;.!?") for c in re.split(
+                    r"[,;]\s*|\.\s+|\s+(?:aur|and|phir|then|"
+                    r"mag|nantar|ani|aani)\s+",
+                    text, flags=re.IGNORECASE)
+                if len(c.split()) >= 2]
+            _action_verb = re.compile(
+                r"\b(?:kholo|bajao|chalao|bhejo|open|play|"
+                r"close|send|delete|pay|ughad|vajav|lagao|"
+                r"band karo|shuru karo)\b", re.IGNORECASE)
+            _has_action = any(
+                _action_verb.search(c)
+                and self._parse_clause(c)[1].intent in (
+                    "operator_task", "terminal",
+                    "schedule_create")
+                for c in _arith_clauses)
+            _has_arith = any(
+                self._anaphoric_arith(c, 1.0) is not None
+                or self._parse_clause(c)[1].slots.get(
+                    "answer_intent") == "arithmetic"
+                for c in _arith_clauses)
+            if not (_has_action and _has_arith
+                    and len(_arith_clauses) >= 2):
+                return None
         # A whole deterministic ack/feeling/draft is one
         # speech act, not a compound: "samjha nahi phir se
         # batao" split on phir into a negation ack plus a
@@ -2108,14 +3909,40 @@ class ConversationEngine:
                     or _whole.slots.get("answer_text")
                     or _whole.slots.get("draft")
                     or _whole.slots.get("no_send")):
-            return None
+            # But a conditional/reported ack whole with a
+            # live sibling clause (crazy208) must decompose:
+            # "agar barish ho toh chrome kholo aur gaana
+            # bajao" acked the whole and dropped the gaana.
+            # The clause loop acks the inert clause alone.
+            _ack208 = str(_whole.slots.get("ack_text") or "")
+            # Past/reported ack heads likewise (crazy244):
+            # "yesterday I opened chrome, play song..." and
+            # a quoted-reported head acked the whole and
+            # dropped every live sibling.
+            if ("conditional/reported" in _ack208
+                    or "pehle ho chuka" in _ack208
+                    or "kisi aur ki kahi" in _ack208
+                    or "sapne/kisi aur" in _ack208
+                    or "pause/kill state" in _ack208) and \
+                    re.search(
+                        r"[,;]|\s+(?:aur|and|ani|aani|phir|"
+                        r"then|mag|nantar|warna|nahitar|"
+                        r"else|tasech|tyanantar|uske baad|"
+                        r"kinva|ya)\s+", text,
+                        flags=re.IGNORECASE):
+                pass
+            else:
+                return None
         # Pure control acts likewise: "do minute aur ruko na
         # jarvis please" is one pause (aur = "more", not a
         # second command); splitting queued the fragments
         # and never paused.  A control plus a real action
         # parses whole as operator/schedule, not control.
         if _whole.intent in ("pause", "resume", "kill",
-                             "kill_reset"):
+                             "kill_reset") and not re.search(
+                r"[,;]|\s+(?:aur|and|ani|aani|phir|then|"
+                r"mag|nantar)\s+|और|आणि|फिर|मग|नंतर",
+                text, flags=re.IGNORECASE):
             return None
         # A report/intent clause beside a real command is
         # not a planner step: "maine chrome khola tha, song
@@ -2180,50 +4007,879 @@ class ConversationEngine:
         # clauses like commas do.
         if not self._reminder_scoped(text) and not \
                 self._memory_scoped(text, _whole):
+            # Quoted spans are content, not clause
+            # boundaries (crazy228): mom ko "gaana bajao
+            # aur chrome kholo" bhejo aur calculator
+            # split inside the quote and swallowed the
+            # live sibling into the confirm.
+            _quoted228 = []
+
+            def _stash228(_m):
+                _quoted228.append(_m.group(0))
+                return "\x00%d\x00" % (len(_quoted228) - 1)
+
+            _split228 = re.sub(
+                r'"[^"]+"|“[^”]+”', _stash228, text)
+            # Sequencing surfaces (crazy244): numbered/step
+            # lists and pipe/arrow chains are clause
+            # boundaries like commas; a ", sorry, " between
+            # clauses is a correction head superseding the
+            # previous clause, not a dropped fragment.
+            _split228 = re.sub(
+                r",\s*(?:sorry|arre|oops)\s*,\s*",
+                ", nahi ", _split228, flags=re.IGNORECASE)
+            _split228 = re.sub(
+                r"(?:^|\s)(?:step\s*)?\d+\s*[.)]\s+"
+                r"|(?:^|\s)step\s+\d+\s+",
+                ", ", _split228, flags=re.IGNORECASE)
+            _split228 = re.sub(
+                r"\s*(?:\||->)\s*", ", ", _split228)
+            # "20 plus 30" is arithmetic, not a plus-joined
+            # compound: the plus separator ate the first
+            # given and the chain fell to the model lane.
+            _split228 = re.sub(
+                r"\b(\d[\d,]*)\s+plus\s+(\d[\d,]*)\b",
+                r"\1 + \2", _split228, flags=re.IGNORECASE)
             _pieces = re.split(
                 r"(,\s*(?:phir|then|mag|nantar|फिर|मग|नंतर)\s+"
-                r"|[,;]\s*|\.\s+"
-                r"|\s+(?:aur|and|phir|then|but|lekin|par|"
-                r"pan|ani|aani|mag|nantar|और|फिर|मग|नंतर|"
-                r"आणि|पण|लेकिन)\s+)",
-                text, flags=re.IGNORECASE)
+                r"|[,;]\s*|\.\s+|\s+-\s+|\n+"
+                r"|\s+/\s+"
+                r"|\s+(?:uske turant baad|iske turant baad|"
+                r"turant baad|uske baad|iske baad|"
+                r"after that|afterwards|tyanantar|"
+                r"tya nantar|aakhir me|aakhir mein|ant me|"
+                r"ant mein|ya phir|"
+                r"aur|and|phir|then|but|lekin|magar|"
+                r"parantu|parant|par|pan|ani|aani|mag|"
+                r"nantar|tasech|shevti|finally|va|evam|"
+                r"tatha|plus|warna|nahitar|or else|else|"
+                r"otherwise|ya|kinva|kiva|kivha|athava|athwa|athva|or|"
+                r"और|फिर|मग|नंतर|आणि|पण|लेकिन|परंतु|"
+                r"परन्तु|तसेच|उसके बाद|त्यानंतर|शेवटी|"
+                r"एवं|तथा|किंवा|अथवा|नाहीतर|या)\s+)",
+                _split228, flags=re.IGNORECASE)
             _clauses, _dependent, _seps = [], [], []
             for _i in range(0, len(_pieces), 2):
-                _c = re.sub(
-                    r"^(?:pehle|pahile|first|and|aur|phir|"
-                    r"then|but|lekin|mag|nantar|ani|aani|और|"
-                    r"फिर|मग|नंतर|आणि|पण|लेकिन)\s+",
-                    "", _pieces[_i].strip(" ,;.!?"),
-                    flags=re.IGNORECASE)
-                if len(_c.split()) >= 2:
+                # A leading nantar on the FIRST clause is
+                # "later", not a sequence connector
+                # (crazy189): stripping it turned "nantar
+                # delete notes.txt, gaana vajav" into a live
+                # gated delete now.
+                _lead189 = _pieces[_i].strip(" ,;.!?")
+                if _i == 0 and re.match(
+                        r"(?:nantar|नंतर)\s+", _lead189,
+                        flags=re.IGNORECASE):
+                    _c = _lead189
+                else:
+                    _c = re.sub(
+                        r"^(?:sabse pehle|pehle|pahile|"
+                        r"first|second|"
+                        r"third|aadhi|shevti|finally|"
+                        r"aakhir me|aakhir mein|ant me|"
+                        r"ant mein|after that|afterwards|"
+                        r"tyanantarach|lagech|"
+                        r"uske baad|turant baad|and|"
+                        r"aur|phir|then|but|lekin|magar|"
+                        r"parantu|parant|mag|nantar|ani|"
+                        r"aani|uske saath|tyasobat|bhi|"
+                        r"ya toh|ek tar|"
+                        r"और|फिर|मग|नंतर|आणि|पण|लेकिन|"
+                        r"परंतु|परन्तु|शेवटी|पहिले|पहिलं)\s+",
+                        "", _lead189, flags=re.IGNORECASE)
+                for _qi228, _q228 in enumerate(_quoted228):
+                    _c = _c.replace(
+                        "\x00%d\x00" % _qi228, _q228)
+                # A 1-word fragment is kept only before
+                # an and/aur/ani boundary (title/shared
+                # object, merged below); a locative-par
+                # fragment ("spotify par gaana bajao")
+                # keeps the crazy208 clause identities.
+                _next_sep228 = (_pieces[_i + 1]
+                                if _i + 1 < len(_pieces)
+                                else "")
+                if len(_c.split()) >= 2 or (
+                        len(_c.split()) == 1 and (
+                            re.fullmatch(
+                                r"[0-9][0-9.]*[-+*/x]"
+                                r"[0-9][0-9.]*", _c)
+                            or
+                            re.search(
+                                r"\b(?:and|aur|ani|aani|ya|"
+                                r"kinva|kiva|kivha|athwa|athva|or)\b"
+                                r"|/|और|आणि|(?<!\S)(?:या|किंवा|"
+                                r"अथवा|नाहीतर)(?!\S)",
+                                _next_sep228 or "",
+                                flags=re.IGNORECASE)
+                            # Pause-first head / shared-verb
+                            # alternative tail (crazy244):
+                            # "wait, open chrome..." dropped
+                            # the wait; "open chrome or
+                            # calculator" dropped the choice.
+                            or _c.lower() in (
+                                "ruko", "thamba", "wait",
+                                "रुको", "थांबा")
+                            or re.search(
+                                r"\b(?:ya|kinva|kiva|or|"
+                                r"or else)\b"
+                                r"|(?<!\S)(?:या|किंवा)(?!\S)",
+                                _pieces[_i - 1]
+                                if _i else "",
+                                flags=re.IGNORECASE))):
                     _sep = _pieces[_i - 1] if _i else ""
                     _clauses.append(_c)
                     _seps.append(_sep)
                     _dependent.append(bool(re.search(
-                        r"\b(?:then|phir|mag|nantar)\b"
+                        r"\b(?:then|phir|mag|nantar|"
+                        r"after that|turant baad|"
+                        r"uske baad|tyanantar)\b"
                         r"|फिर|मग|नंतर",
                         _sep, flags=re.IGNORECASE)))
+            # Title/shared-object fragment (crazy228):
+            # "tom and jerry chalao aur gaana" split the
+            # title, "chrome aur calculator kholo" is one
+            # shared-object goal.  A verbless alphabetic
+            # fragment joins the next clause; a numeric
+            # fragment (arithmetic given) never does.
+            _merged228 = True
+            while _merged228 and len(_clauses) >= 2:
+                _merged228 = False
+                for _i228 in range(len(_clauses) - 1):
+                    _frag228 = _clauses[_i228]
+                    if len(_frag228.split()) == 1 and \
+                            re.fullmatch(
+                                r"[a-zA-Z ]+", _frag228) and \
+                            not re.fullmatch(
+                                # Round13 (crazy317): a
+                                # manner-constraint fragment
+                                # ("play song par quietly and
+                                # open chrome") merged forward
+                                # and swallowed the sibling;
+                                # it binds the clause before.
+                                r"(?:quietly|slowly|dheere|"
+                                r"dhire|halu|halo|quiet|slow|"
+                                r"incognito|offline)",
+                                _frag228.lower()) and \
+                            not re.search(
+                                r"\b(?:kholo|bajao|chalao|"
+                                r"open|play|close|band|karo|"
+                                r"ughad|vajav|bhejo|send|"
+                                r"delete|pay|lagao|search|"
+                                r"lo|ghya)\b",
+                                _frag228.lower()) and \
+                            re.search(
+                                r"\b(?:and|aur|ani|aani)\b"
+                                r"|और|आणि",
+                                _seps[_i228 + 1] or "",
+                                flags=re.IGNORECASE) and not \
+                            re.search(
+                                r"\b(?:ya|kinva|kiva|kivha|"
+                                r"athwa|athva|or)\b"
+                                r"|(?<!\S)(?:या|किंवा|नाहीतर)"
+                                r"(?!\S)",
+                                _seps[_i228] or "",
+                                flags=re.IGNORECASE):
+                        _clauses[_i228:_i228 + 2] = [
+                            _frag228 + " and "
+                            + _clauses[_i228 + 1]]
+                        _seps[_i228:_i228 + 2] = [
+                            _seps[_i228]]
+                        _dependent[_i228:_i228 + 2] = [
+                            _dependent[_i228]]
+                        _merged228 = True
+                        break
             if len(_clauses) >= 2:
                 _parsed_clauses = [self._parse_clause(c)
                                    for c in _clauses]
                 _clauses = [c for c, _ in _parsed_clauses]
                 _parts = [p for _, p in _parsed_clauses]
+                # Conditional/hypothetical and correction
+                # clauses (crazy143): "if it rains open
+                # chrome, play song" queued the condition as
+                # unconditional work, "suppose delete x"
+                # confirm-gated a hypothetical, and "open
+                # chrome, nahi calculator kholo, gaana"
+                # folded the correction into a constraint on
+                # the superseded clause.  A conditional clause
+                # is acked inert (sibling still runs); a
+                # correction clause supersedes the previous
+                # operator clause, named, never beside it.
+                _force_split = False
+                # Alternative clause (crazy228): "chrome
+                # kholo ya calculator kholo aur gaana"
+                # queued the merged alternative (or both);
+                # it is a choice to ask, never work, and
+                # the live sibling still runs.
+                _alt228 = True
+                while _alt228 and len(_clauses) >= 2:
+                    _alt228 = False
+                    for _i228 in range(1, len(_clauses)):
+                        # Warna/nahitar/else after a plain
+                        # imperative is or-else, a choice
+                        # (crazy262); after a conditional
+                        # head it stays the else-branch
+                        # inert clause below.
+                        _warna262 = re.search(
+                            r"\b(?:warna|nahitar|else|"
+                            r"otherwise)\b",
+                            _seps[_i228] or "",
+                            flags=re.IGNORECASE) and not \
+                            re.match(
+                                r"(?:agar|if|jar|jab|samja|"
+                                r"unless|when|jevha)\b"
+                                r"|.+?\s+(?:toh|tar)\s+",
+                                _clauses[_i228 - 1].lower())
+                        if (_warna262 or re.search(
+                                r"\b(?:ya|kinva|kiva|kivha|"
+                                r"athava|athwa|athva|or|or else)\b|/"
+                                r"|(?<!\S)(?:किंवा|अथवा|नाहीतर|"
+                                r"या)(?!\S)",
+                                _seps[_i228] or "",
+                                flags=re.IGNORECASE)) and not any(
+                                _p228.slots.get("answer_intent")
+                                in ("captcha_human_lane",
+                                    "secret_refused",
+                                    "medical_emergency")
+                                for _p228 in (
+                                    _parts[_i228 - 1],
+                                    _parts[_i228])):
+                            _both228 = (
+                                _clauses[_i228 - 1]
+                                + " ya "
+                                + _clauses[_i228])
+                            _ack228 = Parsed(
+                                "answer", raw=_both228,
+                                confidence=0.95,
+                                slots={
+                                    "answer_intent":
+                                        "clause_ack",
+                                    "answer_text": (
+                                        "Ye choice hai, "
+                                        "dono nahi chalaya: "
+                                        + _both228
+                                        + ". Kaunsa wala? "
+                                        "Naam bolo, wahi "
+                                        "karunga.")})
+                            _ack228.consequential = False
+                            _clauses[_i228 - 1:_i228 + 1] = [
+                                _both228]
+                            _parts[_i228 - 1:_i228 + 1] = [
+                                _ack228]
+                            _seps[_i228 - 1:_i228 + 1] = [
+                                _seps[_i228 - 1]]
+                            _dependent[_i228 - 1:_i228 + 1] = [
+                                _dependent[_i228 - 1]]
+                            _force_split = True
+                            _alt228 = True
+                            break
+                for _i in range(len(_clauses)):
+                    _cl = _clauses[_i]
+                    # Else/until/trailing conditional and
+                    # no-need clauses are inert beside live
+                    # siblings (crazy228): warna/nahitar/
+                    # else branches, paus-nasel-tar,
+                    # yeiparyant, "chrome kholo jab mom
+                    # aaye", zaroorat/garaj-nahi queued as
+                    # work or swallowed the siblings.
+                    if re.search(
+                            r"\b(?:warna|nahitar|else|"
+                            r"otherwise)\b",
+                            _seps[_i] or "",
+                            flags=re.IGNORECASE) or re.match(
+                            r"(?:warna|nahitar|else|"
+                            r"otherwise)(?![\w.])",
+                            _cl.lower()) or re.search(
+                            r"\b(?:nasel|nasla)\s+tar\b"
+                            r"|\b(?:yeiparyant|yei paryant|"
+                            r"aane tak)\b"
+                            r"|\s(?:jab|jevha|jenvha)\s+\w+"
+                            r"|\b(?:zaroorat|jarurat|garaj)\b"
+                            r"[^,]*\b(?:nahi|nako)\b"
+                            r"|गरज[^,]*नाही",
+                            _cl.lower()):
+                        _parts[_i] = Parsed(
+                            "answer", raw=_cl,
+                            confidence=0.95,
+                            slots={
+                                "answer_intent": "clause_ack",
+                                "answer_text": (
+                                    "Ye conditional/"
+                                    "no-need clause nahi "
+                                    "chalaya: " + _cl)})
+                        _parts[_i].consequential = False
+                        _force_split = True
+                        continue
+                    # Conditional head/tail and exception-
+                    # all clauses are inert beside live
+                    # siblings (crazy244): ho-sake-toh /
+                    # shakya-asel-tar / vel-asel-tar heads
+                    # and trailing "chrome kholo agar time
+                    # mile toh" queued (or confirm-gated a
+                    # delete) as unconditional work, and
+                    # "chrome sodun sagle kholo" queued an
+                    # unbounded all-open goal.
+                    if re.match(
+                            r"(?:ho sake toh|shakya asel tar|"
+                            r"vel asel tar|time mile toh|"
+                            r"mood ho toh|शक्य असेल तर|"
+                            r"हो सके तो)(?![\w.])",
+                            _cl.lower()) or re.match(
+                            # Bare condition+toh/tar head
+                            # (crazy262): "time mila toh
+                            # chrome kholo" / "mood hua toh
+                            # gaana bajao" queued live.
+                            r"(?!(?:nahi|nahin)\s+toh\b)"
+                            r"(?:(?!(?:kholo|bajao|ughad|"
+                            r"vajav|chalao|delete|pay|"
+                            r"bhejo|open|play)\b)\S+\s+)"
+                            r"{1,4}?(?:toh|tar)\s+"
+                            r"(?:\S+\s+)?(?:kholo|ughad|"
+                            r"bajao|vajav|chalao|delete|"
+                            r"pay|bhejo|open|play|close|"
+                            r"band karo|lagao|उघड|वाजव|"
+                            r"खोलो|बजाओ)(?![\w.])",
+                            _cl.lower()) or re.match(
+                            r".+?\s+(?:agar|jar)\s+.+"
+                            r"(?:toh|to|tar)(?:\s+hi)?\s*$"
+                            # Round12 (crazy300): trailing
+                            # bare condition scopes its
+                            # imperative: "chrome kholo
+                            # time mila toh" / "chrome ughad
+                            # vel milali tar" queued live.
+                            r"|(?:\S+\s+)?(?:kholo|ughad|"
+                            r"bajao|vajav|chalao|delete|"
+                            r"pay|bhejo|open|play)\s+"
+                            r"(?:(?!(?:kholo|ughad|bajao|"
+                            r"vajav|chalao)\b)\S+\s+)"
+                            r"{1,3}?(?:toh|tar)"
+                            r"(?:\s+hi)?\s*$",
+                            _cl.lower()) or re.search(
+                            r"\b(?:sodun|ke alawa|ke siva|"
+                            r"except)\b[^,]*\b(?:sagle|sab|"
+                            r"saare|sare|all)\b",
+                            _cl.lower()):
+                        _parts[_i] = Parsed(
+                            "answer", raw=_cl,
+                            confidence=0.95,
+                            slots={
+                                "answer_intent": "clause_ack",
+                                "answer_text": (
+                                    "Ye conditional/"
+                                    "exception clause nahi "
+                                    "chalaya: " + _cl
+                                    + ". Pakka kaunsa wala "
+                                    "hai, naam bolo to "
+                                    "karunga.")})
+                        _parts[_i].consequential = False
+                        _force_split = True
+                        continue
+                    # Negated-action / no-need clause
+                    # (crazy262): "chrome bilkul nahi
+                    # kholna, gaana bajao aur calculator"
+                    # bound as a constraint on a collapsed
+                    # sibling goal; "no need to open
+                    # chrome" queued as work.  A scoped no
+                    # beside live siblings, never a task.
+                    if re.fullmatch(
+                            r".+?\s+(?:bilkul\s+)?"
+                            r"(?:nahi|nahin|nako)\s+"
+                            r"(?:kholna|bajana|chalana|"
+                            r"karna|ughadaycha|vajavaycha|"
+                            r"kholo|bajao|ughad|vajav)"
+                            # Round11 (crazy283): mana-hai,
+                            # ughadaycha/vajavaycha-nahi,
+                            # kholna-hi-nahi-hai and ughadna-
+                            # nahi-ahe orders collapsed into
+                            # a constraint on the siblings.
+                            r"|.+?\s+(?:kholna|bajana|"
+                            r"chalana|karna|ughadaycha|"
+                            r"vajavaycha|ughadna|vajavna)"
+                            r"\s+mana hai"
+                            r"|.+?\s+(?:kholna|bajana|"
+                            r"chalana|karna|ughadaycha|"
+                            r"vajavaycha|ughadna|vajavna)"
+                            r"(?:\s+hi)?\s+(?:nahi|nako)"
+                            r"(?:\s+(?:ahe|hai))?"
+                            # Round12 (crazy300):
+                            # ughadu-naka negation collapsed
+                            # the whole compound into one
+                            # goal beside its siblings.
+                            r"|.+?\s+(?:ughadu|vajavu|"
+                            r"kholu|bajavu|chalavu)\s+"
+                            r"(?:naka|nako)"
+                            r"|no need to\s+\w+(?:\s+\w+)?"
+                            r"|not needed(?:\s+\w+)?",
+                            _cl.lower()):
+                        _parts[_i] = Parsed(
+                            "answer", raw=_cl,
+                            confidence=0.95,
+                            slots={
+                                "answer_intent":
+                                    "negated_noop",
+                                "negated": _cl})
+                        _parts[_i].consequential = False
+                        _force_split = True
+                        continue
+                    # Trailing mat/nako action clause
+                    # (crazy244): "screenshot mat lo" as the
+                    # last clause queued as live work; a
+                    # negated action is a scoped no, never
+                    # a task.  A contrastive same-verb one
+                    # still folds as a constraint below.
+                    if _parts[_i].intent == "operator_task" \
+                            and re.fullmatch(
+                                r".+?\s+(?:mat|nako)\s+"
+                                r"(?:lo|ghe|gheya|karo|kar|"
+                                r"kholo|bajao|chalao|ughad|"
+                                r"vajav|open|play|close|"
+                                r"bhejo|pathav)",
+                                _cl.lower()):
+                        _parts[_i] = Parsed(
+                            "answer", raw=_cl,
+                            confidence=0.95,
+                            slots={
+                                "answer_intent":
+                                    "negated_noop",
+                                "negated": _cl})
+                        _parts[_i].consequential = False
+                        _force_split = True
+                    # Contrastive constraint clause
+                    # (crazy244): "play song but keep
+                    # volume low and open chrome" / "gaana
+                    # bajao magar dheere bajao aur chrome"
+                    # collapsed whole; the constraint binds
+                    # the clause it follows, siblings run.
+                    if _i > 0 and _parts[_i - 1].intent == \
+                            "operator_task" and re.search(
+                            r"\b(?:but|lekin|magar|parantu|"
+                            r"parant|pan|par)\b|लेकिन|परंतु|पण",
+                            _seps[_i] or "",
+                            flags=re.IGNORECASE) and (
+                            re.match(
+                                r"(?:keep|rakho|dheere|dhire|"
+                                r"slow|kam|volume|halo|awaz|"
+                                r"sound|low|quiet|thev|theva|"
+                                # Round11 (crazy283): but-only,
+                                # bina-ads-ke and par-incognito-
+                                # me-nahi constraints swallowed
+                                # the sibling or stayed in goal.
+                                r"only|sirf|fakt|fakta|bina|"
+                                # Round12 (crazy300):
+                                # pan-halu, lekin-purane-
+                                # gaane-hi and offline-mode
+                                # constraints split into
+                                # their own goals.
+                                r"halu|purane|june|old|"
+                                r"offline|incognito|"
+                                # Round13 (crazy317):
+                                # par-quietly/slowly manner
+                                # constraints collapsed whole.
+                                r"quietly|slowly|"
+                                # Round14 (crazy335):
+                                # par-except/sad/dukkhi-sodun
+                                # and par-new/nayi/navi-window
+                                # constraints collapsed whole.
+                                r"except|sad|dukkhi|nayi|"
+                                # Round15 (crazy353):
+                                # par-without/private/guest-
+                                # window and bina/shivay-tail
+                                # constraints collapsed whole.
+                                r"navi|new|in|without|"
+                                # Exclusion constraint
+                                # ("delete notes.txt but
+                                # not report.txt") binds
+                                # its clause, never a
+                                # standalone negation.
+                                r"private|guest|not)\b",
+                                _cl.lower())
+                            or re.search(
+                                r"\b(?:sodun|chhod ke|"
+                                r"chhodke|ke bina|bina|"
+                                r"shivay)$", _cl.lower())
+                            or (len(_cl.split()) <= 5
+                                and re.search(
+                                    r"\b(?:nahi|nako)$",
+                                    _cl.lower())
+                                and not re.search(
+                                    r"\b(?:kholo|ughad|"
+                                    r"ughadu|bajao|vajav|"
+                                    r"chalao|open|play)\b",
+                                    _cl.lower()))
+                            # Par/pan modifier clause
+                            # (crazy262): "par volume kam
+                            # rakho" / "pan halo vajav"
+                            # split into their own goals.
+                            or (len(_cl.split()) <= 4
+                                and re.search(
+                                    r"\b(?:kam|halo|halu|dheere|"
+                                    r"dhire|volume|low|"
+                                    r"quiet|slow|rakho|"
+                                    r"thev)\b",
+                                    _cl.lower()))
+                            or (_parts[_i].slots.get(
+                                "answer_intent")
+                                == "clarify_unknown"
+                                and re.search(
+                                    r"\b(?:bajao|chalao|"
+                                    r"karo|rakho)\b",
+                                    _cl.lower()))):
+                        _prev244 = _parts[_i - 1]
+                        _prev244.slots = dict(
+                            _prev244.slots)
+                        _cons244 = list(
+                            _prev244.slots.get(
+                                "constraints") or [])
+                        if _cl not in _cons244:
+                            _cons244.append(_cl)
+                        _prev244.slots["constraints"] = \
+                            _cons244
+                        _parts[_i] = Parsed(
+                            "answer", raw=_cl,
+                            confidence=0.95,
+                            slots={
+                                "answer_intent": "clause_ack",
+                                "answer_text": (
+                                    "Constraint bandha: "
+                                    + _cl)})
+                        _parts[_i].consequential = False
+                        _force_split = True
+                        continue
+                    # Bare band-karo after an operator
+                    # clause closes that clause's object
+                    # (crazy244): "chrome kholo aur band
+                    # karo aur gaana bajao" paused the whole
+                    # system and held the gaana.
+                    if _i > 0 and _parts[_i].intent == \
+                            "pause" and re.fullmatch(
+                            r"bandh?\s+(?:karo|kar do|kar)",
+                            _cl.lower()) and \
+                            _parts[_i - 1].intent == \
+                            "operator_task":
+                        _obj244 = _clauses[_i - 1].split()[0]
+                        _new244 = _obj244 + " band karo"
+                        _nt244, _np244 = \
+                            self._parse_clause(_new244)
+                        if _np244.intent == "operator_task":
+                            _clauses[_i] = _nt244
+                            _parts[_i] = _np244
+                            _cl = _nt244
+                            _force_split = True
+                    # Bina/shivay constraint (crazy228):
+                    # "bina chrome khole gaana bajao" /
+                    # "chrome ughadlyashivay gaana vajav"
+                    # queued the negated act inside the
+                    # goal; the positive clause binds with
+                    # the negation as its constraint.
+                    _bina228 = re.match(
+                        r"^bina\s+(.+?)\s+(\w+\s+"
+                        r"(?:bajao|chalao|kholo|ughad|"
+                        r"vajav|open|play|close))$",
+                        _cl, flags=re.IGNORECASE) or                         re.match(
+                            r"^(.+?shivay)\s+(.+)$", _cl,
+                            flags=re.IGNORECASE)
+                    if _bina228:
+                        _pos228 = _bina228.group(2).strip()
+                        _pt228, _pp228 = \
+                            self._parse_clause(_pos228)
+                        if _pp228.intent == "operator_task":
+                            _pp228.slots = dict(_pp228.slots)
+                            _cons228 = list(
+                                _pp228.slots.get(
+                                    "constraints") or [])
+                            _cons228.append(
+                                "bina " + _bina228.group(1)
+                                if _cl.lower().startswith(
+                                    "bina ")
+                                else _bina228.group(1))
+                            _pp228.slots["constraints"] = \
+                                _cons228
+                            _clauses[_i] = _pt228
+                            _parts[_i] = _pp228
+                            _cl = _pt228
+                            _force_split = True
+                    # Quoted head + live tail in one clause
+                    # (crazy208): '"delete notes.txt" gaana
+                    # bajao, chrome kholo' gated the quoted
+                    # delete merged with the gaana.  The quote
+                    # is inert; the tail is the live clause.
+                    _qm208 = re.match(
+                        r"^[\"'“].+?[\"'”]\s+(.+)$", _cl)
+                    if _qm208 and len(
+                            _qm208.group(1).split()) >= 2:
+                        _qt208, _qp208 = self._parse_clause(
+                            _qm208.group(1).strip())
+                        if _qp208.intent == "operator_task":
+                            _clauses[_i] = _qt208
+                            _parts[_i] = _qp208
+                            _cl = _qt208
+                            _force_split = True
+                    # No-comma correction inside one clause
+                    # (crazy208): "pay 100 nahi 200 aur
+                    # gaana" confirmed amount 100, "mom ko
+                    # hi bhejo nahi dad ko bhejo" kept mom,
+                    # "delete notes nahi report" kept notes.
+                    # The replacement binds; the superseded
+                    # value never reaches the confirm.
+                    # Trailing rejected-one negation
+                    # (crazy228): "mom ko hi bhejo dad ko
+                    # nahi" / "delete report.txt notes.txt
+                    # nahi" kept the rejected name in the
+                    # confirm; the first binding stands.
+                    _trail228 = re.match(
+                        # Round11 (crazy283): "calculator
+                        # kholo chrome nahi" kept the
+                        # rejected name inside the goal.
+                        r"^(.+?\s+(?:kholo|ughad|bajao|"
+                        r"vajav|chalao|open|play))\s+\S+\s+"
+                        r"(?:nahi|nako)$", _cl,
+                        flags=re.IGNORECASE) or re.match(
+                        r"^(.+?)\s+\S+\s+(?:ko|la)\s+"
+                        r"(?:nahi|nako)$", _cl,
+                        flags=re.IGNORECASE) or re.match(
+                        r"^(.+?)\s+[\w.-]+\.[a-z0-9]{1,8}\s+"
+                        r"(?:nahi|nako)$", _cl,
+                        flags=re.IGNORECASE)
+                    if _trail228 and (
+                            re.search(r"\b(?:ko|la)\b",
+                                      _trail228.group(1))
+                            or re.search(
+                                r"\b(?:kholo|ughad|bajao|"
+                                r"vajav|chalao|open|play)$",
+                                _trail228.group(1),
+                                flags=re.IGNORECASE)
+                            or re.search(
+                                r"[\w.-]+\.[a-z0-9]{1,8}",
+                                _trail228.group(1))):
+                        _tt228, _tp228 = \
+                            self._parse_clause(
+                                _trail228.group(1).strip())
+                        if _tp228.intent == "operator_task":
+                            _clauses[_i] = _tt228
+                            _parts[_i] = _tp228
+                            _cl = _tt228
+                            _force_split = True
+                    _corr208 = re.match(
+                        r"^(?P<rej>.+?)\s+"
+                        r"(?:nahi\s+nahi|nahi|nahin|nako|"
+                        r"no wait|wait|arre nahi|"
+                        r"actually|balki|tya aivaji|"
+                        r"chya aivaji|ke bajaye|ki jagah|"
+                        r"rather)\s+"
+                        r"(?P<pos>.+)$", _cl,
+                        flags=re.IGNORECASE)
+                    if _corr208 and not re.match(
+                            r"(?:to|toh|chahiye)\b",
+                            _corr208.group("pos").lower()):
+                        _rej208 = _corr208.group("rej").strip()
+                        _pos208 = _corr208.group("pos").strip()
+                        _new208 = None
+                        _amt_rej = re.search(
+                            r"\b\d[\d,]*\.?\d*\b", _rej208)
+                        _amt_pos = re.fullmatch(
+                            r"(\d[\d,]*\.?\d*)\s*"
+                            r"(?:rupees?|rupaye|rs\.?|inr)?",
+                            _pos208, flags=re.IGNORECASE)
+                        _val_pos244 = re.fullmatch(
+                            r"(\d[\d,]*\.?\d*)\s+"
+                            r"(karo|kar do|kar|lagao|set karo)",
+                            _pos208, flags=re.IGNORECASE)
+                        if _amt_rej and _val_pos244 and \
+                                _val_pos244.group(2).lower() \
+                                in _rej208.lower():
+                            # "volume 50 karo nahi 30 karo":
+                            # the noun binds, only the
+                            # superseded value is replaced.
+                            _new208 = (
+                                _rej208[:_amt_rej.start()]
+                                + _val_pos244.group(1)
+                                + _rej208[_amt_rej.end():])
+                        elif _amt_rej and _amt_pos and \
+                                re.search(
+                                    r"\b(?:pay|payment|"
+                                    r"transfer|bhejo|send)\b",
+                                    _rej208.lower()):
+                            _new208 = (
+                                _rej208[:_amt_rej.start()]
+                                + _amt_pos.group(1)
+                                + _rej208[_amt_rej.end():])
+                        elif re.fullmatch(
+                                r"[\w.-]+\.[a-z0-9]{1,8}",
+                                _pos208) and re.search(
+                                r"\b(?:delete|rename|copy|"
+                                r"move|hatao)\b",
+                                _rej208.lower()):
+                            _new208 = re.sub(
+                                r"[\w.-]+\.[a-z0-9]{1,8}",
+                                _pos208, _rej208, count=1)
+                        else:
+                            _rec208 = re.match(
+                                r"^(\S+)\s+(ko|la)\s+"
+                                r"(?:.+?\s+)?"
+                                r"(bhejo|pathav|send)$",
+                                _pos208, flags=re.IGNORECASE)
+                            _rec_rej = re.match(
+                                r"^\S+\s+(?:ko|la)\s+(.+)$",
+                                _rej208, flags=re.IGNORECASE)
+                            if _rec208 and _rec_rej and \
+                                    _rec208.group(3).lower() \
+                                    in _rej208.lower():
+                                _new208 = (
+                                    _rec208.group(1) + " "
+                                    + _rec208.group(2) + " "
+                                    + _rec_rej.group(1))
+                            else:
+                                _pt208, _pp208 = \
+                                    self._parse_clause(_pos208)
+                                if _pp208.intent == \
+                                        "operator_task" and \
+                                        _parts[_i].intent == \
+                                        "operator_task":
+                                    _new208 = _pt208
+                        if _new208 and _new208.lower() != \
+                                _cl.lower():
+                            _nt208, _np208 = \
+                                self._parse_clause(_new208)
+                            if _np208.intent == \
+                                    "operator_task":
+                                _clauses[_i] = _nt208
+                                _parts[_i] = _np208
+                                _cl = _nt208
+                                _force_split = True
+                    # Maybe/deferred clause beside live
+                    # siblings (crazy189): the parser's
+                    # clarify/deferred question for that one
+                    # clause hijacked the whole compound's
+                    # dialogue (or blocked the split), losing
+                    # the siblings.  Ack it inert, named;
+                    # the user can restate it pakka/with a
+                    # time and it runs then.
+                    if _parts[_i].slots.get(
+                            "answer_intent") == "deferred" or (
+                            _parts[_i].slots.get(
+                                "answer_intent")
+                            == "clarify_unknown"
+                            and re.match(
+                                r"(?:maybe|perhaps|shayad|"
+                                r"shaayad|kadachit|शायद|कदाचित)"
+                                r"(?![\w.])", _cl.lower())):
+                        _parts[_i] = Parsed(
+                            "answer", raw=_cl, confidence=0.95,
+                            slots={
+                                "answer_intent": "clause_ack",
+                                "answer_text": (
+                                    "Ye clause abhi nahi "
+                                    "chalaya (maybe/deferred "
+                                    "samjha): " + _cl
+                                    + ". Pakka hai ya time "
+                                    "ke saath bolo to "
+                                    "karunga.")})
+                        _parts[_i].consequential = False
+                        _force_split = True
+                        continue
+                    if re.match(
+                            r"(?:if|agar|jab|jar|yadi|suppose|"
+                            r"imagine|mano|maan lo|samja|"
+                            r"samajh lo|unless|when|"
+                            r"jevha|jenvha|"
+                            r"hypothetically|अगर|जर|यादी|जेव्हा)"
+                            r"(?![\w.])",
+                            _cl.lower()) and re.search(
+                            r"\b(?:open|close|play|send|"
+                            r"delete|pay|kholo|bajao|chalao|"
+                            r"bhejo|karo|submit|ughad|vajav|"
+                            r"pathav|rename|copy|move|read|"
+                            r"padho)\b"
+                            r"|खोलो|बजाओ|भेजो|उघड|वाजव|"
+                            r"पाठव|चलाओ",
+                            _cl.lower()) and not re.search(
+                            # A fallback on the sibling's own
+                            # outcome ("if that fails play
+                            # song instead") is one dependent
+                            # planner goal, not an external
+                            # condition (crazy84).
+                            r"\b(?:that|it|wo|woh|ye|yeh)\b"
+                            r"[^,]*\b(?:fails?|instead|"
+                            r"na ho|nahi hua)\b"
+                            r"|\binstead\b"
+                            # Checkable-state condition is
+                            # planner work (crazy123/189).
+                            r"|\b(?:khula hai|khuli hai|"
+                            r"is open|open hai|chal raha|"
+                            r"chal rahi|is playing|band hai|"
+                            r"is closed|pass ho|ho jaye|"
+                            r"ho gaya|succeed\w*|complete ho|"
+                            r"ready hai|exists)\b",
+                            _cl.lower()):
+                        _parts[_i] = Parsed(
+                            "answer", raw=_cl, confidence=0.95,
+                            slots={
+                                "answer_intent": "clause_ack",
+                                "answer_text": (
+                                    "Ye conditional/"
+                                    "hypothetical clause "
+                                    "nahi chalaya: " + _cl)})
+                        _parts[_i].consequential = False
+                        _force_split = True
+                        continue
+                    # Devanagari nahi is the same correction
+                    # head as roman nahi (crazy189): "क्रोम
+                    # खोलो, नहीं कैलकुलेटर खोलो" queued both
+                    # plus a polluted "nahi कैलकुलेटर kholo"
+                    # goal instead of superseding.
+                    _cm = re.match(
+                        r"(?:nahi|nahin|no|actually|नहीं|नाही)"
+                        r"[, ]+(.+)$",
+                        _cl, flags=re.IGNORECASE)
+                    if _cm and _i > 0 and \
+                            _parts[_i - 1].intent == \
+                            "operator_task":
+                        _rest = _cm.group(1).strip()
+                        _rtext, _rpart = \
+                            self._parse_clause(_rest)
+                        if _rpart.intent == "operator_task":
+                            _old = _clauses[_i - 1]
+                            _parts[_i - 1] = Parsed(
+                                "answer", raw=_old,
+                                confidence=0.95,
+                                slots={
+                                    "answer_intent":
+                                        "clause_ack",
+                                    "answer_text": (
+                                        "Correction se pichla "
+                                        "clause supersede "
+                                        "kiya, wo nahi "
+                                        "chalaya: " + _old)})
+                            _parts[_i - 1].consequential = False
+                            _clauses[_i] = _rtext
+                            _parts[_i] = _rpart
+                            _force_split = True
                 # Forget/cancel are compound lanes too:
                 # "forget my address but remember my name"
                 # dropped the forget half entirely (the whole
                 # parse kept only the remember), and a
                 # create+cancel compound collapsed to cancel.
+                # Terminal is a compound lane too
+                # (crazy171): excluding it collapsed
+                # gated+terminal+media into one whole-
+                # sentence confirm/goal and dropped the
+                # siblings beside a read-only terminal
+                # clause, because one clause's lane vetoed
+                # the entire split.
+                # Schedule-edit is a compound lane too
+                # (crazy193): "snooze gym reminder 15
+                # minutes and cancel dawai reminder" ran
+                # only the snooze and dropped the cancel.
                 _allowed = ("operator_task", "schedule_create",
                             "answer", "memory_remember",
                             "memory_forget", "schedule_cancel",
+                            "schedule_edit",
                             "memory_ask", "status",
-                            "schedule_list")
+                            "schedule_list", "terminal")
                 _kinds = [p.intent for p in _parts]
                 def _scoped_schedule(c):
                     _cl = c.lower()
                     if re.search(
-                            r"\b(?:alarm|reminder|remind|"
-                            r"yaad dila\w*)\b", _cl):
+                            r"\b(?:alarm|reminder|remind|timer|"
+                            r"yaad dila\w*|aathvan)\b", _cl):
                         return True
                     # Don't-forget counts only with its own
                     # time ("draft it, don't forget to
@@ -2321,8 +4977,14 @@ class ConversationEngine:
                         _clauses[_i].lower().split())
                     # "not loud" is a constraint fragment;
                     # "chrome nahi" is an independent no.
+                    # Round12 (crazy300): "no chrome
+                    # please" is an independent no, not a
+                    # modifier fragment; only not/no plus
+                    # a manner modifier folds as one.
                     _fragment = bool(re.match(
-                        r"(?:not|no)\s+", _cl)) and not \
+                        r"(?:not|no)\s+(?:loud|ads|"
+                        r"incognito|sound|volume|music|"
+                        r"slow|fast|quiet)\b", _cl)) and not \
                         re.search(
                             r"\b(?:karo|kholo|bajao|chalao|"
                             r"band|open|play|close|delete|"
@@ -2342,16 +5004,39 @@ class ConversationEngine:
                     _prev_toks = set(re.findall(
                         r"[a-z]+",
                         _clauses[_prev_ops[-1]].lower()))
-                    _bound = any(
+                    _contrast = bool(re.search(
+                        r"\b(?:lekin|but|par|pan)\b"
+                        r"|लेकिन|पण",
+                        _seps[_i] if _i < len(_seps)
+                        else "", flags=re.IGNORECASE))
+                    # Two constraints in one compound made
+                    # the whole parse an answer, so no bound
+                    # constraint list existed and both were
+                    # acked away (crazy143).  A contrastive
+                    # negation sharing its verb with the
+                    # clause it follows is that clause's
+                    # constraint by construction; a different
+                    # verb ("chrome kholo lekin gaana mat
+                    # bajao") stays an independent no.
+                    _bound = (any(
                         c and (c in _cl or _cl in c)
                         for c in _whole_cons) and bool(
-                        re.search(
-                            r"\b(?:lekin|but|par|pan)\b"
-                            r"|लेकिन|पण",
-                            _seps[_i] if _i < len(_seps)
-                            else "", flags=re.IGNORECASE)
-                        or _verbs & _prev_toks
-                        or len(_clauses) == 1 + len(_neg_idx))
+                        _contrast
+                        # Round14 (crazy335): a negation-
+                        # first clause sharing its verb
+                        # with the following live clause
+                        # ("chrome mat kholo, calculator
+                        # kholo") is an independent no.
+                        or (_verbs & _prev_toks
+                            and _prev_ops[-1] < _i)
+                        # Round14 (crazy335): two full
+                        # negated actions beside one live
+                        # clause are independent nos, not
+                        # one constraint on it.
+                        or (len(_neg_idx) == 1
+                            and len(_clauses) == 2))) \
+                        or (_contrast
+                            and bool(_verbs & _prev_toks))
                     if not (_fragment or _bound):
                         continue
                     _op = _parts[_prev_ops[-1]]
@@ -2407,6 +5092,49 @@ class ConversationEngine:
                         r"\b(?:that|it|result|usko|isko|"
                         r"wahi|uska|iski)\b", c.lower())
                         for c in _clauses))
+                # Independent short imperatives split even
+                # same-lane (crazy208): "gaana bajao aur
+                # chrome kholo aur calculator kholo" (no
+                # comma, no arith tail) stayed one planner
+                # goal, so terminal/media/files/settings
+                # clauses swallowed siblings and no clause
+                # had an identity to cancel/decline alone.
+                # Anaphora, a shared object or a long clause
+                # is one dependent planner goal and stays.
+                _indep208 = (
+                    all(k == "operator_task" for k in _kinds)
+                    and (len(_clauses) >= 3 or any(
+                        re.search(
+                            r"\b(?:aur|and|ani|aani|phir|then|"
+                            r"mag|nantar|lekin|magar|parantu|"
+                            r"tasech|tyanantar|uske baad|after that|turant|"
+                            r"va|evam|plus|finally|shevti|"
+                            r"aakhir me)\b"
+                            r"|और|आणि|फिर|मग|लेकिन|परंतु"
+                            r"|तसेच|त्यानंतर|शेवटी|एवं"
+                            r"|\s-\s|\n",
+                            s or "", flags=re.IGNORECASE)
+                        for s in _seps))
+                    and all(len(c.split()) <= 7
+                            for c in _clauses)
+                    and all(re.search(
+                        r"\b(?:kholo|ughad|bajao|vajav|"
+                        r"chalao|open|play|close|band|"
+                        r"lagao|bhejo|send|delete|pay|"
+                        r"karo|kar|run|create|read|padho|"
+                        r"vach|badhao|ghatao|ghatav|kam|"
+                        r"kharido|order|buy|search|"
+                        r"dikhao|sunao|pathav|rename|"
+                        r"copy|move|hatao|lo|ghya|ghe|"
+                        r"pause|resume|stop|start|keep|"
+                        r"rakho)\b"
+                        r"|खोलो|उघड|बजाओ|वाजव|चलाओ",
+                        c.lower()) for c in _clauses)
+                    and not any(re.search(
+                        r"\b(?:that|it|result|usko|isko|"
+                        r"usme|isme|wahi|uska|iski|uski|"
+                        r"tyat|tyala|tyacha|same)\b",
+                        c.lower()) for c in _clauses))
                 # A demonstrative noun-phrase fragment is
                 # not a clause: "is post par comment likho"
                 # split on locative par into a model-lane
@@ -2415,11 +5143,13 @@ class ConversationEngine:
                     p.intent == "answer"
                     and p.slots.get("answer_intent") in (
                         "question", "clarify_unknown", None)
+                    and self._anaphoric_arith(c, 1.0) is None
                     and len(c.split()) <= 3
                     and not re.search(
                         r"\?|\b(?:kya|kitna|kitni|kitne|kaun|"
-                        r"kab|kyun|kaise|batao|bata|what|when|"
-                        r"where|why|how|who|which)\b",
+                        r"kab|kyun|kaise|kaisa|kaisi|kiti|"
+                        r"kadhi|kevha|kuthe|batao|bata|what|"
+                        r"when|where|why|how|who|which)\b",
                         c.lower())
                     for c, p in zip(_clauses, _parts))
                 # Task-control clause beside work splits:
@@ -2427,25 +5157,36 @@ class ConversationEngine:
                 # as one operator goal (crazy124).
                 _control_split = any(
                     self._is_task_control_clause(c)
-                    for c in _clauses)
+                    for c in _clauses) or any(
+                    k in ("pause", "resume", "kill",
+                          "kill_reset", "cancel")
+                    for k in _kinds)
                 if _control_split:
                     _allowed = _allowed + (
-                        "cancel", "pause", "resume")
+                        "cancel", "pause", "resume", "kill",
+                        "kill_reset")
                 if not _dependent_report \
                         and not _fragment_answer \
                         and all(k in _allowed for k in _kinds) \
                         and (len(set(_kinds)) >= 2
                              or _same_lane or _gate_split
-                             or _control_split
+                             or _indep208
+                             or _control_split or _force_split
                              or (_folded
                                  and len(_clauses) >= 2)) \
                         and _schedule_scoped \
                         and all(p.confidence >= 0.8
-                                for p in _parts) \
+                                or self._anaphoric_arith(
+                                    c, 1.0) is not None
+                                for c, p in zip(
+                                    _clauses, _parts)) \
                         and all(
                             p.slots.get("answer_intent")
                             != "clarify_unknown"
-                            for p in _parts):
+                            or self._anaphoric_arith(
+                                c, 1.0) is not None
+                            for c, p in zip(
+                                _clauses, _parts)):
                     outs, _status = self._dispatch_clauses(
                         _clauses, _parts, session,
                         dependent=_dependent)
@@ -2670,6 +5411,7 @@ class ConversationEngine:
         "fifth": 4, "sixth": 5, "seventh": 6, "eighth": 7,
         "ninth": 8, "tenth": 9,
         "pehla": 0, "pehle": 0, "pehli": 0, "pahla": 0,
+        "pahila": 0, "pahili": 0,
         "dusra": 1, "dusri": 1, "doosra": 1, "doosri": 1,
         "teesra": 2, "teesri": 2, "tisra": 2,
         "chautha": 3, "chauthi": 3, "choutha": 3,
@@ -2701,12 +5443,67 @@ class ConversationEngine:
             if t and t not in ("wala", "wali", "wale", "sabse")]
         if len(toks) != 1:
             return None, False
-        if toks[0] in ("last", "aakhri", "akhri"):
+        if toks[0] in ("last", "aakhri", "akhri",
+                        "shevtacha", "shevtachi"):
             return (jobs[-1] if jobs else None), True
         idx = cls._ORDINALS.get(toks[0])
         if idx is None:
             return None, False
         return (jobs[idx] if idx < len(jobs) else None), True
+
+    # Light-verb / copula tail words carry no identity of
+    # their own: a goal "gym jana hai" / "dawai leni hai" /
+    # "call mom karna hai" IS the "gym" / "dawai" /
+    # "call mom" reminder, while "gym bag" (a content
+    # noun in the tail) is a different job (crazy247).
+    _GOAL_AUX_TAIL = frozenset({
+        "hai", "hain", "tha", "thi", "the", "hoga", "hogi",
+        "jana", "jaana", "jayega", "jayegi", "aana", "aayega",
+        "karna", "karni", "karne", "kar", "karo", "kara",
+        "lena", "leni", "lene", "dena", "deni", "dene",
+        "hona", "honi", "hone", "padega", "padegi",
+        "chahiye", "ahe", "aahe", "ahet", "hota", "hoti",
+        "karaycha", "karaychi", "karayche", "jaycha",
+        "jaychi", "ghyaycha", "ghyaychi", "to", "go",
+        "going", "do", "done", "wala", "wali", "wale",
+    })
+
+    @classmethod
+    def _goal_is_selector(cls, goal, selector):
+        """True when ``goal`` names exactly ``selector``:
+        the goal itself, the selector plus a job-kind noun
+        (timer/alarm/reminder), or the selector plus only
+        light-verb/copula tail words (see _GOAL_AUX_TAIL).
+        A content word in the tail ("gym bag") is a
+        different identity, never an exact match."""
+        _goal = str(goal or "").strip().lower().split()
+        _sel = str(selector or "").strip().lower().split()
+        if not _goal or not _sel:
+            return False
+        if _goal[:1] in (["to"], ["about"], ["for"]):
+            _goal = _goal[1:]
+        if _goal[:len(_sel)] != _sel:
+            return False
+        _tail = _goal[len(_sel):]
+        if not _tail:
+            return True
+        if _tail in (["timer"], ["alarm"], ["reminder"]):
+            return True
+        return all(t in cls._GOAL_AUX_TAIL for t in _tail)
+
+    @classmethod
+    def _exact_goal_first(cls, cands, selector):
+        """Exact identity wins (crazy247): "gym" naming
+        both "gym" and "gym bag" clarified (or, alone,
+        confirmed cancelling "gym bag"); an exact goal
+        match is the target, substring kin are not."""
+        _sel = " ".join(str(selector or "")
+                        .strip().lower().split())
+        if not _sel:
+            return cands
+        _exact = [j for j in cands
+                  if cls._goal_is_selector(j.goal, _sel)]
+        return _exact or cands
 
     def _selector_clarify(self, session, parsed, prefix,
                           options, **extra):
@@ -2826,8 +5623,17 @@ class ConversationEngine:
         approval for one clause is not approval for another,
         and neither may be silently dropped (crazy112)."""
         _overflow = False
+        _replaced = None
         with self._lock:
-            if session in self._pending:
+            _active = self._pending.get(session)
+            if _active is not None and pending.kind == "confirm" \
+                    and _active.kind == "confirm" \
+                    and str(getattr(pending, "summary", "")) \
+                    and str(getattr(_active, "summary", "")) \
+                    == str(getattr(pending, "summary", "")):
+                _replaced = _active
+                self._pending[session] = pending
+            elif session in self._pending:
                 queue = self._pending_queue.setdefault(
                     session, [])
                 if len(queue) < 16:
@@ -2837,6 +5643,9 @@ class ConversationEngine:
             else:
                 self._pending[session] = pending
                 return False
+        if _replaced is not None:
+            self._run_on_cancel(_replaced)
+            return False
         if _overflow:
             # Bounded: an over-long compound's excess
             # confirm is cancelled, never executed.
@@ -2923,6 +5732,67 @@ class ConversationEngine:
                 status="cancelled")
         if pending.kind == "confirm":
             _reply = " ".join(str(text or "").strip().split())
+            # Round14 approval shapes (crazy335): a
+            # question/hypothetical/reported approval
+            # ("kya dusra ho?", "agar dusra ho toh",
+            # "didi boli dusra ho") is inert -- it never
+            # decides a confirm, and the pending confirm
+            # is restated instead of vanishing into the
+            # model lane.  A direct approval_decide reply
+            # (saglyanna/manjuri/approve-all, kayam
+            # standing, nakar saglyanna) answers the
+            # pending confirms themselves; before, it
+            # cancelled every one and decided nothing.
+            _low335 = _reply.lower()
+            if re.search(
+                    r"\b(?:ho|haan|approve|manjuri|manjur|"
+                    r"sagle|sab|nakar)\b", _low335) and (
+                    "?" in _reply
+                    or re.match(
+                        r"(?:kya|agar|if|jar)\b", _low335)
+                    or re.search(
+                        r"\b(?:boli|bola|bole|mhanali|"
+                        r"mhanale|mhanala|kaha|said|says)\b",
+                        _low335)
+                    or re.search(
+                        r"\b(?:ho|haan)\s+(?:tar|toh)\b.*"
+                        r"\b(?:chalel|chalega|ka|kya)\b",
+                        _low335)):
+                return self._out(
+                    pending.parsed.intent,
+                    "Ye sawal/shart/kisi aur ki baat samjha, "
+                    "isliye kuch approve/cancel nahi kiya.\n"
+                    f"Confirm karo: {pending.summary} "
+                    "Haan ya nahi?", status="confirm")
+            # Round15 approval identity (crazy353): an
+            # except/range/fakt manjuri reply ("pahila
+            # sodun sagle manjuri", "sagle manjuri fakt
+            # pahila nahi") parsed as all-approval and the
+            # rewrite below approved the excepted/dead
+            # confirm too; only a pure all-reply rewrites,
+            # scoped replies bind below by identity.
+            if parsed.intent == "approval_decide" and not (
+                    parsed.slots.get("selector")
+                    or parsed.slots.get("index") is not None
+                    or parsed.slots.get("amount") is not None
+                    or parsed.slots.get("approval_id")
+                    or re.search(
+                        r"\b(?:sodun|fakt|sirf|keval|only|"
+                        r"except|bakiche|baaki|baki|pehla|"
+                        r"pahila|pahile|pehle|dusra|doosra|"
+                        r"teesra|tisra|shevatcha|shevatche|"
+                        r"aakhri|first|second|third|last|"
+                        r"\d+)\b", _low335)):
+                _yes335 = parsed.slots.get(
+                    "decision") == "approve"
+                _all335 = bool(
+                    parsed.slots.get("all")
+                    or parsed.slots.get("always")
+                    or "saglyanna" in _low335
+                    or "kayam" in _low335)
+                _reply = (
+                    ("sagle " if _all335 else "")
+                    + ("haan" if _yes335 else "nahi"))
             if _CLEAR_NO.fullmatch(_reply):
                 if not self._claim_pending(session, pending):
                     return self._stale_pending_out(pending)
@@ -2953,6 +5823,1037 @@ class ConversationEngine:
                         "Action ka outcome unknown hai.",
                         status="unknown")
                 return _result
+            # Approval head identity (crazy208): a reply
+            # naming its confirm ("pay wala haan", "sirf
+            # delete wala nahi", "dusra wala haan") or
+            # quantifying over all of them ("dono haan",
+            # "sab nahi", "koi nahi") binds THAT confirm.
+            # Before, the named reply cancelled the active
+            # confirm and invented a new confirm for the
+            # reply text itself; dono/sab/koi clarified.
+            # An unmatched/ambiguous name never supersedes:
+            # the active confirm is re-asked untouched.
+            # Approval surface forms (crazy228):
+            # Devanagari named replies, keval/only
+            # orders, donhi/sarva/doghe/kahi quantifiers
+            # and repeated haan bind the same confirms as
+            # their Hinglish forms; mixed named yes+no
+            # and named-yes-plus-new-clause bind each
+            # named confirm under its own identity.
+            for _dev228, _rom228 in (
+                    ("पे", "pay"), ("डिलीट", "delete"),
+                    ("वाला", "wala"), ("वाली", "wali"),
+                    ("हां", "haan"), ("हाँ", "haan"),
+                    ("नहीं", "nahi"), ("नाही", "nahi"),
+                    ("नको", "nako"), ("हो", "ho"),
+                    # Round11 (crazy283): Devanagari
+                    # ordinals/quantifiers clarified.
+                    ("पहिला", "pahila"), ("दुसरा", "dusra"),
+                    ("तिसरा", "tisra"),
+                    ("शेवटचा", "shevatcha"),
+                    ("सगळे", "sagle"), ("दोन्ही", "donhi"),
+                    # Round12 (crazy300): Devanagari
+                    # digit/ani approval lists clarified.
+                    ("१", "1"), ("२", "2"), ("३", "3"),
+                    ("४", "4"), ("आणि", "ani"),
+                    ("और", "aur"),
+                    ("एकही", "ekhi")):
+                _reply = re.sub(
+                    r"(?<!\S)" + _dev228 + r"(?!\S)",
+                    _rom228, _reply)
+            _only228 = re.fullmatch(
+                r"only\s+(.+?)\s+(yes|no|haan|nahi)"
+                r"|(.+?)\s+only\s+(yes|no|haan|nahi)",
+                _reply, flags=re.IGNORECASE)
+            if _only228:
+                _reply = ((_only228.group(1)
+                           or _only228.group(3)) + " wala "
+                          + (_only228.group(2)
+                             or _only228.group(4)))
+            if re.fullmatch(
+                    r"(haan|ho|yes)(\s+\1)+", _reply,
+                    flags=re.IGNORECASE):
+                _reply = "dono haan"
+            elif re.fullmatch(
+                    r"(nahi|nako|no)(\s+\1)+", _reply,
+                    flags=re.IGNORECASE):
+                _reply = "dono nahi"
+            # Mixed approval segments (crazy244): "sirf pay
+            # wala haan baaki nahi", "delete nako pay ho",
+            # "pehla wala haan dusra nahi", "haan lekin pay
+            # wala nahi", "nahi, sirf pay wala haan" and
+            # "delete wala bhi haan" cancelled the active
+            # confirm, invented a confirm for the reply, or
+            # clarified.  Each segment binds its own
+            # confirm (bare head = active, baaki = every
+            # still-unresolved one); any segment that does
+            # not name a live confirm falls through to the
+            # existing lanes untouched.
+            _reply244 = re.sub(
+                r"\bbhi\s+(haan|nahi|ho|nako|yes|no)\b",
+                r"\1", _reply, flags=re.IGNORECASE)
+            # Round10 approval surfaces (crazy262): nakki/
+            # approved and cancelled/rejected are yes/no,
+            # yes-first order ("yes pay no delete") binds
+            # the same names, and a bare fakt/sirf name
+            # ("fakt delete ho") is the named confirm.
+            _reply244 = re.sub(
+                r"\b(?:nakki|pakka|approved|approve|"
+                r"confirmed|confirm)\b", "haan", _reply244,
+                flags=re.IGNORECASE)
+            _reply244 = re.sub(
+                r"\b(?:cancelled|canceled|rejected|"
+                r"reject)\b", "nahi", _reply244,
+                flags=re.IGNORECASE)
+            # Round11 approval surfaces (crazy283):
+            # wala-cancel / dono-cancel-karo are no,
+            # donhi-confirm-kara is all-yes, and
+            # ekhi/kuch-bhi-nahi is none; each clarified,
+            # cancelled the active confirm or invented a
+            # confirm for the reply text itself.
+            _reply244 = re.sub(
+                r"\b(wal[ai])\s+cancel\b", r"\1 nahi",
+                _reply244, flags=re.IGNORECASE)
+            _reply244 = re.sub(
+                r"\bcancel\s+(?:karo|kara|kar do|kar)\b",
+                "nahi", _reply244, flags=re.IGNORECASE)
+            _reply244 = re.sub(
+                r"\b(haan|nahi|ho|nako|yes|no)\s+"
+                r"(?:kara|karo|kar do|kar)$", r"\1",
+                _reply244, flags=re.IGNORECASE)
+            _reply244 = re.sub(
+                r"^(?:ekhi|kuch bhi|koi bhi|kahich|kuch)"
+                r"\s+(?:nahi|nako|no)$", "koi nahi",
+                _reply244, flags=re.IGNORECASE)
+            # Round12 approval identity over three gated
+            # clauses (crazy300): a shared yes/no over an
+            # aur/ani selector list ("pehla aur teesra ho
+            # dusra nahi", "1 aur 3 confirm 2 cancel",
+            # "pahila ani tisra ho dusra nako"), a fakt
+            # list ("fakt pahila ani shevatcha ho" -- the
+            # unmentioned one is declined, never left for
+            # a later haan) and pehle-do ranges cancelled
+            # the active confirm, clarified, or queued
+            # the reply text itself.  Distribute the
+            # shared decision to each selector so every
+            # segment binds its own confirm below.
+            _reply244 = re.sub(r"\bcancel\b", "nahi",
+                               _reply244,
+                               flags=re.IGNORECASE)
+            # Round14 approval identity (crazy335):
+            # saglyanna/kayam ho is all-yes, fakt-except
+            # and bakiche except-scopes still ask the
+            # excepted confirm, te-ranges and
+            # shevatche-don bind their selectors,
+            # trailing fakt scopes the list before it,
+            # and sagle-ho-fakt-X-nahi declines X alone.
+            # Round15 approval surfaces (crazy353):
+            # manjuri/manjur is the same yes as ho and
+            # nakar the same no, in except/range/fakt and
+            # standing scopes ("dusra sodun sagle
+            # manjuri", "1 te 2 manjuri", "kayam manjuri",
+            # "hamesha ke liye ho", "sagle kayamcha ho")
+            # that clarified, cancelled every confirm, or
+            # approved the excepted one.
+            _reply244 = re.sub(
+                r"\b(?:manjuri|manjur)"
+                r"(?:\s+(?:dya|do|kara|kar))?\b",
+                "haan", _reply244, flags=re.IGNORECASE)
+            _reply244 = re.sub(
+                r"\bnakar(?:\s+(?:dya|do))?\b",
+                "nahi", _reply244, flags=re.IGNORECASE)
+            _reply244 = re.sub(
+                r"^(?:saglyanna|kayam|kayamcha|"
+                r"hamesha(?:\s+ke\s+liye)?|sagle kayam|"
+                r"sagle kayamcha|kayam sagle|"
+                r"kayamcha sagle)\s+(ho|haan|yes)$",
+                "sagle haan", _reply244, flags=re.IGNORECASE)
+            _reply244 = re.sub(
+                r"^(?:saglyanna|kayam|kayamcha|"
+                r"hamesha(?:\s+ke\s+liye)?|sagle kayam|"
+                r"sagle kayamcha|kayam sagle|"
+                r"kayamcha sagle)\s+(nahi|nako|no)$",
+                "sagle nahi", _reply244, flags=re.IGNORECASE)
+            _reply244 = re.sub(
+                r"^(?:fakt\s+)?(.+?)\s+sodun\s+"
+                r"(?:bakiche|baaki|baki)\s+"
+                r"(haan|ho|yes|nahi|nako|no)$",
+                r"\1 sodun sagle \2", _reply244,
+                flags=re.IGNORECASE)
+            _reply244 = re.sub(
+                r"^fakt\s+(.+?\s+sodun\s+sagle\s+"
+                r"(?:haan|ho|yes|nahi|nako|no))$",
+                r"\1", _reply244, flags=re.IGNORECASE)
+            _reply244 = re.sub(
+                r"^(?:sagle|bakiche|baaki|baki)\s+"
+                r"(haan|ho|yes|nahi|nako|no)\s+(.+?)\s+"
+                r"sodun$", r"\2 sodun sagle \1", _reply244,
+                flags=re.IGNORECASE)
+            _exc335 = re.fullmatch(
+                r"sagle\s+(?:ho|haan|manjuri|manjur)\s+"
+                r"fakt\s+(.+?)\s+(?:nahi|nako|no)",
+                _reply244, flags=re.IGNORECASE)
+            if _exc335:
+                _reply244 = (_exc335.group(1).strip()
+                             + " nahi, baaki haan")
+            _exc335 = re.fullmatch(
+                r"sagle\s+(?:nahi|nako|no)\s+fakt\s+"
+                r"(.+?)\s+(?:ho|haan|yes)",
+                _reply244, flags=re.IGNORECASE)
+            if _exc335:
+                _reply244 = (_exc335.group(1).strip()
+                             + " haan, baaki nahi")
+            _reply244 = re.sub(
+                r"^(.+?\s+(?:ani|aur|aani|and)\s+.+?)\s+"
+                r"fakt\s+(haan|ho|yes|nahi|nako|no)$",
+                r"fakt \1 \2", _reply244,
+                flags=re.IGNORECASE)
+            with self._lock:
+                _total335 = 1 + len(
+                    self._pending_queue.get(session) or [])
+            _ord335 = {
+                "pehla": 1, "pahila": 1, "first": 1,
+                "dusra": 2, "doosra": 2, "second": 2,
+                "teesra": 3, "tisra": 3, "third": 3,
+                "chautha": 4, "fourth": 4,
+                "shevatcha": _total335,
+                "aakhri": _total335, "last": _total335}
+            _span335 = re.fullmatch(
+                r"(\S+)\s+te\s+(\S+)\s+"
+                r"(haan|ho|yes|nahi|nako|no)",
+                _reply244, flags=re.IGNORECASE)
+            if _span335:
+                def _idx335(_tok335):
+                    _tok335 = _tok335.lower()
+                    return (int(_tok335)
+                            if _tok335.isdigit()
+                            else _ord335.get(_tok335))
+                _a335 = _idx335(_span335.group(1))
+                _b335 = _idx335(_span335.group(2))
+                if _a335 and _b335 and \
+                        1 <= _a335 <= _b335 <= _total335:
+                    _reply244 = ", ".join(
+                        f"{_i335} {_span335.group(3)}"
+                        for _i335 in range(
+                            _a335, _b335 + 1))
+            _frange335 = re.fullmatch(
+                r"fakt\s+(pehle|pahile|first|aakhri|"
+                r"akhri|shevatche|shevatcha|last)\s+"
+                r"(do|don|teen|tin|2|3)\s+"
+                r"(haan|ho|yes|nahi|nako|no)",
+                _reply244, flags=re.IGNORECASE)
+            if _frange335:
+                _n335 = {"do": 2, "don": 2, "2": 2,
+                         "teen": 3, "tin": 3, "3": 3}[
+                             _frange335.group(2).lower()]
+                if _frange335.group(1).lower() in (
+                        "pehle", "pahile", "first"):
+                    _idxs335 = list(range(1, _n335 + 1))
+                else:
+                    _idxs335 = list(range(
+                        _total335 - _n335 + 1,
+                        _total335 + 1))
+                _reply244 = ", ".join(
+                    f"{_i335} {_frange335.group(3)}"
+                    for _i335 in _idxs335) + ", baaki " + (
+                        "nahi" if _frange335.group(
+                            3).lower() in (
+                                "haan", "ho", "yes")
+                        else "haan")
+            _fakt300 = re.fullmatch(
+                r"(?:fakt|sirf|keval|only)\s+(.+?)\s+"
+                r"(haan|ho|yes|nahi|nako|no)",
+                _reply244, flags=re.IGNORECASE)
+            # Round13 (crazy317): fakt-single ("fakt
+            # dusra ho" / "fakt shevatcha ho") kept asking
+            # the rest; fakt scopes the whole decision,
+            # so the unmentioned ones decline like the
+            # fakt-list baaki above.
+            _fakt317 = _fakt300.group(1).lower().split() \
+                if _fakt300 else []
+            if _fakt300 and (re.search(
+                    r"\b(?:aur|ani|aani|and)\b",
+                    _fakt300.group(1), flags=re.IGNORECASE)
+                    or (len(_fakt317) == 1 and (
+                        _fakt317[0].isdigit()
+                        or _fakt317[0] in (
+                            "pehla", "pahila", "first",
+                            "dusra", "doosra", "second",
+                            "teesra", "tisra", "third",
+                            "chautha", "fourth",
+                            "shevatcha", "aakhri",
+                            "last")))):
+                _reply244 = (
+                    _fakt300.group(1) + " "
+                    + _fakt300.group(2) + ", baaki "
+                    + ("nahi" if _fakt300.group(2).lower()
+                       in ("haan", "ho", "yes") else "haan"))
+            def _range300(_m300):
+                _n300 = {"do": 2, "don": 2, "2": 2,
+                         "teen": 3, "tin": 3, "3": 3}[
+                             _m300.group(2).lower()]
+                if _m300.group(1).lower() in (
+                        "pehle", "pahile", "first"):
+                    _idx300 = list(range(1, _n300 + 1))
+                else:
+                    with self._lock:
+                        _total300 = 1 + len(
+                            self._pending_queue.get(
+                                session) or [])
+                    _idx300 = list(range(
+                        _total300 - _n300 + 1,
+                        _total300 + 1))
+                return ", ".join(
+                    f"{_i300} {_m300.group(3)}"
+                    for _i300 in _idx300)
+            _reply244 = re.sub(
+                r"\b(pehle|pahile|first|aakhri|akhri|"
+                r"last|shevatcha|shevatche)\s+"
+                r"(do|don|teen|tin|2|3)"
+                r"\s+(haan|ho|yes|nahi|nako|no)\b",
+                _range300, _reply244, flags=re.IGNORECASE)
+            for _pass300 in range(4):
+                _new300 = re.sub(
+                    r"(\S+)\s+(?:aur|ani|aani|and)\s+"
+                    r"(\S+)\s+(haan|ho|yes|nahi|nako|no)\b",
+                    r"\1 \3, \2 \3", _reply244,
+                    flags=re.IGNORECASE)
+                # Only an ordinal/digit selector starts
+                # the next segment: "yes pay no delete"
+                # is yes-first order, not two segments
+                # (crazy262 neighbour).
+                _new300 = re.sub(
+                    r"\b(haan|ho|yes|nahi|nako|no)\s+"
+                    r"(pehla|pahila|first|dusra|doosra|"
+                    r"second|teesra|tisra|third|chautha|"
+                    r"fourth|shevatcha|aakhri|last|\d+)\s+"
+                    r"(haan|ho|yes|nahi|nako|no)\b",
+                    r"\1, \2 \3", _new300,
+                    flags=re.IGNORECASE)
+                if _new300 == _reply244:
+                    break
+                _reply244 = _new300
+            _yf262 = re.fullmatch(
+                r"(yes|haan|ho|no|nahi|nako)\s+(\S+)\s+"
+                r"(yes|haan|ho|no|nahi|nako)\s+(\S+)",
+                _reply244, flags=re.IGNORECASE)
+            if _yf262:
+                _reply244 = (
+                    _yf262.group(2) + " wala "
+                    + _yf262.group(1) + " "
+                    + _yf262.group(4) + " wala "
+                    + _yf262.group(3))
+            _fakt262 = re.fullmatch(
+                r"(?:fakt|sirf|keval|only)\s+(.+?)\s+"
+                r"(haan|ho|yes|nahi|nako|no)",
+                _reply244, flags=re.IGNORECASE)
+            if _fakt262 and "wala" not in \
+                    _fakt262.group(1).lower() and \
+                    "baaki" not in _reply244.lower():
+                _reply244 = (_fakt262.group(1) + " wala "
+                             + _fakt262.group(2))
+            # Except-quantified approval: "pay sodun sagle
+            # nahi" / "delete sodun sagla haan" resolve
+            # every confirm except the named one; the
+            # excepted confirm still asks, untouched.
+            _exc262 = re.fullmatch(
+                r"(.+?)\s+(?:sodun|ke alawa|ke siva|"
+                r"except)\s+(?:sagle|sagla|sagli|sab|"
+                r"saare|sare|all)\s+"
+                r"(haan|nahi|ho|nako|yes|no)",
+                _reply244, flags=re.IGNORECASE)
+            if _exc262:
+                with self._lock:
+                    _all262 = [pending] + list(
+                        self._pending_queue.get(session)
+                        or [])
+                _name262 = _exc262.group(1).strip().lower()
+                _toks262 = {
+                    t for t in re.findall(
+                        r"[a-z0-9.]+", _name262)
+                    if t not in ("wala", "wali", "the")}
+                _excepted262 = [
+                    _p for _p in _all262
+                    if _toks262 and _toks262 <= set(
+                        re.findall(
+                            r"[a-z0-9.]+",
+                            str(getattr(_p, "summary", "")
+                                or "").lower()))]
+                # Round12 (crazy300): "dusra sodun sagle
+                # ho" excepts by ordinal, not by name; it
+                # clarified and resolved nothing.
+                _ord300 = {
+                    "pehla": 0, "pahila": 0, "first": 0,
+                    "dusra": 1, "doosra": 1, "second": 1,
+                    "teesra": 2, "tisra": 2, "third": 2,
+                    "chautha": 3, "fourth": 3,
+                    "shevatcha": -1, "aakhri": -1,
+                    "last": -1}.get(_name262)
+                if _ord300 is None and _name262.isdigit():
+                    _ord300 = int(_name262) - 1
+                if not _excepted262 and _ord300 is not None \
+                        and -len(_all262) <= _ord300 \
+                        < len(_all262):
+                    _excepted262 = [_all262[_ord300]]
+                if len(_excepted262) == 1 and \
+                        len(_all262) >= 2:
+                    _outs262 = []
+                    for _p262 in list(_all262):
+                        if _p262 is _excepted262[0]:
+                            continue
+                        with self._lock:
+                            _cur262 = self._pending.get(
+                                session)
+                        if _cur262 is None:
+                            break
+                        _sum262 = str(getattr(
+                            _p262, "summary", "") or "")
+                        _qm262 = re.search(
+                            r"'([^']+)'", _sum262)
+                        _goal262 = (_qm262.group(1)
+                                    if _qm262 else _sum262)
+                        _canon262 = (_goal262 + " wala "
+                                     + _exc262.group(2))
+                        _out262 = self._resolve_pending(
+                            session, _cur262, _canon262,
+                            self._parse(_canon262))
+                        _outs262.append(str(
+                            _out262.get("answer") or ""))
+                    with self._lock:
+                        _left262 = self._pending.get(session)
+                    _ans262 = "\n".join(_outs262)
+                    if _left262 is not None and \
+                            "Confirm karo" not in _ans262:
+                        # The excepted confirm still asks
+                        # under its own identity (crazy300).
+                        _ans262 += (
+                            "\nConfirm karo: "
+                            + str(getattr(
+                                _left262, "summary", "")
+                                or "") + " Haan ya nahi?")
+                    return self._out(
+                        pending.parsed.intent, _ans262,
+                        status=("confirm"
+                                if _left262 is not None
+                                else "done"))
+            # Except-plus-named approval (crazy283):
+            # "pay wala sodun delete ho" cancelled the
+            # active confirm and invented a confirm for
+            # the reply; the named confirm binds its own
+            # decision, the excepted one still asks.
+            _exn283 = re.fullmatch(
+                r"(.+?)\s+(?:sodun|ke alawa|ke siva|"
+                r"except)\s+(.+?)\s+"
+                r"(haan|nahi|ho|nako|yes|no)",
+                _reply244, flags=re.IGNORECASE)
+            if _exn283 and not re.search(
+                    r"\b(?:sagle|sagla|sab|saare|all)\b",
+                    _exn283.group(2), flags=re.IGNORECASE):
+                with self._lock:
+                    _all283 = [pending] + list(
+                        self._pending_queue.get(session)
+                        or [])
+                def _bind283(_name283):
+                    _toks283 = {
+                        t for t in re.findall(
+                            r"[a-z0-9.]+", _name283.lower())
+                        if t not in ("wala", "wali", "the")}
+                    _hits283 = [
+                        _p for _p in _all283
+                        if _toks283 and _toks283 <= set(
+                            re.findall(
+                                r"[a-z0-9.]+",
+                                str(getattr(
+                                    _p, "summary", "")
+                                    or "").lower()))]
+                    return (_hits283[0]
+                            if len(_hits283) == 1 else None)
+                _exc283 = _bind283(_exn283.group(1))
+                _named283 = _bind283(_exn283.group(2))
+                if _exc283 is not None and \
+                        _named283 is not None and \
+                        _exc283 is not _named283:
+                    with self._lock:
+                        _cur283 = self._pending.get(session)
+                    _canon283 = (_exn283.group(2).strip()
+                                 + " wala "
+                                 + _exn283.group(3))
+                    _out283 = self._resolve_pending(
+                        session, _cur283, _canon283,
+                        self._parse(_canon283))
+                    with self._lock:
+                        _left283 = self._pending.get(session)
+                    _ans283 = str(_out283.get("answer") or "")
+                    if _left283 is not None and \
+                            "Confirm karo" not in _ans283:
+                        _ans283 += (
+                            "\nConfirm karo: "
+                            + str(getattr(
+                                _left283, "summary", "")
+                                or "") + " Haan ya nahi?")
+                    return self._out(
+                        pending.parsed.intent, _ans283,
+                        status=("confirm"
+                                if _left283 is not None
+                                else "done"))
+            _reply = _reply244
+            _segs244 = [
+                _seg.strip() for _seg in re.split(
+                    r",|\s+(?:aur|ani|aani|and|lekin|"
+                    r"magar|parantu|but)\s+",
+                    _reply244, flags=re.IGNORECASE)
+                if _seg.strip()]
+            if len(_segs244) < 2:
+                _found244 = re.findall(
+                    r"(?:sirf\s+|keval\s+|fakt\s+)?[\w.]+\s+"
+                    r"wal[ai]\s+(?:haan|nahi|ho|nako|"
+                    r"yes|no)|baaki(?:\s+sab)?\s+"
+                    r"(?:haan|nahi|ho|nako)|\w+\s+"
+                    r"(?:nako|ho|nahi|haan|yes|no)\b",
+                    _reply244, flags=re.IGNORECASE)
+                if len(_found244) >= 2 and " ".join(
+                        _found244).lower() == " ".join(
+                        _reply244.split()).lower():
+                    _segs244 = _found244
+            if len(_segs244) >= 2:
+                with self._lock:
+                    _all244 = [pending] + list(
+                        self._pending_queue.get(session)
+                        or [])
+                _sums244 = [
+                    str(getattr(_p, "summary", "") or "")
+                    .lower() for _p in _all244]
+                _ords244 = (
+                    "pehla", "pahila", "first", "dusra",
+                    "doosra", "second", "teesra", "tisra",
+                    "third", "chautha", "fourth",
+                    "shevatcha", "aakhri", "last")
+                _plan244 = []
+                _valid244 = True
+                for _seg244 in _segs244:
+                    _low244 = _seg244.lower()
+                    _m244 = re.fullmatch(
+                        r"(haan|han|ha|yes|yeah|ho|ok|"
+                        r"nahi|nahin|no|nako)", _low244)
+                    if _m244:
+                        _plan244.append(
+                            ("__active__", _m244.group(1)))
+                        continue
+                    _m244 = re.fullmatch(
+                        r"(?:baaki|baki|rest)(?:\s+sab)?\s+"
+                        r"(haan|nahi|ho|nako|yes|no)",
+                        _low244)
+                    if _m244:
+                        _plan244.append(
+                            ("__baaki__", _m244.group(1)))
+                        continue
+                    _m244 = re.fullmatch(
+                        r"(?:sirf\s+|keval\s+|only\s+|"
+                        r"fakt\s+)?(.+?)\s+wal[ai]\s+"
+                        r"(haan|han|ha|yes|yeah|ho|ok|"
+                        r"nahi|nahin|no|nako)", _low244) or \
+                        re.fullmatch(
+                            r"(.+?)\s+"
+                            r"(haan|nahi|ho|nako|yes|no)",
+                            _low244)
+                    if not _m244:
+                        _valid244 = False
+                        break
+                    _name244 = _m244.group(1).strip()
+                    _yn244 = _m244.group(2)
+                    if _name244 in _ords244 or \
+                            _name244.isdigit():
+                        # Bind the ordinal to its confirm
+                        # NOW: resolving pehla first shifts
+                        # the queue, so a later dusra would
+                        # point past the remaining confirms.
+                        # Round12 (crazy300): digit
+                        # selectors bind the same confirms.
+                        _idx244 = {
+                            "pehla": 0, "pahila": 0,
+                            "first": 0, "dusra": 1,
+                            "doosra": 1, "second": 1,
+                            "teesra": 2, "tisra": 2,
+                            "third": 2, "chautha": 3,
+                            "fourth": 3}.get(_name244)
+                        if _idx244 is None and \
+                                _name244.isdigit():
+                            _idx244 = int(_name244) - 1
+                        if _idx244 is None:
+                            _idx244 = len(_all244) - 1
+                        if not 0 <= _idx244 < len(_all244):
+                            _valid244 = False
+                            break
+                        _sum244 = str(getattr(
+                            _all244[_idx244], "summary", "")
+                            or "")
+                        _qm244 = re.search(
+                            r"'([^']+)'", _sum244)
+                        _goal244 = (_qm244.group(1)
+                                    if _qm244 else _sum244)
+                        _plan244.append(
+                            (_goal244 + " wala " + _yn244,
+                             None))
+                        continue
+                    _toks244 = {
+                        t for t in re.findall(
+                            r"[a-z0-9.]+", _name244)
+                        if t not in ("sirf", "keval",
+                                     "only", "fakt", "the")}
+                    if not _toks244 or not any(
+                            _toks244 <= set(re.findall(
+                                r"[a-z0-9.]+", _sum244))
+                            for _sum244 in _sums244):
+                        _valid244 = False
+                        break
+                    _plan244.append(
+                        (_name244 + " wala " + _yn244,
+                         None))
+                if _valid244 and any(
+                        _kind244 != "__active__"
+                        for _kind244, _ in _plan244):
+                    _outs244 = []
+                    for _kind244, _yn244 in _plan244:
+                        if _kind244 == "__baaki__":
+                            # Every confirm still
+                            # unresolved at this point,
+                            # each under its own name.
+                            while True:
+                                with self._lock:
+                                    _cur244 = \
+                                        self._pending.get(
+                                            session)
+                                if _cur244 is None:
+                                    break
+                                _sum244 = str(getattr(
+                                    _cur244, "summary", "")
+                                    or "")
+                                _qm244 = re.search(
+                                    r"'([^']+)'", _sum244)
+                                _goal244 = (
+                                    _qm244.group(1)
+                                    if _qm244 else _sum244)
+                                _canon244 = (
+                                    _goal244 + " wala "
+                                    + _yn244)
+                                _out244 = \
+                                    self._resolve_pending(
+                                        session, _cur244,
+                                        _canon244,
+                                        self._parse(
+                                            _canon244))
+                                _outs244.append(str(
+                                    _out244.get("answer")
+                                    or ""))
+                            continue
+                        with self._lock:
+                            _cur244 = self._pending.get(
+                                session)
+                        if _cur244 is None:
+                            break
+                        _canon244 = (
+                            _yn244 if _kind244
+                            == "__active__" else _kind244)
+                        _out244 = self._resolve_pending(
+                            session, _cur244, _canon244,
+                            self._parse(_canon244))
+                        _outs244.append(str(
+                            _out244.get("answer") or ""))
+                    with self._lock:
+                        _left244 = self._pending.get(
+                            session)
+                    return self._out(
+                        pending.parsed.intent,
+                        "\n".join(_outs244),
+                        status=("confirm"
+                                if _left244 is not None
+                                else "done"))
+            _segs228 = re.findall(
+                r"([^,]+?)\s+wala\s+"
+                r"(haan|nahi|nako|ho|yes|no)"
+                r"(?=,|\s+\S+\s+wala\b|\s*$)",
+                _reply, flags=re.IGNORECASE)
+            if len(_segs228) >= 2:
+                with self._lock:
+                    _all228 = [pending] + list(
+                        self._pending_queue.get(session)
+                        or [])
+                _sums228 = [
+                    str(getattr(_p, "summary", "") or "")
+                    .lower() for _p in _all228]
+                _valid228 = True
+                for _name228, _yn228 in _segs228:
+                    _toks228 = {
+                        t for t in re.findall(
+                            r"[a-z0-9.]+",
+                            _name228.lower())
+                        if t not in ("sirf", "keval",
+                                     "only", "fakt",
+                                     "the", "wala")}
+                    if not any(
+                            _toks228 and _toks228 <= set(
+                                re.findall(
+                                    r"[a-z0-9.]+", _sum228))
+                            for _sum228 in _sums228):
+                        _valid228 = False
+                if not _valid228:
+                    return self._out(
+                        pending.parsed.intent,
+                        "Wo wala confirm nahi mila, kuch "
+                        "approve/cancel nahi kiya.\n"
+                        f"Confirm karo: {pending.summary} "
+                        "Haan ya nahi?",
+                        status="confirm")
+                _outs228 = []
+                _cur228 = pending
+                for _name228, _yn228 in _segs228:
+                    _seg228 = (_name228.strip()
+                               + " wala " + _yn228)
+                    _out228 = self._resolve_pending(
+                        session, _cur228, _seg228,
+                        self._parse(_seg228))
+                    _outs228.append(str(
+                        _out228.get("answer") or ""))
+                    with self._lock:
+                        _cur228 = self._pending.get(
+                            session)
+                    if _cur228 is None:
+                        break
+                return self._out(
+                    pending.parsed.intent,
+                    "\n".join(_outs228),
+                    status=("confirm" if _cur228 is not None
+                            else "done"))
+            _tail228 = re.fullmatch(
+                r"(.+?\s+wala\s+"
+                r"(?:haan|nahi|nako|ho|yes|no))"
+                r"\s+(?:aur|ani|aani|and|mag|phir|then)"
+                r"\s+(.+)", _reply, flags=re.IGNORECASE)
+            if _tail228:
+                _name228 = _tail228.group(1)
+                _toks228 = {
+                    t for t in re.findall(
+                        r"[a-z0-9.]+", _name228.lower())
+                    if t not in ("sirf", "keval", "only",
+                                 "fakt", "the", "wala",
+                                 "haan", "nahi", "nako",
+                                 "ho", "yes", "no")}
+                with self._lock:
+                    _all228 = [pending] + list(
+                        self._pending_queue.get(session)
+                        or [])
+                if any(_toks228 and _toks228 <= set(
+                        re.findall(
+                            r"[a-z0-9.]+",
+                            str(getattr(_p, "summary", "")
+                                or "").lower()))
+                        for _p in _all228):
+                    # New clause first: a gated tail queues
+                    # behind the existing confirms via
+                    # _set_pending, never jumps them.
+                    _rest228 = _tail228.group(2).strip()
+                    _multi228 = self._multi_intent(
+                        _rest228, session)
+                    if _multi228 is not None:
+                        _rest_out228 = _multi228
+                    else:
+                        _rp228 = self._parse(_rest228)
+                        _rest_out228 = self._dispatch(
+                            _rp228, session=session,
+                            source="interruption",
+                            original=_rest228)
+                    _named_out228 = self._resolve_pending(
+                        session, pending, _name228,
+                        self._parse(_name228))
+                    _agg228 = dict(_named_out228)
+                    _agg228["answer"] = (
+                        str(_rest_out228.get("answer")
+                            or "") + "\n"
+                        + str(_named_out228.get("answer")
+                              or ""))
+                    return _agg228
+            _id208 = re.fullmatch(
+                r"(?:sirf\s+|keval\s+|only\s+|fakt\s+)?"
+                r"(.+?)\s+"
+                r"(?:wala|wali|wale)\s+"
+                r"(haan|han|ha|yes|yeah|ho|ok|nahi|nahin|"
+                r"no|nako)",
+                _reply, flags=re.IGNORECASE) or \
+                re.fullmatch(
+                    r"(dono|donhi|sarva|doghe|kahi|sab|"
+                    r"sagle|sagla|sagli|both|all|koi|"
+                    r"pehla|pahila|first|dusra|doosra|"
+                    r"second|teesra|tisra|third|chautha|"
+                    r"fourth)\s+"
+                    r"(haan|han|ha|yes|yeah|ho|ok|nahi|"
+                    r"nahin|no|nako)",
+                    _reply, flags=re.IGNORECASE)
+            if _id208:
+                _sel208 = _id208.group(1).strip().lower()
+                _yes208 = _id208.group(2).lower() in (
+                    "haan", "han", "ha", "yes", "yeah",
+                    "ho", "ok")
+                with self._lock:
+                    _queue208 = list(
+                        self._pending_queue.get(session)
+                        or [])
+                _all208 = [pending] + _queue208
+                _ord208 = {
+                    "pehla": 0, "pahila": 0, "first": 0,
+                    "dusra": 1, "doosra": 1, "second": 1,
+                    "teesra": 2, "tisra": 2, "third": 2,
+                    "chautha": 3, "fourth": 3}
+                if _sel208 in ("shevatcha", "shevatchi",
+                               "shevtacha", "aakhri",
+                               "akhri", "last"):
+                    _targets208 = [_all208[-1]]
+                elif _sel208.isdigit():
+                    _idx208 = int(_sel208) - 1
+                    _targets208 = (
+                        [_all208[_idx208]]
+                        if 0 <= _idx208 < len(_all208)
+                        else [])
+                elif _sel208 in ("dono", "donhi", "sarva",
+                                 "doghe", "sab", "sagle",
+                                 "sagla", "sagli", "both",
+                                 "all", "koi") or (
+                        _sel208 == "kahi"
+                        and not _yes208):
+                    _targets208 = list(_all208)
+                elif _sel208 in _ord208:
+                    _idx208 = _ord208[_sel208]
+                    _targets208 = (
+                        [_all208[_idx208]]
+                        if _idx208 < len(_all208) else [])
+                else:
+                    _toks208 = {
+                        t for t in re.findall(
+                            r"[a-z0-9.]+", _sel208)
+                        if t not in ("wala", "wali", "sirf",
+                                     "only", "fakt", "the")}
+                    _targets208 = [
+                        _p for _p in _all208
+                        if _toks208 and _toks208 <= set(
+                            re.findall(
+                                r"[a-z0-9.]+",
+                                str(getattr(
+                                    _p, "summary", "")
+                                    or "").lower()))]
+                if len(_targets208) != 1 and not (
+                        _sel208 in ("dono", "donhi",
+                                    "sarva", "doghe",
+                                    "kahi", "sab", "sagle",
+                                    "sagla", "sagli", "both",
+                                    "all", "koi")
+                        and _targets208):
+                    return self._out(
+                        pending.parsed.intent,
+                        f"'{_sel208} wala' confirm nahi "
+                        "mila, kuch approve/cancel nahi "
+                        f"kiya.\nConfirm karo: "
+                        f"{pending.summary} Haan ya nahi?",
+                        status="confirm")
+                _answers208 = []
+                _status208 = "cancelled"
+                for _target208 in _targets208:
+                    if _target208 is pending:
+                        if not self._claim_pending(
+                                session, pending):
+                            return self._stale_pending_out(
+                                pending)
+                    else:
+                        with self._lock:
+                            _q208 = self._pending_queue.get(
+                                session) or []
+                            if _target208 in _q208:
+                                _q208.remove(_target208)
+                            if not _q208:
+                                self._pending_queue.pop(
+                                    session, None)
+                    if _yes208:
+                        if self._killed() and \
+                                _target208.parsed.intent \
+                                not in ("kill_reset",):
+                            _answers208.append(
+                                "Kill switch tripped "
+                                "meanwhile; not done.")
+                            _status208 = "killed"
+                            continue
+                        if not callable(getattr(
+                                _target208, "action", None)):
+                            _answers208.append(
+                                "Confirm ka action missing "
+                                "hai; kuch nahi kiya.")
+                            _status208 = "error"
+                            continue
+                        _res208 = _target208.action()
+                        if isinstance(_res208, dict):
+                            _answers208.append(str(
+                                _res208.get("answer") or ""))
+                            if _res208.get("status") not in (
+                                    None, "done"):
+                                _status208 = _res208["status"]
+                            elif _status208 == "cancelled":
+                                _status208 = "done"
+                        else:
+                            _answers208.append(
+                                "Action ka outcome unknown "
+                                "hai.")
+                            _status208 = "unknown"
+                    else:
+                        _answers208.append(
+                            "Cancelled. Kuch nahi kiya."
+                            + self._run_on_cancel(
+                                _target208))
+                if pending not in _targets208:
+                    # Named a queued confirm: the active
+                    # one still asks, untouched.
+                    _answers208.append(
+                        f"Confirm karo: {pending.summary} "
+                        "Haan ya nahi?")
+                    _status208 = "confirm"
+                return self._out(
+                    pending.parsed.intent,
+                    "\n".join(_answers208),
+                    status=_status208)
+            # A yes/no head carrying its own new clause
+            # (crazy189): "haan, calculator kholo" cancelled
+            # the pending confirm, queued the whole reply as
+            # a goal, and dropped any queued second confirm
+            # with it; "nahi, calculator kholo" resolved the
+            # first but likewise killed the second.  The
+            # head binds only the pending confirm; the rest
+            # is a fresh clause under its clean identity
+            # (its own gate if gated), and queued confirms
+            # survive to be asked next, each with its own
+            # approval.  "instead" keeps the supersede lane:
+            # that is a replacement, not an addition.
+            _head189 = re.match(
+                r"(?P<head>haan|han|ha|yes|yeah|yep|ok|okay|"
+                r"ho|bilkul|sure|theek hai|thik hai|हाँ|हां|"
+                r"हो|ठीक है|nahi|nahin|no|nako|नाही|नहीं|"
+                r"नको|mat karo|rehne do)"
+                r"(?:\s*[,;]\s*|\s+(?:aur|and|ani|aani|mag|"
+                r"phir|then|lekin|parantu|parant|but|par|"
+                r"pan|आणि|और|फिर|मग|लेकिन|परंतु)\s+|\s+)"
+                r"(?P<rest>.+)$", _reply, flags=re.IGNORECASE)
+            if _head189 and not re.search(
+                    r"\binstead\b", _head189.group("rest"),
+                    flags=re.IGNORECASE):
+                _rest189 = _head189.group("rest").strip(
+                    " ,;.!?")
+                _yes189 = _head189.group("head").lower() in (
+                    "haan", "han", "ha", "yes", "yeah", "yep",
+                    "ok", "okay", "ho", "bilkul", "sure",
+                    "theek hai", "thik hai", "हाँ", "हां",
+                    "हो", "ठीक है")
+                _rpart189 = self._parse(_rest189)
+                _sub189 = _rpart189.intent not in (
+                    "confirm_yes", "confirm_no", "cancel") \
+                    and _rpart189.confidence >= 0.7 \
+                    and _rpart189.slots.get(
+                        "answer_intent") != "clarify_unknown"
+                if _sub189 and len(_rest189.split()) >= 2:
+                    if not self._claim_pending(
+                            session, pending):
+                        return self._stale_pending_out(pending)
+                    if _yes189:
+                        if self._killed() and \
+                                pending.parsed.intent not in (
+                                    "kill_reset",):
+                            return self._out(
+                                pending.parsed.intent,
+                                "Kill switch tripped "
+                                "meanwhile; not done.",
+                                status="killed")
+                        if not callable(getattr(
+                                pending, "action", None)):
+                            return self._out(
+                                pending.parsed.intent,
+                                "Confirm ka action missing "
+                                "hai; kuch nahi kiya.",
+                                status="error")
+                        _first189 = pending.action()
+                        if not isinstance(_first189, dict):
+                            return self._out(
+                                pending.parsed.intent,
+                                "Action ka outcome unknown "
+                                "hai.", status="unknown")
+                    else:
+                        _first189 = self._out(
+                            pending.parsed.intent,
+                            "Cancelled. Kuch nahi kiya."
+                            + self._run_on_cancel(pending),
+                            status="cancelled")
+                    # Queued confirms keep their order
+                    # (crazy228): "haan aur delete
+                    # report.txt" installed the new gated
+                    # clause as active, jumping the queued
+                    # pay confirm.  Promote the queue head
+                    # first so the new clause queues
+                    # behind it.
+                    _promoted189 = None
+                    with self._lock:
+                        _q189 = self._pending_queue.get(
+                            session) or []
+                        if _q189 and session not in \
+                                self._pending:
+                            _next189 = _q189.pop(0)
+                            if not _q189:
+                                self._pending_queue.pop(
+                                    session, None)
+                            _next189.created = self.clock()
+                            self._pending[session] = \
+                                _next189
+                            _promoted189 = _next189
+                    _multi189 = self._multi_intent(
+                        _rest189, session)
+                    if _multi189 is not None:
+                        _rest_out189 = _multi189
+                    elif _rpart189.needs or \
+                            _rpart189.ambiguous:
+                        self._set_pending(session, Pending(
+                            "clarify", _rpart189,
+                            _rpart189.ambiguous,
+                            created=self.clock()))
+                        _rest_out189 = self._out(
+                            _rpart189.intent,
+                            _rpart189.ambiguous,
+                            status="clarify",
+                            needs=_rpart189.needs)
+                    else:
+                        _rest_out189 = self._dispatch(
+                            _rpart189, session=session,
+                            source="interruption",
+                            original=_rest189)
+                    _agg189 = dict(_rest_out189)
+                    if _rpart189.intent == "operator_task" or \
+                            "Queued:" in str(
+                                _rest_out189.get("answer")
+                                or ""):
+                        _agg189["intent"] = "operator_task"
+                    _agg189["answer"] = (
+                        str(_first189.get("answer") or "")
+                        + "\n"
+                        + str(_rest_out189.get("answer")
+                              or ""))
+                    if _promoted189 is not None:
+                        _agg189["answer"] += (
+                            "\nConfirm karo: "
+                            + str(_promoted189.summary)
+                            + " Haan ya nahi?")
+                        _agg189["status"] = "confirm"
+                    if _rest_out189.get("status") in (
+                            "confirm", "clarify", "partial",
+                            "failed", "error", "unknown"):
+                        _agg189["status"] = \
+                            _rest_out189["status"]
+                    elif _promoted189 is not None:
+                        _agg189["status"] = "confirm"
+                    elif _first189.get("status") == \
+                            "waiting_approval":
+                        _agg189["status"] = "waiting_approval"
+                    return _agg189
             # Read-only interruption answers, confirm stays pending
             # (never silently dropped, A-Medium).  An explicit
             # new instruction in answer clothing (negated_noop,
@@ -2986,6 +6887,21 @@ class ConversationEngine:
                 note = (f"Previous confirm cancelled, kuch nahi "
                         f"kiya: {pending.summary}"
                         f"{self._run_on_cancel(pending)}\n")
+                # A correction reply ("nahi report.txt
+                # delete karo") supersedes with its rest:
+                # dispatching the whole text kept "nahi" in
+                # the goal and, for delete, lost the
+                # approval gate entirely (crazy143).
+                _cm = re.match(
+                    r"(?:nahi|nahin|no|actually|नहीं|नाही)"
+                    r"[, ]+(.+)$",
+                    text.strip(), flags=re.IGNORECASE)
+                if _cm:
+                    _rest = _cm.group(1).strip()
+                    _rpart = self._parse(_rest)
+                    if _rpart.intent not in _CONTROL and \
+                            _rpart.confidence >= 0.75:
+                        parsed, text = _rpart, _rest
                 if parsed.needs or parsed.ambiguous:
                     with self._lock:
                         self._pending[session] = Pending(
@@ -3071,8 +6987,10 @@ class ConversationEngine:
             result = dict(self._dispatch(
                 parsed, session=session, source="interruption",
                 original=text))
-            result["answer"] += (
-                f"\n(Still pending: {pending.question})")
+            if parsed.slots.get("answer_intent") != \
+                    "secret_refused":
+                result["answer"] += (
+                    f"\n(Still pending: {pending.question})")
             result["pending_preserved"] = True
             return result
         # Clarify: merge the answer into the pending parse.
@@ -3234,7 +7152,13 @@ class ConversationEngine:
                     hour = when["hour"] % 12
                 else:
                     return None
-                base = datetime.fromtimestamp(self.clock(), self._tz()).replace(
+                # Named zone survives the AM/PM answer
+                # (crazy154): wall time in THAT zone, the
+                # relative date still the profile date.
+                _zone154 = tzinfo_for(when.get("tz_name")) \
+                    or self._tz()
+                base = datetime.fromtimestamp(
+                    self.clock(), _zone154).replace(
                     hour=hour, minute=when["minute"], second=0,
                     microsecond=0)
                 if base.timestamp() <= self.clock():
@@ -3283,11 +7207,13 @@ class ConversationEngine:
                     slots["when"] = {"kind": "once",
                                      "run_at": _cand.timestamp()}
                 elif type(when.get("day_offset")) is int:
-                    _cand = datetime.fromtimestamp(
-                        self.clock(), self._tz()).replace(
-                            hour=hour, minute=when["minute"],
-                            second=0, microsecond=0) + timedelta(
-                                days=when["day_offset"])
+                    _pdate154 = (datetime.fromtimestamp(
+                        self.clock(), self._tz()).date()
+                        + timedelta(days=when["day_offset"]))
+                    _cand = datetime(
+                        _pdate154.year, _pdate154.month,
+                        _pdate154.day, hour, when["minute"],
+                        tzinfo=_zone154)
                     slots["when"] = {"kind": "once",
                                      "run_at": _cand.timestamp()}
                 else:
@@ -3296,6 +7222,10 @@ class ConversationEngine:
                 # Before-event offset survives the AM/PM
                 # answer (crazy45): fire before the event,
                 # not at it.
+                if when.get("tz_name"):
+                    slots["when"] = {
+                        **slots["when"],
+                        "tz_name": when["tz_name"]}
                 _off45 = when.get("offset_seconds")
                 if _off45 and slots["when"].get("kind") == "once":
                     slots["when"] = {
@@ -3674,6 +7604,19 @@ class ConversationEngine:
             else:
                 targets = targets[:1]
         if not targets:
+            if parsed.slots.get("scope") == "all" and \
+                    action in ("pause", "resume") and \
+                    parsed.slots.get("vague_scope") is not True:
+                # All-work pause/resume with no live task is
+                # global control (scheduled/background work
+                # still holds), not an idle shrug (crazy210:
+                # Devanagari all-work pause reported no task
+                # and never paused).
+                _p = Parsed(action, raw=parsed.raw,
+                            confidence=0.97)
+                return self._dispatch(
+                    _p, session=session, source="chat",
+                    original=parsed.raw)
             if parsed.slots.get("vague_scope") is True:
                 # "sab kuch band kar do" with nothing
                 # running may mean close all apps: ask
@@ -3940,6 +7883,7 @@ class ConversationEngine:
                     f"- [{mark}] {item['label']}: {item['next']}")
             answer += "\n" + "\n".join(lines)
         return self._out("status", answer, state=state,
+                         answer_intent="status",
                          daemon=dstatus, orb=panel.orb_state.value,
                          active_tasks=len(active),
                          pending_approvals=len(approvals),
@@ -4157,6 +8101,44 @@ class ConversationEngine:
             _cands = [j for j in jobs
                       if j.status == "active"
                       and j.next_run is not None]
+            _scope154 = parsed.slots.get("scope")
+            if _scope154 in ("alarm", "timer"):
+                _cands = [j for j in _cands
+                          if _scope154 in j.goal.lower()]
+            elif _scope154 == "reminder":
+                _cands = [j for j in _cands
+                          if "alarm" not in j.goal.lower()
+                          and "timer" not in j.goal.lower()]
+            if parsed.slots.get("all"):
+                # Skip-all in scope (crazy154): every
+                # active job in noun scope skips one
+                # occurrence; other scopes untouched.
+                if not _cands:
+                    return self._out(
+                        "schedule_edit",
+                        "Skip karne ke liye koi matching "
+                        "reminder nahi hai.",
+                        status="clarify")
+                _done154 = []
+                for _j154 in list(_cands):
+                    _u154 = None
+                    for _ in range(max(1, min(30, int(
+                            parsed.slots.get(
+                                "skip_count") or 1)))):
+                        _u154 = self.panel.scheduler \
+                            .skip_next(_j154.id)
+                        if _u154 is None or \
+                                _u154.status == "done":
+                            break
+                    if _u154 is not None:
+                        _done154.append(
+                            self._safe_goal(_j154))
+                return self._out(
+                    "schedule_edit",
+                    f"Skipped next {len(_done154)} "
+                    "job(s): " + ", ".join(
+                        f"'{g}'" for g in _done154) + ".",
+                    count=len(_done154))
             _ord_job, _is_ord = self._ordinal_job(_sel, _cands)
             if _is_ord:
                 _cands = [_ord_job] if _ord_job else []
@@ -4207,6 +8189,20 @@ class ConversationEngine:
             _sel = (parsed.slots.get("selector")
                     or "").strip().lower()
             _jid = parsed.slots.get("job_id")
+            _pscope154 = parsed.slots.get("scope")
+            if not parsed.slots.get("all") and \
+                    _pscope154 in ("alarm", "timer",
+                                   "reminder"):
+                if _pscope154 in ("alarm", "timer"):
+                    _cands = [j for j in _cands
+                              if _pscope154
+                              in j.goal.lower()]
+                else:
+                    _cands = [j for j in _cands
+                              if "alarm"
+                              not in j.goal.lower()
+                              and "timer"
+                              not in j.goal.lower()]
             if parsed.slots.get("all"):
                 # All in noun scope (crazy110): reminders
                 # exclude alarm/timer goals, exactly like
@@ -4239,6 +8235,41 @@ class ConversationEngine:
                     f"{len(_done110)} job(s): "
                     + ", ".join(f"'{g}'" for g in _done110)
                     + ".", count=len(_done110))
+            if parsed.slots.get("selectors"):
+                # Two named (crazy154): exact identity for
+                # each; a missing/ambiguous name clarifies
+                # with NO partial pause/resume.
+                _targets154 = []
+                for _sel154 in parsed.slots["selectors"]:
+                    _m154 = self._exact_goal_first(
+                        [j for j in _cands if all(
+                            t in j.goal.lower()
+                            for t in
+                            _sel154.lower().split())],
+                        _sel154)
+                    if len(_m154) != 1:
+                        return self._out(
+                            "schedule_edit",
+                            f"'{_sel154}' naam ka koi "
+                            f"{_want} reminder nahi hai.",
+                            status="clarify")
+                    if _m154[0] not in _targets154:
+                        _targets154.append(_m154[0])
+                _done154 = []
+                for _j154 in _targets154:
+                    _u154 = (
+                        self.panel.scheduler.pause(_j154.id)
+                        if _action == "pause" else
+                        self.panel.scheduler.resume(_j154.id))
+                    if _u154 is not None:
+                        _done154.append(
+                            self._safe_goal(_j154))
+                return self._out(
+                    "schedule_edit",
+                    f"{_action.capitalize()}d "
+                    f"{len(_done154)} job(s): "
+                    + ", ".join(f"'{g}'" for g in _done154)
+                    + ".", count=len(_done154))
             if _jid:
                 _cands = [j for j in _cands if j.id == _jid]
             elif _sel:
@@ -4247,9 +8278,10 @@ class ConversationEngine:
                 if _is_ord:
                     _cands = [_ord_job] if _ord_job else []
                 else:
-                    _cands = [j for j in _cands if all(
-                        t in j.goal.lower()
-                        for t in _sel.split())]
+                    _cands = self._exact_goal_first(
+                        [j for j in _cands if all(
+                            t in j.goal.lower()
+                            for t in _sel.split())], _sel)
             if not _cands:
                 return self._out(
                     "schedule_edit",
@@ -4285,6 +8317,48 @@ class ConversationEngine:
                         + ".")
             return self._out("schedule_edit", _msg,
                              job=_updated.to_dict())
+        if _action == "rename":
+            # Rename in place (crazy231): goal identity
+            # changes, time/recurrence untouched; a missing
+            # or ambiguous selector clarifies, never a
+            # duplicate job under the new name.
+            _rsel = (parsed.slots.get("selector")
+                     or "").strip().lower()
+            _rnew = (parsed.slots.get("new_goal")
+                     or "").strip()
+            _alias231 = {
+                "जिम": "gym", "gym": "जिम",
+                "दवा": "dawa", "dawa": "दवा",
+                "दवाई": "dawai", "dawai": "दवाई"}
+            _rcands = self._exact_goal_first(
+                [j for j in jobs if _rsel and all(
+                    t in j.goal.lower()
+                    or _alias231.get(t, t) in j.goal.lower()
+                    for t in _rsel.split())], _rsel)
+            if not _rnew or len(_rcands) != 1:
+                return self._out(
+                    "schedule_edit",
+                    "Kaunsa reminder rename karun? Naam "
+                    "clear bolo.", status="clarify")
+            try:
+                _rupd = self.panel.scheduler.update(
+                    _rcands[0].id, goal=_rnew)
+            except ValueError as exc:
+                return self._out(
+                    "schedule_edit",
+                    f"Rename nahi hua: {exc}.",
+                    status="clarify")
+            if _rupd is None:
+                return self._out(
+                    "schedule_edit",
+                    "Rename karne ke liye koi matching "
+                    "reminder nahi hai.", status="clarify")
+            return self._out(
+                "schedule_edit",
+                f"Renamed '{_rcands[0].goal}' to "
+                f"'{_rupd.goal}' -- next run "
+                + self._fmt_ts(_rupd.next_run) + ".",
+                job=_rupd.to_dict())
         _snooze = parsed.slots.get("snooze_seconds")
         if _snooze:
             _sel = (parsed.slots.get("selector")
@@ -4315,6 +8389,8 @@ class ConversationEngine:
                         or _alias125.get(t, t)
                         in j.goal.lower()
                         for t in _sel.split())]
+                    _cands = self._exact_goal_first(
+                        _cands, _sel)
             if parsed.slots.get("all"):
                 # Snooze-all in noun scope (crazy134):
                 # every timed job in scope shifts; alarm/
@@ -4337,8 +8413,8 @@ class ConversationEngine:
                 _done134 = []
                 for _j134 in _cands:
                     try:
-                        _u134 = self.panel.scheduler.snooze(
-                            _j134.id, int(_snooze))
+                        _u134 = self.panel.scheduler \
+                            .shift_next(_j134.id, int(_snooze))
                     except ValueError:
                         _u134 = None
                     if _u134 is not None:
@@ -4376,7 +8452,7 @@ class ConversationEngine:
             # recurrence itself survives (converting to a
             # one-shot killed daily/yearly jobs after firing).
             try:
-                _updated = self.panel.scheduler.snooze(
+                _updated = self.panel.scheduler.shift_next(
                     _job.id, int(_snooze))
             except ValueError as exc:
                 return self._out(
@@ -4388,7 +8464,8 @@ class ConversationEngine:
                     "schedule_edit",
                     "Snooze karne ke liye koi timed reminder "
                     "nahi hai.", status="clarify")
-            _verb = ("Extended" if _action == "extend"
+            _verb = ("Moved earlier" if int(_snooze) < 0
+                     else "Extended" if _action == "extend"
                      else "Snoozed")
             if _updated.status == "paused":
                 _remain = max(0, int(
@@ -4397,15 +8474,16 @@ class ConversationEngine:
                 return self._out(
                     "schedule_edit",
                     f"{_verb} '{_job.goal}' by "
-                    f"{int(_snooze) // 60} minute -- paused "
-                    f"hai, {_remain // 60} minute bacha hai.",
+                    f"{abs(int(_snooze)) // 60} minute -- "
+                    f"paused hai, {_remain // 60} minute "
+                    "bacha hai.",
                     job=_updated.to_dict())
             return self._out(
                 "schedule_edit",
                 f"{_verb} '{_job.goal}' by "
-                f"{int(_snooze) // 60} minute -- next run "
-                + self._fmt_ts(_updated.next_run) + ".",
-                job=_updated.to_dict())
+                f"{abs(int(_snooze)) // 60} minute -- next "
+                "run " + self._fmt_ts(_updated.next_run)
+                + ".", job=_updated.to_dict())
         selector = (parsed.slots.get("selector") or "").strip().lower()
         when = parsed.slots.get("when") or {}
         _job_id = parsed.slots.get("job_id")
@@ -4414,13 +8492,25 @@ class ConversationEngine:
             # listed job the user picked.
             matches = [j for j in jobs if j.id == _job_id]
         else:
-            matches = [j for j in jobs if selector and
-                       all(t in j.goal.lower()
-                           for t in selector.split())]
-            if not matches and selector:
+            # Ordinal move (crazy247): "move the second
+            # reminder..." clarified instead of editing
+            # the second job like ordinal cancel does.
+            _ord_job, _is_ord = self._ordinal_job(
+                selector, jobs)
+            if _is_ord:
+                matches = [_ord_job] if _ord_job else []
+            else:
+                matches = [j for j in jobs if selector and
+                           all(t in j.goal.lower()
+                               for t in selector.split())]
+                matches = self._exact_goal_first(
+                    matches, selector)
+            if not matches and selector and not _is_ord:
                 matches = [j for j in jobs
                            if selector.split()[0]
                            in j.goal.lower()]
+                matches = self._exact_goal_first(
+                    matches, selector)
             if not matches and not selector and len(jobs) == 1:
                 matches = list(jobs)
             if not matches and parsed.slots.get("recent") \
@@ -4531,7 +8621,12 @@ class ConversationEngine:
                 r"february|march|april|may|june|july|august|"
                 r"september|october|november|december|monday|"
                 r"tuesday|wednesday|thursday|friday|saturday|"
-                r"sunday|tarikh)\b", original.lower()):
+                # Round13 (crazy303): midnight-tonight /
+                # noon-tomorrow is a dated reschedule
+                # (recurring becomes once), not a bare
+                # time-of-day edit keeping the recurrence.
+                r"sunday|tarikh|tonight|midnight|noon)\b",
+                original.lower()):
             # Bare new time on a recurring job edits its
             # time-of-day, keeping the recurrence; an
             # explicitly dated reschedule stays a one-shot.
@@ -4541,6 +8636,35 @@ class ConversationEngine:
                     "weekday": job.weekday,
                     "month_day": job.month_day,
                     "month": getattr(job, "month", None),
+                    **({"tz_name": when["tz_name"]}
+                       if when.get("tz_name") else {})}
+        elif when.get("kind") == "once" and job.next_run \
+                and not re.search(
+                r"\b(kal|tomorrow|parso|parva|udya|today|aaj|"
+                r"january|february|march|april|may|june|july|"
+                r"august|september|october|november|december|"
+                r"monday|tuesday|wednesday|thursday|friday|"
+                r"saturday|sunday|somvar|mangalvar|budhvar|"
+                r"guruvar|shukravar|shanivar|ravivar|tarikh|"
+                r"roz|darroj|daily|every|har|next|agle)\b",
+                original.lower()):
+            # Bare new clock on a one-shot (crazy154):
+            # "move gym reminder from 9 am to 11 am" moved
+            # tomorrow's job to TODAY 11 am; the date is
+            # the job's, only the clock changes.
+            _newt154 = datetime.fromtimestamp(
+                when["run_at"], self._tz())
+            _cand154 = datetime.fromtimestamp(
+                job.next_run, self._tz()).replace(
+                    hour=_newt154.hour,
+                    minute=_newt154.minute, second=0,
+                    microsecond=0)
+            if _cand154.timestamp() <= self.clock():
+                return _clarify(
+                    "Woh time us din beet chuka hai. "
+                    "Kaunsi date aur time karun?")
+            when = {"kind": "once",
+                    "run_at": _cand154.timestamp(),
                     **({"tz_name": when["tz_name"]}
                        if when.get("tz_name") else {})}
         fields = {}
@@ -4616,7 +8740,13 @@ class ConversationEngine:
             job=updated.to_dict() if updated else None)
 
     def _do_schedule_list(self, parsed, *, session, original):
-        jobs = self.panel.scheduler.list(include_done=False)
+        # Cancelled scope (crazy211): cancelled rows are
+        # retained with status='cancelled' but the live
+        # list excludes them; listing them must read the
+        # retained rows and cancel nothing.
+        jobs = self.panel.scheduler.list(
+            include_done=parsed.slots.get("status")
+            in ("cancelled", "completed"))
         # Exact noun scope (crazy78): alarm/timer goals carry
         # that noun; reminders are the rest.  Count questions
         # answer the count, scoped, never a full list.
@@ -4630,6 +8760,139 @@ class ConversationEngine:
                     and "timer" not in j.goal.lower()]
         if parsed.slots.get("status") == "paused":
             jobs = [j for j in jobs if j.status == "paused"]
+        elif parsed.slots.get("status") == "active":
+            jobs = [j for j in jobs if j.status == "active"]
+        elif parsed.slots.get("status") == "cancelled":
+            jobs = [j for j in jobs
+                    if j.status == "cancelled"]
+        elif parsed.slots.get("status") == "overdue":
+            # Overdue scope (crazy339): live jobs whose
+            # next run already passed, never every job.
+            jobs = [j for j in jobs if j.status == "active"
+                    and j.next_run
+                    and j.next_run < self.clock()]
+        elif parsed.slots.get("status") == "completed":
+            # Completed scope (crazy303): retained done
+            # rows only, never the live list.
+            jobs = [j for j in jobs if j.status == "done"]
+        if parsed.slots.get("kind"):
+            # Kind scope (crazy303): daily/weekly lists
+            # match that recurrence kind exactly.
+            jobs = [j for j in jobs
+                    if j.kind == parsed.slots["kind"]]
+        if parsed.slots.get("weekday") is not None:
+            # Weekday scope (crazy303): next run falls
+            # on that weekday in the profile zone.
+            jobs = [j for j in jobs if j.next_run
+                    and datetime.fromtimestamp(
+                        j.next_run, self._tz()).weekday()
+                    == int(parsed.slots["weekday"])]
+        if parsed.slots.get("clock"):
+            # Clock scope (crazy303): next run at that
+            # wall time, or a recurrence pinned to it.
+            jobs = [j for j in jobs
+                    if (j.next_run and datetime.fromtimestamp(
+                        j.next_run, self._tz()).strftime(
+                            "%H:%M")
+                        == parsed.slots["clock"])
+                    or getattr(j, "daily_time", None)
+                    == parsed.slots["clock"]]
+        if parsed.slots.get("week_offset"):
+            # Next-week list (crazy211): exact window
+            # (now+7d, now+14d], never every job.
+            _from211 = self.clock() + 7 * 86400
+            _until211 = self.clock() + 14 * 86400
+            jobs = [j for j in jobs if j.next_run
+                    and _from211 < j.next_run <= _until211]
+        if parsed.slots.get("month_offset") is not None:
+            # This-month list/count (crazy231): exact
+            # calendar-month window in the profile zone,
+            # never every job however far out.
+            _now231 = datetime.fromtimestamp(
+                self.clock(), self._tz())
+            _mo231 = _now231.month + int(
+                parsed.slots["month_offset"])
+            _y231 = _now231.year + (_mo231 - 1) // 12
+            _mo231 = (_mo231 - 1) % 12 + 1
+            jobs = [j for j in jobs if j.next_run
+                    and (lambda _d: _d.year == _y231
+                         and _d.month == _mo231)(
+                        datetime.fromtimestamp(
+                            j.next_run, self._tz()))]
+        if parsed.slots.get("year_offset") is not None:
+            # Next-year list (crazy286): exact calendar
+            # year in the profile zone, never every job.
+            _y286 = datetime.fromtimestamp(
+                self.clock(), self._tz()).year + int(
+                    parsed.slots["year_offset"])
+            jobs = [j for j in jobs if j.next_run
+                    and datetime.fromtimestamp(
+                        j.next_run, self._tz()).year
+                    == _y286]
+        if parsed.slots.get("weekend_offset") is not None:
+            # This/next-weekend list (crazy286): the
+            # Saturday-Sunday pair of the current week
+            # (or the next), exact dates, never all jobs.
+            _today286 = datetime.fromtimestamp(
+                self.clock(), self._tz()).date()
+            _sat286 = _today286 + timedelta(
+                days=(-1 if _today286.weekday() == 6
+                      else (5 - _today286.weekday()) % 7)
+                + 7 * int(parsed.slots["weekend_offset"]))
+            _days286 = {_sat286,
+                        _sat286 + timedelta(days=1)}
+            jobs = [j for j in jobs if j.next_run
+                    and datetime.fromtimestamp(
+                        j.next_run, self._tz()).date()
+                    in _days286]
+        if parsed.slots.get("within_days"):
+            # Week-scoped list (crazy175): exact next_run
+            # window, never every job however far out.
+            _until175 = self.clock() + int(
+                parsed.slots["within_days"]) * 86400
+            jobs = [j for j in jobs if j.next_run
+                    and self.clock() - 86400 <= j.next_run
+                    <= _until175]
+        if parsed.slots.get("day_part"):
+            # Day-part list (crazy321): tomorrow-morning/
+            # evening lists match that part of the day in
+            # the profile zone, never every job that day.
+            _ranges321 = {
+                "morning": (5, 12), "afternoon": (12, 17),
+                "evening": (17, 21), "night": (21, 29)}
+            _lo321, _hi321 = _ranges321.get(
+                parsed.slots["day_part"], (0, 24))
+
+            def _in_part321(job):
+                if not job.next_run:
+                    return False
+                _h321 = datetime.fromtimestamp(
+                    job.next_run, self._tz()).hour
+                if _hi321 > 24:
+                    return _h321 >= _lo321 \
+                        or _h321 < _hi321 - 24
+                return _lo321 <= _h321 < _hi321
+
+            jobs = [j for j in jobs if _in_part321(j)]
+        if parsed.slots.get("day_offset") is not None:
+            # Day-scoped list (crazy154): exact next_run
+            # date in the profile zone, never every job.
+            _want154 = (datetime.fromtimestamp(
+                self.clock(), self._tz()).date()
+                + timedelta(days=int(parsed.slots["day_offset"])))
+            jobs = [j for j in jobs if j.next_run
+                    and datetime.fromtimestamp(
+                        j.next_run, self._tz()).date()
+                    == _want154]
+            if not jobs:
+                _noun154 = {"alarm": "alarm",
+                            "timer": "timer",
+                            "reminder": "reminder"}.get(
+                                _scope, "scheduled job")
+                return self._out(
+                    "schedule_list",
+                    f"Us din koi {_noun154} nahi hai.",
+                    jobs=[], count=0, scope=_scope)
         if parsed.slots.get("speech_act") == "next_job":
             # Exact next fire from the store (crazy110):
             # earliest ACTIVE timed job in scope; paused
@@ -4793,9 +9056,18 @@ class ConversationEngine:
         # are never swept up by "delete all alarms".
         if parsed.slots.get("all"):
             _scope = parsed.slots.get("scope") or "all"
-            _targets = [j for j in jobs
-                        if _scope == "all"
-                        or _scope in j.goal.lower()]
+            # Reminder scope is the non-alarm/timer rest
+            # (crazy193), like schedule_list: "sagale
+            # reminder radda kar" must not sweep alarms,
+            # and gym/dawai goals carry no "reminder" noun.
+            if _scope == "reminder":
+                _targets = [j for j in jobs
+                            if "alarm" not in j.goal.lower()
+                            and "timer" not in j.goal.lower()]
+            else:
+                _targets = [j for j in jobs
+                            if _scope == "all"
+                            or _scope in j.goal.lower()]
             if not _targets:
                 return self._out(
                     "schedule_cancel",
@@ -4814,6 +9086,38 @@ class ConversationEngine:
                 f"cancel ALL {len(_targets)} scheduled "
                 f"job(s) ({', '.join(self._safe_goal(j) for j in _targets)})?",
                 _cancel_all)
+        if parsed.slots.get("selectors"):
+            # Two named cancel (crazy154): confirm both
+            # exact jobs together; missing/ambiguous
+            # clarifies and cancels nothing.
+            _targets154 = []
+            for _sel154 in parsed.slots["selectors"]:
+                _m154 = [j for j in jobs if all(
+                    t in j.goal.lower()
+                    for t in _sel154.lower().split())]
+                if len(_m154) != 1:
+                    return self._out(
+                        "schedule_cancel",
+                        f"'{_sel154}' naam ka koi "
+                        "scheduled job nahi hai.",
+                        status="clarify")
+                if _m154[0] not in _targets154:
+                    _targets154.append(_m154[0])
+            def _cancel_two(targets=tuple(_targets154)):
+                _done = [self._safe_goal(j) for j in targets
+                         if self.panel.scheduler.cancel(j.id)]
+                return self._out(
+                    "schedule_cancel",
+                    f"Cancelled {len(_done)} job(s): "
+                    + ", ".join(f"'{g}'" for g in _done)
+                    + ".", cancelled=len(_done))
+            return self._confirm(
+                session, parsed,
+                f"cancel {len(_targets154)} scheduled "
+                "job(s) (" + ", ".join(
+                    self._safe_goal(j)
+                    for j in _targets154) + ")?",
+                _cancel_two)
         target = None
         _ordinal_miss = False
         job_id = parsed.slots.get("job_id")
@@ -4824,8 +9128,22 @@ class ConversationEngine:
             # Ordinal selector (crazy110): exact position in
             # listed (next_run) order; out of range cancels
             # nothing and asks.
+            # Ordinal noun scope (crazy154): "dusra
+            # alarm" counts alarms only.
+            _cscope154 = parsed.slots.get("scope")
+            _ojobs154 = jobs
+            if _cscope154 in ("alarm", "timer"):
+                _ojobs154 = [j for j in jobs
+                             if _cscope154
+                             in j.goal.lower()]
+            elif _cscope154 == "reminder":
+                _ojobs154 = [j for j in jobs
+                             if "alarm"
+                             not in j.goal.lower()
+                             and "timer"
+                             not in j.goal.lower()]
             _ord_job, _is_ord = self._ordinal_job(
-                selector, jobs)
+                selector, _ojobs154)
             if _is_ord:
                 target = _ord_job
                 _ordinal_miss = target is None
@@ -4862,11 +9180,70 @@ class ConversationEngine:
                     and all(t in j.goal.lower()
                             for t in _sel_tokens)]
             elif not _is_ord:
-                matches = [j for j in jobs if _sel_tokens and
-                           all(t in j.goal.lower()
-                               for t in _sel_tokens)]
+                _alias247 = {
+                    "जिम": "gym", "gym": "जिम",
+                    "दवा": "dawa", "dawa": "दवा",
+                    "दवाई": "dawai", "dawai": "दवाई"}
+                # Recurrence descriptor ("roz wala" /
+                # "daily") describes schedule kind, not
+                # goal text: match recurring jobs, or the
+                # sole job when only one exists (still
+                # confirm-gated below).
+                _recur_words = {
+                    "roz", "daily", "roj", "har", "din",
+                    "every", "day", "weekly", "hafta",
+                    "monthly", "mahina"}
+                if _sel_tokens and all(
+                        t in _recur_words
+                        for t in _sel_tokens):
+                    matches = [
+                        j for j in jobs
+                        if getattr(j, "kind", "") != "once"
+                        or getattr(j, "interval_seconds",
+                                   None)
+                        or getattr(j, "daily_time", "")]
+                    if not matches and len(jobs) == 1:
+                        matches = list(jobs)
+                else:
+                    matches = [j for j in jobs
+                               if _sel_tokens and
+                               all(t in j.goal.lower()
+                                   or _alias247.get(t, t)
+                                   in j.goal.lower()
+                                   for t in _sel_tokens)]
+                    matches = self._exact_goal_first(
+                        matches, " ".join(_sel_tokens))
             else:
                 matches = [target] if target else []
+            if matches and not _is_ord and not _time_m \
+                    and not all(
+                        t in {"roz", "daily", "roj", "har",
+                              "din", "every", "day",
+                              "weekly", "hafta", "monthly",
+                              "mahina"}
+                        for t in _sel_tokens):
+                # Superset-only identity (crazy247):
+                # "gym" vs only "gym bag" confirmed
+                # cancelling a job never named exactly;
+                # ask which, answerable, cancel nothing.
+                _sel247 = " ".join(_sel_tokens)
+                _alias247 = {
+                    "जिम": "gym", "gym": "जिम",
+                    "दवा": "dawa", "dawa": "दवा",
+                    "दवाई": "dawai", "dawai": "दवाई"}
+                if not any(
+                        self._goal_is_selector(
+                            j.goal, _sel247)
+                        or self._goal_is_selector(
+                            j.goal,
+                            _alias247.get(_sel247, ""))
+                        for j in matches):
+                    return self._selector_clarify(
+                        session, parsed,
+                        f"'{_sel247}' naam ka exact "
+                        "reminder nahi hai. Kaunsa wala?",
+                        [(j.id, self._safe_goal(j))
+                         for j in matches])
             if len(matches) == 1:
                 target = matches[0]
             elif len(matches) > 1:
@@ -4877,9 +9254,10 @@ class ConversationEngine:
         elif len(jobs) == 1:
             target = jobs[0]
         if target is None and len(jobs) == 1 and not job_id \
-                and not _ordinal_miss:
-            # Selector matched nothing but only one job exists;
-            # confirm gate below still protects the cancel.
+                and not _ordinal_miss and not selector:
+            # No selector and only one job exists; a named
+            # selector matching nothing (crazy247: "gym"
+            # vs only "gym bag") never retargets to it.
             target = jobs[0]
         if target is None:
             if not jobs:
@@ -5473,6 +9851,64 @@ class ConversationEngine:
             key={**status, "detail": detail, "state": _state})
 
     # -- memory -------------------------------------------------------------------------
+    def _pronoun_candidates(self, attr):
+        """Non-owner persons with a stored ``attr`` fact.
+
+        Pronoun binding (crazy232): uska/usko/tila bind
+        only when exactly one named other person carries
+        that attribute/preference; two candidates clarify
+        and none stays unknown -- never a guess, and the
+        owner's own fact is never lent to the pronoun.
+        """
+        _syn = {"sheher": {"sheher", "shahar", "city"},
+                "shahar": {"sheher", "shahar", "city"},
+                "city": {"sheher", "shahar", "city"},
+                "rang": {"rang", "colour", "color"},
+                "colour": {"rang", "colour", "color"},
+                "khana": {"khana", "food"},
+                "gaon": {"gaon", "gaav", "village"},
+                "naam": {"naam", "name", "naav"}}
+        _want = _syn.get(attr, {attr})
+        _owner_words = {
+            "mera", "meri", "mere", "my", "maza", "mazi",
+            "majha", "majhi", "mujhe", "mala", "main", "i",
+            "rule", "tumhara", "uska", "uski"}
+        _cands = {}
+        for _kind in ("fact", "preference"):
+            for _item in self.panel.memory.list_items(
+                    _kind, limit=10000):
+                _low = _item["text"].lower()
+                _person = None
+                if attr == "pasand":
+                    _op = _other_pref_parse(_item["text"])
+                    if _op:
+                        _person = _op[0]
+                elif attr in ("naam", "name", "naav"):
+                    # "uska naam kya hai" (crazy266): the
+                    # antecedent is any named non-owner
+                    # person carrying a fact/preference.
+                    _op = _other_pref_parse(_item["text"])
+                    if _op:
+                        _person = _op[0]
+                    else:
+                        _m = re.match(
+                            r"^(\w+)\s+(?:ka|ki|ke|cha|chi|"
+                            r"che)\s+(\w+)\b", _low)
+                        if _m:
+                            _person = _m.group(1)
+                else:
+                    _m = re.match(
+                        r"^(\w+)\s+(?:ka|ki|ke|cha|chi|che)\s+"
+                        r"(\w+)\b", _low)
+                    if _m and _m.group(2) in _want:
+                        _person = _m.group(1)
+                if _person and _person.lower() \
+                        not in _owner_words:
+                    _cands.setdefault(
+                        _person.lower(), []).append(
+                            _item["text"])
+        return _cands
+
     def _do_memory_remember(self, parsed, *, session, original):
         _texts = parsed.slots.get("texts")
         if _texts and len(_texts) >= 2:
@@ -5495,6 +9931,89 @@ class ConversationEngine:
             return self._out(
                 "memory_remember", "\n".join(_outs),
                 status="partial" if _bad else "done")
+        # Pronoun correction (crazy232): bind to the unique
+        # non-owner antecedent or clarify storing nothing.
+        _pcorr = parsed.slots.get("pronoun_correction")
+        if _pcorr:
+            _pattr, _pval = _pcorr
+            _cands = self._pronoun_candidates(_pattr)
+            if len(_cands) != 1:
+                return self._out(
+                    "memory_remember",
+                    "Kiski baat kar rahe ho? Naam bata do, "
+                    "phir unki baat unke naam se yaad rakh "
+                    "lunga.", status="clarify")
+            _person = next(iter(_cands))
+            parsed.slots["text"] = (
+                f"{_person.title()} ka {_pattr} {_pval} hai")
+            parsed.slots["correction_of"] = (
+                f"{_person} {_pattr}")
+        # Bare correction (crazy232): "Pune nahi Mumbai"
+        # replaces the unique stored fact carrying the old
+        # value; "galat bola Mumbai hai" replaces the sole
+        # stored fact's value.  No/ambiguous antecedent
+        # clarifies and stores nothing.
+        _bare = parsed.slots.get("bare_correction")
+        if _bare:
+            _bold, _bnew = _bare
+            _bfacts = []
+            for _kind in ("fact", "preference"):
+                for _item in self.panel.memory.list_items(
+                        _kind, limit=10000):
+                    if _item["text"].lower().startswith(
+                            "rule:"):
+                        continue
+                    _bfacts.append(_item["text"])
+            if _bold:
+                _hits = [f for f in _bfacts
+                         if _bold.lower() in set(re.findall(
+                             r"[^\W_]+", f.lower(),
+                             re.UNICODE))]
+            else:
+                _hits = _bfacts
+            if len(_hits) != 1:
+                return self._out(
+                    "memory_remember",
+                    "Kya sudharna hai, thoda saaf bata do -- "
+                    "purani baat pakki nahi hai, isliye kuch "
+                    "nahi badla.", status="clarify")
+            _old_fact = _hits[0]
+            if _bold:
+                _new_fact = re.sub(
+                    r"\b" + re.escape(_bold) + r"\b", _bnew,
+                    _old_fact, count=1, flags=re.IGNORECASE)
+                _corr_toks = [t for t in re.findall(
+                    r"[^\W_]+", _old_fact.lower(), re.UNICODE)
+                    if t not in ("mera", "meri", "mere", "my",
+                                 "maza", "majha", "hai", "ahe",
+                                 "is", _bold.lower())]
+            else:
+                _new_fact = re.sub(
+                    r"(\S+)(\s+(?:hai|ahe|is))$", _bnew + r"\2",
+                    _old_fact)
+                if _new_fact == _old_fact:
+                    _new_fact = f"{_old_fact} {_bnew}"
+                _corr_toks = [t for t in re.findall(
+                    r"[^\W_]+", _old_fact.lower(), re.UNICODE)
+                    if t not in ("mera", "meri", "mere", "my",
+                                 "maza", "majha", "hai", "ahe",
+                                 "is")]
+                _corr_toks = _corr_toks[:1]
+            parsed.slots["text"] = _new_fact
+            if _corr_toks:
+                # Owner facts correct by attribute; a named
+                # other person's fact by person+attribute.
+                _own_m = re.match(
+                    r"^(\w+)\s+(?:ka|ki|ke)\s+(\w+)\b",
+                    _old_fact.lower())
+                if _own_m and _own_m.group(1) not in (
+                        "mera", "meri", "mere", "my"):
+                    parsed.slots["correction_of"] = (
+                        f"{_own_m.group(1)} "
+                        f"{_own_m.group(2)}")
+                else:
+                    parsed.slots["correction_of"] = \
+                        _corr_toks[0]
         text = parsed.slots["text"]
         from friday.secrets_text import contains_secret
         if contains_secret(text) or contains_secret(original) \
@@ -5502,7 +10021,8 @@ class ConversationEngine:
                 or contains_secret_shape(original):
             return self._out(
                 "memory_remember",
-                "Ye secret lagta hai, isliye memory mein store nahi "
+                "Password chat mein mat bhejo. Ye secret lagta hai, "
+                "isliye memory mein store nahi "
                 "kiya. Passwords/keys credential broker (the Credentials & sign-in section) mein rakho, wahan se main bina dekhe "
                 "use kar sakta hun.", status="refused",
                 secret_refused=True)
@@ -5587,6 +10107,8 @@ class ConversationEngine:
                 "%d %b %Y")),
             ("this week", "week of " + _now_dt.strftime(
                 "%d %b %Y")),
+            ("is mahine", "mahina: " + _now_dt.strftime(
+                "%b %Y")),
             ("agle mahine", "mahina: " + _next_month.strftime(
                 "%b %Y")),
             ("next month", "mahina: " + _next_month.strftime(
@@ -5606,6 +10128,12 @@ class ConversationEngine:
             ("today", _now_dt.strftime("%d %b %Y")),
         ]
         for _word, _label in _rel:
+            # Already anchored with an exact date (crazy232
+            # start scopes): a second month label broke the
+            # start-scope frame.
+            if re.search(r"\(\d{2} [A-Z][a-z]{2} \d{4}\)",
+                         text):
+                break
             if re.search(rf"\b{re.escape(_word)}\b",
                          text.lower()) and \
                     f"({_label})" not in text:
@@ -5617,9 +10145,13 @@ class ConversationEngine:
         # profile memory has no modality column, so they live as
         # events (excluded from factual recall) while the brain
         # keeps its own modality label.
+        # A standing rule is conditional by design
+        # (crazy287: "rule: agar main code puchu to
+        # example do"), never a hypothetical fact.
         hypothetical = bool(re.search(
             r"\b(agar|if|would|shayad|maybe|hoti|hota|hote|"
-            r"suppose|imagine|kaash)\b", text.lower()))
+            r"suppose|imagine|kaash)\b", text.lower())) \
+            and not text.lower().startswith("rule:")
         if hypothetical:
             self.panel.memory.add_event(
                 text, kind="hypothetical", source="user")
@@ -5656,7 +10188,7 @@ class ConversationEngine:
             _neg_new = f"{_neg_subj} is {_new_val}"
         else:
             _m = re.match(
-                r"(.+?)\s+(\S+)\s+nahi(?:\s+hai)?,\s*(.+?)"
+                r"(.+?)\s+(\S+)\s+nahi(?:\s+(?:hai|ahe))?,\s*(.+?)"
                 r"(?:\s+hai)?$", text, re.IGNORECASE)
             if _m:
                 _neg_subj, _neg_old = _m.group(1), _m.group(2)
@@ -5668,13 +10200,18 @@ class ConversationEngine:
                 _neg_subj, _neg_old = _m.group(1), _m.group(2)
             else:
                 _m = re.match(
-                    r"(.+?)\s+(\S+)\s+nahi(?:\s+hai)?$", text,
+                    r"(.+?)\s+(\S+)\s+nahi(?:\s+(?:hai|ahe))?$", text,
                     re.IGNORECASE)
                 if _m:
                     _neg_subj, _neg_old = (_m.group(1),
                                            _m.group(2))
         if _neg_subj and _pref_parse(text) is None and \
-                _other_pref_parse(text) is None:
+                _other_pref_parse(text) is None and \
+                parsed.slots.get("correction_of") != "health":
+            # A negated condition is itself the health fact
+            # (crazy212), like a dislike: retracting it into
+            # unknown made the bimari ask deny knowledge the
+            # user had just stated.
             # A preference statement is itself the fact:
             # plain "mujhe chai pasand nahi hai" after a
             # like stores the dislike (crazy77), it is not
@@ -5723,6 +10260,44 @@ class ConversationEngine:
                             f"{type(_exc).__name__}")
                 text = _neg_new
                 _corrected = True
+        # Relation-identity supersede (crazy194): "Rahul
+        # mera bhai hai" after "Rahul mera dost hai" is the
+        # same person's corrected relation, never both; a
+        # different person's same relation survives.
+        _rel194 = re.match(
+            r"^(\S+)\s+(?:mera|meri|mere|majha|majhi|maza|"
+            r"mazi|my)\s+(?:dost|mitra|maitrin|bhai|bhau|"
+            r"behen|bahin|friend|sister|brother|papa|maa|"
+            r"aai|baba)\s+(?:hai|ahe|is)$", text.lower()) or \
+            re.match(
+                r"^(\S+)\s+is\s+my\s+(?:friend|sister|"
+                r"brother)$", text.lower())
+        if _rel194:
+            for _kind in ("fact", "preference"):
+                for _item in self.panel.memory.list_items(
+                        _kind, limit=10000):
+                    if _item["text"].lower() == text.lower():
+                        continue
+                    _old194 = re.match(
+                        r"^(\S+)\s+(?:mera|meri|mere|majha|"
+                        r"majhi|maza|mazi|my)\s+(?:dost|mitra|"
+                        r"maitrin|bhai|bhau|behen|bahin|friend|"
+                        r"sister|brother|papa|maa|aai|baba)\s+"
+                        r"(?:hai|ahe|is)$",
+                        _item["text"].lower()) or re.match(
+                        r"^(\S+)\s+is\s+my\s+(?:friend|sister|"
+                        r"brother)$", _item["text"].lower())
+                    if _old194 and _old194.group(1) == \
+                            _rel194.group(1):
+                        self.panel.memory.delete(
+                            _kind, _item["id"])
+                        try:
+                            self.panel.memory_brain.forget(
+                                contains=_item["text"])
+                        except Exception as _exc:
+                            self.last_memory_error = (
+                                f"memory_brain forget: "
+                                f"{type(_exc).__name__}")
         # Single-valued fact supersede (round22): remembering
         # "mera exam 20 march ko hai" after "15 march" must
         # replace, not accumulate both dates in recall. Only
@@ -5734,6 +10309,7 @@ class ConversationEngine:
                      r"tarikh|colour|color|rang|khana|food|"
                      r"gaana|song|film|movie|budget|salary|"
                      r"phone|number|school|college|rehta|rehti|"
+                     r"sheher|shahar|city|"
                      r"lives|kaam karta|kaam karti)\b",
                      text.lower()):
             _new_toks = set(re.findall(r"[^\W_]+", text.lower(),
@@ -5885,11 +10461,112 @@ class ConversationEngine:
                                 r"[^\W_]+", text.lower(),
                                 re.UNICODE))):
                         continue
-                    if correction_of.lower() in \
-                            item["text"].lower() or (
-                            _corr_want & _item_toks and
-                            item["text"].lower() !=
-                            text.lower()):
+                    # A self correction never deletes a
+                    # named other person's same-attribute
+                    # fact (crazy176).
+                    _own176 = re.match(
+                        r"^(\w+)\s+(?:ka|ki|ke|cha|chi|che)"
+                        r"\s+", item["text"].lower())
+                    if _own176 and _own176.group(1) not in (
+                            "mera", "meri", "mere", "my",
+                            "maza", "mazi", "majha", "majhi",
+                            "behen", "bahin", "bhai", "bhau",
+                            "papa", "maa", "aai", "dost",
+                            "mitra", "exam", "rule") and \
+                            re.match(
+                                r"^(?:mera|meri|mere|my|maza|"
+                                r"mazi|majha|majhi)\b",
+                                text.lower()):
+                        continue
+                    # Scoped corrections (crazy194): a
+                    # condition correction replaces the
+                    # same owner's prior condition, an
+                    # other-pref correction replaces that
+                    # person's prior preferences, and a
+                    # multi-token subject ("Priya sheher")
+                    # must match every token -- any-token
+                    # matching deleted the person's other
+                    # facts sharing just the name.
+                    _drop194 = False
+                    if correction_of == "health":
+                        _self194 = ("mujhe", "mala", "i")
+                        _condset248 = {
+                            "diabetes", "asthma", "thyroid",
+                            "cancer", "hypertension", "bp",
+                            "depression", "sugar", "dama"}
+                        _newtoks248 = set(re.findall(
+                            r"[^\W_]+", text.lower(),
+                            re.UNICODE))
+                        _oldtoks248 = set(re.findall(
+                            r"[^\W_]+",
+                            item["text"].lower(),
+                            re.UNICODE))
+                        _newcond248 = _newtoks248 & _condset248
+                        _oldcond248 = _oldtoks248 & _condset248
+                        # Exact condition scope (crazy248):
+                        # negating diabetes keeps a sibling
+                        # asthma fact; only the same
+                        # condition (or a generic bimari
+                        # statement) is replaced.  Allergy
+                        # scope is the allergen object.
+                        if _newcond248 and _newtoks248 & {
+                                "nahi", "nahin", "not"}:
+                            _same248 = bool(
+                                _newcond248 & _oldcond248) \
+                                or "bimari" in _oldtoks248
+                        elif _newcond248:
+                            # Positive correction-headed
+                            # condition ("nahi mujhe
+                            # thyroid hai") replaces the
+                            # prior condition wholesale.
+                            _same248 = True
+                        elif "allergy" in _newtoks248 or \
+                                "allergic" in _newtoks248:
+                            _allergen248 = _newtoks248 - {
+                                "mujhe", "mala", "se",
+                                "allergy", "allergic",
+                                "nahi", "hai", "ahe", "ab",
+                                "i", "am", "to"}
+                            _same248 = bool(
+                                _allergen248 & _oldtoks248) \
+                                and ("allergy" in _oldtoks248
+                                     or "allergic"
+                                     in _oldtoks248)
+                        else:
+                            _same248 = True
+                        _drop194 = _same248 and bool(re.search(
+                            r"\b(?:diabetes|asthma|thyroid|"
+                            r"cancer|hypertension|bp|migraine|acidity|"
+                            r"depression|sugar|dama|bimari)\b|"
+                            r"allergy|allergic|मधुमेह|ऍलर्जी",
+                            item["text"].lower())) and (
+                            item["text"].lower().split()[0]
+                            in _self194) == (
+                            text.lower().split()[0]
+                            in _self194)
+                    elif correction_of.startswith(
+                            "other_pref:"):
+                        _op194 = _other_pref_parse(
+                            item["text"])
+                        _drop194 = bool(_op194) and \
+                            _op194[0] == correction_of[11:]
+                    elif len(_corr_toks) > 1:
+                        _drop194 = all(
+                            _corr_syn.get(_t, {_t})
+                            & _item_toks
+                            for _t in _corr_toks)
+                    if (_drop194 or (
+                            correction_of not in ("health",)
+                            and not correction_of.startswith(
+                                "other_pref:")
+                            and len(_corr_toks) <= 1 and (
+                                correction_of.lower() in
+                                item["text"].lower() or (
+                                    _corr_want & _item_toks
+                                    and item["text"].lower()
+                                    != text.lower())))) and \
+                            item["text"].lower() != \
+                            text.lower():
                         self.panel.memory.delete(kind, item["id"])
             correction_forget_error = ""
             try:
@@ -5937,6 +10614,410 @@ class ConversationEngine:
             return self._do_answer(
                 parsed, session=session, original=original)
         query = parsed.slots.get("query") or ""
+        # Pronoun ask (crazy232): unique antecedent answers,
+        # ambiguous clarifies naming only the candidates,
+        # none stays unknown -- never a guessed person.
+        _pattr = parsed.slots.get("pronoun_attr")
+        if _pattr:
+            _cands = self._pronoun_candidates(_pattr)
+            _pgender = parsed.slots.get("pronoun_gender")
+            if _pgender:
+                # Gendered pronoun (crazy266/287): bind by
+                # explicit relation facts only (Priya meri
+                # behen hai / Rahul majha bhau ahe).  An
+                # explicit same-gender antecedent restricts
+                # candidates to that person even when they
+                # carry no such fact -- another person's
+                # fact is never lent across.  An explicit
+                # opposite-gender person is excluded.  With
+                # no explicit relation at all, a unique
+                # candidate still binds (crazy248).
+                _fem = {
+                    "behen", "bahin", "sister", "maa", "aai",
+                    "mummy", "mom", "mother", "beti",
+                    "daughter", "mulgi", "patni", "wife",
+                    "bayko", "bua", "mausi", "mavshi",
+                    "atya", "mami", "dadi", "nani", "aaji",
+                    "girlfriend", "bhabhi", "vahini",
+                    "kaki", "nanand", "saas", "sasu"}
+                _masc = {
+                    "bhai", "bhau", "brother", "papa",
+                    "baba", "vadil", "dad", "father",
+                    "beta", "son", "mulga", "pati",
+                    "husband", "navra", "chacha", "mama",
+                    "kaka", "dada", "nana", "aajoba",
+                    "boyfriend", "jija", "jeeja",
+                    "mehuna", "sasur", "devar"}
+                _want_rel = _fem if _pgender == "f" else _masc
+                _opp_rel = _masc if _pgender == "f" else _fem
+                _same, _opp = set(), set()
+                for _kind in ("fact", "preference"):
+                    for _item in self.panel.memory.list_items(
+                            _kind, limit=10000):
+                        _low = _item["text"].lower()
+                        _m = re.match(
+                            r"^(\w+)\s+(?:mera|meri|mere|"
+                            r"majha|majhi|majhe|maza|mazi)\s+"
+                            r"(\w+)\s+"
+                            r"(?:hai|hain|ahe|ahet|aahet)$",
+                            _low) or re.match(
+                            r"^(?:mera|meri|mere|majha|"
+                            r"majhi|majhe|maza|mazi)\s+"
+                            r"(\w+)\s+(\w+)\s+"
+                            r"(?:hai|hain|ahe|ahet|aahet)$",
+                            _low)
+                        if not _m:
+                            continue
+                        for _relset, _bucket in (
+                                (_want_rel, _same),
+                                (_opp_rel, _opp)):
+                            if _m.group(2) in _relset:
+                                _bucket.add(_m.group(1))
+                            elif _m.group(1) in _relset:
+                                _bucket.add(_m.group(2))
+                if _same:
+                    _cands = {p: _cands[p] for p in _same
+                              if p in _cands}
+                elif _opp:
+                    _cands = {p: v for p, v in
+                              _cands.items()
+                              if p not in _opp}
+            if len(_cands) == 1:
+                _facts = next(iter(_cands.values()))
+                return self._out(
+                    "memory_ask",
+                    "Yaad hai: " + "; ".join(_facts[:3]),
+                    results=[])
+            if len(_cands) > 1:
+                return self._out(
+                    "memory_ask",
+                    "Kiski baat kar rahe ho -- "
+                    + " ya ".join(
+                        n.title() for n in _cands)
+                    + "? Naam bata do.",
+                    status="clarify", results=[])
+            return self._out(
+                "memory_ask",
+                "Kiski baat kar rahe ho? Naam bata do, phir "
+                "unki baat unke naam se yaad rakh lunga.",
+                status="clarify", results=[])
+        # Owner/relation attribute asks (crazy248): the
+        # owner's city answers only from owner facts
+        # (residence/ghar forms included), a relation's
+        # attribute only from that relation's fact, and a
+        # chained relation only from the chain fact --
+        # never lent across people.
+        _oattr248 = parsed.slots.get("owner_attr")
+        _rattr248 = parsed.slots.get("relation_attr_ask")
+        _chain248 = parsed.slots.get("relation_chain_ask")
+        if _oattr248 or _rattr248 or _chain248:
+            _syn248 = {
+                "sheher": {"sheher", "shahar", "city"},
+                "shahar": {"sheher", "shahar", "city"},
+                "city": {"sheher", "shahar", "city"},
+                "naam": {"naam", "naav", "name"},
+                "naav": {"naam", "naav", "name"},
+                "gaon": {"gaon", "gaav", "village"},
+                "gaav": {"gaon", "gaav", "village"},
+                "papa": {"papa", "baba", "vadil", "father"},
+                "baba": {"papa", "baba", "vadil", "father"},
+                "maa": {"maa", "aai", "mummy", "mom",
+                        "mother"},
+                "aai": {"maa", "aai", "mummy", "mom",
+                        "mother"},
+                "mummy": {"maa", "aai", "mummy", "mom",
+                          "mother"},
+                "behen": {"behen", "bahin", "sister"},
+                "bahin": {"behen", "bahin", "sister"},
+                "bhai": {"bhai", "bhau", "brother"},
+                "bhau": {"bhai", "bhau", "brother"},
+                "dost": {"dost", "mitra", "friend"},
+                "mitra": {"dost", "mitra", "friend"}}
+            _hits248 = []
+            for _kind in ("fact", "preference"):
+                for _item in self.panel.memory.list_items(
+                        _kind, limit=10000):
+                    _low248 = _item["text"].lower()
+                    _toks248 = set(re.findall(
+                        r"[^\W_]+", _low248, re.UNICODE))
+                    if _oattr248:
+                        _relwords248 = {
+                            "papa", "baba", "vadil", "maa",
+                            "aai", "mummy", "behen", "bahin",
+                            "bhai", "bhau", "dost", "mitra",
+                            "chacha", "mama", "kaka",
+                            # EN/wider relations (crazy266):
+                            # "my sister city is Nagpur"
+                            # answered the owner's city.
+                            "sister", "brother", "mother",
+                            "father", "mom", "dad", "friend",
+                            "uncle", "aunt", "aunty",
+                            "cousin", "wife", "husband",
+                            "mami", "kaki", "chachi", "bua",
+                            "mausi", "mavshi", "atya", "dada",
+                            "dadi", "nana", "nani", "aaji",
+                            "aajoba", "patni", "pati",
+                            "bayko", "navra", "beta", "beti",
+                            "son", "daughter"}
+                        _words248 = _low248.split()
+                        _owner248 = bool(re.match(
+                            r"^(?:(?:aaj|kal|parso|today|"
+                            r"tomorrow|mudat|agle\s+\w+|"
+                            r"is\s+\w+)\s*"
+                            r"(?:\([^)]*\)\s*)?"
+                            r"(?:tak\s+|se\s+)?)?"
+                            r"(?:mera|meri|majha|majhi|"
+                            r"maza|mazi|my)\b", _low248)) \
+                            and not (
+                                len(_words248) > 1
+                                and _words248[1]
+                                in _relwords248)
+                        _reside248 = bool(re.match(
+                            r"^(?:main|mi)\s+.+\s+"
+                            r"(?:me|mein|madhe)\s+"
+                            r"(?:rehta|rehti|rahto|rahte)\b",
+                            _low248)) or bool(re.match(
+                                r"^i\s+live\s+in\b", _low248))
+                        _ghar248 = bool(re.match(
+                            r"^(?:mera|majha|my)\s+ghar\b",
+                            _low248))
+                        if (_owner248 and (
+                                _syn248["sheher"]
+                                & _toks248)) or _reside248 \
+                                or _ghar248:
+                            # Anchored temporal fact is
+                            # current only on its date
+                            # (crazy248): "aaj (25 Dec)
+                            # mera sheher Pune hai" must
+                            # not answer as standing
+                            # after that date.
+                            _dm248 = re.search(
+                                r"\((\d{2} [A-Z][a-z]{2} "
+                                r"\d{4})\)", _item["text"])
+                            if _dm248:
+                                try:
+                                    _d248 = datetime.strptime(
+                                        _dm248.group(1),
+                                        "%d %b %Y").date()
+                                except ValueError:
+                                    _d248 = None
+                                _today248 = datetime.fromtimestamp(
+                                    self.clock(),
+                                    self._tz()).date()
+                                if _d248 is not None and \
+                                        _d248 != _today248 \
+                                        and not re.search(
+                                            r"\)\s+(?:tak|se)\b",
+                                            _low248):
+                                    continue
+                                if _d248 is not None and \
+                                        _d248 < _today248 and \
+                                        re.search(
+                                            r"\)\s+tak\b",
+                                            _low248):
+                                    continue
+                                if _d248 is not None and \
+                                        _d248 > _today248 and \
+                                        re.search(
+                                            r"\)\s+se\b",
+                                            _low248):
+                                    continue
+                            _hits248.append(_item["text"])
+                    elif _rattr248:
+                        _who248, _what248 = _rattr248
+                        # Glued possessive (crazy266):
+                        # mamacha/atyache carries the
+                        # relation plus cha/che in one
+                        # token, never a different person.
+                        def _tok248(want248, toks248):
+                            syn248 = _syn248.get(
+                                want248, {want248})
+                            if syn248 & toks248:
+                                return True
+                            return any(
+                                t[:len(s)] == s and
+                                t[len(s):] in (
+                                    "cha", "chi", "che",
+                                    "ka", "ki", "ke")
+                                for t in toks248
+                                for s in syn248 if len(s) >= 3)
+                        if _tok248(_who248, _toks248) and \
+                                _tok248(_what248, _toks248):
+                            _hits248.append(_item["text"])
+                    else:
+                        if all(t in _toks248
+                               for t in _chain248):
+                            _hits248.append(_item["text"])
+            if _hits248:
+                return self._out(
+                    "memory_ask",
+                    "Yaad hai: " + "; ".join(_hits248[:3]),
+                    results=[])
+            return self._out(
+                "memory_ask",
+                "Iske baare mein kuch yaad nahi hai. "
+                "Bata do, yaad rakh lunga.", results=[])
+        # Yes/no health and language-ability checks
+        # (crazy232): haan only on a stored matching fact,
+        # nahi with the stored other value, honest unknown
+        # when nothing is stored for that person.
+        _hcheck = parsed.slots.get("health_check")
+        _lcheck = parsed.slots.get("language_check")
+        if _hcheck or _lcheck:
+            if _hcheck:
+                _owner, _want = _hcheck
+            else:
+                _owner, _want = "self", _lcheck
+            _mine, _hit = [], None
+            for _kind in ("fact", "preference"):
+                for _item in self.panel.memory.list_items(
+                        _kind, limit=10000):
+                    _low = _item["text"].lower()
+                    if _lcheck:
+                        if not re.search(
+                                r"\b(?:aati\s+hai|yete)\b",
+                                _low):
+                            continue
+                    else:
+                        if not re.search(
+                                r"\b(?:diabetes|asthma|"
+                                r"thyroid|cancer|"
+                                r"hypertension|bp|depression|migraine|acidity|"
+                                r"sugar|bimari)\b|allergy|"
+                                r"allergic", _low):
+                            continue
+                        if _owner == "self":
+                            if not re.match(
+                                    r"^(?:mujhe|mala|i\s+have|"
+                                    r"i\s+am\s+allergic)\b",
+                                    _low):
+                                continue
+                        elif not _low.startswith(
+                                _owner.lower() + " "):
+                            continue
+                    _mine.append(_item["text"])
+                    if _want in set(re.findall(
+                            r"[^\W_]+", _low, re.UNICODE)) \
+                            and not re.search(
+                                # Negation may carry an
+                                # intensifier: "diabetes
+                                # bilkul nahi hai" (crazy248)
+                                # is a no, never a haan.
+                                r"\b" + re.escape(_want)
+                                + r"(?:\s+\w+){0,2}?\s+"
+                                r"(?:nahi|nahin|not)\b", _low):
+                        _hit = _item["text"]
+            if _hit:
+                return self._out(
+                    "memory_ask", "Haan, yaad hai: " + _hit,
+                    results=[])
+            if _mine:
+                return self._out(
+                    "memory_ask",
+                    "Nahi, yaad hai: " + _mine[0],
+                    results=[])
+            return self._out(
+                "memory_ask",
+                "Iske baare mein kuch yaad nahi hai, isliye "
+                "pata nahi. Bata do, yaad rakh lunga.",
+                results=[])
+        # Relation ask scoping (crazy232): "meri behen kaun
+        # hai" answered "Priya Rahul ki behen hai" -- a
+        # relation chain about someone else is never the
+        # owner's relation, and vice versa.
+        _rel_ask = re.match(
+            r"^(mera|meri|mere|majha|majhi|majhe|majhya|"
+            r"maza|mazi)\s+(\w+)\s+"
+            r"(?:kaun|kon)\s+(?:hai|hain|ahe|ahet|aahet)\??$",
+            str(original or "").lower().strip()) or re.match(
+            r"^(\w+)\s+(?:ki|ka|ke|chi|cha|che)\s+(\w+)\s+"
+            r"(?:kaun|kon)\s+(?:hai|hain|ahe|ahet|aahet)\??$",
+            str(original or "").lower().strip())
+        if _rel_ask and _rel_ask.group(2) in _REL_NORM:
+            _who, _rel = _rel_ask.group(1), _rel_ask.group(2)
+            _rel_syn = {k for k, v in _REL_NORM.items()
+                        if v == _REL_NORM[_rel]} | {_rel}
+            _rhits = []
+            for _kind in ("fact", "preference"):
+                for _item in self.panel.memory.list_items(
+                        _kind, limit=10000):
+                    _low = _item["text"].lower()
+                    if _who in ("mera", "meri", "mere",
+                                "majha", "majhi", "majhe",
+                                "majhya", "maza", "mazi"):
+                        _m = re.match(
+                            r"^\S+(?:\s+\S+)?\s+(?:mera|meri|"
+                            r"mere|majha|majhi|majhe|majhya|maza|mazi)\s+"
+                            r"(\w+)\s+(?:hai|hain|ahe|ahet|aahet)$",
+                            _low) or \
+                            re.match(
+                                r"^(?:mera|meri|mere|majha|"
+                                r"majhi)\s+(\w+)\s+ka\s+naam\s+",
+                                _low) or \
+                            re.match(
+                                # Possessive-first relation
+                                # fact (crazy248): "meri
+                                # behen Priya hai" / "maza
+                                # kaka Suresh ahe" never
+                                # answered the relation ask.
+                                r"^(?:mera|meri|mere|majha|"
+                                r"majhi|majhe|majhya|maza|mazi)\s+(\w+)\s+"
+                                r"\S+(?:\s+\S+)?\s+"
+                                r"(?:hai|hain|ahe|ahet|aahet)$",
+                                _low) or \
+                            re.match(
+                                # Relation-name fact answers
+                                # who the relation is:
+                                # "maza baba cha naav Dilip
+                                # ahe" / "meri mummy ka naam
+                                # Kanchan hai".
+                                r"^(?:majhya|majhe|maza|mazi|"
+                                r"mere|meri|mera|majha|"
+                                r"majhi)\s+(\w+)\s+"
+                                r"(?:cha|chi|che|ka|ki|ke)\s+"
+                                r"(?:naav|naam|name)\s+\S+"
+                                r"(?:\s+\S+)?\s+(?:hai|ahe)$",
+                                _low)
+                    else:
+                        _who_syn248 = "|".join(
+                            re.escape(k) for k, v in
+                            _REL_NORM.items()
+                            if v == _REL_NORM.get(_who)) \
+                            or re.escape(_who)
+                        _m = re.match(
+                            # Inverse relation (crazy287):
+                            # "main Priya ka bhai hun"
+                            # answers Priya-ka-bhai, never
+                            # the owner's bhai.
+                            r"^(?:main|mi)\s+(?:"
+                            + _who_syn248
+                            + r")\s+(?:ki|ka|ke|chi|cha|che)\s+"
+                            r"(\w+)\s+(?:hun|hoon|ahe)$",
+                            _low) or re.match(
+                            r"^\S+\s+(?:"
+                            + _who_syn248
+                            + r")\s+(?:ki|ka|ke|chi|cha|che)\s+"
+                            r"(\w+)\s+(?:hai|ahe)$", _low) or \
+                            re.match(
+                                # Chain fact (crazy248):
+                                # "aai cha bhau Vikram ahe"
+                                # answers aai-cha-bhau, never
+                                # the owner's bhau.
+                                r"^(?:" + _who_syn248 + r")\s+"
+                                r"(?:ki|ka|ke|chi|cha|che)\s+"
+                                r"(\w+)\s+\S+(?:\s+\S+)?\s+"
+                                r"(?:hai|ahe)$", _low)
+                    if _m and _m.group(1) in _rel_syn:
+                        _rhits.append(_item["text"])
+            if _rhits:
+                return self._out(
+                    "memory_ask",
+                    "Yaad hai: " + "; ".join(_rhits[:3]),
+                    results=[])
+            return self._out(
+                "memory_ask",
+                "Iske baare mein kuch yaad nahi hai. "
+                "Bata do, yaad rakh lunga.", results=[])
         # Owner/reported/episodic derivation (crazy77): the
         # natural-question lane captures "X ko kya pasand
         # hai" / "X ne kya bola" before the pref lanes, so
@@ -5999,22 +11080,73 @@ class ConversationEngine:
         # statement; unknown stays unknown, never invented.
         if parsed.slots.get("provenance"):
             _q131 = (query or "").lower()
-            _syn131 = {"city": ("city", "sheher"),
-                       "sheher": ("city", "sheher")}
+            _syn131 = {"city": ("city", "sheher", "shahar"),
+                       "sheher": ("city", "sheher", "shahar"),
+                       "shahar": ("city", "sheher", "shahar"),
+                       "janamdin": ("janamdin", "birthday"),
+                       "birthday": ("janamdin", "birthday"),
+                       "rang": ("rang", "colour", "color"),
+                       "colour": ("rang", "colour", "color"),
+                       "khana": ("khana", "food"),
+                       "food": ("khana", "food")}
             _want131 = set()
             for _t in re.findall(r"[^\W_]+", _q131, re.UNICODE):
                 _want131 |= set(_syn131.get(_t, (_t,)))
             _cands131 = []
+            _exact131 = []
+            _qtoks131 = [t for t in re.findall(
+                r"[^\W_]+", _q131, re.UNICODE)
+                if t not in ("ka", "ki", "ke", "s")]
+            # Rule provenance (crazy337): "ye rule kisne
+            # banaya" names the rule itself, so rule facts
+            # are candidates; bare provenance still skips
+            # them and cites the plain fact.
+            _wantrule131 = bool(
+                set(_qtoks131) & {"rule", "niyam"})
             for _kind in ("fact", "preference"):
                 for _item in self.panel.memory.list_items(
                         _kind, limit=10000):
-                    if _item["text"].lower().startswith("rule:"):
+                    if _item["text"].lower().startswith("rule:") and \
+                            not _wantrule131:
                         continue
                     _toks131 = set(re.findall(
                         r"[^\W_]+", _item["text"].lower(),
                         re.UNICODE))
+                    # Other-person provenance (crazy194):
+                    # "Priya sheher" cites Priya's city
+                    # fact, never any fact sharing one token.
+                    if _qtoks131 and all(
+                            set(_syn131.get(_t, (_t,)))
+                            & _toks131 for _t in _qtoks131):
+                        _exact131.append(_item["text"])
                     if not _want131 or _want131 & _toks131:
                         _cands131.append(_item["text"])
+            if _exact131:
+                _cands131 = _exact131
+            elif len(_qtoks131) > 1:
+                # Unstored value beside a known attribute
+                # (crazy319: "kisne bataya mera sheher
+                # Paris hai" when Pune is stored): cite
+                # the stored attribute fact honestly,
+                # never claim the unstored value was told.
+                # Only the trailing value token may drop;
+                # owner/attribute tokens must all match.
+                _cands131 = []
+                for _kind in ("fact", "preference"):
+                    for _item in self.panel.memory.list_items(
+                            _kind, limit=10000):
+                        if _item["text"].lower().startswith(
+                                "rule:"):
+                            continue
+                        _toks131 = set(re.findall(
+                            r"[^\W_]+",
+                            _item["text"].lower(),
+                            re.UNICODE))
+                        if all(
+                                set(_syn131.get(_t, (_t,)))
+                                & _toks131
+                                for _t in _qtoks131[:-1]):
+                            _cands131.append(_item["text"])
             if _cands131:
                 return self._out(
                     "memory_ask",
@@ -6025,6 +11157,78 @@ class ConversationEngine:
                 "Iske baare mein kuch yaad nahi hai, isliye "
                 "kisne bataya ye bhi nahi keh sakta.",
                 results=[])
+        # Health recall (crazy194): answer only the asked
+        # person's stored condition/allergy facts; the
+        # owner's condition is never lent to another person
+        # or the reverse, unknown stays unknown.
+        if parsed.slots.get("health_owner"):
+            _howner = parsed.slots["health_owner"].lower()
+            _hkind = parsed.slots.get("health_kind", "bimari")
+            _hhits = []
+            for _kind in ("fact", "preference"):
+                for _item in self.panel.memory.list_items(
+                        _kind, limit=10000):
+                    _hlow = _item["text"].lower()
+                    _is_allergy = bool(re.search(
+                        r"allergy|allergic|ऍलर्जी|एलर्जी",
+                        _hlow))
+                    _is_cond = bool(re.search(
+                        r"\b(?:diabetes|asthma|thyroid|"
+                        r"cancer|hypertension|migraine|acidity|blood\s+"
+                        r"pressure|bp|depression|sugar|"
+                        # dama is asthma in roman Marathi
+                        # (crazy287): the positive sibling
+                        # was invisible to the bimari ask.
+                        r"dama|bimari)\b|मधुमेह|दमा",
+                        _hlow))
+                    if _hkind == "allergy" and not _is_allergy:
+                        continue
+                    if _hkind != "allergy" and not (
+                            _is_cond or _is_allergy):
+                        continue
+                    if _howner == "self":
+                        if not re.match(
+                                r"^(?:mujhe|mala|i\s+have|i\s+am"
+                                r"\s+allergic)\b", _hlow):
+                            continue
+                    elif not _hlow.startswith(_howner + " "):
+                        continue
+                    _hhits.append(_item["text"])
+            if _hhits:
+                # Positive conditions answer the bimari/
+                # allergy ask; negated siblings stay scoped
+                # to their yes/no ask (crazy287: cured dama
+                # named itself as a current condition).
+                # Only-negated recall says so generically.
+                # Polarity is per clause: a compound fact
+                # ("peanut se allergy nahi, dust se allergy
+                # hai") keeps its positive clause.
+                _hpos = []
+                for _h in _hhits:
+                    for _clause in re.split(r"[,;]", _h):
+                        _clause = _clause.strip()
+                        if _clause and not re.search(
+                                r"\b(?:nahi|nahin|not|"
+                                r"never)\b",
+                                _clause.lower()):
+                            _hpos.append(_clause)
+                if _hpos:
+                    return self._out(
+                        "memory_ask",
+                        "Yaad hai: " + "; ".join(_hpos[:3]),
+                        results=[])
+                _hwho = ("mujhe" if _howner == "self"
+                         else f"{_howner.title()} ko")
+                _hwhat = ("koi allergy" if _hkind == "allergy"
+                          else "koi bimari")
+                return self._out(
+                    "memory_ask",
+                    f"Yaad hai: {_hwho} {_hwhat} nahi hai",
+                    results=[])
+            return self._out(
+                "memory_ask",
+                "Iske baare mein kuch yaad nahi hai. "
+                "Bata do, yaad rakh lunga.", results=[])
         # Identity predicate ask (crazy105): "am i
         # vegetarian" / "kya main vegetarian hun" answers
         # from the stored predicate with its polarity,
@@ -6056,6 +11260,60 @@ class ConversationEngine:
                 f"'{_identity}' ke baare mein kuch yaad "
                 "nahi hai. Bata do, yaad rakh lunga.",
                 results=[])
+        # Language-ability recall (crazy152): answer from
+        # the stored aati-hai/yete fact only; unknown stays
+        # unknown, never a guessed language list.
+        if parsed.slots.get("language_ask"):
+            _lang_hits = []
+            for _kind in ("fact", "preference"):
+                for _item in self.panel.memory.list_items(
+                        _kind, limit=10000):
+                    if re.search(
+                            r"\b(?:aati\s+hai|yete|bolni\s+"
+                            r"aati)\b", _item["text"].lower()):
+                        _lang_hits.append(_item["text"])
+            if _lang_hits:
+                return self._out(
+                    "memory_ask",
+                    "Yaad hai: " + "; ".join(_lang_hits[:3]),
+                    results=[])
+            return self._out(
+                "memory_ask",
+                "Kaunsi bhasha aati hai, ye yaad nahi hai. "
+                "Bata do, yaad rakh lunga.", results=[])
+        # Value-confirmation ask (crazy152): haan only when
+        # the stored subject fact carries that value, nahi
+        # with the stored value when it carries another,
+        # honest unknown when nothing is stored.
+        _vc = parsed.slots.get("value_check")
+        if _vc:
+            _subj_vc, _val_vc = _vc
+            _syn_vc = {"sheher": {"sheher", "shahar", "city"},
+                       "city": {"sheher", "shahar", "city"},
+                       "shahar": {"sheher", "shahar", "city"}}
+            _want_vc = _syn_vc.get(_subj_vc.lower(),
+                                   {_subj_vc.lower()})
+            for _kind in ("fact", "preference"):
+                for _item in self.panel.memory.list_items(
+                        _kind, limit=10000):
+                    _toks_vc = set(re.findall(
+                        r"[^\W_]+", _item["text"].lower(),
+                        re.UNICODE))
+                    if not (_want_vc & _toks_vc):
+                        continue
+                    if _val_vc.lower() in _toks_vc:
+                        return self._out(
+                            "memory_ask",
+                            "Haan, yaad hai: "
+                            + _item["text"], results=[])
+                    return self._out(
+                        "memory_ask",
+                        "Nahi, yaad hai: " + _item["text"],
+                        results=[])
+            return self._out(
+                "memory_ask",
+                f"'{_subj_vc}' ke baare mein kuch yaad nahi "
+                "hai. Bata do, yaad rakh lunga.", results=[])
         # Standing-rule recall (crazy105): rules are stored
         # as "rule: ..." facts, distinct from preferences.
         if parsed.slots.get("rule_ask"):
@@ -6136,17 +11394,22 @@ class ConversationEngine:
                 # date; after that it must not answer as a
                 # standing like (crazy105).
                 _scoped = re.match(
-                    r"^(?:sirf\s+aaj|aaj\s+ke\s+liye|"
-                    r"only\s+for\s+today|only\s+today|"
-                    r"kal\s+tak|only\s+for\s+tomorrow|"
-                    r"sirf\s+kal|kal\s+ke\s+liye|"
-                    r"sirf\s+is\s+hafte|is\s+hafte|"
-                    r"this\s+week)\b",
+                    r"^(?:sirf\s+|only\s+(?:for\s+)?)?"
+                    r"(?:aaj|kal|parso|today|tomorrow|"
+                    r"is\s+hafte|is\s+mahine|agle\s+hafte|"
+                    r"agle\s+mahine|agle\s+saal|this\s+week|"
+                    r"next\s+week|next\s+month|next\s+year|"
+                    r"mudat)\b",
                     _item["text"].lower())
                 if _scoped:
+                    _low_item = _item["text"].lower()
                     _dm = re.search(
                         r"\((week of )?(\d{2} [A-Z][a-z]{2} "
                         r"\d{4})\)", _item["text"])
+                    _mm = re.search(
+                        r"\(mahina: ([A-Z][a-z]{2} \d{4})\)",
+                        _item["text"])
+                    _d = _end = None
                     if _dm:
                         try:
                             _d = datetime.strptime(
@@ -6157,16 +11420,47 @@ class ConversationEngine:
                         if _d is not None:
                             _end = _d + timedelta(days=7) \
                                 if _dm.group(1) else _d
-                            if _end < _today:
-                                continue
-                            # Sirf-kal scope is not yet
-                            # current today.
-                            if re.match(
-                                    r"^(?:sirf\s+kal|"
-                                    r"only\s+for\s+tomorrow)\b",
-                                    _item["text"].lower()) \
-                                    and _d > _today:
-                                continue
+                    elif _mm:
+                        try:
+                            _d = datetime.strptime(
+                                _mm.group(1), "%b %Y").date()
+                            _end = (_d + timedelta(days=32)
+                                    ).replace(day=1) \
+                                - timedelta(days=1)
+                        except ValueError:
+                            _d = _end = None
+                    if _d is not None and _end is not None:
+                        # "kal se ..." is a start scope: not
+                        # current before its date, standing
+                        # from then on (crazy152).  Every
+                        # other scope is a window: not yet
+                        # current before it, expired after.
+                        # Crazy232: parso/agle-mahine/agle-
+                        # saal "se" scopes are the same start
+                        # scope; parso-se expired the day
+                        # after it began.
+                        _start_scope = bool(re.match(
+                            r"^(?:sirf\s+)?.{0,30}?"
+                            r"\([^)]*\)\s+se\b", _low_item))
+                        # Until scope (crazy176): "kal tak
+                        # ..." / "mudat (date) tak ..." is
+                        # current from now through its end
+                        # date, not a future-only window.
+                        _until_scope = bool(re.match(
+                            r"^(?:sirf\s+)?(?:aaj|kal|parso|"
+                            r"today|tomorrow|mudat|agle\s+"
+                            r"hafte|is\s+hafte|agle\s+mahine|"
+                            r"is\s+mahine|next\s+week|this\s+"
+                            r"week|next\s+month)\s*"
+                            r"\([^)]*\)\s+"
+                            r"(?:(?:subah|raat|shaam|dopahar|"
+                            r"morning|night|evening)\s+)?"
+                            r"(?:tak|until|till)"
+                            r"\b", _low_item))
+                        if _d > _today and not _until_scope:
+                            continue
+                        if not _start_scope and _end < _today:
+                            continue
                 _pref_facts.append((_pp, _item["text"]))
         _pref_obj = parsed.slots.get("pref_object")
         if _pref_obj and all(
@@ -6331,7 +11625,11 @@ class ConversationEngine:
                 "khana": ("food",), "food": ("khana",),
                 "gaana": ("song",), "song": ("gaana",),
                 "film": ("movie",), "movie": ("film",),
-                "sheher": ("city",), "city": ("sheher",),
+                "sheher": ("city", "shahar"),
+                "city": ("sheher", "shahar"),
+                "shahar": ("sheher", "city"),
+                "janamdin": ("birthday",),
+                "birthday": ("janamdin",),
                 "gaon": ("village", "hometown"),
                 "village": ("gaon", "hometown"),
                 "hometown": ("gaon", "village"),
@@ -6432,6 +11730,20 @@ class ConversationEngine:
                         and t not in _attr_toks}
             _q_chain = _relation_chain(original)
             def relevant(h):
+                # Negated relation (crazy212): "Rahul mera
+                # dost nahi hai" must not answer "mera dost
+                # kaun hai" with Rahul; asking about Rahul
+                # himself still cites the negation.
+                _neg_rel212 = re.match(
+                    r"^(\w+)\s+(?:mera|meri|majha|majhi|maza|"
+                    r"mazi)\s+(dost|mitra|friend|bhai|bhau|"
+                    r"brother|behen|bahin|sister|papa|maa|aai|"
+                    r"mother|father)\s+nahi\b",
+                    h["text"].lower())
+                if _neg_rel212 and _neg_rel212.group(1) \
+                        not in q_tokens and _equiv(
+                            _neg_rel212.group(2)) & set(q_tokens):
+                    return False
                 # Relation-chain scoping (crazy46): dost ka
                 # bhai never answers mera bhai, and vice versa.
                 _hit_chain = _relation_chain(h["text"])
@@ -6439,6 +11751,41 @@ class ConversationEngine:
                         _q_chain != _hit_chain:
                     return False
                 text_low = h["text"].lower()
+                # Hinglish possessive owner scope (crazy152):
+                # "mere dost Aman ka sheher Paris hai" /
+                # "Priya ka sheher Paris hai" answered the
+                # owner's city ask; the named owner must be
+                # in the query for the fact to answer it.
+                _own = re.match(
+                    r"^(?:mere|meri|mera|maza|mazi|majha|"
+                    r"majhi)\s+(?:dost|mitra|friend)\s+(\w+)\s+"
+                    r"(?:ka|ki|ke|cha|chi|che)\s+", text_low) \
+                    or re.match(
+                        r"^(\w+)\s+(?:ka|ki|ke|cha|chi|che)\s+",
+                        text_low)
+                if _own and _own.group(1).lower() not in (
+                        "mera", "meri", "mere", "my", "maza",
+                        "mazi", "majha", "majhi", "rule",
+                        # Attribute/relation heads are not a
+                        # named owner ("exam ka date ...",
+                        # "behen ka naam ..." chain-scoped).
+                        "exam", "birthday", "janamdin", "sheher",
+                        "shahar", "city", "college", "school",
+                        "naam", "name", "naav", "rang", "khana",
+                        "favourite", "favorite", "pet", "dog",
+                        "cat", "ghar", "gaon", "vishay",
+                        "subject", "budget", "number", "date",
+                        "tarikh", "pata", "address", "kaam",
+                        "behen", "bahin", "bhai", "bhau", "papa",
+                        "maa", "aai", "mom", "dad", "dost",
+                        "mitra", "friend", "sister", "brother",
+                        "mother", "father", "wife", "husband",
+                        "beta", "beti", "son", "daughter",
+                        "chacha", "mama", "mami", "bua", "mausi",
+                        "kaka", "mavshi", "baba", "aaji",
+                        "shopping", "list") and \
+                        _own.group(1).lower() not in q_tokens:
+                    return False
                 if _fav_attr and not (
                         _equiv(_fav_attr) & set(re.findall(
                             r"[^\W_]+", text_low, re.UNICODE))):
@@ -6525,6 +11872,31 @@ class ConversationEngine:
                 if _exact:
                     hits = _exact
             texts = [h["text"] for h in hits]
+            if not texts and _q_equiv & {"sheher", "shahar",
+                                         "city"}:
+                # Residence statements answer the city ask
+                # (crazy152): "main Thane me rehta hun" /
+                # "mera ghar Thane me hai" share no city
+                # token with the question.
+                for _kind in ("fact", "preference"):
+                    for _item in self.panel.memory.list_items(
+                            _kind, limit=10000):
+                        if re.match(
+                                r"^(?:main|mein)\s+\S+\s+"
+                                r"(?:me|mein)\s+(?:rehta|rehti)"
+                                r"\s+(?:hun|hoon)$",
+                                _item["text"].lower()) or \
+                                re.match(
+                                    r"^mera\s+ghar\s+\S+\s+"
+                                    r"(?:me|mein)\s+hai$",
+                                    _item["text"].lower()) or \
+                                re.match(
+                                    r"^i\s+live\s+in\s+\S+$",
+                                    _item["text"].lower()):
+                            texts.append(_item["text"])
+                            break
+                    if texts:
+                        break
             if not texts:
                 pack = self.panel.memory_brain.pack_context(q)
                 for item in pack.get("packed", [])[:3]:
@@ -6631,6 +12003,160 @@ class ConversationEngine:
     def _do_memory_forget(self, parsed, *, session, original):
         query = parsed.slots["query"]
         everything = parsed.slots.get("everything")
+        # Pronoun forget (crazy232): bind to the unique
+        # non-owner antecedent (then the normal confirm
+        # flow names the exact fact); ambiguous/none
+        # deletes nothing.
+        _pfor = parsed.slots.get("pronoun_forget")
+        if _pfor:
+            _cands = self._pronoun_candidates(_pfor)
+            if len(_cands) != 1:
+                return self._out(
+                    "memory_forget",
+                    "Kiski baat kar rahe ho? Naam bata do, "
+                    "kuch delete nahi kiya.",
+                    status="clarify")
+            query = f"{next(iter(_cands))} {_pfor}"
+            parsed.slots["query"] = query
+        # Owner-scoped forget-all (crazy232): every owner
+        # fact/rule, never a named other person's scoped
+        # fact ("Priya ka sheher" survives), confirm-gated
+        # through the normal flow below.
+        if parsed.slots.get("owner_forget"):
+            _owner_hits = []
+            for _kind in ("fact", "preference"):
+                for _item in self.panel.memory.list_items(
+                        _kind, limit=10000):
+                    _low = _item["text"].lower()
+                    if re.match(
+                            r"^\w+\s+(?:ka|ki|ke|ko|la|cha|"
+                            r"chi|che)\b", _low) and not \
+                            re.match(
+                                r"^(?:mera|meri|mere|my|maza|"
+                                r"majha|majhi|rule)\b", _low):
+                        continue
+                    if _low.startswith("rule:") or re.search(
+                            r"\b(?:mera|meri|mere|my|mujhe|"
+                            r"mala|main|maza|majha|majhi)\b",
+                            _low):
+                        _owner_hits.append(
+                            {**_item, "kind": _kind})
+            if not _owner_hits:
+                return self._out(
+                    "memory_forget",
+                    "Tumhare baare me kuch yaad nahi hai, "
+                    "kuch delete nahi kiya.", status="idle")
+            _summary = (
+                f"forget {len(_owner_hits)} item(s) about "
+                "you: " + "; ".join(
+                    h["text"][:60]
+                    for h in _owner_hits[:3]) + "?")
+
+            def _owner_action(hits=_owner_hits):
+                _deleted = 0
+                for _hit in hits:
+                    if self.panel.memory.delete(
+                            _hit["kind"], _hit["id"]):
+                        _deleted += 1
+                for _hit in hits:
+                    _brain = self.panel.memory_brain.forget(
+                        contains=_hit["text"])
+                    _deleted += _brain.get("deleted", 0)
+                return self._out(
+                    "memory_forget",
+                    f"Forgotten. {_deleted} item(s) deleted "
+                    "and tombstoned.", deleted=_deleted)
+            return self._confirm(
+                session, parsed, _summary, _owner_action)
+        # Except-scope forget (crazy248): everything but
+        # the named fact, confirm-gated naming the exact
+        # set; the excepted fact is never in the hits.
+        _except248 = parsed.slots.get("forget_except")
+        if _except248:
+            # Except scope names an attribute/object, not
+            # its possessive spelling (crazy266): "except
+            # my city" keeps "mera sheher Pune hai".
+            _exnorm248 = {
+                "city": "sheher", "shahar": "sheher",
+                "colour": "rang", "color": "rang",
+                "name": "naam", "naav": "naam",
+                "village": "gaon", "gaav": "gaon",
+                # Relation synonyms are one except scope
+                # (crazy355): "except my sister" keeps
+                # "Priya meri behen hai", "bahin sodun"
+                # keeps it too, never deletes the kept
+                # relation for its spelling.
+                "sister": "behen", "bahin": "behen",
+                "brother": "bhai", "bhau": "bhai",
+                "mother": "maa", "aai": "maa",
+                "mom": "maa", "father": "papa",
+                "vadil": "papa", "dad": "papa",
+                "friend": "dost", "mitra": "dost",
+                "maitrin": "dost"}
+            # Except scope may name two facts joined by
+            # ani/aur/and (crazy287: "sheher ani coffee
+            # sodun..."): each alternative keeps its own
+            # fact, the joined token set keeps neither.
+            _exalts248 = []
+            for _alt248 in re.split(
+                    r"\s*(?:,|\bani\b|\baur\b|\band\b)\s*",
+                    str(_except248).lower()):
+                _altoks248 = {
+                    _exnorm248.get(t, t)
+                    for t in re.findall(
+                        r"[^\W_]+", _alt248, re.UNICODE)
+                    if t not in ("my", "mera", "meri",
+                                 "mere", "majha", "majhi",
+                                 "maza", "mazi", "the")}
+                if _altoks248:
+                    _exalts248.append(_altoks248)
+            _ehits248 = []
+            for _kind in ("fact", "preference"):
+                for _item in self.panel.memory.list_items(
+                        _kind, limit=10000):
+                    # Item tokens canonicalise the same
+                    # way (crazy337): a fact stored as
+                    # "majha shahar Pune ahe" is kept by
+                    # excepting "sheher", not deleted for
+                    # its spelling.
+                    _toks248 = {
+                        _exnorm248.get(t, t)
+                        for t in re.findall(
+                            r"[^\W_]+",
+                            _item["text"].lower(),
+                            re.UNICODE)}
+                    if any(_a248 <= _toks248
+                           for _a248 in _exalts248):
+                        continue
+                    _ehits248.append({**_item, "kind": _kind})
+            if not _ehits248:
+                return self._out(
+                    "memory_forget",
+                    "Uske alawa kuch yaad nahi hai, kuch "
+                    "delete nahi kiya.", status="idle")
+            _esummary248 = (
+                f"forget {len(_ehits248)} item(s), "
+                f"{_except248} ke alawa: " + "; ".join(
+                    h["text"][:60]
+                    for h in _ehits248[:3]) + "?")
+
+            def _except_action(hits=_ehits248):
+                _deleted = 0
+                for _hit in hits:
+                    if self.panel.memory.delete(
+                            _hit["kind"], _hit["id"]):
+                        _deleted += 1
+                for _hit in hits:
+                    _brain = self.panel.memory_brain.forget(
+                        contains=_hit["text"])
+                    _deleted += _brain.get("deleted", 0)
+                return self._out(
+                    "memory_forget",
+                    f"Forgotten. {_deleted} item(s) deleted "
+                    "and tombstoned.", deleted=_deleted)
+            return self._confirm(
+                session, parsed, _esummary248,
+                _except_action)
         if everything:
             # Defence in depth: a scoped query ("everything
             # about X", "all my passwords") is never a wipe,
@@ -6682,7 +12208,11 @@ class ConversationEngine:
         # only (crazy77), never a wipe, never no-match.
         _scoped_all = bool(re.search(
             r"\b(?:everything|all|sab|sabhi|saara|saari)\b",
-            f"{query} {original or ''}".lower()))
+            f"{query} {original or ''}".lower())) or bool(
+            re.fullmatch(
+                r"(?:my\s+|mera\s+|meri\s+|mere\s+)?"
+                r"(?:preferences?|pasand|rules?)",
+                query.strip().lower()))
         _qtokens = [t.lower() for t in re.findall(
             r"[^\W_]+", query, re.UNICODE)
             if len(t) > 2 and t.lower() not in (
@@ -6690,7 +12220,10 @@ class ConversationEngine:
                 "majha","majhi","the","about","wala","wali",
                 "wale","baat","cheez","thing","stuff",
                 "everything","all","sab","sabhi","saara",
-                "saari","kuch","baare","mein","ke","ki","ka")]
+                "saari","kuch","baare","mein","ke","ki","ka",
+                # Only/except markers scope the forget,
+                # they are not content (crazy248).
+                "sirf","fakt","only","bas","alawa","shivay")]
         # Search on content tokens only: "exam wali baat" must
         # find the exam fact (round22 forget missed it).
         if _qtokens:
@@ -6725,6 +12258,31 @@ class ConversationEngine:
             return {tok}
 
         def _forget_match(text):
+            # Category forget (crazy152): "forget my
+            # preferences" / "mera rule bhool jao" name a
+            # kind, not content tokens in the stored fact.
+            # Preferences are the owner's only; another
+            # person's named scope keeps token matching.
+            if _qtokens and set(_qtokens) <= {
+                    "preference", "preferences", "pasand",
+                    "likes", "dislikes"}:
+                return _pref_parse(text) is not None
+            if _qtokens and set(_qtokens) <= {"rule", "rules"}:
+                return text.lower().startswith("rule:")
+            # Health category forget (crazy248): "meri
+            # bimari bhool jao" names the owner's stored
+            # condition/allergy facts, nothing else.
+            if _qtokens and set(_qtokens) <= {
+                    "bimari", "aajar", "health", "allergy"}:
+                _hlow248 = text.lower()
+                return bool(re.match(
+                    r"^(?:mujhe|mala|i\s+have|i\s+am\s+"
+                    r"allergic)\b", _hlow248)) and bool(
+                    re.search(
+                        r"\b(?:diabetes|asthma|thyroid|"
+                        r"cancer|hypertension|bp|depression|migraine|acidity|"
+                        r"sugar|dama|bimari)\b|allergy|"
+                        r"allergic", _hlow248))
             _toks = set(re.findall(
                 r"[^\W_]+", text.lower(), re.UNICODE))
             _need = [t for t in _qtokens if t not in (
@@ -7117,11 +12675,34 @@ class ConversationEngine:
                 "kiya. Credential broker mein store karo, phir bina "
                 "value bole task do.", status="refused",
                 secret_refused=True)
-        if self._paused():
+        # Crazy338: read-only reads are responsive behind
+        # the frozen gate (see handle); consequential or
+        # unmarked operator work is still held below.
+        _state_read = (
+            not getattr(parsed, "consequential", False)
+            and not getattr(parsed, "needs", None)
+            and parsed.slots.get("state_read") is True)
+        if self._killed() and not _state_read:
+            # Kill outranks pause (crazy246): a compound
+            # sibling after a kill clause was told to say
+            # resume, which cannot revive work under a
+            # tripped kill switch. Name the held goal and
+            # the real way back.
             return self._out(
                 "operator_task",
-                "Paused hai. 'Resume' bolo, phir ye task chalega; "
-                "maine queue nahi kiya taaki surprise na ho.",
+                "Kill switch tripped hai, isliye ye task "
+                f"queue nahi kiya: {str(goal)[:160]}. "
+                "'reset kill switch' ke baad phir bolo.",
+                status="killed")
+        if self._paused() and not _state_read:
+            # Name the held goal: in a compound the pause
+            # clause ran first and a generic "ye task" hid
+            # which sibling was held (crazy210).
+            return self._out(
+                "operator_task",
+                "Paused hai. 'Resume' bolo, phir ye task "
+                f"chalega: {str(goal)[:160]}; maine queue "
+                "nahi kiya taaki surprise na ho.",
                 status="paused")
         # Effective consequentiality is decided before any
         # duplicate shortcut (crazy81): an explicit profile
@@ -7377,9 +12958,25 @@ class ConversationEngine:
             _decision = None
         cls = runner.classify(
             self._argv_or_none(command) or [command])
+        # Preview-bound approval (crazy184): capture the
+        # exact script content/digest being approved; if the
+        # file changes before the user confirms, the run
+        # refuses instead of executing the swapped script.
+        _preview = None
+        if getattr(cls, "level", None) == "approval" and \
+                hasattr(runner, "preview"):
+            try:
+                _preview = runner.preview(
+                    self._argv_or_none(command) or [command])
+            except Exception:  # noqa: BLE001 - preview is
+                _preview = None  # advisory; gate still holds
         def action(approved=False):
+            _kwargs = {}
+            if approved is True and _preview is not None:
+                _kwargs["approved_preview"] = \
+                    _preview.get("digest")
             result = runner.run_string(
-                command, approved=approved is True)
+                command, approved=approved is True, **_kwargs)
             _parts = [getattr(result, attr, "") for attr in
                       ("stdout", "stderr", "detail")]
             body = next((p.strip() for p in _parts
@@ -7406,10 +13003,16 @@ class ConversationEngine:
                 and getattr(_decision, "allowed", None) is not True
                 and getattr(_decision, "needs_approval", None)
                 is True):
+            _script = (_preview or {}).get("script") or {}
+            _snippet = str(_script.get("preview") or "")[:800]
             return self._confirm(
                 session, parsed,
                 f"run terminal command exactly: `{command}` "
-                f"({cls.reason})?",
+                f"({cls.reason})?"
+                + (f"\nScript preview "
+                   f"({_script.get('path', '')}, sha256 "
+                   f"{str(_script.get('sha256', ''))[:12]}):\n"
+                   f"{_snippet}" if _snippet else ""),
                 lambda: action(approved=True))
         if getattr(cls, "level", None) not in (
                 "safe", "safe_read", "read", "allowed", "low"):
@@ -7467,6 +13070,12 @@ class ConversationEngine:
     # -- answer / model -----------------------------------------------------------------------
     def _do_answer(self, parsed, *, session, original):
         intent0 = parsed.slots.get("answer_intent")
+        if intent0 == "clause_ack":
+            return self._out(
+                "answer",
+                parsed.slots.get("answer_text")
+                or "Wo clause nahi chalaya.",
+                answer_intent="clause_ack", status="done")
         if intent0 == "negated_noop":
             toggle = parsed.slots.get("toggle")
             extra = ""
@@ -7584,7 +13193,8 @@ class ConversationEngine:
                         "chaho to main browser mein bank site khol "
                         "dun, login tum khud karna.")
             else:
-                _msg = ("Password chat mein mat bhejo aur main use "
+                _msg = ("Ye secret lagta hai: Password chat mein mat "
+                        "bhejo aur main use "
                         "memory mein store nahi karunga. The "
                         "Credentials & sign-in section mein broker se "
                         "add karo, wahan se main bina dekhe "
@@ -7633,6 +13243,47 @@ class ConversationEngine:
                 found = self._followup_context(session)
                 prev_live = classify_live_info(
                     found["text"]) if found else None
+                if prev_live is None or (
+                        parsed.slots.get("pronoun_followup")
+                        and prev_live["category"] != category):
+                    # Bind across an intervening ack/thanks
+                    # (crazy191): scan recent turns in this
+                    # session only, nearest matching live
+                    # turn wins; never another session.
+                    _seen = 0
+                    for _item in reversed(self.history):
+                        if _item.get("session") != session:
+                            continue
+                        _seen += 1
+                        if _seen > 8:
+                            break
+                        if not _item.get("answer") or not \
+                                _item.get("text"):
+                            continue
+                        _cand = classify_live_info(
+                            _item["text"])
+                        if _cand and (
+                                not parsed.slots.get(
+                                    "pronoun_followup")
+                                or _cand["category"]
+                                == category):
+                            found, prev_live = _item, _cand
+                            break
+                if parsed.slots.get("pronoun_followup") and (
+                        prev_live is None
+                        or prev_live["category"] != category):
+                    # Pronoun follow-up with nothing (or the
+                    # wrong category) to bind to (crazy173):
+                    # clarify, never invent an entity or
+                    # search "uski price" literally.
+                    return self._out(
+                        "answer",
+                        "Kiski/kahan ki baat kar rahe ho? "
+                        "Pehle naam ya jagah bolo (jaise kisi "
+                        "share ka naam ya city), phir main "
+                        "live check karke bata dunga.",
+                        answer_intent="question",
+                        status="clarify")
                 if prev_live is None:
                     if category is None and found is None:
                         return self._out(
@@ -7880,6 +13531,11 @@ class ConversationEngine:
                     "answer",
                     f"Is mahine ({_now.strftime('%B %Y')}) me "
                     f"{_days} din hai.",
+                    answer_intent="date",
+                    timezone=self._tz_name())
+            if parsed.slots.get("answer_text"):
+                return self._out(
+                    "answer", parsed.slots["answer_text"],
                     answer_intent="date",
                     timezone=self._tz_name())
             _offset = int(parsed.slots.get("date_offset_days") or 0)

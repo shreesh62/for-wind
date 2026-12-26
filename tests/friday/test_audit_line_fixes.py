@@ -146,7 +146,8 @@ def test_type_hints_resolve():
     assert list(typing.get_type_hints(ex.ExecutionContext)) == [
         "goal", "gathered_info", "generated_content",
         "created_files", "last_result", "step_log", "evidence",
-        "blocked", "navigated_urls", "gate_decisions", "withheld"]
+        "blocked", "navigated_urls", "gate_decisions", "withheld",
+        "step_parameters", "empty_sources"]
     assert list(typing.get_type_hints(
         mc.build_retrieval_router)) == [
         "memory", "failure_memory", "capability_memory",

@@ -163,8 +163,13 @@ def payload_hash(goal: str, kind: str, payload: dict) -> str:
                 0xD800 <= ord(c) <= 0xDFFF for c in goal + kind):
         raise QueueError("goal/kind/payload are malformed")
     _validate_json_value(payload)
+    # Double-submit identity is the work, not its typing:
+    # whitespace/case/trailing-period variants of one goal
+    # hash as the same queued task (crazy210), matching
+    # panel task/approval dedupe.
+    norm_goal = " ".join(goal.split()).casefold().rstrip(".!?")
     body = _canonical_json(
-        {"goal": goal, "kind": kind, "payload": payload})
+        {"goal": norm_goal, "kind": kind, "payload": payload})
     return hashlib.sha256(body.encode("utf-8")).hexdigest()
 
 

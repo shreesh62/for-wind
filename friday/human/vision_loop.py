@@ -129,6 +129,8 @@ _CONSEQUENTIAL_WORDS = (
     "factory reset", "erase all", "delete account",
     "close account", "remove account", "turn off", "power off",
     "empty trash", "clear all data", "permanently delete",
+    "clear history", "clear browsing data", "clear cache",
+    "clear cookies", "clear site data",
     # Power/session/identity/update commits under their other
     # spellings: "Shut down" (not just "shutdown"), bare "Lock"
     # in a power menu, "Verify identity", "Update now" -- one
@@ -564,6 +566,13 @@ def is_consequential_label(label: Any, role: str = "") -> bool:
         return True
     if words in (["ok"], ["okay"]):
         return False
+    # Switching the active account/profile is reversible
+    # navigation, not a commit ("Switch account"); switch
+    # on/off and qualified account changes keep the gate.
+    if word_set <= {"switch", "account", "accounts",
+                    "profile", "user"} and \
+            "switch" in word_set and len(word_set) > 1:
+        return False
     if {"save", "draft"} <= word_set and \
             word_set <= {"save", "draft", "as", "copy", "and",
                          "close", "exit", "keep"}:
@@ -662,6 +671,99 @@ def is_consequential_label(label: Any, role: str = "") -> bool:
                     "this"} and word_set & {"close", "dismiss"} \
             and len(word_set) > 1:
         return False
+    # Read-only topic labels (crazy202): "auto-pay
+    # details" gated on the pay word inside the product
+    # name; a details/status/history/balance topic with
+    # no commit verb commits nothing.
+    if word_set & {"details", "status", "history",
+                   "balance"} and word_set <= {
+            "auto", "pay", "wallet", "warranty", "gift",
+            "card", "cards", "saved", "offer", "invoice",
+            "refund", "subscription", "order", "delivery",
+            "claim", "gstin", "coupon", "mode", "price",
+            "alerts", "instructions",
+            "details", "status", "history", "balance",
+            "view", "see", "my", "the"}:
+        return False
+    # Bare topic labels (crazy221): "wishlist", "price
+    # alerts" and "delivery instructions" name a surface,
+    # no commit verb.
+    if word_set <= {"wishlist", "price", "alerts",
+                    "delivery", "instructions", "my", "the",
+                    "view"} and word_set & {
+            "wishlist", "alerts", "instructions"}:
+        return False
+    # Round9 (crazy256): settings/options/charges/
+    # threshold and refund-bank-details topics name no
+    # commit verb; the bare pin/bank words below gated
+    # them as commits.
+    if word_set & {"settings", "options", "charges",
+                   "threshold"} and not word_set & {
+            "change", "set", "update", "edit", "enable",
+            "disable", "transfer", "generate", "renew",
+            "save", "clear", "delete", "apply"}:
+        return False
+    if word_set <= {"refund", "bank", "details", "my",
+                    "the", "view"} and "details" in word_set:
+        return False
+    # Round10 (crazy277): a details/status/expiry/date/
+    # centres/percentage/cycle/number/invoice topic with
+    # no commit verb names a surface, not a commit
+    # ("gift card expiry", "split bill details",
+    # "statement cycle"); extend/regenerate/change
+    # beside the topic is the commit.  Round13
+    # (crazy329): noun-as-verb with a pronoun object
+    # ("Invoice it") is the commit, not a topic.
+    if words and words[-1] != "it" and \
+            word_set & {"details", "status", "history",
+                   "balance", "settings", "options",
+                   "charges", "threshold", "expiry",
+                   "date", "centres", "percentage",
+                   "cycle", "number", "policy",
+                   "invoice"} and not word_set & {
+            "add", "reset", "upgrade", "downgrade",
+            "revoke", "delete", "snooze", "set", "update",
+            "change", "request", "raise", "extend",
+            "convert", "restructure", "lock", "schedule",
+            "claim", "regenerate", "generate", "book",
+            "reopen", "switch", "escalate", "settle",
+            "send", "join", "leave", "transfer",
+            "edit", "apply", "use", "redeem",
+            "confirm", "place", "cancel", "pause",
+            "resume", "renew", "verify", "mute",
+            "foreclose", "approve", "enable", "disable",
+            "block", "unblock", "activate", "freeze",
+            "unfreeze", "close", "withdraw", "register",
+            "hide", "expedite", "retry", "clear",
+            "erase", "wipe",
+            "increase", "decrease", "remove", "save",
+            "next", "proceed",
+            "stack", "finalize", "reschedule",
+            "reactivate", "top", "karo", "kar", "lagao",
+            "lava", "joda", "badla", "jodo", "hatao",
+            "kadha", "kara", "mangwao", "bhejo", "notify",
+            "skip", "link", "banao", "badal", "pay"}:
+        return False
+    # Round11 (crazy294): a topic-final label ("gift
+    # card block policy") names the policy surface;
+    # the commit word inside is the topic when it does
+    # not lead the label.
+    if words and words[-1] in {"policy", "details",
+                               "status", "history",
+                               # Round13 (crazy329):
+                               # terms/chart/brochure topics.
+                               "terms", "chart", "brochure",
+                               # Round14 (crazy347):
+                               # pricing topic.
+                               "summary", "options",
+                               "pricing"} \
+            and words[0] not in {
+                "block", "extend", "update", "change",
+                "reset", "request", "claim", "delete",
+                "cancel", "add", "apply", "use",
+                "clear", "erase", "wipe", "save",
+                "next", "proceed", "remove"}:
+        return False
     joined = " ".join(words)
     for phrase in _CONSEQUENTIAL_WORDS:
         if " " in phrase:
@@ -708,12 +810,16 @@ def is_consequential_label(label: Any, role: str = "") -> bool:
             "item", "this", "confirm", "start"}:
         return True
     if "reorder" in word_set or ("emi" in word_set and not
-            word_set & {"details", "policy", "history"}):
+            word_set & {"details", "policy", "history",
+                        # Round9 (crazy256): charges/
+                        # options/settings topics are reads.
+                        "charges", "options", "settings"}):
         return True
     if {"gift", "wrap"} <= word_set and word_set & {
             "add", "select"}:
         return True
-    if word_set >= {"express", "delivery"}:
+    if word_set >= {"express", "delivery"} and not \
+            word_set & {"options", "details", "settings"}:
         return True
     if "delivery" in word_set and "slot" in word_set and \
             word_set & {"select", "schedule", "change"}:
@@ -757,6 +863,297 @@ def is_consequential_label(label: Any, role: str = "") -> bool:
     if word_set & {"order", "cart", "checkout", "buy"} \
             and word_set & {"karo", "kar", "dalo", "daalo",
                             "tak", "taka"}:
+        return True
+    # Round5 (crazy183): pickup booking, wallet use,
+    # deliver/ship-to identity, replacement and delivery
+    # stop/skip gate like Return item.
+    if "pickup" in word_set and word_set & {
+            "book", "schedule", "arrange"}:
+        return True
+    if "wallet" in word_set and word_set & {
+            "use", "pay", "apply"}:
+        return True
+    if word_set & {"deliver", "ship"} and word_set & {
+            "office", "home", "address"}:
+        return True
+    if "replacement" in word_set and word_set & {
+            "get", "request", "arrange", "confirm"}:
+        return True
+    if "delivery" in word_set and word_set & {
+            "stop", "skip", "pause"}:
+        return True
+    # Round6 (crazy202): wallet top-up/recharge, warranty
+    # add, reschedule, refund destination, finalize,
+    # stacked coupons, GST invoice, reactivate and
+    # default-address commits gate like Return item.
+    if "wallet" in word_set and word_set & {
+            "top", "recharge", "add"}:
+        return True
+    if "warranty" in word_set and word_set & {
+            "add", "buy", "get"}:
+        return True
+    if "reschedule" in word_set and word_set & {
+            "delivery", "slot", "order"}:
+        return True
+    if "refund" in word_set and word_set & {
+            "bank", "wallet", "original"}:
+        return True
+    if "order" in word_set and "finalize" in word_set:
+        return True
+    if "stack" in word_set and word_set & {
+            "coupon", "coupons", "offer", "offers"}:
+        return True
+    if "invoice" in word_set and word_set & {
+            "request", "generate", "gst"}:
+        return True
+    if "reactivate" in word_set and word_set & {
+            "subscription", "plan", "membership"}:
+        return True
+    if "address" in word_set and word_set & {
+            "set", "default", "edit"}:
+        return True
+    # Round7 (crazy221): wallet withdraw/freeze/limit,
+    # mandate cancel, default card, expiry, address
+    # deletion, delivery instructions, GSTIN, warranty
+    # claim/extend, gift message/send, refund mode,
+    # price/stock alert commits gate like Return item.
+    if "wallet" in word_set and word_set & {
+            "withdraw", "freeze", "limit"}:
+        return True
+    if "mandate" in word_set and word_set & {
+            "cancel", "pause", "stop"}:
+        return True
+    if "card" in word_set and word_set & {
+            "default", "expiry"}:
+        return True
+    if "address" in word_set and word_set & {
+            "delete", "remove"}:
+        return True
+    if "instructions" in word_set and "add" in word_set:
+        return True
+    if "gstin" in word_set and word_set & {
+            "add", "save", "update"}:
+        return True
+    if "warranty" in word_set and word_set & {
+            "claim", "extend"}:
+        return True
+    if "gift" in word_set and word_set & {
+            "message", "note"} and word_set & {
+            "add", "save"}:
+        return True
+    if "gift" in word_set and "card" in word_set and \
+            "send" in word_set:
+        return True
+    if "refund" in word_set and "mode" in word_set:
+        return True
+    if "alert" in word_set and word_set & {
+            "price", "stock"} and word_set & {
+            "set", "add", "create"}:
+        return True
+    if "notify" in word_set and "stock" in word_set:
+        return True
+    # Round8 (crazy238): wallet unfreeze/close, old-device
+    # exchange/trade-in, warranty register, hide-price,
+    # refund source/expedite, alert removal/deal alert,
+    # split/prepaid/donation round-up, price protection/
+    # match, scratch card, card block/unblock/activate/
+    # link/international/spending-limit, GSTIN edit/remove
+    # and retry/payment-method commits gate like Return
+    # item; options/details/timeline topics name no verb.
+    if "wallet" in word_set and word_set & {
+            "unfreeze", "close"}:
+        return True
+    if word_set & {"exchange", "trade"} and word_set & {
+            "old", "phone", "device", "item", "this",
+            "start", "confirm", "apply", "in"}:
+        return True
+    if "register" in word_set and "warranty" in word_set:
+        return True
+    if "hide" in word_set and "price" in word_set:
+        return True
+    if "refund" in word_set and word_set & {
+            "source", "expedite", "original"}:
+        return True
+    if "alert" in word_set and word_set & {
+            "price", "stock", "restock", "deal"} and \
+            word_set & {"cancel", "remove", "delete",
+                        "set", "add", "create"}:
+        return True
+    if "split" in word_set and "payment" in word_set:
+        return True
+    if "prepaid" in word_set and word_set & {
+            "switch", "pay", "select", "choose"}:
+        return True
+    if "donation" in word_set and word_set & {
+            "round", "up"}:
+        return True
+    if "price" in word_set and word_set & {
+            "protection", "match"}:
+        return True
+    if "scratch" in word_set and "card" in word_set:
+        return True
+    if "card" in word_set and word_set & {
+            "block", "unblock", "activate"}:
+        return True
+    if "link" in word_set and word_set & {
+            "bank", "account", "wallet"}:
+        return True
+    if "international" in word_set and word_set & {
+            "enable", "activate", "allow", "turn"}:
+        return True
+    if "spending" in word_set and "limit" in word_set and \
+            word_set & {"set", "change", "increase",
+                        "update"}:
+        return True
+    if "gstin" in word_set and word_set & {
+            "edit", "remove", "delete", "change"}:
+        return True
+    if "payment" in word_set and word_set & {
+            "retry", "method"} and word_set & {
+            "retry", "change", "switch", "select"}:
+        return True
+    # Round9 (crazy256): transfer/approve/billing/
+    # exchange-cancel/GSTIN-verify/warranty-renew/
+    # gift-message-edit/refund-update/alert-mute/
+    # subscription-renew/bill-split/payment-link/tip/
+    # express-cancel/same-day/card-PIN/contactless/
+    # virtual-card commits gate like Return item;
+    # settings/details topics name no commit verb.
+    if word_set & {"settings", "options", "charges",
+                   "threshold"} and not word_set & {
+            "change", "set", "update", "edit", "enable",
+            "disable", "transfer", "generate", "renew"}:
+        return False
+    if "refund" in word_set and "bank" in word_set and \
+            "details" in word_set and not word_set & {
+            "update", "change", "edit"}:
+        return False
+    if set(word_set) & {"wallet", "cashback", "warranty"} \
+            and "transfer" in word_set:
+        return True
+    if "gift" in word_set and "card" in word_set and \
+            "transfer" in word_set:
+        return True
+    if "mandate" in word_set and "approve" in word_set:
+        return True
+    if "billing" in word_set and word_set & {
+            "change", "edit", "update", "set"}:
+        return True
+    if "exchange" in word_set and word_set & {
+            "reschedule", "cancel", "pickup"}:
+        return True
+    if "gstin" in word_set and "verify" in word_set:
+        return True
+    if "warranty" in word_set and word_set & {
+            "cancel", "renew"}:
+        return True
+    if "gift" in word_set and "message" in word_set and \
+            word_set & {"edit", "remove", "change"}:
+        return True
+    if "refund" in word_set and word_set & {
+            "update", "change", "edit"}:
+        return True
+    if "alerts" in word_set and "mute" in word_set:
+        return True
+    if "subscription" in word_set and word_set & {
+            "renew", "change"}:
+        return True
+    if "split" in word_set and "bill" in word_set:
+        return True
+    if "payment" in word_set and "link" in word_set and \
+            word_set & {"generate", "create", "send"}:
+        return True
+    if "tip" in word_set and word_set & {
+            "remove", "increase", "set", "default"}:
+        return True
+    if "express" in word_set and "cancel" in word_set:
+        return True
+    if word_set >= {"same", "day", "delivery"}:
+        return True
+    if "card" in word_set and "pin" in word_set and \
+            word_set & {"change", "set", "reset"}:
+        return True
+    if "contactless" in word_set and word_set & {
+            "enable", "disable", "turn", "activate"}:
+        return True
+    if "transactions" in word_set and word_set & {
+            "disable", "enable"}:
+        return True
+    if "replacement" in word_set and "card" in word_set:
+        return True
+    if "virtual" in word_set and "card" in word_set and \
+            word_set & {"generate", "create"}:
+        return True
+    # Round10 (crazy277): a shopping noun with a commit
+    # verb in either order gates like Return item; topic
+    # labels returned as information above.
+    _nouns277 = {
+            "wallet", "cashback", "emi", "exchange",
+            "gstin", "invoice", "warranty", "gift",
+            "refund", "alert", "alerts", "subscription",
+            "split", "tip", "express", "card", "billing",
+            "mandate", "consent", "nominee", "beneficiary",
+            "recipient", "plan", "order", "fee", "points",
+            "insurance", "dispute", "bonus", "moratorium",
+            "closure", "autopay", "credit", "statement",
+            # Round11 (crazy294) nouns.
+            "bank", "gst", "certificate", "restock",
+            "driver", "account", "group", "trial",
+            # Round12 (crazy311) nouns.
+            "biometric", "mpin", "topup", "loyalty",
+            "protection", "cart", "delivery", "program",
+            "missing", "address",
+            # Round13 (crazy329) nouns.
+            "size", "benefit", "pickup", "bag", "box",
+            "label", "item"}
+    _verbs277 = {
+            "add", "reset", "upgrade", "downgrade",
+            "revoke", "delete", "snooze", "set", "update",
+            "change", "request", "raise", "extend",
+            "convert", "restructure", "lock", "schedule",
+            "claim", "regenerate", "generate", "book",
+            "reopen", "switch", "escalate", "settle",
+            "send", "join", "leave", "refund", "transfer",
+            "order", "edit",
+            # Round11 (crazy294) verbs incl noun-as-verb.
+            "unlink", "link", "block", "donate",
+            "forfeit", "waive", "dispute", "deactivate",
+            "upload", "create", "tip", "credit",
+            "debit", "charge", "merge", "accept",
+            "reject", "disable", "cancel",
+            # Round12 (crazy311) verbs.
+            "enable", "verify", "opt", "enroll",
+            "validate", "mute", "clear", "expire",
+            "report",
+            # Round13 (crazy329) verbs incl noun-as-verb.
+            "pause", "resume", "unlock", "gift",
+            "suspend", "reactivate", "mask", "share",
+            "postpone", "bag", "box", "seal", "label",
+            "invoice", "insure", "bundle", "reserve",
+            "waitlist", "autoship",
+            # Round14 (crazy347) verbs.
+            "surrender", "redirect", "sweep", "pledge",
+            "amend", "port", "pack", "dispatch",
+            "courier", "renew"}
+    if any(v != n for v in word_set if v in _verbs277
+           for n in word_set if n in _nouns277):
+        return True
+    # Round13 (crazy329): noun-as-verb with pronoun
+    # object and exchange-size gate like Return item;
+    # topic labels returned as information above.
+    if len(words) == 2 and words[1] == "it" and \
+            words[0] in {"bag", "box", "seal", "label",
+                         "invoice", "insure", "bundle",
+                         "reserve", "waitlist", "autoship",
+                         # Round14 (crazy347) pronoun
+                         # noun-as-verb commits.
+                         "pack", "dispatch", "courier",
+                         "wishlist", "refund", "gift",
+                         "charge", "bill"}:
+        return True
+    if "exchange" in word_set and "size" in word_set \
+            and not word_set & {"chart", "options",
+                                "details", "settings"}:
         return True
     # Adding a payment instrument / account object commits
     # like saving one: "Add payment method", "Add card",

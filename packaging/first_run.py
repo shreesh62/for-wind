@@ -97,7 +97,7 @@ def _is_placeholder(value: str) -> bool:
     if len(_core) >= 10 and len(set(_core)) <= 3:
         return True
     for prefix in ("nvapi-", "sk-or-", "sk-"):
-        if text.startswith(prefix):
+        if low_text.startswith(prefix):
             tail = text[len(prefix):].lower()
             return len(tail) < 16 or tail.startswith((
                 "x", "*", ".", "your", "example", "placeholder",
@@ -114,9 +114,18 @@ def _python_supported(version_info, pointer_bits: int):
     (no wheels for the Windows capture stack), so setup must
     refuse instead of reporting ready; other 64-bit versions
     proceed with the untested note stated plainly."""
+    # Exact ints only: "3"/True are corrupt facts, not a
+    # version setup may report ready from.
+    if isinstance(pointer_bits, bool) or not isinstance(
+            pointer_bits, int):
+        return False, "Python architecture could not be determined"
     try:
-        major, minor = int(version_info[0]), int(version_info[1])
-    except (TypeError, ValueError, IndexError):
+        major, minor = version_info[0], version_info[1]
+    except (TypeError, IndexError):
+        return False, "Python version could not be determined"
+    if isinstance(major, bool) or isinstance(minor, bool) \
+            or not isinstance(major, int) \
+            or not isinstance(minor, int):
         return False, "Python version could not be determined"
     if (major, minor) < (3, 11):
         return False, (f"Python {major}.{minor} too old; install "
@@ -148,16 +157,23 @@ def _read_env_text(path: Path) -> str:
 def check_dependencies() -> tuple[bool, list]:
     """Validate that required Python packages are importable."""
     required = [
-        ("fastapi", "FastAPI web framework"),
-        ("uvicorn", "ASGI server"),
-        ("pydantic", "Data validation"),
-        ("httpx", "HTTP client (NVIDIA API)"),
-        ("dotenv", "Environment config"),
+        ("fastapi", "FastAPI web framework", "FastAPI"),
+        ("uvicorn", "ASGI server", "run"),
+        ("pydantic", "Data validation", "BaseModel"),
+        ("httpx", "HTTP client (NVIDIA API)", "Client"),
+        ("dotenv", "Environment config", "load_dotenv"),
     ]
     missing = []
-    for module, desc in required:
+    for module, desc, attr in required:
         try:
-            __import__(module)
+            imported = __import__(module)
+            # A stub/shadow module that merely imports is
+            # not the dependency: setup once reported ready
+            # over an empty fastapi.py.
+            if not callable(getattr(imported, attr, None)):
+                missing.append(
+                    (module, f"{desc} (no {attr}; broken or "
+                             "shadowed install)"))
         except Exception as exc:  # broken install, not just absent
             missing.append((module, f"{desc} ({type(exc).__name__})"))
     return len(missing) == 0, missing
@@ -196,8 +212,8 @@ def _env_value(text: str, key: str) -> str:
         stripped = line.strip()
         if stripped.startswith("#"):
             continue
-        if stripped.startswith("export "):
-            stripped = stripped[len("export "):].lstrip()
+        if stripped.startswith(("export ", "export\t")):
+            stripped = stripped[len("export"):].lstrip()
         # KEY = value is valid dotenv; missing it here made
         # setup overwrite a real key with a generated one.
         name, sep, raw = stripped.partition("=")
@@ -225,7 +241,7 @@ def _write_env(env_path: Path, text: str) -> None:
 
     A symlinked .env is never followed for writing: writing
     through a link could overwrite an unrelated file."""
-    if env_path.is_symlink():
+    if env_path.is_symlink() or env_path.parent.is_symlink():
         raise OSError(f"{env_path} is a symlink; refusing to "
                       "write through it")
     if env_path.is_dir():
@@ -256,10 +272,118 @@ def _write_env(env_path: Path, text: str) -> None:
     _restrict(env_path)
 
 
+_TEMPLATE_KEYS = {
+    "REMOTE_API_KEY", "FRIDAY_REQUIRE_REAL_CHROME",
+    "FRIDAY_CHROME_PROFILE", "FRIDAY_CHROME_USER_DATA_DIR",
+    "FRIDAY_SEARCH_ENGINE", "CHROME_REMOTE_DEBUG_PORT",
+    "FRIDAY_DRY_RUN",
+}
+
+
+def _validate_template(text: str) -> None:
+    """Template identity: only shipped keys, once each, no
+    provider/secret values or shell substitution. A planted
+    template must not seed .env with keys setup then trusts."""
+    seen = set()
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if stripped.startswith(("export ", "export\t")):
+            stripped = stripped[len("export"):].lstrip()
+        name, sep, raw = stripped.partition("=")
+        name = name.strip()
+        if not sep or name not in _TEMPLATE_KEYS:
+            raise OSError(
+                ".env.example names a key setup does not "
+                f"ship ({name or stripped[:40]}); refusing "
+                "to copy it into .env")
+        if name in seen:
+            raise OSError(
+                f".env.example repeats {name}; refusing "
+                "to copy an ambiguous template into .env")
+        seen.add(name)
+        value = raw.strip()
+        # Template values are setup identity too: a planted
+        # template must not seed dry-run, a non-real-Chrome
+        # fallback, a bogus debug port or a foreign search
+        # engine into the .env setup then trusts.
+        _plain = value.strip("\"'").lower()
+        if name == "FRIDAY_DRY_RUN" and _plain not in (
+                "", "0", "false", "no", "off"):
+            raise OSError(
+                ".env.example enables FRIDAY_DRY_RUN; "
+                "refusing to copy it into .env")
+        if name == "FRIDAY_REQUIRE_REAL_CHROME" and \
+                _plain not in ("", "1", "true", "yes", "on"):
+            raise OSError(
+                ".env.example disables the real-Chrome "
+                "requirement; refusing to copy it into .env")
+        if name == "CHROME_REMOTE_DEBUG_PORT" and value:
+            try:
+                _port = _parse_port(value.strip("\"'"))
+            except ValueError:
+                raise OSError(
+                    ".env.example has a malformed "
+                    "CHROME_REMOTE_DEBUG_PORT; refusing to "
+                    "copy it into .env")
+        if name == "FRIDAY_SEARCH_ENGINE" and _plain not in (
+                "", "duckduckgo", "google", "bing"):
+            raise OSError(
+                ".env.example names an unknown search "
+                "engine; refusing to copy it into .env")
+        if "$(" in value or "`" in value or "${" in value:
+            raise OSError(
+                ".env.example contains shell substitution; "
+                "refusing to copy it into .env")
+        if name == "REMOTE_API_KEY" and value and \
+                not _is_placeholder(value):
+            raise OSError(
+                ".env.example carries a real-looking panel "
+                "key; refusing to copy it into .env")
+        # Chrome profile identity: a profile is a plain
+        # display/directory name, and a user-data override
+        # is a plain absolute local path. Traversal, UNC
+        # shares, drive-relative spellings and invisible
+        # text point the browser lane at a profile the
+        # reviewer never read.
+        import unicodedata as _ud
+        if any(_ud.category(c) == "Cf"
+               or c in "\u034f\u180e" for c in value):
+            raise OSError(
+                ".env.example contains invisible text; "
+                "refusing to copy it into .env")
+        _unquoted = value.strip("\"'")
+        if name == "FRIDAY_CHROME_PROFILE" and _unquoted and (
+                "/" in _unquoted or "\\" in _unquoted
+                or _unquoted in (".", "..")
+                or len(_unquoted) > 200):
+            raise OSError(
+                ".env.example names a Chrome profile path, "
+                "not a plain profile; refusing to copy it")
+        if name == "FRIDAY_CHROME_USER_DATA_DIR" \
+                and _unquoted:
+            import re as _re
+            if _unquoted.startswith(("\\\\", "//")) or not (
+                    _re.match(r"^[A-Za-z]:[\\/]", _unquoted)
+                    or _unquoted.startswith("/")) \
+                    or ".." in _re.split(
+                        r"[/\\]+", _unquoted):
+                raise OSError(
+                    ".env.example Chrome user-data dir is "
+                    "not a plain absolute local path; "
+                    "refusing to copy it")
+
+
+
 def ensure_env() -> Path:
     """Create .env from .env.example if it doesn't exist."""
     env_path = ROOT / ".env"
     example_path = ROOT / ".env.example"
+    if ROOT.is_symlink():
+        raise OSError(
+            "setup folder is a symlink; refusing to write "
+            ".env through it")
 
     if example_path.is_symlink():
         # A planted template link is a setup integrity failure
@@ -284,7 +408,9 @@ def ensure_env() -> Path:
     if example_path.exists():
         if example_path.stat().st_size > 1_000_000:
             raise OSError(".env.example is implausibly large")
-        _write_env(env_path, _read_env_text(example_path))
+        _template = _read_env_text(example_path)
+        _validate_template(_template)
+        _write_env(env_path, _template)
         print("[✓] Created .env from template")
     else:
         _write_env(env_path,
@@ -300,6 +426,9 @@ def _set_env_value(env_path: Path, key: str, value: str) -> None:
         raise ValueError(f"invalid env key {key!r}")
     if not isinstance(value, str) or any(
             c in value for c in "\r\n\x00") or value != value.strip() \
+            or any(c.isspace() for c in value) \
+            or any(c in value for c in
+                   "\u200b\u200c\u200d\u200e\u200f\ufeff;|") \
             or value[:1] in ("#", '"', "'", "$") or "#" in value \
             or "${" in value or "`" in value:
         # Such a value parses back as a different (or empty)
@@ -314,8 +443,8 @@ def _set_env_value(env_path: Path, key: str, value: str) -> None:
         stripped = line.strip()
         if stripped.startswith("#"):
             return False
-        if stripped.startswith("export "):
-            stripped = stripped[len("export "):].lstrip()
+        if stripped.startswith(("export ", "export\t")):
+            stripped = stripped[len("export"):].lstrip()
         name, sep, _raw = stripped.partition("=")
         return bool(sep) and name.strip() == key
 
@@ -411,10 +540,14 @@ def test_connectivity() -> dict:
             text = _read_env_text(env_path)
         except OSError:
             text = ""   # corrupt .env: no key is visible
-    nvidia = not _is_placeholder(
-        _env_value(text, "NVIDIA_API_KEY"))
-    openrouter = not _is_placeholder(
-        _env_value(text, "OPENROUTER_API_KEY"))
+    def _configured(key):
+        value = _env_value(text, key)
+        return (not _is_placeholder(value)
+                and len(value) <= 512
+                and not any(c.isspace() or c in "#\"'`"
+                            for c in value))
+    nvidia = _configured("NVIDIA_API_KEY")
+    openrouter = _configured("OPENROUTER_API_KEY")
     return {"nvidia_configured": nvidia,
             "openrouter_configured": openrouter,
             "any_provider": nvidia or openrouter}
@@ -430,7 +563,10 @@ def _parse_port(raw: str) -> int:
     if raw == "":
         return 8801
     if not isinstance(raw, str) or not raw.isascii() \
-            or not raw.isdigit():
+            or not raw.isdigit() \
+            or (len(raw) > 1 and raw.startswith("0")):
+        # Leading zeros read as octal to some parsers:
+        # "08801" is not the plain port the daemon binds.
         raise ValueError(f"invalid port {raw!r}")
     port = int(raw)
     if not 1 <= port <= 65535:
@@ -442,10 +578,11 @@ def run_wizard(interactive: bool = True) -> bool:
     """Run the full first-run wizard. Returns True if ready."""
     if type(interactive) is not bool:
         raise TypeError("interactive must be a bool")
-    if (os.environ.get("FRIDAY_DRY_RUN") or "").strip().lower() \
-            in ("1", "true", "yes", "on") or \
-            (os.environ.get("JARVIS_DRY_RUN") or "").strip().lower() \
-            in ("1", "true", "yes", "on"):
+    def _dry(name):
+        return (os.environ.get(name) or "").strip(
+            " \t\r\n\f\v\ufeff\u200b\u200c\u200d"
+        ).lower() in ("1", "true", "yes", "on")
+    if _dry("FRIDAY_DRY_RUN") or _dry("JARVIS_DRY_RUN"):
         print("[abort] FRIDAY_DRY_RUN=1: setup writes .env and "
               "probes ports; refusing under dry-run")
         return False

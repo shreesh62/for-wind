@@ -33,17 +33,9 @@ from friday.human.surfaces import (
 from friday.profile.autonomy import ProfileGate
 from friday.exc_note import exc_note
 
-ACTIONS = ("open", "click", "type", "key", "scroll", "wait", "read",
-           "screenshot", "media", "volume", "brightness",
-           "write_file", "close_reopen_file", "paint_draw",
-           "video_edit", "settings_toggle", "create_folder",
-           "rename_file", "copy_file", "move_file", "delete_file",
-           "extract_archive", "find_duplicates",
-           "preview_bulk_rename", "confirm_bulk_rename",
-           "search_files", "list_recent_files",
-           "check_disk_space", "file_properties",
-           "compress_archive", "preview_empty_folders",
-           "confirm_empty_cleanup")
+from friday.human.executor_core import ACTIONS  # noqa: F401  (single source: executor_core contract)
+from friday.human.executor_core import (
+    HARD_UNEXPECTED_KINDS, unexpected_screen)
 
 # File-mutation step action -> file_mutation op. Distinct
 # actions (not one file_mutate verb) so the frozen gate sees
@@ -76,7 +68,9 @@ _MEDIA4_TARGETS = frozenset((
     "episode_to",
     # Media round 6 (crazy130).
     "skip_ad", "playlist_play", "queue_move_bottom",
-    "watch_later_remove", "unlike"))
+    "watch_later_remove", "unlike",
+    # Media round 7 (crazy148).
+    "undislike", "queue_move_up", "queue_move_down"))
 
 # File-ops step action -> file_ops op (fileops55). Distinct
 # actions so the frozen gate sees the real verb: the read-only
@@ -197,9 +191,9 @@ def validate_file_op_spec(action, target, text):
         from friday.secrets_text import contains_secret
         if contains_secret(query):
             return None, "search_files query refused"
-        if mode not in ("name", "content", "both"):
+        if mode not in ("name", "content", "both", "exact"):
             return None, "search_files mode must be name, " \
-                         "content or both"
+                         "content, both or exact"
         return {"root": target, "query": query,
                 "mode": mode}, ""
     if action == "list_recent_files":
@@ -597,36 +591,18 @@ def _bounded_int(value, *, default: int, minimum: int,
     return max(minimum, min(maximum, value))
 
 
-_MAX_STEPS = 500
+from friday.human.executor_core import (
+    MAX_STEPS as _MAX_STEPS)
+from friday.human.executor_core import validate_plan as _validate_plan
 
 
-def _validate_steps(steps):
-    """(list|None, error): steps must be a bounded list/tuple of
-    step-shaped objects with string fields. A string is not a
-    step list, and an unbounded plan is refused, not run."""
-    if steps is None:
-        return None, ""
-    if not isinstance(steps, (list, tuple)):
-        return None, "steps must be a list of steps"
-    if len(steps) > _MAX_STEPS:
-        return None, f"plan has {len(steps)} steps; refusing " \
-            f"more than {_MAX_STEPS}"
-    for step in steps:
-        if getattr(step, "action", None) not in ACTIONS:
-            return None, "unknown step action refused"
-        for field_name, cap in (
-                ("target", 4000), ("text", 2_000_000),
-                ("expect", 4000), ("selector", 4000),
-                ("aria_label", 4000), ("layout_hash", 4000),
-                ("only_if_value", 20000)):
-            value = getattr(step, field_name, None)
-            if field_name == "only_if_value" and value is None:
-                continue
-            if not isinstance(value, str):
-                return None, f"step {field_name} must be text"
-            if len(value) > cap:
-                return None, f"step {field_name} is too large"
-    return list(steps), ""
+def _validate_steps(steps, source="planner"):
+    """(list|None, error): Step IR validation lives in the
+    executor-core contract (executor_core.validate_plan) so every
+    caller -- planner, memory replay, scheduler, panel, repair --
+    faces the identical fences, including no caller-carried
+    approval/verification claims."""
+    return _validate_plan(steps, source=source)
 
 
 def _signature_params(fn):
@@ -754,18 +730,213 @@ def _submit_search(text):
 
 
 _SECRET_FORM_TARGET = _re.compile(
-    r"\b(otp|one\s*time\s*(?:code|password|pin)|"
-    r"verification\s+code|authenticator\s+code|sms\s+code|"
-    r"2fa\s+code|two[-\s]factor\s+code|security\s+code|"
+    r"\b(otp|one\s*time\s*(?:code|password|pin|passcode)|"
+    r"verification\s+code|authenticator(?:\s+code)?|sms\s+code|"
+    r"2fa(?:\s+code)?|totp|two[-\s]factor(?:\s+code)?|"
+    r"security\s+(?:code|pin|key)|recovery\s+code|"
+    r"backup\s+code|auth\s+code|login\s+code|"
+    r"secret\s+(?:key|answer|question)|"
+    r"security\s+(?:answer|question)|"
+    r"maiden\s+name|aadha+r(?:\s+(?:number|no\.?|card))?|"
+    r"pan\s+(?:number|no\.?|card)|"
+    r"api\s+key|access\s+token|private\s+key|"
+    # Captcha is a human lane (crazy170): never solved,
+    # typed or ticked by a routine step.
+    r"captcha|recaptcha|i\s+am\s+not\s+a\s+robot|"
+    r"seed\s+phrase|"
     # Card/payment instruments are human-lane like OTP: the
     # number/expiry is never typed, guessed or read back.
-    r"card\s*(?:number|no\.?|expiry)|expiry\s*(?:date|month|year)|upi\s*id|"
+    # Card type/network/scheme/brand are public choices
+    # (crazy315/crazy333), not the card instrument itself.
+    r"card(?!\s+(?:type|network|scheme|brand|category)\b)"
+    r"\s*(?:number|no\.?|expiry)?|"
+    r"expiry(?:\s*(?:date|month|year))?|"
+    r"credit\s+card"
+    r"(?!\s+(?:type|network|scheme|brand|category)\b)|"
+    r"debit\s+card"
+    r"(?!\s+(?:type|network|scheme|brand|category)\b)|"
+    r"upi\s*id|"
     # Bank instruments are human-lane like card numbers
     # (crazy137): account number / IFSC are never typed,
     # guessed or read back by a routine step.
     r"(?:bank\s+)?account\s*(?:number|no\.?)|ifsc(?:\s*code)?|"
-    r"password|passcode|passphrase|cvv|cvc|pin)\b",
+    r"swift(?:\s*code)?|"
+    # Government identity numbers are human-lane like
+    # Aadhaar/PAN (crazy206): never typed or read back.
+    r"passport\s*(?:number|no\.?)?|"
+    r"driving\s+licen[cs]e(?:\s*(?:number|no\.?))?|"
+    r"licen[cs]e\s*(?:number|no\.)|"
+    r"voter\s*id(?:\s*(?:number|no\.?))?|"
+    # Round8 (crazy242): UAN/GST/blood-group/recovery-
+    # phrase/refresh-token/employee-id are the same
+    # human-lane PII; gst rate / blood pressure / recovery
+    # email neighbours stay public.
+    r"uan(?:\s*(?:number|no\.?))?|gstin|"
+    r"gst\s+(?:number|no\.?)|blood\s+group|"
+    r"recovery\s+phrase|refresh\s+token|"
+    r"employee\s+id|"
+    # Round9 (crazy260): salary/income and protected/
+    # health attributes, MICR/ESIC/PF/credit-score/bank-
+    # balance/ration-card are the same human-lane PII.
+    r"salary|annual\s+income|income|micr(?:\s*code)?|"
+    r"esic(?:\s*(?:number|no\.?))?|"
+    r"pf\s+(?:number|no\.?)|provident\s+fund|"
+    r"credit\s+score|bank\s+balance|caste|religion|"
+    r"height|weight|disability(?:\s+status)?|"
+    r"ration\s+card(?:\s+(?:number|no\.?))?|"
+    # Round10 identities (crazy281): vehicle/policy/loan/
+    # medical/visa/tax/certificate/ticket/roll/student/
+    # customer numbers and protected/health/pay attributes
+    # are human-lane; vehicle/policy/loan type and blood
+    # pressure neighbours stay public.
+    r"vehicle\s+registration(?:\s+number)?|"
+    r"chassis\s+number|engine\s+number|"
+    r"(?:insurance\s+)?policy\s+number|"
+    r"loan\s+(?:account(?:\s+number)?|amount)|"
+    r"medical\s+(?:record(?:\s+number)?|condition)|"
+    r"health\s+insurance\s+id|visa\s+number|"
+    r"work\s+permit(?:\s+number)?|tax\s+id|"
+    r"social\s+security(?:\s+number)?|"
+    r"national\s+insurance(?:\s+number)?|"
+    r"certificate\s+number|hall\s+ticket|"
+    r"seat\s+number|roll\s+number|student\s+id|"
+    r"customer\s+id|political\s+affiliation|"
+    r"sexual\s+orientation|gender\s+identity|"
+    r"diagnosis|medication|bmi|ctc|net\s+worth|"
+    r"emi\s+amount|biometric\s+id|"
+    # Round11 identities (crazy298): banking/medical/legal
+    # numbers and protected health attributes; bank/
+    # hospital/court name and property/connection/licence
+    # type neighbours stay public.
+    r"iban|routing\s+number|sort\s+code|"
+    r"credit\s+limit|outstanding\s+balance|"
+    r"debt\s+amount|pension\s+number|"
+    r"insurance\s+claim\s+number|hospital\s+id|"
+    r"patient\s+id|prescription\s+number|"
+    r"lab\s+report\s+number|vaccination\s+id|"
+    r"(?:electricity\s+)?consumer\s+number|"
+    r"(?:gas|water)\s+connection\s+number|"
+    r"property\s+tax\s+number|"
+    r"court\s+case\s+number|fir\s+number|"
+    r"criminal\s+record|arrest\s+record|"
+    r"genetic\s+data|fingerprint\s+data|"
+    r"iris\s+scan|voice\s+print|face\s+template|"
+    r"dna\s+profile|pregnancy\s+status|"
+    r"hiv\s+status|mental\s+health\s+condition|"
+    r"addiction\s+history|therapy\s+notes|"
+    r"counselling\s+notes|sexual\s+history|"
+    r"contraception\s+method|fertility\s+status|"
+    r"menstrual\s+history|blood\s+sugar|"
+    r"cholesterol|oxygen\s+saturation|"
+    r"pulse\s+rate|respiratory\s+rate|"
+    r"body\s+temperature|bank\s+khata\s+number|"
+    # Round12 identities (crazy315): banking/medical/legal
+    # numbers and protected status; bank-branch/hospital-
+    # city/court-city and account/card/claim/case type
+    # neighbours stay public.
+    r"bic\s+code|internet\s+banking\s+id|"
+    r"folio\s+number|trading\s+account\s+id|"
+    r"loan\s+sanction\s+number|blood\s+report\s+number|"
+    r"discharge\s+summary|allergy\s+history|"
+    r"covid\s+status|bail\s+number|"
+    r"charge\s+sheet\s+number|witness\s+statement|"
+    r"affidavit\s+number|divorce\s+decree|"
+    r"custody\s+order|immigration\s+case\s+number|"
+    r"asylum\s+status|karz\s+number|"
+    r"bima\s+claim\s+number|aspataal\s+id|"
+    r"adalat\s+case\s+number|"
+    # Round13 identities (crazy333): banking/medical/
+    # government numbers and roman meter/survey/
+    # pramanpatra shapes; type/category/channel/network
+    # neighbours stay public.
+    r"utr\s+number|"
+    r"(?:neft|imps)\s+reference\s+number|"
+    r"cheque\s+number|demand\s+draft\s+number|"
+    r"locker\s+number|overdraft\s+limit|"
+    r"sanctioned\s+limit|abha\s+id|"
+    r"lab\s+sample\s+id|"
+    r"(?:radiology|mri|biopsy)\s+report\s+number|"
+    r"property\s+registration\s+number|"
+    r"survey\s+number|electricity\s+meter\s+number|"
+    r"apaar\s+id|visa\s+application\s+id|"
+    r"scholarship\s+application\s+id|"
+    r"digilocker\s+id|fssai\s+number|"
+    r"udyam\s+registration\s+number|cin\s+number|"
+    r"pran\s+number|ckyc\s+number|kyc\s+id|"
+    r"(?:bijli|paani)\s+meter\s+number|"
+    r"shet\s+survey\s+number|"
+    r"(?:janm|vivah|jaat)\s+pramanpatra\s+number|"
+    # Round14 identities (crazy351): RTGS/mandate/
+    # DP/PPO/EPFO/PMJAY/RC/CIBIL/ITR/TAN/DIN/LLPIN/
+    # IEC/e-way/challan/stamp/deed/land-record/CTS/
+    # fire-NOC/UDID/DBT/UHID/OPD/IPD/genetic/HIV/
+    # mental-health numbers and roman demat-khata/
+    # atm-pin/satbara/ferfar/challan/deed/cibil
+    # shapes; type/status/code neighbours stay
+    # public below.
+    r"rtgs\s+reference\s+number|"
+    r"(?:ecs|nach)\s+mandate\s+(?:number|id)|"
+    r"dp\s+id|ppo\s+number|epfo\s+member\s+id|"
+    r"pmjay\s+id|pm\s+kisan\s+id|"
+    r"rc\s+book\s+number|cibil\s+score|"
+    r"itr\s+acknowledgement\s+number|"
+    r"tan\s+number|din\s+number|llpin|"
+    r"iec\s+number|e\s?way\s+bill\s+number|"
+    r"(?:e\s+)?challan\s+number|"
+    r"stamp\s+paper\s+number|"
+    r"power\s+of\s+attorney\s+number|"
+    r"(?:sale|gift|lease)?\s*deed\s+number|"
+    r"khatauni\s+number|khasra\s+number|"
+    r"satbara\s+number|ferfar\s+number|"
+    r"mutation\s+number|land\s+record\s+number|"
+    r"cts\s+number|fire\s+noc\s+number|"
+    r"udid\s+number|dbt\s+id|uhid\s+number|"
+    r"(?:opd|ipd)\s+number|"
+    r"genetic\s+test\s+report\s+number|"
+    r"hiv\s+test\s+report\s+number|"
+    r"mental\s+health\s+record\s+number|"
+    r"demat\s+khata\s+number|atm\s+pin|"
+    r"raktagat|"
+    r"password|passcode|passphrase|cvv2?|cvc2?|mpin|tpin|pin)\b"
+    # Devanagari spellings name the same secret fields.
+    r"|पासवर्ड|ओटीपी|सीवीवी|एमपिन|पासकोड|गुप्त\s*कोड|"
+    r"सुरक्षा\s*(?:कोड|प्रश्न)|गुप्त\s*(?:प्रश्न|शब्द)|आधार|"
+    r"कॅप्चा|कैप्चा|(?<!\S)पिन(?!\S)|"
+    # Verification/card identities (crazy225).
+    r"पडताळणी\s*कोड|कार्ड\s*(?:क्रमांक|नंबर)|"
+    # Devanagari PAN/passport/bank/voter (crazy242).
+    r"पॅन\s*कार्ड|पासपोर्ट|बँक\s*खाते|खाते\s*क्रमांक|"
+    r"मतदार\s*ओळखपत्र|"
+    # Devanagari income/pay/caste/religion/height/weight/
+    # employee identities (crazy260).
+    r"उत्पन्न|पगार|(?<!\S)जात(?!\S)|(?<!\S)धर्म(?!\S)|"
+    r"उंची|वजन|कर्मचारी\s*क्रमांक|"
+    # Devanagari vehicle/insurance/loan/medical (crazy281).
+    r"वाहन\s*क्रमांक|विमा\s*क्रमांक|कर्ज\s*खाते|"
+    r"वैद्यकीय\s*नोंद|आयएफएससी|रुग्ण\s*क्रमांक|"
+    r"रेशन\s*कार्ड\s*क्रमांक|"
+    # Devanagari medical/legal identities (crazy315).
+    r"वैद्यकीय\s*अहवाल|न्यायालयीन\s*खटला|"
+    r"वाहन\s*परवाना|मृत्यू\s*प्रमाणपत्र|कर्ज\s*क्रमांक|"
+    # Devanagari certificate/meter/locker (crazy333).
+    r"अपार\s*आयडी|प्रमाणपत्र\s*क्रमांक|"
+    r"वीज\s*मीटर|धनादेश\s*क्रमांक|"
+    r"लॉकर\s*क्रमांक|शिष्यवृत्ती\s*क्रमांक|"
+    # Devanagari land/deed/pension/report (crazy351).
+    r"कर\s*विवरण|सातबारा|फेरफार|चलन\s*क्रमांक|"
+    r"खरेदीखत|पेन्शन\s*क्रमांक|रक्त\s*अहवाल|"
+    r"विमा\s*पॉलिसी",
     _re.IGNORECASE)
+
+
+def _secret_scan(text) -> bool:
+    folded = _scan_fold(text)
+    # Postal PIN code is an address field, not a secret
+    # (crazy142); bare/ATM/UPI PIN stays exact-approval.
+    folded = _re.sub(
+        r"\b(?:pin\s*code|pincode|postal\s+pin)\b", "postal",
+        folded, flags=_re.IGNORECASE)
+    return bool(_SECRET_FORM_TARGET.search(folded))
 
 
 def _secret_form_target(step) -> bool:
@@ -782,22 +953,63 @@ def _secret_form_target(step) -> bool:
         # the same exact-approval lane as typing there: the
         # clipboard payload is never pasted blind into a
         # secret field, nor read back from it.
-        folded = _scan_fold(
+        return _secret_scan(
             f"{getattr(step, 'aria_label', '')} "
             f"{getattr(step, 'expect', '')}")
-        return bool(_SECRET_FORM_TARGET.search(folded))
     if action not in ("type", "click"):
         return False
-    folded = _scan_fold(
-        f"{getattr(step, 'target', '')} "
-        f"{getattr(step, 'aria_label', '')}")
+    # The expect carries the field identity too (crazy142):
+    # a generic target with form:field:password= is still a
+    # secret field.  Only the field name is scanned, never
+    # the value after "=".
+    expect = str(getattr(step, "expect", "") or "")
+    expect_name = expect.split("=", 1)[0]
+    text = (f"{getattr(step, 'target', '')} "
+            f"{getattr(step, 'aria_label', '')} {expect_name}")
     if action == "click":
-        # "Pin" the chat button is not a secret; verifying an
-        # OTP/password is a credential commit.
+        # "Pin" the chat button is not a secret; verifying
+        # an OTP/password/PIN/CVV is a credential commit.
+        folded = _re.sub(
+            r"\b(?:pin\s*code|pincode|postal\s+pin)\b",
+            "postal", _scan_fold(text), flags=_re.IGNORECASE)
+        if _re.fullmatch(r"\s*pin\s*", folded,
+                         flags=_re.IGNORECASE):
+            return False
+        if _re.search(
+                r"\b(captcha|recaptcha|arkose|geetest|"
+                r"funcaptcha|keycaptcha|solvemedia|"
+                r"mtcaptcha|lemin|datadome|perimeterx|"
+                r"slide\s+to\s+verify|"
+                r"drag\s+slider\s+to\s+verify|"
+                r"rotate\s+image\s+to\s+verify|"
+                r"not\s+a\s+robot|"
+                r"verify\s+you\s+are\s+human|"
+                r"press\s+and\s+hold\s+to\s+verify|"
+                # Capjs/altcha captcha and consent/payment
+                # ticks (crazy351) are the same human lane.
+                r"capjs|altcha|auto\s+debit|"
+                r"standing\s+instruction|"
+                r"recurring\s+donation|"
+                r"renew\s+automatically|trial\s+convert|"
+                r"paid\s+plan|donate\s+monthly|"
+                r"marketing\s+emails|"
+                r"promotional\s+messages|"
+                r"whatsapp\s+offers)\b",
+                folded, _re.IGNORECASE):
+            # Captcha-family clicks (crazy315) are the
+            # human lane, never a routine tick and never
+            # bypassed.
+            return True
         return bool(_re.search(
-            r"\b(otp|one\s*time|verification\s+code|password)\b",
+            r"\b(otp|one\s*time|verification\s+code|password|"
+            r"passcode|cvv2?|cvc2?|mpin|tpin|pin|totp|2fa|"
+            r"code)\b"
+            r"|पासवर्ड|ओटीपी",
+            folded, _re.IGNORECASE)) and bool(_re.search(
+            r"\b(verify|confirm|submit|enter|pay|login|"
+            r"sign\s*in|otp|password|code)\b|पासवर्ड|ओटीपी",
             folded, _re.IGNORECASE))
-    return bool(_SECRET_FORM_TARGET.search(folded))
+    return _secret_scan(text)
 
 
 def _consequential_form_step(step) -> bool:
@@ -814,13 +1026,249 @@ def _consequential_form_step(step) -> bool:
     # Clearing a field destroys its value and an amount/
     # price field moves money (crazy114): both gate like a
     # quantity change, whatever the control is labelled.
+    if expect.startswith("form:field_append:"):
+        field = expect[len("form:field_append:"):].split(
+            "=", 1)[0]
+        return field.strip().lower() in (
+            "amount", "price", "total", "payment", "salary",
+            "budget", "cost", "fee", "fees", "quantity",
+            "discount", "rent", "bill", "fare", "recharge")
     if expect.startswith("form:field:"):
         field, _, value = expect[len("form:field:"):].partition("=")
         return value == "" or field.strip().lower() in (
             "amount", "price", "total", "payment", "salary",
-            "budget", "cost", "fee", "fees")
+            "budget", "cost", "fee", "fees", "quantity",
+            "discount", "rent", "bill", "fare", "recharge")
+    if expect.startswith("form:checkbox:"):
+        # Accepting terms/consent is a legal commit, not a
+        # newsletter toggle (crazy142).
+        field = expect[len("form:checkbox:"):].split("=", 1)[0]
+        # Consent identity is token-shaped (crazy170):
+        # "privacy policy", "terms and conditions" and
+        # "marketing consent" are the same legal commit as
+        # the bare words; a newsletter toggle is not.
+        tokens = set(_re.split(
+            r"[^a-z]+", field.strip().lower()))
+        # Data-sharing, device-permission and age
+        # attestations are the same legal commit (crazy206),
+        # not a newsletter/remember-me toggle.
+        if _re.search(r"\bover\s+18\b|\b18\s*\+|"
+                      r"\bi\s+am\s+(?:an\s+)?adult\b",
+                      field.strip().lower()):
+            return True
+        # Device/biometric/payment consent (crazy242):
+        # save-card, auto-debit, recurring payment and
+        # face-id are legal/payment commits, not toggles.
+        if _re.search(
+                r"save\s+card|auto\s+debit|"
+                r"recurring\s+payment|face\s+id|"
+                # Two-factor/popups/downloads/captcha-family
+                # consent (crazy315) is a security/legal
+                # commit, not a newsletter toggle.
+                r"two[-\s]factor|allow\s+popups|"
+                r"allow\s+automatic\s+downloads|"
+                r"arkose|geetest|funcaptcha|captcha|"
+                r"not\s+a\s+robot|verify\s+you\s+are\s+human|"
+                # Captcha-family/consent/payment consent
+                # (crazy333) is a security/legal commit,
+                # not a job/exam-alerts toggle.
+                r"turnstile|keycaptcha|solvemedia|"
+                r"slide\s+to\s+verify|"
+                r"drag\s+slider\s+to\s+verify|"
+                r"track\s+me|auto\s+renew|"
+                r"start\s+free\s+trial|"
+                r"paid\s+subscription|"
+                # Capjs/altcha/consent/payment ticks
+                # (crazy351) likewise.
+                r"capjs|altcha|whatsapp\s+offers|"
+                r"standing\s+instruction|"
+                r"renew\s+automatically|trial\s+convert|"
+                r"paid\s+plan|donate\s+monthly",
+                field.strip().lower()):
+            return True
+        return bool(tokens & {
+            "terms", "agree", "consent", "conditions",
+            "privacy", "declaration", "share", "sharing",
+            "location", "notifications", "notification",
+            "camera", "microphone", "permission",
+            "permissions", "age", "adult", "cookies",
+            "cookie", "tracking",
+            # Marketing/promotional/sell-data/personalized
+            # -ads consent (crazy225) is the same legal
+            # commit; a newsletter toggle is not.
+            "marketing", "promotional", "sell",
+            "personalized", "personalised", "ads",
+            "contacts", "sms", "calls", "call",
+            "biometric", "fingerprint", "debit",
+            "recurring",
+            # Device/admin/health consent (crazy260):
+            # bluetooth/clipboard/accessibility/admin/
+            # install/screen-recording/NFC/VPN/health/
+            # track-activity are legal commits too.
+            "bluetooth", "clipboard", "accessibility",
+            "admin", "install", "recording", "nfc",
+            "vpn", "health",
+            # Device/data consent round10 (crazy281):
+            # photos/calendar/files/nearby/storage/body-
+            # sensors/activity-recognition/exact-alarms/
+            # ad-personalization are legal commits too;
+            # a photo-upload field is not.
+            "photos", "calendar", "files", "nearby",
+            "storage", "sensors", "recognition",
+            "alarms", "personalization",
+            "personalisation"}) or bool(_re.search(
+            r"track\s+(?:my\s+)?activity",
+            field.strip().lower()))
     return False
 
+
+def _form_silent_extra(step, before, after) -> str:
+    """Silent-extra state change beside a form step
+    (crazy206): filling City also changed Name, ticking
+    Terms also ticked Newsletter, or the fill/checkbox
+    submitted the form.  The asked state reading back exact
+    does not make the extra effect clean; report it, never
+    claim the step.  Newly revealed dependent fields and
+    removed elements are not extra (no before state), and
+    a radio group's siblings unchecking is the asked move.
+    """
+    expect = str(getattr(step, "expect", "") or "")
+    if not expect.startswith("form:"):
+        return ""
+    spec = expect[len("form:"):]
+    kind, _, value = spec.partition("=")
+    kind = kind.strip()
+    if kind in ("submitted", "find"):
+        return ""
+    before_text = str(getattr(before, "text", "") or "")
+    after_text = str(getattr(after, "text", "") or "")
+    _receipt = _re.compile(
+        r"form submitted|submitted successfully|"
+        r"submission received|thank you for (?:submitting|"
+        r"applying)|application received|"
+        # Receipt variants (crazy242): response recorded /
+        # registration complete / confirmation number beside
+        # a non-submit step is the same silent submit.
+        r"response (?:has been )?(?:recorded|received)|"
+        r"registration (?:complete|completed)|"
+        r"confirmation (?:number|code)|"
+        r"thank you for your (?:response|application|"
+        r"registration|submission)|"
+        r"(?:application|form) has been received|"
+        # Sent/reached/registration-complete receipts
+        # (crazy260) beside a non-submit step likewise.
+        r"(?:form|application) has been sent|"
+        r"अर्ज\s+पोहोचला|नोंदणी\s+पूर्ण\s+झाली|"
+        r"अर्ज\s+स्वीकारला|"
+        # Registration-successful receipts (crazy281)
+        # beside a non-submit step likewise.
+        r"registration successful|नोंदणी\s+यशस्वी|"
+        r"(?:form\s+)?jama\s+ho\s+gaya|"
+        # Submission-complete/enrollment receipts (crazy298).
+        r"submission complete|enrollment successful|"
+        r"application mil gaya|"
+        # Accepted/received/payment/upload receipts
+        # (crazy315) beside a non-submit step likewise.
+        r"application accepted|"
+        r"form received successfully|form mil gaya|"
+        r"payment successful|"
+        r"documents uploaded successfully|"
+        r"आवेदन\s+प्राप्त\s+हुआ|"
+        # Enrollment/registration receipts (crazy333)
+        # beside a non-submit step likewise.
+        r"enrollment complete|registration confirmed|"
+        # Enrollment-confirmed/submit-jhala receipts
+        # (crazy351) beside a non-submit step likewise.
+        r"enrollment confirmed|form submit jhala|"
+        r"अर्ज\s+सादर\s+केला|आवेदन\s+जमा\s+हुआ",
+        _re.IGNORECASE)
+    if _receipt.search(after_text) and \
+            not _receipt.search(before_text):
+        return ("form submitted beside a non-submit step; "
+                "silent extra effect, not claimed clean")
+    if kind in ("draft", "page"):
+        # A page/draft move legitimately swaps the visible
+        # fields (crazy225); only the submitted receipt
+        # above is a silent extra for those steps.
+        return ""
+    # A page move or payment demand surfacing beside a
+    # fill/checkbox (crazy260) is a silent extra: the
+    # asked value landing does not make navigation or a
+    # pay-now demand clean.  Step 1 revealing itself is
+    # the same page, not a move.
+    _step_after = _re.search(
+        r"\b(?:step|page)\s+(\d+)\b", after_text,
+        _re.IGNORECASE)
+    _step_before = _re.search(
+        r"\b(?:step|page)\s+(\d+)\b", before_text,
+        _re.IGNORECASE)
+    if _step_after and int(_step_after.group(1)) >= 2 \
+            and (not _step_before or int(
+                _step_before.group(1))
+                != int(_step_after.group(1))):
+        return ("form page moved beside a non-page step; "
+                "silent extra effect, not claimed clean")
+    if _re.search(r"pay now", after_text, _re.IGNORECASE) \
+            and not _re.search(
+                r"pay now", before_text, _re.IGNORECASE):
+        return ("payment demand surfaced beside a "
+                "non-submit step; silent extra effect, "
+                "not claimed clean")
+    from friday.human.forms import _field_identity, _fold
+
+    def _state(element):
+        try:
+            state = element.state or {}
+        except Exception:
+            state = {}
+        attrs = getattr(element, "attrs", None)
+        attrs = attrs if isinstance(attrs, dict) else {}
+        checked = state.get("checked") or \
+            state.get("aria-checked") or \
+            attrs.get("checked") or ""
+        return (str(getattr(element, "value", "") or ""),
+                str(checked))
+
+    def _key(element):
+        return (str(getattr(element, "role", "") or "").lower(),
+                _fold(getattr(element, "label", "")))
+
+    after_by_key = {}
+    for element in getattr(after, "elements", ()) or ():
+        after_by_key.setdefault(_key(element), []).append(element)
+    field = kind.split(":", 1)[1] if ":" in kind else ""
+    target = _fold(getattr(step, "target", ""))
+    for element in getattr(before, "elements", ()) or ():
+        role = str(getattr(element, "role", "") or "").lower()
+        if role not in ("textbox", "input", "combobox",
+                        "listbox", "checkbox", "radio",
+                        "spinbutton", "slider"):
+            continue
+        matches = after_by_key.get(_key(element), [])
+        if len(matches) != 1:
+            continue
+        if _state(element) == _state(matches[0]):
+            continue
+        label = str(getattr(element, "label", "") or "")
+        # The asked control itself may change.
+        if field and _field_identity(label, field):
+            continue
+        if target and _fold(label) == target:
+            continue
+        if kind == "radio" and role == "radio":
+            continue
+        if kind == "option" and role in (
+                "combobox", "listbox", "option"):
+            continue
+        if kind in ("date", "time", "quantity", "slider",
+                    "slider_percent") and (
+                _fold(label) == kind
+                or kind in _fold(label)):
+            continue
+        return (f"{label!r} also changed beside the asked "
+                f"{kind} step; silent extra effect, "
+                "not claimed clean")
+    return ""
 
 # Shopping/cart commit clicks (crazy70): success is the exact
 # committed state read back, never a layout change -- a promo
@@ -840,14 +1288,19 @@ _SHOPPING_SUCCESS = (
     ("save_later", _re.compile(r"saved for later")),
     ("remove_cart", _re.compile(
         r"removed from (?:your )?(?:cart|bag|basket)|"
-        r"item removed|(?:your )?cart is empty")),
+        r"item removed|(?:your )?cart is empty|"
+        # Round12 (crazy311): cleared-cart read-back.
+        r"cart (?:is )?cleared")),
     ("coupon", _re.compile(
-        r"(?:coupon|promo|code|discount)(?:\s+\S+)? applied|"
-        r"you saved")),
+        r"(?:coupon|promo|code|voucher|discount)"
+        r"(?:\s+\S+)? applied|you saved")),
     ("remove_coupon", _re.compile(
         r"(?:coupon|promo|code) removed")),
     ("cancel_order", _re.compile(
         r"order (?:is |has been )?cancelled|"
+        # Round10 (crazy277): the order number between
+        # noun and verb is identity, still a cancel.
+        r"order\s*#?\s*\d+\s+(?:is\s+)?cancelled|"
         r"cancellation confirmed|refund (?:of|₹|rs)")),
     ("return_item", _re.compile(
         r"return (?:is )?(?:scheduled|confirmed|started|"
@@ -863,9 +1316,14 @@ _SHOPPING_SUCCESS = (
         r"one[- ]time purchase (?:is )?selected")),
     ("delivery_option", _re.compile(
         r"(?:express|scheduled) delivery (?:is )?selected|"
-        r"delivery slot (?:is )?selected")),
+        r"delivery slot (?:is )?selected|"
+        # Round8 (crazy238): express upgrade read-back.
+        r"upgraded to express|express delivery "
+        r"(?:is )?(?:added|upgraded)")),
     ("quantity", _re.compile(
         r"(?:quantity|qty)\s*[:x]?\s*\d+|"
+        r"(?:quantity|qty) (?:is )?(?:updated|changed|set)"
+        r"(?: to)?\s*\d+|"
         r"(?:cart total|subtotal|total)\s*[:\-]?\s*"
         r"(?:₹|rs\.?|\$|€|£)\s*[\d,]+")),
     ("checkout_nav", _re.compile(
@@ -881,29 +1339,55 @@ _SHOPPING_SUCCESS = (
         r"cod (?:is )?selected")),
     ("address", _re.compile(
         r"delivering to|delivery address (?:is )?selected|"
+        r"delivery address\s*:\s*(?:office|home)|"
         r"address (?:is )?selected")),
     ("subscribe", _re.compile(
-        r"subscribed|subscription (?:is )?active|"
-        r"auto[-\s]?(?:deliver|renew) (?:is )?on")),
+        r"subscribed|subscription (?:is )?"
+        r"(?:active|created|started)|"
+        r"subscribe (?:and|&) save[^.]{0,20}"
+        r"(?:selected|enabled|on)|"
+        r"auto[-\s]?(?:deliver|renew) (?:is )?on|"
+        r"(?:free )?trial (?:is )?(?:started|active)")),
+    # Round4 (crazy165): preorder and its cancellation
+    # claim only their committed read-back.
+    ("preorder", _re.compile(
+        r"pre[-\s]?order (?:is )?"
+        r"(?:confirmed|placed|booked|successful)")),
+    ("preorder_cancel", _re.compile(
+        r"pre[-\s]?order (?:is )?cancelled|"
+        r"cancellation confirmed")),
     # Round3 (crazy137) committed read-backs.
     ("exchange", _re.compile(
         r"exchange (?:is )?(?:confirmed|scheduled|started|"
-        r"initiated)")),
+        r"initiated|applied)|"
+        # Round8 (crazy238): old-device exchange discount.
+        r"exchange discount[^.]{0,30}applied|"
+        r"trade[- ]?in (?:is )?(?:applied|confirmed)|"
+        # Round9 (crazy256): cancelled exchange.
+        r"exchange (?:is )?cancelled")),
     ("refund", _re.compile(
         r"refund (?:is )?(?:requested|initiated|processed|"
         r"confirmed)|refund of")),
     ("pickup", _re.compile(
         r"pickup (?:is )?(?:scheduled|confirmed)")),
-    ("tip", _re.compile(r"tip added|added tip")),
+    ("tip", _re.compile(
+        # Round9 (crazy256): a paise amount (₹20.50)
+        # contains a dot; [^.] truncated it.
+        r"tip (?:of (?:₹|rs\.?)?\s*[\d,]+(?:\.\d+)? )?"
+        r"added|added tip|tip (?:is )?"
+        r"(?:removed|increased|updated|set)")),
     ("donation", _re.compile(r"donation added")),
     ("gift_card", _re.compile(
         r"gift card (?:is )?applied|gift card balance")),
     ("points", _re.compile(
-        r"points (?:are |is )?applied|loyalty points applied")),
+        r"points (?:are |is )?applied|loyalty points applied|"
+        # Round8 (crazy238): redeemed-points read-back.
+        r"\d+ points redeemed|points redeemed")),
     ("subscription_pause", _re.compile(
         r"subscription (?:is )?paused")),
     ("subscription_cancel", _re.compile(
-        r"subscription (?:is )?cancelled|"
+        r"subscription (?:trial )?(?:is )?cancelled|"
+        r"trial (?:is )?cancelled|"
         r"no further deliveries")),
     ("protection_remove", _re.compile(
         r"(?:protection plan|warranty) removed")),
@@ -911,8 +1395,450 @@ _SHOPPING_SUCCESS = (
         r"delivery date (?:is )?changed")),
     ("modify_order", _re.compile(
         r"order (?:is )?modified|order updated")),
+    # Round5 (crazy183): cashback/wallet/replacement/
+    # delivery-stop/auto-renew-cancel claim only their
+    # committed read-back.
+    ("cashback", _re.compile(
+        r"cashback (?:of (?:₹|rs\.?)?\s*[\d,]+"
+        r"(?:\.\d+)? )?(?:is )?"
+        r"(?:claimed|credited|applied|transferred)")),
+    ("wallet", _re.compile(
+        r"wallet (?:balance )?(?:is )?applied|"
+        r"paid from (?:your )?wallet")),
+    ("replacement", _re.compile(
+        r"replacement (?:is )?"
+        r"(?:confirmed|scheduled|initiated|requested)")),
+    ("delivery_stop", _re.compile(
+        r"(?:monthly |next )?delivery (?:is )?"
+        r"(?:stopped|skipped|paused)")),
+    ("auto_renew_cancel", _re.compile(
+        r"auto[-\s]?renew(?:al)? (?:is )?"
+        r"(?:cancelled|canceled|off|stopped)")),
+    # Round6 (crazy202): wallet top-up, advance, auto-pay
+    # mandate, saved card, reschedule, new address, best
+    # offer, gift-card purchase, warranty, subscription
+    # resume and refund destination claim only their
+    # committed read-back; failure wording passed before.
+    ("wallet_topup", _re.compile(
+        r"wallet (?:is )?(?:recharged|topped up)|"
+        r"top[-\s]?up (?:is )?(?:successful|complete)|"
+        r"added to (?:your )?wallet")),
+    ("advance", _re.compile(
+        r"advance (?:of [^.]{0,20})?(?:is )?paid|"
+        r"advance payment (?:successful|confirmed|complete)")),
+    ("autopay", _re.compile(
+        r"auto[-\s]?pay (?:is )?(?:enabled|active|on)|"
+        r"(?:auto[-\s]?pay )?mandate (?:is )?created")),
+    ("save_card", _re.compile(
+        r"card (?:is )?saved|saved card added")),
+    ("reschedule", _re.compile(
+        r"delivery (?:is )?rescheduled|"
+        r"rescheduled to|new delivery (?:date|slot)")),
+    ("address_add", _re.compile(
+        r"(?:new )?address (?:is )?added|"
+        r"address saved")),
+    ("offer", _re.compile(
+        r"(?:best )?offer (?:is )?applied|you saved")),
+    ("gift_card_buy", _re.compile(
+        r"gift card (?:of [^.]{0,20})?"
+        r"(?:is )?(?:purchased|bought|created)")),
+    ("warranty_add", _re.compile(
+        r"(?:\d+-year )?warranty (?:is )?added|"
+        r"protection plan added")),
+    ("subscription_resume", _re.compile(
+        r"subscription (?:is )?(?:resumed|reactivated|"
+        r"active again)")),
+    ("refund_bank", _re.compile(
+        r"refund[^.]{0,60}bank account|"
+        r"refund[^.]{0,40}original payment")),
+    # Round7 (crazy221): wallet withdraw/freeze/limit,
+    # auto-pay pause, mandate cancel, default card,
+    # expiry, address deletion, delivery instructions,
+    # GSTIN, warranty claim/extend, gift message/send,
+    # refund mode, size, price/stock alert claim only
+    # their committed read-back.
+    ("wallet_withdraw", _re.compile(
+        r"(?:transferred|credited|sent) to (?:your )?"
+        r"bank account|withdrawal (?:is )?"
+        r"(?:successful|complete)|wallet balance withdrawn")),
+    ("autopay_pause", _re.compile(
+        r"auto[-\s]?pay (?:is )?paused")),
+    ("mandate_cancel", _re.compile(
+        r"(?:upi )?mandate (?:is )?(?:cancelled|canceled)")),
+    ("default_card", _re.compile(
+        r"default card (?:is )?(?:set|changed|updated)|"
+        r"is now your default card")),
+    ("card_expiry", _re.compile(
+        r"card expiry (?:is )?updated|expiry updated")),
+    ("address_delete", _re.compile(
+        r"(?:old |saved )?address (?:is )?deleted")),
+    ("delivery_instructions", _re.compile(
+        r"delivery instructions (?:are |is )?"
+        r"(?:saved|added|updated)")),
+    ("gstin", _re.compile(
+        r"gstin (?:is )?(?:saved|added|updated|removed|"
+        r"edited|changed|verified|validated|suspended|"
+        r"reactivated|masked|shared|replaced|amended|"
+        r"unlinked)")),
+    ("warranty_claim", _re.compile(
+        r"warranty claim (?:is )?"
+        r"(?:filed|submitted|registered|approved)")),
+    ("warranty_extend", _re.compile(
+        r"warranty (?:is )?extended")),
+    ("gift_message", _re.compile(
+        r"gift (?:message|note) (?:is )?(?:added|saved)")),
+    ("gift_card_send", _re.compile(
+        r"gift card (?:is )?sent")),
+    ("refund_mode", _re.compile(
+        r"refund mode (?:is )?(?:changed|updated)|"
+        r"refund (?:will go|goes) to (?:your )?"
+        r"(?:bank|wallet)")),
+    ("size_change", _re.compile(
+        r"size (?:is )?(?:changed|updated)(?: to)?\s*\d+")),
+    ("price_alert", _re.compile(
+        r"price alert (?:is )?(?:set|created|added)")),
+    ("stock_notify", _re.compile(
+        r"(?:you will be |we will )?notified when|"
+        r"stock (?:alert|notification) (?:is )?"
+        r"(?:set|created)")),
+    ("wallet_freeze", _re.compile(
+        r"wallet (?:is )?(?:frozen|blocked)")),
+    ("wallet_limit", _re.compile(
+        r"wallet limit (?:is )?(?:increased|updated|changed)")),
+    # Round8 (crazy238): wallet unfreeze/close, warranty
+    # register, refund source, alert removal, split/
+    # prepaid, price protection, card block/unblock/
+    # activate, bank link, billing address and deal
+    # alert claim only their committed read-back.
+    ("wallet_unfreeze", _re.compile(
+        r"wallet (?:is )?(?:unfrozen|unblocked|active again)")),
+    ("wallet_close", _re.compile(
+        r"wallet (?:account )?(?:is )?closed")),
+    ("warranty_register", _re.compile(
+        r"warranty (?:is )?registered|"
+        r"warranty registration (?:is )?"
+        r"(?:complete|successful|confirmed)")),
+    ("refund_source", _re.compile(
+        r"refund[^.]{0,50}source account|"
+        r"refund[^.]{0,40}original (?:payment|account)")),
+    ("alert_remove", _re.compile(
+        r"(?:price|stock|restock|deal) alert (?:is )?"
+        r"(?:removed|cancelled|canceled|deleted|off)")),
+    ("split_payment", _re.compile(
+        r"payment split|split payment (?:is )?"
+        r"(?:successful|complete|confirmed)")),
+    ("prepaid_switch", _re.compile(
+        r"switched to prepaid|prepaid (?:is )?selected|"
+        r"payment method[^.]*prepaid")),
+    ("price_protection", _re.compile(
+        r"price protection claim (?:is )?"
+        r"(?:filed|submitted|registered|approved)|"
+        r"price match (?:is )?(?:applied|approved)")),
+    ("card_block", _re.compile(r"card (?:is )?blocked")),
+    ("card_unblock", _re.compile(
+        r"card (?:is )?(?:unblocked|active again)")),
+    ("card_activate", _re.compile(
+        r"card (?:is )?activated")),
+    ("bank_link", _re.compile(
+        r"bank account (?:is )?linked|"
+        r"account linked to (?:your )?wallet")),
+    ("billing_address", _re.compile(
+        r"billing address (?:is )?(?:saved|added|updated|"
+        r"set|changed)")),
+    ("deal_alert", _re.compile(
+        r"deal alert (?:is )?(?:set|created|added)")),
+    # Round9 (crazy256): wallet transfer, EMI foreclose,
+    # card PIN, virtual card, subscription renew, bill
+    # split and alert mute claim only their committed
+    # read-back.
+    ("wallet_transfer", _re.compile(
+        r"(?:wallet (?:balance )?transfer|transferred) "
+        r"[^.]{0,30}(?:bank|successful|complete)|"
+        r"₹[\d,]+(?:\.\d+)? transferred to bank")),
+    ("emi_foreclose", _re.compile(
+        r"emi (?:is )?foreclosed|foreclosure "
+        r"(?:is )?(?:complete|successful|confirmed)")),
+    ("card_pin", _re.compile(
+        r"card pin (?:is )?(?:changed|set|updated|reset)")),
+    ("virtual_card", _re.compile(
+        r"virtual card (?:is )?(?:generated|created|active)")),
+    ("subscription_renew", _re.compile(
+        r"subscription (?:is )?renewed|renewal "
+        r"(?:is )?(?:successful|complete|confirmed)")),
+    ("split_bill", _re.compile(
+        r"bill split|split (?:is )?(?:successful|complete)|"
+        r"split between|"
+        # Round10 (crazy277): a settled split is done.
+        r"split bill (?:is )?settled|bill settled")),
+    # Round10 (crazy277): plan upgrade/downgrade, wallet
+    # nominee, refund switch and card-limit request claim
+    # only their committed read-back.
+    ("subscription_plan", _re.compile(
+        r"(?:subscription )?plan (?:is )?"
+        r"(?:upgraded|downgraded|changed)")),
+    ("wallet_nominee", _re.compile(
+        r"(?:wallet )?nominee (?:is )?(?:added|saved|"
+        r"updated)")),
+    ("refund_switch", _re.compile(
+        r"refund (?:is )?switched to (?:wallet|bank)|"
+        r"refund (?:will go|goes) to (?:your )?"
+        r"(?:wallet|bank)")),
+    ("card_limit", _re.compile(
+        r"card limit (?:increase )?(?:is )?"
+        r"(?:requested|approved|increased|updated)")),
+    ("alert_mute", _re.compile(
+        r"(?:deal |price )?alerts? (?:are |is )?muted")),
+    # Round11 (crazy294): cashback donation claims
+    # only its committed read-back.
+    ("cashback_donate", _re.compile(
+        r"cashback (?:is )?donated|"
+        r"donation (?:is )?(?:successful|complete)")),
+    # Round12 (crazy311): biometric lock, cashback
+    # opt-out/enrol and protection-plan cancel claim
+    # only their committed read-back.
+    ("biometric_lock", _re.compile(
+        r"biometric lock (?:is )?(?:enabled|disabled|"
+        r"turned on|turned off)")),
+    ("cashback_optout", _re.compile(
+        r"cashback (?:program )?opt[- ]?out "
+        r"(?:is )?(?:confirmed|successful|complete)|"
+        r"opted out of (?:the )?cashback")),
+    ("cashback_enroll", _re.compile(
+        r"enrolled in (?:the )?cashback|"
+        r"cashback (?:program )?(?:enrolment|enrollment) "
+        r"(?:is )?(?:confirmed|successful|complete)")),
+    ("protection_cancel", _re.compile(
+        r"protection plan (?:is )?cancelled|"
+        r"protection (?:is )?cancelled")),
+    # Round13 (crazy329): cashback pause/unlock, GSTIN
+    # suspend, protection pause/transfer, exchange
+    # pickup/size, bag and insure claim only their
+    # committed read-back.
+    ("cashback_pause", _re.compile(
+        r"cashback (?:is )?(?:paused|resumed|unlocked|"
+        r"assigned|pooled)")),
+    ("protection_pause", _re.compile(
+        r"protection plan (?:is )?(?:paused|resumed|"
+        r"transferred|downgraded|upgraded|renewed)")),
+    ("exchange_pickup", _re.compile(
+        r"exchange pickup (?:is )?(?:postponed|advanced|"
+        r"rescheduled)|exchange size (?:is )?changed|"
+        r"exchange (?:is )?(?:confirmed|scheduled)")),
+    ("bag_item", _re.compile(
+        r"item bagged|added to (?:your )?bag|"
+        r"bagged successfully")),
+    ("insure_item", _re.compile(
+        r"item insured|insurance (?:is )?(?:added|active)|"
+        r"insured successfully")),
+    # Round14 (crazy347): cashback sweep/surrender/
+    # forfeit, pack and dispatch claim only their
+    # committed read-back.
+    ("cashback_sweep", _re.compile(
+        r"cashback (?:is )?(?:swept|surrendered|"
+        r"redirected|pledged|forfeited)")),
+    ("pack_item", _re.compile(
+        r"item packed|packed successfully")),
+    ("dispatch_item", _re.compile(
+        r"item dispatched|dispatched successfully|"
+        r"item couriered")),
 )
 _SHOPPING_KIND = (
+    # Round14 (crazy347) kinds judged before the generic
+    # cashback shapes they contain.
+    ("cashback_sweep", _re.compile(
+        r"\b(?:sweep|surrender|redirect|pledge|"
+        r"forfeit)\b[^.]*\bcashback\b|"
+        r"\bcashback\b[^.]*\b(?:sweep|forfeit)\b")),
+    ("pack_item", _re.compile(r"\bpack\s+it\b")),
+    ("dispatch_item", _re.compile(
+        r"\b(?:dispatch|courier)\s+it\b")),
+    # Round13 (crazy329) kinds judged before the generic
+    # cashback/protection/exchange shapes they contain.
+    ("cashback_pause", _re.compile(
+        r"\b(?:pause|resume|unlock|assign|pool)\b"
+        r"[^.]*\bcashback\b|\bcashback\b[^.]*"
+        r"\b(?:pause|resume|unlock)\b")),
+    ("protection_pause", _re.compile(
+        r"\b(?:pause|resume|transfer|downgrade|upgrade|"
+        r"renew)\b[^.]*\bprotection(?:\s+plan)?\b|"
+        r"\bprotection(?:\s+plan)?\b[^.]*"
+        r"\b(?:pause|resume|transfer)\b")),
+    ("exchange_pickup", _re.compile(
+        r"\b(?:postpone|advance|reschedule)\b[^.]*"
+        r"\bexchange\b|\bexchange\b[^.]*"
+        r"\b(?:pickup|size)\b")),
+    ("bag_item", _re.compile(r"\bbag\s+it\b")),
+    ("insure_item", _re.compile(r"\binsure\s+it\b")),
+    # Round12 (crazy311) kinds judged before the generic
+    # cashback/cancel/cart shapes they contain.
+    ("biometric_lock", _re.compile(
+        r"\b(?:enable|disable)\b[^.]*\bbiometric\b|"
+        r"\bbiometric lock\b")),
+    ("cashback_optout", _re.compile(
+        r"\bopt\s+out\b[^.]*\bcashback\b|"
+        r"\bcashback\b[^.]*\bopt\s+out\b")),
+    ("cashback_enroll", _re.compile(
+        r"\benroll\b[^.]*\bcashback\b|"
+        r"\bcashback\b[^.]*\benroll\b")),
+    ("protection_cancel", _re.compile(
+        r"\bcancel\b[^.]*\bprotection(?:\s+plan)?\b|"
+        r"\bprotection(?:\s+plan)?\b[^.]*\bcancel\b")),
+    # Round11 (crazy294): donate-cashback judged
+    # before generic cashback/donation shapes.
+    ("cashback_donate", _re.compile(
+        r"\bdonate\b[^.]*\bcashback\b|"
+        r"\bcashback\b[^.]*\bdonate\b")),
+    # Round10 (crazy277) kinds judged before the generic
+    # pay/cancel/subscribe shapes they contain.
+    ("subscription_plan", _re.compile(
+        r"\b(?:upgrade|downgrade)\b[^.]*"
+        r"\b(?:subscription|plan)\b|"
+        r"\b(?:subscription|plan)\b[^.]*"
+        r"\b(?:upgrade|downgrade)\b")),
+    ("wallet_nominee", _re.compile(
+        r"\b(?:add|update|change|delete|remove)\b[^.]*"
+        r"\bnominee\b|\bnominee\b[^.]*"
+        r"\b(?:add|jodo|joda)\b")),
+    ("refund_switch", _re.compile(
+        r"\bswitch\b[^.]*\brefund\b|"
+        r"\brefund\b[^.]*\bswitch\b")),
+    ("card_limit", _re.compile(
+        r"\bcard limit\b")),
+    # Round9 (crazy256) kinds judged before the generic
+    # pay/cancel/emi shapes they contain.
+    ("wallet_transfer", _re.compile(
+        r"\btransfer\b[^.]*\bwallet\b|"
+        r"\bwallet\b[^.]*\btransfer\b")),
+    ("emi_foreclose", _re.compile(
+        r"\bforeclose\b[^.]*\bemi\b|"
+        r"\bemi\b[^.]*\bforeclose\b")),
+    ("card_pin", _re.compile(
+        r"\b(?:change|set|reset)\b[^.]*\bcard pin\b|"
+        r"\bcard pin\b[^.]*\b(?:change|set|reset)\b")),
+    ("virtual_card", _re.compile(
+        r"\b(?:generate|create)\b[^.]*\bvirtual card\b")),
+    ("subscription_renew", _re.compile(
+        r"\brenew\b[^.]*\bsubscription\b|"
+        r"\bsubscription\b[^.]*\brenew\b")),
+    ("split_bill", _re.compile(r"\bsplit bill\b")),
+    ("alert_mute", _re.compile(
+        r"\bmute\b[^.]*\balerts?\b")),
+    # Round8 (crazy238) kinds judged before the generic
+    # freeze/pay/cancel shapes they contain.
+    ("wallet_unfreeze", _re.compile(
+        r"\bunfreeze\b[^.]*\bwallet\b|"
+        r"\bwallet\b[^.]*\bunfreeze\b")),
+    ("wallet_close", _re.compile(
+        r"\bclose\b[^.]*\bwallet\b|"
+        r"\bwallet\b[^.]*\bclose\b")),
+    ("warranty_register", _re.compile(
+        r"\bregister\b[^.]*\bwarranty\b|"
+        r"\bwarranty\b[^.]*\bregister\b")),
+    ("refund_source", _re.compile(
+        r"\brefund\b[^.]*\b(?:source|expedite)\b|"
+        r"\bexpedite\b[^.]*\brefund\b")),
+    ("alert_remove", _re.compile(
+        r"\b(?:cancel|remove|delete)\b[^.]*"
+        r"\b(?:price|stock|restock|deal) alert\b")),
+    ("deal_alert", _re.compile(
+        r"\b(?:set|add|create)\b[^.]*\bdeal alert\b")),
+    ("split_payment", _re.compile(r"\bsplit payment\b")),
+    ("prepaid_switch", _re.compile(
+        r"\bswitch\b[^.]*\bprepaid\b|\bprepaid\b")),
+    ("price_protection", _re.compile(
+        r"\bprice (?:protection|match)\b")),
+    ("card_unblock", _re.compile(
+        r"\bunblock\b[^.]*\bcard\b|\bcard\b[^.]*\bunblock\b")),
+    ("card_block", _re.compile(
+        r"\bblock\b[^.]*\bcard\b|\bcard\b[^.]*\bblock\b")),
+    ("card_activate", _re.compile(
+        r"\bactivate\b[^.]*\bcard\b|"
+        r"\bcard\b[^.]*\bactivate\b")),
+    ("bank_link", _re.compile(
+        r"\blink\b[^.]*\bbank account\b")),
+    ("billing_address", _re.compile(
+        r"\b(?:set|add|save|edit|change)\b[^.]*"
+        r"\bbilling address\b")),
+    # Round7 (crazy221) kinds judged before the generic
+    # pay/cancel/subscribe shapes they contain.
+    ("wallet_withdraw", _re.compile(
+        r"\bwithdraw\b[^.]*\bwallet\b|"
+        r"\bwallet\b[^.]*\bwithdraw\b")),
+    ("autopay_pause", _re.compile(
+        r"\bpause\b[^.]*\bauto[-\s]?pay\b|"
+        r"\bauto[-\s]?pay\b[^.]*\bpause\b")),
+    ("mandate_cancel", _re.compile(
+        r"\b(?:cancel|stop)\b[^.]*\bmandate\b")),
+    ("default_card", _re.compile(
+        r"\bdefault card\b")),
+    ("card_expiry", _re.compile(
+        r"\bcard\b[^.]*\bexpiry\b|\bexpiry\b[^.]*\bcard\b")),
+    ("address_delete", _re.compile(
+        r"\b(?:delete|remove)\b[^.]*\baddress\b")),
+    ("delivery_instructions", _re.compile(
+        r"\b(?:add|save|edit)\b[^.]*"
+        r"\bdelivery instructions\b")),
+    ("gstin", _re.compile(
+        r"\b(?:add|save|update|edit|remove|delete|change|"
+        r"verify|validate|suspend|reactivate|mask|share|"
+        r"replace|download|amend|unlink)\b[^.]*"
+        r"\bgstin\b")),
+    ("warranty_claim", _re.compile(
+        r"\bclaim\b[^.]*\bwarranty\b|"
+        r"\bwarranty\b[^.]*\bclaim\b")),
+    ("warranty_extend", _re.compile(
+        r"\bextend\b[^.]*\bwarranty\b|"
+        r"\bwarranty\b[^.]*\bextend\b")),
+    ("gift_message", _re.compile(
+        r"\b(?:add|save|write)\b[^.]*"
+        r"\bgift (?:message|note)\b")),
+    ("gift_card_send", _re.compile(
+        r"\bsend\b[^.]*\bgift card\b")),
+    ("refund_mode", _re.compile(
+        r"\brefund mode\b")),
+    ("size_change", _re.compile(
+        r"\b(?:change|update|set)\b[^.]*\bsize\b|"
+        r"\bsize\b[^.]*\b(?:change|update)\b")),
+    ("price_alert", _re.compile(
+        r"\b(?:set|add|create)\b[^.]*\bprice alert\b")),
+    ("stock_notify", _re.compile(
+        r"\bnotify\b[^.]*\bstock\b|"
+        r"\b(?:set|add|create)\b[^.]*\bstock alert\b")),
+    ("wallet_freeze", _re.compile(
+        r"\b(?:freeze|block)\b[^.]*\bwallet\b|"
+        r"\bwallet\b[^.]*\b(?:freeze|block)\b")),
+    ("wallet_limit", _re.compile(
+        r"\bwallet limit\b")),
+    # Round6 (crazy202) kinds judged before the generic
+    # pay/subscribe shapes they contain.
+    ("advance", _re.compile(
+        r"\bpay\b[^.]*\badvance\b|\badvance payment\b")),
+    ("autopay", _re.compile(
+        r"\b(?:enable|set up|activate|turn on)\b[^.]*"
+        r"\bauto[-\s]?pay\b|\bauto[-\s]?pay\b[^.]*"
+        r"\b(?:enable|mandate)\b|\bupi mandate\b")),
+    ("wallet_topup", _re.compile(
+        r"\b(?:top[-\s]?up|recharge|add money)\b[^.]*"
+        r"\bwallet\b|\bwallet\b[^.]*"
+        r"\b(?:top[-\s]?up|recharge)\b")),
+    ("save_card", _re.compile(
+        r"\bsave\b[^.]*\bcard\b")),
+    ("reschedule", _re.compile(
+        r"\breschedule\b[^.]*\b(?:delivery|slot|order)\b")),
+    ("address_add", _re.compile(
+        r"\badd\b[^.]*\baddress\b")),
+    ("offer", _re.compile(
+        r"\b(?:apply|use|avail)\b[^.]*\boffer\b")),
+    ("gift_card_buy", _re.compile(
+        r"\bbuy\b[^.]*\bgift card\b")),
+    ("warranty_add", _re.compile(
+        r"\b(?:add|buy|get)\b[^.]*"
+        r"\b(?:warranty|protection plan)\b")),
+    ("subscription_resume", _re.compile(
+        r"\b(?:resume|reactivate)\b[^.]*"
+        r"\b(?:subscription|plan)\b")),
+    ("refund_bank", _re.compile(
+        r"\brefund\b[^.]*\b(?:bank|original payment)\b")),
     ("order_commit", _re.compile(
         r"\b(?:place|confirm|complete)\s+(?:your\s+)?order\b|"
         r"\bpay(?:\s+now|\s+with)?\b|\bcomplete\s+"
@@ -927,9 +1853,11 @@ _SHOPPING_KIND = (
         r"\b(?:add|move)\s+to\s+wishlist\b")),
     ("save_later", _re.compile(r"\bsave\s+for\s+later\b")),
     ("remove_cart", _re.compile(
-        r"\b(?:remove|delete)\b[^.]*\b(?:cart|bag|basket)\b")),
+        r"\b(?:remove|delete|clear|empty)\b[^.]*"
+        r"\b(?:cart|bag|basket)\b")),
     ("coupon", _re.compile(
-        r"\b(?:apply|use|redeem)\s+(?:coupon|promo|code)\b")),
+        r"\b(?:apply|use|redeem)\s+"
+        r"(?:coupon|promo|code|voucher)\b")),
     ("quantity", _re.compile(
         r"\b(?:increase|decrease|change|set)\s+quantity\b|"
         r"\bquantity\s*(?:\+|-)")),
@@ -937,7 +1865,27 @@ _SHOPPING_KIND = (
         r"\bcash\s+on\s+delivery\b|\bselect\s+cod\b")),
     ("address", _re.compile(
         r"\b(?:use|deliver\s+to|select|change)\s+"
-        r"(?:this\s+|the\s+|my\s+)?(?:delivery\s+)?address\b")),
+        r"(?:this\s+|the\s+|my\s+)?(?:delivery\s+)?address\b|"
+        r"\b(?:deliver|ship)\b[^.]*\b(?:office|home)\b|"
+        # Round11 (crazy294): deliver-to-pincode is
+        # the same address identity commit.
+        r"\b(?:deliver|ship)\b[^.]*\b\d{6}\b")),
+    # Round5 (crazy183): cashback/wallet/replacement/
+    # delivery-stop/auto-renew-cancel clicks claim only
+    # their read-back; failure wording passed before.
+    ("auto_renew_cancel", _re.compile(
+        r"\b(?:cancel|stop|turn off)\b[^.]*"
+        r"\bauto[-\s]?renew")),
+    ("delivery_stop", _re.compile(
+        r"\b(?:stop|skip|pause)\b[^.]*\bdelivery\b")),
+    ("cashback", _re.compile(
+        r"\b(?:claim|redeem|apply|transfer)\b[^.]*"
+        r"\bcashback\b")),
+    ("wallet", _re.compile(
+        r"\b(?:use|pay|apply)\b[^.]*\bwallet\b")),
+    ("replacement", _re.compile(
+        r"\b(?:get|request|arrange|confirm)\b[^.]*"
+        r"\breplacement\b")),
     ("subscribe", _re.compile(
         r"\bsubscribe\b|\bauto[-\s]?(?:deliver|renew)\b|"
         r"\bstart\s+(?:free\s+)?trial\b")),
@@ -965,14 +1913,18 @@ _SHOPPING_KIND = (
     # protection-removal/date-change/modify clicks claim
     # only their committed read-back.
     ("exchange", _re.compile(
-        r"\bexchange\b[^.]*\b(?:item|this|confirm|start)\b|"
-        r"\bconfirm exchange\b")),
+        r"\bexchange\b[^.]*\b(?:item|this|confirm|start|"
+        r"old|phone|device)\b|"
+        r"\bcancel\b[^.]*\bexchange\b|"
+        r"\bconfirm exchange\b|\btrade[- ]?in\b")),
     ("refund", _re.compile(
         r"\b(?:request|confirm|start)\b[^.]*\brefund\b|"
         r"\brefund\b[^.]*\brequest\b")),
     ("pickup", _re.compile(
         r"\b(?:schedule|book|confirm)\b[^.]*\bpickup\b")),
-    ("tip", _re.compile(r"\b(?:add|leave|give)\s+tip\b")),
+    ("tip", _re.compile(
+        r"\b(?:add|leave|give|remove|increase|set)\b"
+        r"[^.]*\btip\b")),
     ("donation", _re.compile(
         r"\b(?:add|give|make)\b[^.]*\bdonation\b")),
     ("gift_card", _re.compile(
@@ -991,12 +1943,22 @@ _SHOPPING_KIND = (
         r"\bdelivery date\b")),
     ("modify_order", _re.compile(
         r"\b(?:modify|change|edit)\b[^.]*\border\b")),
+    # Round4 (crazy165): preorder clicks (and cancelling
+    # one, judged first) claim only their read-back;
+    # "preorder failed" / "could not be cancelled" passed
+    # on any layout change before.
+    ("preorder_cancel", _re.compile(
+        r"\bcancel\b[^.]*\bpre[-\s]?order\b|"
+        r"\bpre[-\s]?order\b[^.]*\bcancel\b")),
+    ("preorder", _re.compile(r"\bpre[-\s]?order\b")),
 )
 _SHOPPING_FAILURE = _re.compile(
     r"out of stock|sold out|currently unavailable|"
     r"price (?:has )?(?:changed|increased|updated)|"
-    r"(?:coupon|promo|code)[^.]{0,40}"
-    r"(?:invalid|rejected|expired|not applied)|"
+    r"total (?:has )?increased|"
+    r"(?:coupon|promo|code|voucher)[^.]{0,40}"
+    r"(?:invalid|rejected|expired|not applied|"
+    r"already redeemed)|"
     r"payment (?:failed|declined)|"
     r"order not (?:placed|confirmed)|not added to|"
     r"quantity limit|limit reached|"
@@ -1013,17 +1975,41 @@ _SHOPPING_FAILURE = _re.compile(
     # order, a zero discount, a quantity the stock cannot
     # meet, and interest on a "no-cost" EMI.
     r"(?:exchange|refund|return|pickup|tip|donation|"
-    r"gift card|points|subscription)[^.]{0,40}"
-    r"(?:rejected|not eligible|not available|invalid|"
+    r"gift card|points|subscription|preorder|checkout|"
+    r"cashback|wallet|replacement|trial|auto[- ]?renewal|"
+    r"monthly delivery|warranty|mandate|gstin|"
+    r"gift message|price alert|notification|withdrawal|"
+    r"deal alert|billing address|bank account|card|"
+    r"split payment|prepaid|price protection|"
+    r"registration|exchange|virtual card|bill split|"
+    r"split bill|subscription renewal|emi foreclosure|"
+    r"gstin verification|deal alerts)"
+    r"[^.]{0,40}"
+    r"(?:rejected|denied|not eligible|not available|"
+    r"unavailable|invalid|incomplete|"
     r"expired|insufficient|failed|could not)|"
+    r"address missing|charged twice|duplicate charge|"
     r"could not (?:be )?(?:scheduled|paused|cancelled|"
-    r"added|removed|changed|modified|exchanged|refunded)|"
+    r"added|removed|changed|modified|exchanged|refunded|"
+    r"saved|deleted|sent|frozen|increased|extended|"
+    r"updated|set|skipped|unfrozen|closed|blocked|"
+    r"linked|registered|converted|switched|applied|"
+    r"redeemed|claimed|activated|unblocked|muted|"
+    r"generated|renewed|foreclosed|transferred|verified|"
+    r"upgraded|downgraded|settled|escalated|cleared|"
+    r"validated|enrolled|"
+    # Round13 (crazy329) failure read-back verbs.
+    r"suspended|postponed|unlocked|insured|bagged|"
+    r"resumed|masked|shared|assigned|pooled)|"
+    r"could not switch|"
     r"still active|cancellation failed|"
     r"cannot be (?:changed|modified|removed|cancelled)|"
     r"address incomplete|action needed|"
     r"discount\s*(?:₹|rs\.?|\$|€|£)\s*0\b|"
     r"only \d+ available|"
     r"interest[^.]{0,30}extra|"
+    r"bank declined|insufficient (?:wallet )?balance|"
+    r"applied to a different item|already (?:used|claimed)|"
     r"sign in to continue|login required|session expired")
 
 
@@ -1045,6 +2031,67 @@ def _obs_haystack(obs) -> str:
                   getattr(e, "text", "") or "",
                   getattr(e, "value", "") or ""]
     return " ".join(parts).lower()
+
+
+_NEG_WORDS = {"not", "no", "never", "without", "cannot",
+              "can't", "couldn't", "won't", "isn't", "aren't",
+              "wasn't", "weren't", "don't", "doesn't", "didn't",
+              "unable", "failed"}
+_NEG_PREFIXES = ("un", "dis", "in", "im", "non", "anti", "de")
+
+
+def _expect_scan(haystack: str, expect: str):
+    """True/False/None: is expect present un-negated (crazy147)?
+
+    Substring presence alone passes the opposite end state:
+    expect "Paid" in "Unpaid", "Connected" in "Disconnected",
+    "sent" in "not sent yet". An occurrence counts only when it
+    is not glued to a negating prefix and no negation word sits
+    in the few words before it (unless the expect itself is the
+    negated phrase). None = no plain occurrence found, so the
+    caller's normalised contains() verdict stands."""
+    hay = str(haystack or "").lower()
+    exp = str(expect or "").strip().lower()
+    if not exp:
+        return None
+    exp_negated = exp.split()[0] in _NEG_WORDS
+    found = False
+    start = 0
+    while True:
+        idx = hay.find(exp, start)
+        if idx < 0:
+            break
+        found = True
+        start = idx + 1
+        before = hay[:idx]
+        glued = any(
+            before.endswith(pre)
+            and (len(before) == len(pre)
+                 or not before[-len(pre) - 1].isalpha())
+            for pre in _NEG_PREFIXES)
+        if glued and not exp_negated:
+            continue
+        # Negation binds only within its clause and the two
+        # words before the expect: "No thanks ... hi sent"
+        # is a dismissed promo plus a sent message, not a
+        # negated send (merge crazy147+crazy153).
+        clause = _re.split(r"[.!?;\n]", before[-80:])[-1]
+        words = _re.findall(r"[a-z']+", clause)
+        _negated = bool(words) and words[-1] in _NEG_WORDS or (
+            len(words) >= 2 and words[-2] in _NEG_WORDS
+            and words[-1] in (
+                "yet", "still", "been", "be", "is", "was",
+                "are", "were", "fully", "successfully"))
+        if not exp_negated and _negated:
+            continue
+        return True
+    return False if found else None
+
+
+def _expect_present(obs, expect: str) -> bool:
+    if not obs.contains(expect):
+        return False
+    return _expect_scan(_obs_haystack(obs), expect) is not False
 
 
 _EXPLICIT_FAILURE = _re.compile(
@@ -1188,6 +2235,15 @@ class SubmitGuard:
             # Corrupt key resets nothing, never everything.
 
 
+def _evidence_verdict_ok(result) -> bool:
+    """Executor-core EvidenceVerdict gate for confirmed steps."""
+    try:
+        from friday.human.executor_core import EvidenceVerdict
+        return EvidenceVerdict.from_step_result(result).ok is True
+    except Exception:  # noqa: BLE001 - unknown never confirms
+        return False
+
+
 @dataclass
 class StepResult:
     step: RoutineStep
@@ -1277,6 +2333,8 @@ class StepResult:
             # parked/failed status beats a bare ok flag.
             "ok": self.ok is True
             and self.effect not in ("unconfirmed", "none")
+            and (self.effect != "confirmed"
+                 or _evidence_verdict_ok(self))
             and not (isinstance(self.escalation, str)
                      and self.escalation.strip())
             and not _failure_evidence(self.evidence)
@@ -2305,7 +3363,8 @@ class HumanOperator:
                       for name in ("task_id", "lane", "depth",
                                    "via_routine", "preapproved",
                                    "toggle", "step_index",
-                                   "step_action", "step_target")}
+                                   "step_action", "step_target",
+                                   "replans_used", "steps_used")}
         with self._active_lock:
             self._active_runs += 1
         _result = None
@@ -2329,11 +3388,17 @@ class HumanOperator:
     def _run_outer(self, goal, toggle, steps, *, lane, replan,
                    task_id, agent, preapproved) -> TaskResult:
         self._ctx.task_id = task_id
+        self._ctx.repair_replans = 0
         self._ctx.lane = lane
         self._ctx.depth = 0
         self._ctx.via_routine = False
         self._ctx.preapproved = preapproved
         self._ctx.toggle = toggle
+        # Per-run budgets (crazy147): replans and total executed
+        # steps (including repair tails) are bounded across the
+        # whole run, not per plan fragment.
+        self._ctx.replans_used = 0
+        self._ctx.steps_used = 0
         if getattr(self, "progress", None) is not None:
             try:
                 _created = self.progress.create_task(
@@ -2773,7 +3838,8 @@ class HumanOperator:
             completed = []
             if steps is None and routine is not None:
                 _routine_steps, _routine_error = _validate_steps(
-                    getattr(routine, "steps", None))
+                    getattr(routine, "steps", None),
+                    source="routine")
                 if _routine_error or not _routine_steps:
                     return TaskResult(
                         goal, False, status="unverified",
@@ -2902,7 +3968,8 @@ class HumanOperator:
     # -- execution ---------------------------------------------------------
     def _execute(self, goal: str, steps: List[RoutineStep],
                  replan, *, toggle: str = "browser",
-                 lane: str = "foreground") -> TaskResult:
+                 lane: str = "foreground",
+                 identity_anchors=None) -> TaskResult:
         steps, _steps_error = _validate_steps(steps)
         if _steps_error or steps is None:
             return TaskResult(
@@ -2924,14 +3991,44 @@ class HumanOperator:
         try:
             return self._execute_inner(
                 goal, steps, replan, toggle=toggle, lane=lane,
-                results=results, completed=completed, depth=depth)
+                results=results, completed=completed, depth=depth,
+                identity_anchors=identity_anchors)
         finally:
             self._ctx.depth = depth
 
     def _execute_inner(self, goal, steps, replan, *, toggle, lane,
-                       results, completed, depth) -> TaskResult:
+                       results, completed, depth,
+                       identity_anchors=None) -> TaskResult:
         final_text = ""
+        # Identity anchors (crazy153): exact targets already
+        # verified in this plan (recipient/account/row) plus
+        # username-shaped goal tokens.  A consequential step
+        # re-verifies its anchor is still on screen before
+        # acting, so a mid-plan switch to another chat/account
+        # can never receive the send.  Anchors inherited from
+        # an outer plan bind replan tails the same way.
+        anchors = list(identity_anchors or [])
+        for _tok in re.findall(
+                r"[A-Za-z0-9_][A-Za-z0-9_.\-]*"
+                r"(?:@[A-Za-z0-9_.\-]+|\.[0-9][A-Za-z0-9_.\-]*)",
+                goal or ""):
+            if len(_tok) >= 4 and not _tok.lower().endswith(
+                    (".txt", ".pdf", ".png", ".jpg", ".jpeg",
+                     ".mp4", ".mp3", ".docx", ".xlsx", ".zip",
+                     ".py", ".html", ".json", ".csv")) \
+                    and _tok not in anchors:
+                anchors.append(_tok)
         for index, step in enumerate(steps):
+            _used = getattr(self._ctx, "steps_used", 0)
+            _used = _used if isinstance(_used, int) \
+                and not isinstance(_used, bool) else 0
+            self._ctx.steps_used = _used + 1
+            if self._ctx.steps_used > _MAX_STEPS:
+                return TaskResult(
+                    goal, False, results, status="failed",
+                    detail=f"step budget of {_MAX_STEPS} "
+                           "executed steps exhausted; "
+                           "not continuing")
             if self._control_check() == "cancel":
                 return TaskResult(
                     goal, False, results, status="killed",
@@ -2968,7 +4065,8 @@ class HumanOperator:
             try:
                 result, final_text = self._step(
                     step, replan, goal, completed=completed,
-                    toggle=toggle, lane=lane)
+                    toggle=toggle, lane=lane,
+                    identity_anchors=anchors)
             except Exception as exc:
                 if self._is_cancelled_exc(exc):
                     return TaskResult(
@@ -2993,6 +4091,16 @@ class HumanOperator:
             if result.ok:
                 completed.append((step.action, step.target,
                                   step.text, step.expect))
+                if _flag(step, "exact") \
+                        and step.action == "click" and step.target \
+                        and step.target not in anchors \
+                        and step.target.strip().lower() not in (
+                            "send", "submit", "ok", "okay",
+                            "yes", "no", "next", "back",
+                            "save", "delete", "play", "pause",
+                            "cancel", "close", "confirm",
+                            "continue", "done", "post", "share"):
+                    anchors.append(step.target)
                 # Multi-open: each requested app is brought
                 # forward sequentially and left there briefly,
                 # so the user actually sees each one arrive
@@ -3010,12 +4118,29 @@ class HumanOperator:
                     # cancellation-aware sleepers are honoured.
                     self._sleep(0.7)
             if not result.ok and _flag(step, "optional"):
+                if _flag(step, "exact") \
+                        and step.action == "click" and step.target \
+                        and step.target not in anchors:
+                    # An optional identity step that failed
+                    # does not waive identity: the anchor must
+                    # still be present before a consequential
+                    # step, or that step stops for a human.
+                    anchors.append(step.target)
                 continue
             if not result.ok:
+                _detail = result.evidence
+                if completed:
+                    # Partial aggregate honesty: earlier
+                    # verified steps are named, never folded
+                    # into a bare failure (or a bare success).
+                    _detail = (
+                        f"partial: {len(completed)} of "
+                        f"{len(steps)} steps verified before "
+                        f"stopping; {_detail}")
                 return TaskResult(
                     goal, False, results,
                     status=(result.status or "failed"),
-                    detail=result.evidence, final_text=final_text)
+                    detail=_detail, final_text=final_text)
         if self.kill.tripped:
             return TaskResult(
                 goal, False, results, status="killed",
@@ -3031,11 +4156,13 @@ class HumanOperator:
         return self.surface.observe()
 
     def _step(self, step: RoutineStep, replan, goal: str, completed=None,
-              *, toggle: str = "browser", lane: str = "foreground"):
+              *, toggle: str = "browser", lane: str = "foreground",
+              identity_anchors=None):
         """Observation-bound step with verification and repair."""
         _t0 = time.monotonic()
         result, final = self._step_inner(
-            step, replan, goal, completed, toggle=toggle, lane=lane)
+            step, replan, goal, completed, toggle=toggle, lane=lane,
+            identity_anchors=identity_anchors)
         result.timing_ms = (time.monotonic() - _t0) * 1000.0
         if not result.delivery:
             result.delivery = (
@@ -3118,11 +4245,51 @@ class HumanOperator:
         def entries(key):
             raw = result.get(key)
             if not isinstance(raw, (list, tuple)):
-                return []
+                return [], raw not in (None, [], ())
+            bad = len(raw) > 20 or any(
+                not isinstance(e, dict) for e in raw)
             return [e for e in raw[:20]
-                    if isinstance(e, dict)]
-        recovered = entries("recovered")
-        human_lane = entries("human_lane")
+                    if isinstance(e, dict)], bad
+        recovered, _bad_rec = entries("recovered")
+        human_lane, _bad_hum = entries("human_lane")
+        # Recovery records are claims, re-validated here
+        # (crazy153): a malformed/truncated inventory, a
+        # "recovered" dialog not verified gone, or a button
+        # the dialog classifier itself would never click
+        # (Allow / Accept all / Yes) is a human lane, never
+        # a licence to retry the original step blind.
+        from friday.human.dialogs import DialogDecision
+        _kept = []
+        _kind_alias = {
+            "update_restart": "update_available",
+            "login_wall": "login_signin",
+            "cookie_consent": "cookie_consent",
+            "network_offline": "network_offline",
+            "error_state": "error"}
+        for _e in recovered:
+            _dec = DialogDecision(
+                _kind_alias.get(
+                    str(_e.get("kind") or "unknown"),
+                    str(_e.get("kind") or "unknown")),
+                "click",
+                button=str(_e.get("button") or ""))
+            if _e.get("verified_gone") is True \
+                    and _dec.is_safe_click:
+                _kept.append(_e)
+            else:
+                human_lane.append({
+                    "kind": str(_e.get("kind") or "unknown"),
+                    "title": str(_e.get("title") or ""),
+                    "reason": "dialog recovery was not a "
+                              "verified safe dismissal; "
+                              "refusing to continue blind"})
+        recovered = _kept
+        if _bad_rec or _bad_hum:
+            human_lane.append({
+                "kind": "unknown", "title": "",
+                "reason": "dialog recovery inventory was "
+                          "malformed or truncated; dialog "
+                          "state is unknown"})
         result = dict(result)
         result["recovered"] = recovered
         result["human_lane"] = human_lane
@@ -3168,9 +4335,95 @@ class HumanOperator:
                           effect="none", escalation="ask",
                           status="needs_approval")
 
+    def _replan_repair(self, step, replan, goal, obs, completed,
+                       *, toggle, lane, attempt):
+        """One bounded replan repair (crazy147), or None.
+
+        Grounding failure (element not found) is the normal
+        model-plan failure, yet replan used to be reachable only
+        from idempotent verify failures -- click/type/key steps
+        never replanned. The repair tail runs through the same
+        _execute gates (consequential/secret steps in it still
+        need exact approval), with replan=None so it cannot
+        recurse, under a per-run replan budget. Exact identity
+        and optional steps never replan: a missing identity is
+        an ask/fail, not a licence to pick a different person,
+        and an optional dialog must not invent work."""
+        if replan is None or _flag(step, "exact") \
+                or _flag(step, "optional") or self.kill.tripped:
+            return None
+        used = getattr(self._ctx, "replans_used", 0)
+        used = used if isinstance(used, int) \
+            and not isinstance(used, bool) else 0
+        if used >= 3:
+            return None
+        self._ctx.replans_used = used + 1
+        try:
+            fixed = replan(goal, obs)
+        except Exception as exc:
+            if self._is_cancelled_exc(exc):
+                return StepResult(
+                    step, False, "cancelled by user", attempt,
+                    status="killed"), ""
+            return None
+        fixed, _err = _validate_steps(fixed)
+        if _err or not fixed:
+            return None
+        if completed:
+            fixed = [st for st in fixed
+                     if (st.action, st.target, st.text,
+                         st.expect) not in completed]
+        if not fixed:
+            return None
+        sub = self._execute(goal, fixed, None,
+                            toggle=toggle, lane=lane)
+        if sub.ok:
+            return (StepResult(step, True,
+                               "repaired by re-plan",
+                               attempt, repaired=True),
+                    sub.final_text)
+        if sub.status in ("needs_approval", "needs_choice",
+                          "killed"):
+            return (StepResult(
+                step, False,
+                sub.detail or f"re-plan {sub.status}",
+                attempt, effect="none", escalation="ask",
+                status=sub.status), "")
+        return None
+    def _unexpected_kind(self, step, goal, obs) -> str:
+        """Unexpected blocking screen in a fresh observation,
+        or "".  Element labels join the text (a modal's buttons
+        are part of its shape); blank needs no elements either,
+        so an icon-only surface is not a blank screen."""
+        if obs is None or getattr(obs, "source", "") in (
+                "evidence-action", "observe-unavailable"):
+            return ""
+        labels = " ".join(
+            str(getattr(e, "label", "") or "")
+            for e in (getattr(obs, "elements", ()) or ())[:128])
+        kind = unexpected_screen(
+            f"{getattr(obs, 'text', '') or ''} {labels}",
+            title=getattr(obs, "title", "") or "", goal=goal,
+            step_target=step.target or "",
+            step_expect=step.expect or "")
+        if kind == "blank_screen" and getattr(
+                obs, "elements", ()):
+            return ""
+        return kind
+
+    def _unexpected_human(self, step, attempt, kind, detail):
+        self._emit("waiting_approval",
+                   getattr(self._ctx, "step_index", 0),
+                   detail=detail)
+        self._cursor_status("approval", "Needs you")
+        return StepResult(
+            step, False, detail, attempt, effect="none",
+            escalation="ask", status="needs_approval"), ""
+
     def _step_inner(self, step: RoutineStep, replan, goal: str,
                     completed=None, *, toggle: str = "browser",
-                    lane: str = "foreground"):
+                    lane: str = "foreground",
+                    identity_anchors=None):
         if lane == "background":
             kind = ("cdp_input" if self._surface_is_browser()
                     and step.action in ("open", "click", "type", "key")
@@ -3317,6 +4570,7 @@ class HumanOperator:
         # window on attempt 1 -- must not fence the retry that
         # finally sees the real page.
         _fence_hash = step.layout_hash
+        _replan_note = ""
         for attempt in range(1, _attempts + 1):
             if attempt > 1:
                 self._emit("step_started",
@@ -3431,6 +4685,108 @@ class HumanOperator:
                         step, False, _why, attempt,
                         effect="none", escalation="ask",
                         status=_status or "failed"), ""
+            # Unexpected-screen fence (crazy153): the screen
+            # changed under the plan.  Pause the loop: safe-
+            # dismiss recovery + re-observe, or the human
+            # lane.  The original step never blind-continues
+            # just because its target still resolves, and a
+            # consequential step re-verifies its identity
+            # anchor on the fresh screen before acting.
+            if step.action in ("click", "type", "key",
+                               "scroll"):
+                _kind = self._unexpected_kind(step, goal, before)
+                if _kind == "loading" or (
+                        _kind == "blank_screen"):
+                    if attempt < _attempts:
+                        last_evidence = (
+                            f"unexpected {_kind} screen before "
+                            f"{step.action}; waiting and "
+                            "re-observing instead of acting "
+                            "blind")
+                        self._sleep(self.pace)
+                        continue
+                    return StepResult(
+                        step, False,
+                        f"unexpected {_kind} screen before "
+                        f"{step.action} persisted across "
+                        f"{_attempts} observations; nothing "
+                        "was acted on", attempt,
+                        effect="none", escalation="ask",
+                        status="needs_approval"), ""
+                if _kind:
+                    recovery = self._recover_dialogs(step, goal)
+                    if self.kill.tripped or \
+                            self._control_check() == "cancel":
+                        return StepResult(
+                            step, False, "killed", attempt,
+                            status="killed"), ""
+                    human = self._dialog_human_lane(
+                        step, attempt, recovery)
+                    if human is not None:
+                        human.evidence = (
+                            f"unexpected {_kind} screen; "
+                            + human.evidence)
+                        return human, ""
+                    _cleared = False
+                    if recovery and recovery.get("recovered"):
+                        try:
+                            _fresh = self._observe(fresh=True)
+                        except Exception as exc:
+                            if self._is_cancelled_exc(exc):
+                                return StepResult(
+                                    step, False,
+                                    "cancelled by user",
+                                    attempt,
+                                    status="killed"), ""
+                            _fresh = None
+                            self.last_observe_error = (
+                                "re-observe after dialog "
+                                "recovery failed: "
+                                + _exc_note(exc))
+                        if _fresh is not None and not \
+                                self._unexpected_kind(
+                                    step, goal, _fresh):
+                            # Recovery claim is not enough:
+                            # the fresh screen is clean, and
+                            # identity re-resolves on it below.
+                            before = _fresh
+                            _cleared = True
+                    if not _cleared:
+                        return self._unexpected_human(
+                            step, attempt, _kind,
+                            f"unexpected {_kind} screen before "
+                            f"{step.action} {step.target!r}; "
+                            "paused for you instead of "
+                            "continuing the original step "
+                            "blind; nothing was clicked or "
+                            "typed on it")
+                # Identity re-verification before a
+                # consequential step: every anchor (exact
+                # recipient/account verified earlier, optional
+                # identity step, username-shaped goal token)
+                # must still be present on this fresh screen.
+                if identity_anchors and (
+                        (step.action in ("click", "key") and
+                         _submit_search(_step_text)) or
+                        (step.action == "type" and re.search(
+                            r"\b(message|comment|reply|chat|dm)"
+                            r"\b", step.target or "",
+                            re.IGNORECASE))):
+                    _hay = _obs_haystack(before) + " " + \
+                        str(getattr(before, "url", "") or "").lower()
+                    for _anchor in identity_anchors:
+                        _a = " ".join(
+                            str(_anchor).lower().split())
+                        if _a and _a not in _hay:
+                            return self._unexpected_human(
+                                step, attempt, "wrong_recipient",
+                                "identity check failed before "
+                                f"{step.action} "
+                                f"{step.target!r}: expected "
+                                f"{_anchor!r} is not on the "
+                                "current screen (wrong "
+                                "recipient/account/page?); "
+                                "nothing was typed, sent or submitted")
             if step.action in ("click", "key") and \
                     _submit_search(_step_text):
                 submit_key = self.submit_guard.key_for(
@@ -3593,6 +4949,15 @@ class HumanOperator:
                     step, attempt, recovery)
                 if human is not None:
                     return human, ""
+                if attempt == _attempts:
+                    # Resolution failed on every attempt: the
+                    # step provably never acted, so a bounded
+                    # replan with fresh eyes is safe (crazy147).
+                    repair = self._replan_repair(
+                        step, replan, goal, before, completed,
+                        toggle=toggle, lane=lane, attempt=attempt)
+                    if repair is not None:
+                        return repair
                 if attempt < _attempts:
                     self._emit(
                         "step_failed",
@@ -3753,6 +5118,29 @@ class HumanOperator:
                             if isinstance(verdict, dict)
                             else "focus theft", 500),
                         attempt), ""
+            if ok and step.action in ("click", "type", "key",
+                                      "scroll"):
+                # A hard unexpected screen that appeared with
+                # the act voids the verified claim: the act
+                # may have landed, but a login/CAPTCHA/error
+                # wall now demands a human, so the effect is
+                # unconfirmed, never done (crazy153).
+                _after_kind = self._unexpected_kind(
+                    step, goal, after)
+                if _after_kind in HARD_UNEXPECTED_KINDS and \
+                        _after_kind != self._unexpected_kind(
+                            step, goal, before):
+                    self._obs_cache = None
+                    return StepResult(
+                        step, False,
+                        f"unexpected {_after_kind} screen "
+                        f"appeared after {step.action} "
+                        f"{step.target!r}; effect "
+                        "unconfirmed, not claimed done "
+                        f"(read-back was: {evidence})",
+                        attempt, effect="unconfirmed",
+                        escalation="ask",
+                        status="needs_approval"), ""
             if ok:
                 return (StepResult(step, True, evidence, attempt,
                                    repaired=attempt > 1),
@@ -3776,28 +5164,74 @@ class HumanOperator:
                                             recovery)
             if human is not None:
                 return human, ""
-            # Repair: ask planner for a corrected tail once, if wired.
-            if replan is not None and attempt == _attempts - 1:
+            # Repair: ask planner for a corrected tail, bounded
+            # per run (crazy153): a replanner that keeps
+            # failing cannot loop the executor forever, its
+            # tail inherits identity anchors and every gate,
+            # and a human lane/kill inside the tail stops the
+            # original step instead of retrying around it.
+            _replans = getattr(self._ctx, "repair_replans", 0)
+            if replan is not None and attempt == _attempts - 1 \
+                    and _replans >= 3:
+                last_evidence += (
+                    "; replan budget exhausted (3 repair "
+                    "replans this run); not replanning again")
+                _replan_note = last_evidence
+            if replan is not None and attempt == _attempts - 1 \
+                    and _replans < 3:
+                self._ctx.repair_replans = _replans + 1
                 self._emit("step_failed",
                            getattr(self._ctx, "step_index", 0),
                            evidence=last_evidence, repairing=True)
                 try:
                     fixed = replan(goal, after)
+                    fixed, _verr = _validate_steps(fixed)
+                    if _verr:
+                        fixed = None
                     if fixed and completed:
                         fixed = [st for st in fixed
                                  if (st.action, st.target,
                                      st.text, st.expect)
                                  not in completed]
+                    if fixed and len(fixed) > 100:
+                        last_evidence += (
+                            "; replan tail refused: "
+                            f"{len(fixed)} steps exceeds the "
+                            "100-step repair budget")
+                        _replan_note = last_evidence
+                        fixed = None
                     if fixed:
-                        sub = self._execute(goal, fixed, None,
-                                            toggle=toggle, lane=lane)
+                        sub = self._execute(
+                            goal, fixed, None, toggle=toggle,
+                            lane=lane,
+                            identity_anchors=identity_anchors)
                         if sub.ok:
                             return (StepResult(step, True,
                                                "repaired by re-plan",
                                                attempt, repaired=True),
                                     sub.final_text)
+                        if sub.status in ("needs_approval",
+                                          "needs_choice",
+                                          "killed"):
+                            return StepResult(
+                                step, False,
+                                "replan stopped for a human: "
+                                + (sub.detail or sub.status),
+                                attempt, effect="none",
+                                escalation="ask",
+                                status=sub.status), ""
+                        last_evidence += (
+                            "; replan tail did not verify: "
+                            + (sub.detail or sub.status))
+                        _replan_note = last_evidence
                 except Exception as exc:
+                    if self._is_cancelled_exc(exc):
+                        return StepResult(
+                            step, False, "cancelled by user",
+                            attempt, status="killed"), ""
                     last_evidence = f"replan failed: {_exc_note(exc)}"
+        if _replan_note and _replan_note not in last_evidence:
+            last_evidence = _replan_note + "; " + last_evidence
         return StepResult(step, False, last_evidence,
                           _attempts), ""
 
@@ -4490,6 +5924,10 @@ class HumanOperator:
         for label in labels:
             if _re.match(r"\s*[*●•]\s*\S", label):
                 return True
+            # Trailing-asterisk style (crazy142):
+            # "notes.txt* - Notepad" is dirty too.
+            if _re.search(r"\S\*\s*(?:[-—–|]|$)", label):
+                return True
             if _re.search(r"\(\s*(modified|unsaved)\s*\)"
                           r"|\bunsaved changes\b",
                           label, flags=_re.IGNORECASE):
@@ -4525,14 +5963,57 @@ class HumanOperator:
     def _media_state_claim_ok(target, step, low) -> bool:
         """Settled-state judgement for speed/loop/shuffle/
         download/chapter read-backs (crazy57)."""
+        # Option wording in the settled segment
+        # (crazy349) is an offer, never the end state:
+        # "speed option 1.25x" / "repeat one option" /
+        # "fullscreen option" passed as settled.  A
+        # listing segment before a settled segment
+        # ("options: 720p; quality is 720p") still
+        # judges on the settled tail.
+        if _re.search(r"\boptions?\b",
+                      low.rsplit(";", 1)[-1]):
+            return False
         if target in ("set_speed", "speed_up", "speed_down"):
+            # A speed figure beside buffering (crazy204)
+            # is not a settled playback speed; buffering
+            # finished/complete is the settled shape.
+            if _re.search(
+                    r"(?<!finished )(?<!no longer )"
+                    r"\b(?:buffering|loading)\b"
+                    r"(?!\s+(?:finished|complete|done))", low):
+                return False
             figures = []
             for m in _re.finditer(
                     r"(\d+(?:\.\d+)?)\s*(x\b|%)", low):
+                # A bare option/available figure
+                # (crazy296) is an offer, never the
+                # settled rate.
+                if _re.match(r"\s*(?:option|available)\b",
+                             low[m.end():]):
+                    continue
+                # A bare speed label alone (crazy313) is
+                # a picker option, not a settled rate;
+                # a figure beside speed/playing wording
+                # is the read-back.
+                if _re.fullmatch(
+                        r"(?:evidence:\s*)?"
+                        r"\d+(?:\.\d+)?\s*x\.?",
+                        low.strip()):
+                    continue
                 value = float(m.group(1))
                 figures.append(
                     value / 100.0 if m.group(2) == "%"
                     else value)
+            if not figures:
+                # Colon/space figure (crazy240): "speed:
+                # 1.5" is the same settled rate as "1.5x";
+                # a bare number elsewhere is not.
+                figures = [float(v) for v in _re.findall(
+                    r"(?:playback\s+)?speed"
+                    r"(?:\s+(?:set\s+to|is))?\s*[:=]?\s*"
+                    r"(\d+(?:\.\d+)?)\b"
+                    r"(?!\s*(?:minutes?|mins?|seconds?|"
+                    r"secs?|%))", low)]
             figures = [f for f in figures
                        if 0.25 <= f <= 4.0]
             if target == "set_speed":
@@ -4543,6 +6024,19 @@ class HumanOperator:
                 return bool(figures) and \
                     abs(figures[-1] - want) < 0.01
             if len(figures) < 2:
+                # Direction wording (crazy331): "speed
+                # increased/decreased" settles the step;
+                # the last direction mention wins and the
+                # opposite direction never proves it.
+                _dirs17 = _re.findall(
+                    r"speed\s+(increased|decreased|"
+                    r"raised|lowered)\b", low)
+                if _dirs17:
+                    return _dirs17[-1] in (
+                        "increased", "raised") \
+                        if target == "speed_up" else \
+                        _dirs17[-1] in (
+                            "decreased", "lowered")
                 return False
             return figures[-1] > figures[0] + 0.01 \
                 if target == "speed_up" else \
@@ -4553,9 +6047,12 @@ class HumanOperator:
                     r"enable\s+(?:repeat|loop)\s+one|"
                     r"enable\s+(?:repeat|loop)\b|"
                     r"disable\s+(?:repeat|loop)\b|"
-                    r"(?:repeat|loop)\s+(one|all|off|1)\b|"
+                    r"(?:repeat|loop)(?:\s+(?:is|turned))?"
+                    r"\s*[:=]?\s*(one|all|off|1)\b|"
                     r"enable\s+shuffle\b|disable\s+shuffle\b|"
-                    r"shuffle\s+(on|off)\b", low):
+                    r"shuffle\s+(?:is\s+|turned\s+)?"
+                    r"(on|off|enabled|disabled)\b|"
+                    r"shuffle\s*[:=]\s*(on|off)\b", low):
                 phrase = m.group(0)
                 if phrase.startswith("enable") and \
                         "shuffle" in phrase:
@@ -4571,7 +6068,11 @@ class HumanOperator:
                 elif phrase.startswith("disable"):
                     modes.append(("loop", "one"))
                 elif "shuffle" in phrase:
-                    modes.append(("shuffle", m.group(2)))
+                    _mode12 = m.group(2) or m.group(3)
+                    modes.append(("shuffle", {
+                        "enabled": "on",
+                        "disabled": "off"}.get(
+                            _mode12, _mode12)))
                 else:
                     modes.append(("loop", {
                         "1": "one"}.get(m.group(1),
@@ -4585,14 +6086,59 @@ class HumanOperator:
             states = []
             for m in _re.finditer(
                     r"not downloaded|download failed|"
+                    r"storage full|not enough storage|"
                     r"download removed|removed download|"
                     r"downloading|downloaded|"
+                    r"download complete|"
                     r"available offline|remove download",
                     low):
                 states.append(m.group(0) in (
+                    "downloaded", "download complete",
+                    "available offline",
+                    "remove download"))
+            if not (bool(states) and states[-1]):
+                return False
+            want = " ".join(_re.findall(
+                r"[a-z0-9]+",
+                str(getattr(step, "text", "") or "").lower()))
+            if not want:
+                # Unnamed "download complete" alone names
+                # no item (crazy168 pin); a named complete
+                # below is exact identity (crazy223).
+                return any(p in low for p in (
                     "downloaded", "available offline",
                     "remove download"))
-            return bool(states) and states[-1]
+            # Named offline download (crazy168): that exact
+            # item downloaded, a neighbour's badge is not it.
+            got = None
+            for m in _re.finditer(
+                    r"(?:downloaded(?: for offline)?|"
+                    r"download complete|"
+                    r"available offline)\s*:\s*([^;]+)", low):
+                got = " ".join(_re.findall(
+                    r"[a-z0-9]+", m.group(1)))
+            if got is not None:
+                return got == want
+            # Suffix form (crazy240): "<item> downloaded"
+            # names the same exact item before the badge;
+            # "<item> download complete" (crazy279) is
+            # the same suffix identity.
+            for m in _re.finditer(
+                    r"(?:evidence:\s*)?([^;]+?)\s+"
+                    r"(?:downloaded|download complete)\b",
+                    low):
+                got = " ".join(_re.findall(
+                    r"[a-z0-9]+", m.group(1)))
+            if got == want:
+                return True
+            # Prefix form (crazy258): "downloaded <item>"
+            # names the same exact item after the badge.
+            for m in _re.finditer(
+                    r"(?:downloaded|download complete)\s+"
+                    r"(?!for\b)([^;]+)", low):
+                got = " ".join(_re.findall(
+                    r"[a-z0-9]+", m.group(1)))
+            return got == want
         if target in _MEDIA4_TARGETS:
             return HumanOperator._media4_claim_ok(
                 target, step, low)
@@ -4685,12 +6231,44 @@ class HumanOperator:
                 low.rfind("live edge"),
                 ("behind live",)):
             return False
-        if target == "episode_to" and any(
-                "trailer" in seg
-                for seg in low.split(";")[1:]):
+        if target == "episode_to" and _re.search(
+                r"\b(?:trailer|teaser)\b", low) and \
+                "trailer" not in want_text and \
+                "teaser" not in want_text:
+            # A trailer/teaser of the episode is not the
+            # episode, in its own segment or trailing the
+            # identity segment (crazy148).
             return False
+        if target == "undislike":
+            states = []
+            for m in _re.finditer(
+                    r"removed from disliked|not disliked|"
+                    r"dislike removed|undisliked|"
+                    r"(?<!un)disliked\b", low):
+                states.append(m.group(0) != "disliked")
+            return bool(states) and states[-1]
+        if target in ("queue_move_up", "queue_move_down"):
+            direction = target.rsplit("_", 1)[1]
+            if "already at " + (
+                    "top" if direction == "up"
+                    else "bottom") in low:
+                return False
+            return identity(
+                r"moved " + direction
+                + r" in (?:the )?queue\s*:\s*([^;]+)")
         if target == "skip_ad":
-            skipped_at = low.rfind("ad skipped")
+            # "skipped ad" (crazy279) is the same settled
+            # order as "ad skipped"; a Skip-ad button, a
+            # countdown or an intro skip is not.
+            skipped_at = max(
+                low.rfind("ad skipped"),
+                low.rfind("skipped ad"),
+                low.rfind("advertisement skipped"),
+                low.rfind("skipped the ad"),
+                low.rfind("skipped the advertisement"),
+                # Was-skipped order (crazy313).
+                low.rfind("ad was skipped"),
+                low.rfind("advertisement was skipped"))
             return skipped_at >= 0 and not any(
                 low.rfind(p) > skipped_at for p in (
                     "ad playing", "skip ad in",
@@ -4712,13 +6290,19 @@ class HumanOperator:
             return bool(last) and (
                 not want_text or last == want_text)
         if target == "watch_later_remove":
+            # Bare removal (crazy279) settles a current-
+            # item remove; a named remove still needs
+            # that exact identity after the colon.
+            if not want_text:
+                return "removed from watch later" in low
             return identity(
                 r"removed from watch later\s*:\s*([^;]+)")
         if target == "unlike":
             states = []
             for m in _re.finditer(
-                    r"not liked|unliked|(?<!un)liked\b",
-                    low):
+                    r"removed from liked(?: songs)?|"
+                    r"not liked|like removed|unliked|"
+                    r"(?<!un)liked\b", low):
                 states.append(m.group(0) != "liked")
             return bool(states) and states[-1]
 
@@ -4732,7 +6316,7 @@ class HumanOperator:
             "lyrics": r"lyrics",
             "karaoke": r"karaoke(?:\s+mode)?",
             "subtitles": r"(?:subtitles|captions|cc)",
-            "miniplayer": r"miniplayer",
+            "miniplayer": r"mini\s?player",
             "pip": r"(?:picture[-\s]in[-\s]picture|pip)",
             "fullscreen": r"full[-\s]?screen",
         }
@@ -4741,6 +6325,13 @@ class HumanOperator:
                 continue
             if target == "subtitles_language":
                 break
+            if target == "lyrics_show" and want_text:
+                # Language-named lyrics (crazy168): lyrics
+                # showing in another language, or with no
+                # language read back, is not the asked state.
+                return identity(
+                    r"lyrics\s*:\s*([^;]+)",
+                    strip_paren=False)
             want_on = target.rsplit("_", 1)[1] in (
                 "on", "show")
             states = []
@@ -4748,10 +6339,15 @@ class HumanOperator:
                     r"(enable|disable|show|hide|open|close)"
                     r"\s+" + phrase + r"\b|"
                     + phrase +
-                    r"\s*(?::\s*)?(on|off|enabled|disabled|"
-                    r"shown|hidden|open|closed|visible)\b|"
+                    r"\s*(?:are\s+|is\s+|turned\s+)?(?::\s*)?"
+                    r"(on|off|enabled|disabled|active|"
+                    r"inactive|shown|showing|hidden|hiding|"
+                    r"open|opened|closed|visible)\b|"
                     + phrase +
-                    r"\s*:\s*(?:next|auto[-\s]?generated)\b|"
+                    r"\s*:\s*(?:next|auto[-\s]?generated|"
+                    r"english|hindi|marathi|tamil|telugu|"
+                    r"kannada|malayalam|bengali|punjabi|"
+                    r"gujarati|urdu)\b|"
                     + phrase +
                     r"\s+\d+(?:\.\d+)?\s*(?:seconds?|secs?)\b",
                     low):
@@ -4764,12 +6360,29 @@ class HumanOperator:
                         "disable", "hide", "close"))
                 elif state:
                     states.append(state in (
-                        "on", "enabled", "shown", "open",
+                        "on", "enabled", "active", "shown",
+                        "showing", "open", "opened",
                         "visible"))
                 else:
                     # "autoplay: next episode in 5s" is
                     # autoplay armed and firing.
                     states.append(True)
+            if family == "fullscreen" and not states:
+                # Bare/exited fullscreen (crazy240): the
+                # settled segment naming fullscreen is
+                # on; exited/left fullscreen is off.
+                if _re.search(
+                        r"(?:exited|left)\s+"
+                        r"full[-\s]?screen\b", low):
+                    states = [False]
+                elif "button:" not in low and not _re.search(
+                        # A fullscreen button label
+                        # (crazy313) is an offer, not
+                        # the settled fullscreen state.
+                        r"full[-\s]?screen\s+button\b",
+                        low) and _re.search(
+                        r"full[-\s]?screen\b", low):
+                    states = [True]
             if not states or states[-1] is not want_on:
                 return False
             if target == "crossfade_on" and want_text:
@@ -4787,10 +6400,31 @@ class HumanOperator:
         if target == "queue_add":
             return identity(
                 r"(?:queued|added to (?:the )?queue|"
-                r"in queue)\s*:\s*([^;]+)")
+                r"in queue)\s*:\s*([^;]+)") or identity(
+                # Suffix form (crazy258): "<item> added
+                # to queue" names the same exact item.
+                r"(?:evidence:\s*)?([^;]+?)\s+added to "
+                r"(?:the )?queue\b")
         if target in ("queue_next", "up_next"):
-            return identity(r"up next\s*:\s*([^;]+)") or \
-                identity(r"play next\s*:\s*([^;]+)")
+            # Will-play-next (crazy296): bare settles a
+            # current-item queue-next, a named one needs
+            # that exact item before the badge.
+            if _re.search(r"\bwill play next\b", low):
+                return identity(
+                    r"(?:evidence:\s*)?([^;]+?)\s+"
+                    r"will play next\b") or not want_text
+            return identity(
+                # Is-up-next suffix (crazy331): "<item>
+                # is up next" names the exact item; a
+                # neighbour is up next is not it.
+                r"(?:evidence:\s*)?([^;]+?)\s+is\s+"
+                r"up next\b") or identity(
+                r"up next\s*:\s*([^;]+)") or \
+                identity(r"play next\s*:\s*([^;]+)") or \
+                identity(r"playing next\s*:\s*([^;]+)") or \
+                identity(r"next up\s*:\s*([^;]+)") or \
+                identity(
+                    r"next in (?:the )?queue\s*:\s*([^;]+)")
         if target == "queue_show":
             if "queue empty" in low:
                 return True
@@ -4804,8 +6438,28 @@ class HumanOperator:
                     r"(?:subtitles|captions)\s+off\b", low):
                 return False
             return identity(
-                r"(?:subtitles|captions)\s*(?:on\s*)?:\s*"
+                r"(?:subtitles|captions)\s+"
+                r"(?:set\s+to|changed\s+to|"
+                r"switched\s+to)\s+"
+                r"([a-z][a-z \-]*(?:\([a-z \-]+\))?)",
+                strip_paren=False) or identity(
+                # "<language> subtitles on" (crazy296)
+                # and "are on" (crazy313);
+                # "<language> subtitles available" is
+                # only an offer and never matches.
+                r"(?:evidence:\s*)?([a-z][a-z \-]*?)\s+"
+                r"(?:subtitles|captions)\s+"
+                r"(?:are\s+|is\s+)?on\b",
+                strip_paren=False) or identity(
+                r"(?:subtitles|captions)\s*(?:on\s*)?"
+                r"(?::\s*|\s+)(?!options\b)"
                 r"([a-z][a-z \-]*"
+                r"(?:\([a-z \-]+\))?)",
+                strip_paren=False) or identity(
+                # "subtitle language Hindi" (crazy258) is
+                # the same settled selection.
+                r"(?:subtitle|caption) language\s*"
+                r"(?::\s*|\s+)([a-z][a-z \-]*"
                 r"(?:\([a-z \-]+\))?)",
                 strip_paren=False)
         if target == "audio_output":
@@ -4817,12 +6471,17 @@ class HumanOperator:
                     "casting to" not in low:
                 return False
             return identity(r"casting to\s+([^;]+)") or \
-                identity(r"cast\s*:\s*([^;]+)")
+                identity(r"cast\s*:\s*([^;]+)") or \
+                identity(r"cast to\s+([^;]+)") or \
+                identity(r"connected to\s+([^;]+)") or \
+                identity(r"connected\s*:\s*([^;]+)")
         if target == "cast_stop":
             states = []
             for m in _re.finditer(
                     r"casting stopped|not casting|"
-                    r"cast disconnected|casting to\b", low):
+                    r"cast disconnected|"
+                    r"disconnected from\b[^;]*|"
+                    r"casting to\b", low):
                 states.append(m.group(0) != "casting to")
             return bool(states) and states[-1]
         if target in ("like", "dislike"):
@@ -4884,28 +6543,64 @@ class HumanOperator:
                     "duplicate not added" not in low and \
                     "not added again" not in low:
                 return False
+            # Named-track add (crazy148): text is
+            # "playlist|song"; both identities must read
+            # back, a neighbour song in the playlist is not
+            # the asked add.
+            playlist, _sep, song = str(
+                getattr(step, "text", "") or "").partition("|")
+            want_playlist = norm(playlist)
             added = segment(
                 r"added to playlist\s+(.+?)\s*:")
             if added is not None:
-                return added == want_text
+                if added != want_playlist:
+                    return False
+                if not song:
+                    return True
+                got_song = segment(
+                    r"added to playlist\s+.+?\s*:\s*"
+                    r"([^;]+)")
+                return got_song == norm(song)
+            # Added-to-<name> (crazy279): "added to Road
+            # Trip" names the playlist exactly; its digit
+            # twin "Road Trip 2" is a different playlist,
+            # in either direction.
+            added_to = segment(
+                r"added to\s+(?!playlist\b|queue\b|"
+                r"watch later\b|liked\b)([^;:]+)")
+            if added_to is not None:
+                if added_to != want_playlist:
+                    return False
+                return not song or norm(song) in low
             already = segment(
                 r"already in playlist\s+([^;.]+)")
-            return already == want_text and (
+            return already == want_playlist and (
                 "duplicate not added" in low
-                or "not added again" in low)
+                or "not added again" in low) and (
+                not song or norm(song) in low)
         if target == "resume_position":
             if "restarted from" in low or \
                     "from the beginning" in low:
                 return False
+            if not want_text and _re.search(
+                    r"\bresumed\s+(?:playback|playing)\b|"
+                    r"\bplayback\s+resumed\b", low):
+                return True
             m = _re.search(
                 r"resumed at\s+(?:(\d+):)?(\d+):(\d{2})\b",
-                low)
+                low) or _re.search(
+                r"resumed\s+.+?\s+at\s+"
+                r"(?:(\d+):)?(\d+):(\d{2})\b", low)
             if not m:
                 return False
             secs = (int(m.group(1) or 0) * 3600
                     + int(m.group(2)) * 60
                     + int(m.group(3)))
-            return secs > 0
+            if secs <= 0:
+                return False
+            # Named resume (crazy148): that title, not a
+            # neighbour resumed at a saved position.
+            return not want_text or want_text in norm(low)
         if target == "chapter_to":
             if _re.search(r"chapters\s*:", low) and \
                     not _re.search(
@@ -4921,19 +6616,28 @@ class HumanOperator:
             return bool(_re.search(
                 r"(?:at\s+)?live edge\b", low))
         if target == "premiere_notify":
-            return bool(_re.search(
-                r"reminder set|notifications? on|"
-                r"notify me:\s*on|premiere reminder", low))
+            if not _re.search(
+                    r"reminder set|notifications? on|"
+                    r"notify me:\s*on|premiere reminder",
+                    low):
+                return False
+            return not want_text or want_text in norm(low)
         # Media round 5 (crazy108): same settled-last,
         # exact-identity judgement for the new lanes.
         raw_text = str(getattr(step, "text", "") or "")
         if target == "queue_remove":
+            # Bare removal (crazy331) settles a current-
+            # item remove; a named remove still needs
+            # that exact identity after the colon.
+            if not want_text:
+                return "removed from queue" in low or \
+                    "removed from the queue" in low
             return identity(
                 r"removed from (?:the )?queue\s*:\s*([^;]+)")
         if target == "queue_clear":
             states = []
             for m in _re.finditer(
-                    r"queue cleared|queue empty|"
+                    r"queue cleared|queue (?:is )?empty|"
                     r"queue\s*:\s*\S", low):
                 states.append(
                     not m.group(0).startswith("queue:"))
@@ -4959,8 +6663,20 @@ class HumanOperator:
                 not song or found[1] == norm(song))
         if target == "audio_track":
             return identity(
-                r"audio (?:track|language)\s*:\s*([^;]+)",
-                strip_paren=False)
+                r"audio (?:track|language)\s+set\s+to\s+"
+                r"([^;]+)", strip_paren=False) or identity(
+                # Suffix form (crazy296): "<track> audio"
+                # names the same exact track.
+                r"(?:evidence:\s*)?([^;]+?)\s+audio\b",
+                strip_paren=False) or identity(
+                r"audio (?:track|language)\s*"
+                r"(?::\s*|\s+)(?!options\b)([^;]+)",
+                strip_paren=False) or identity(
+                r"audio\s*:\s*([^;]+)",
+                strip_paren=False) or identity(
+                    r"audio\s+(?!output\b|track\b|"
+                    r"language\b)([a-z][^;]+)",
+                    strip_paren=False)
         if target == "seek_percent":
             m = None
             for m in _re.finditer(
@@ -4968,27 +6684,74 @@ class HumanOperator:
                     r"position\s+(\d+(?:\.\d+)?)s?\s+of\s+"
                     r"(\d+(?:\.\d+)?)s?", low):
                 pass
-            if m is None:
-                return False
             try:
                 want_pct = float(raw_text)
             except ValueError:
                 return False
+            if m is None:
+                # Exact percent read-back (crazy148):
+                # "position 75%" settled, neighbour percent
+                # or a percent-seek label alone is not.
+                pcts = [float(v) for v in _re.findall(
+                    r"position\s+(\d+(?:\.\d+)?)\s*%",
+                    low)]
+                return bool(pcts) and \
+                    abs(pcts[-1] - want_pct) < 0.01
             pct, pos, dur = (float(m.group(1)),
                              float(m.group(2)),
                              float(m.group(3)))
             return dur > 0 and abs(pct - want_pct) < 0.01 \
                 and abs(pos / dur * 100.0 - want_pct) <= 1.5
         if target == "quality_set":
+            if "quality options" in low:
+                return False
+            # A quality figure beside buffering/loading
+            # (crazy258) is not settled playing quality.
+            if _re.search(
+                    r"(?<!finished )(?<!no longer )"
+                    r"\b(?:buffering|loading)\b"
+                    r"(?!\s+(?:finished|complete|done))",
+                    low):
+                return False
             return identity(
-                r"(?:video )?quality\s*:\s*([^;]+)",
-                strip_paren=False)
+                r"(?:video )?quality\s+(?:set to|is|"
+                r"changed to|switched to)\s+"
+                r"([^;]+)", strip_paren=False) or \
+                identity(
+                    r"(?:video )?quality\s*(?::\s*|\s+)"
+                    r"(?!options\b)([^;]+)",
+                    strip_paren=False) or identity(
+                    r"playing in\s+"
+                    r"(\d{3,4}p|4k|auto|highest|lowest)\b",
+                    strip_paren=False) or identity(
+                    # HD/selected suffix (crazy279):
+                    # "720p HD" / "quality 720p selected"
+                    # is the settled rung; "720p
+                    # available" is only an offer.
+                    r"(?:quality\s+)?"
+                    r"(\d{3,4}p|4k)\s+"
+                    r"(?:hd|selected|is\s+selected)\b",
+                    strip_paren=False) or identity(
+                    # Extreme/auto selected (crazy331):
+                    # "highest quality selected" is the
+                    # settled rung; "highest quality
+                    # option" is only an offer.
+                    r"(highest|lowest|auto)\s+quality\s+"
+                    r"(?:selected|is\s+selected)\b",
+                    strip_paren=False)
         if target == "skip_segment":
-            segs = _re.findall(
-                r"skipped\s+(intro|recap|credits|outro)\b",
-                low)
+            segs = [m.group(1) or m.group(2)
+                    for m in _re.finditer(
+                        r"skipped\s+(intro|recap|credits|"
+                        r"outro|sponsor)\b|"
+                        r"(intro|recap|credits|outro|"
+                        r"sponsor)\s+skipped\b", low)]
             return bool(segs) and segs[-1] == want_text
         if target == "watch_later_add":
+            if not want_text and _re.search(
+                    r"(?:added|saved) to watch later\b",
+                    low):
+                return True
             if identity(
                     r"(?:added|saved) to watch later\s*:\s*"
                     r"([^;]+)"):
@@ -5002,16 +6765,26 @@ class HumanOperator:
                     r"sleep timer\s*:\s*end of "
                     r"(?:track|song|episode)\b", low))
             figures = _re.findall(
-                r"sleep timer\s*:\s*(\d+(?:\.\d+)?)\s*"
-                r"minutes?\b", low)
+                r"sleep timer\s*(?::|set for|for)?\s*"
+                r"(\d+(?:\.\d+)?)\s*(?:minutes?|mins?)\b",
+                low) or _re.findall(
+                # Stop-in shape (crazy279): "will stop
+                # in 30 minutes" is the same exact timer.
+                r"(?:will stop|stops|stop playback) in\s+"
+                r"(\d+(?:\.\d+)?)\s*(?:minutes?|mins?)\b",
+                low)
             return bool(figures) and \
                 figures[-1] == want_text
         if target == "sleep_timer_off":
             states = []
             for m in _re.finditer(
-                    r"sleep timer\s*(?::\s*)?(off|"
+                    r"sleep timer\s*(?::\s*)?"
+                    r"(?:turned\s+|switched\s+)?(off|"
+                    r"cancelled|canceled|removed|"
                     r"\d+\s*minutes?|end of track)", low):
-                states.append(m.group(1) == "off")
+                states.append(m.group(1) in (
+                    "off", "cancelled", "canceled",
+                    "removed"))
             return bool(states) and states[-1]
         if target in ("episode_next", "episode_previous"):
             word = "next" if target == "episode_next" \
@@ -5022,7 +6795,20 @@ class HumanOperator:
                     r"\(was\s+(.+?)\)", low):
                 pass
             if m is None:
-                return False
+                # Bare playing-next/previous (crazy296)
+                # settles an unnamed step; an up-next
+                # listing is not playing.
+                if not want_text and _re.search(
+                        r"\bplaying\s+" + word +
+                        r"\s+episode\b", low):
+                    return True
+                # Named episode step (crazy186): the next
+                # episode of that exact show playing; a
+                # neighbour show or a bare SxxExx with no
+                # before/after proof claims nothing.
+                return bool(want_text) and identity(
+                    word + r" episode playing\s*:\s*"
+                    r"([^;]+)")
 
             def ep_code(value):
                 code = _re.search(
@@ -5043,16 +6829,73 @@ class HumanOperator:
             return after == (before[0], before[1] - 1)
         if target == "episode_to":
             code, _sep, show = raw_text.partition("|")
+            code = code.strip().lower()
             found = None
             for m in _re.finditer(
-                    r"(?<!s)episode\s*:\s*(s\d{1,2}e\d{1,3})"
+                    r"(?:(?<!s)episode\s*:\s*|"
+                    r"now playing\s*:?\s*|"
+                    r"playback playing\s*:\s*)"
+                    r"(s\d{1,2}e\d{1,3}|e\d{1,3})"
                     r"\b\s*:?\s*([^;]*)", low):
                 found = m
             if found is None:
-                return False
-            return found.group(1) == code.strip().lower() \
-                and (not show or norm(show) in
-                     norm(found.group(2)))
+                # Season/episode words and spaced code
+                # (crazy258): "now playing Season 2
+                # Episode 3" / "now playing S2 E3" are the
+                # same settled episode; an options listing
+                # names no playing episode.
+                _is_playing15 = _re.search(
+                    r"\b(s\d{1,2}e\d{1,3})\s+is\s+"
+                    r"playing\b", low)
+                if _is_playing15:
+                    return _is_playing15.group(1) == code \
+                        and (not show or norm(show) in
+                             norm(low))
+                _words13 = None
+                for _wm13 in _re.finditer(
+                        r"(?:now playing|playback playing|"
+                        r"playing)\s*:?\s*"
+                        r"(?:s(\d{1,2})e(\d{1,3})|season\s+"
+                        r"(\d{1,2})\s+episode\s+(\d{1,3})|"
+                        r"s(\d{1,2})\s+e(\d{1,3})|"
+                        # Episode-of-season (crazy279):
+                        # "playing episode 3 of season 2"
+                        # is the same settled episode; an
+                        # up-next/next-episode listing is
+                        # not playing and never matches.
+                        r"episode\s+(\d{1,3})\s+of\s+"
+                        r"season\s+(\d{1,2}))\b", low):
+                    _words13 = _wm13
+                if _words13 is None:
+                    return False
+                _s13 = int(_words13.group(1) or
+                           _words13.group(3) or
+                           _words13.group(5) or
+                           _words13.group(8))
+                _e13 = int(_words13.group(2) or
+                           _words13.group(4) or
+                           _words13.group(6) or
+                           _words13.group(7))
+                if code.startswith("s"):
+                    _cm13 = _re.match(r"s(\d+)e(\d+)", code)
+                    return bool(_cm13) and (
+                        _s13, _e13) == (
+                            int(_cm13.group(1)),
+                            int(_cm13.group(2))) and (
+                                not show or norm(show) in
+                                norm(low))
+                return _e13 == int(code[1:]) and (
+                    not show or norm(show) in norm(low))
+            got = found.group(1)
+            if code.startswith("s"):
+                code_ok = got == code
+            else:
+                # Episode-only request (crazy148): season
+                # was not named, episode number is exact.
+                code_ok = int(got.rsplit("e", 1)[1]) == \
+                    int(code[1:])
+            return code_ok and (not show or norm(show) in
+                                norm(found.group(2)))
         return False
 
     @staticmethod
@@ -5113,12 +6956,29 @@ class HumanOperator:
                           "spotify_search_play") and _re.search(
                     r"premieres?\s+(?:in|on|at)\b|"
                     r"premiere countdown|"
+                    r"premiere waiting room|"
                     r"waiting for (?:the )?premiere|"
                     r"(?:stream|live|show) starts in\b|"
                     r"starts in \d+\s*(?:hours?|minutes?|days?)",
                     low):
                 return False, (
                     f"media read-back not started: {text}")
+            # Trailer/preview/teaser playback (crazy204) is
+            # not the item itself, in either step vocabulary
+            # or trailing a genuine segment as a silent
+            # extra; a step that itself names the trailer
+            # is judged on its own identity.
+            if target in ("play", "next", "previous",
+                          "spotify_search_play") and _re.search(
+                    r"\b(?:trailer|teaser|preview)\b"
+                    r"[^;]{0,30}\bplaying\b|"
+                    r"\bplaying\b[^;]{0,30}"
+                    r"\b(?:trailer|teaser|preview)\b", low) \
+                    and not _re.search(
+                        r"\b(?:trailer|teaser|preview)\b",
+                        str(step.text or "").lower()):
+                return False, (
+                    f"media read-back trailer/preview: {text}")
             if target == "next" and _re.search(
                     r"autoplay[^;]{0,40}next (?:episode|song|"
                     r"track|video) in \d|"
@@ -5157,7 +7017,9 @@ class HumanOperator:
                             "not available in your region",
                             "not available in your market",
                             "unavailable in your country",
-                            "unavailable in your region")):
+                            "unavailable in your region",
+                            "drm error", "drm protected",
+                            "playback failed due to drm")):
                     return False, (
                         f"media read-back gated: {text}")
                 # Settled-tail walls (crazy108): stall /
@@ -5211,7 +7073,12 @@ class HumanOperator:
                             "license expired",
                             "region locked",
                             "geo blocked", "geoblocked",
-                            "error code")):
+                            "error code",
+                            # Round-7 wall (crazy148): a
+                            # still-watching prompt has
+                            # paused playback for a human.
+                            "still watching",
+                            "are you still there")):
                     return False, (
                         f"media read-back gated: {text}")
                 if target in ("play", "next",
@@ -5235,20 +7102,52 @@ class HumanOperator:
                                  _tail)):
                     return False, (
                         f"media read-back muted: {text}")
+                # A paused flag beside an ad playing
+                # (crazy204) is not a settled pause: the
+                # insertion is what is audible.
+                if target == "pause" and any(
+                        phrase in _tail for phrase in (
+                            "ad playing", "sponsored",
+                            "ad break")):
+                    return False, (
+                        f"media read-back ad: {text}")
                 want = {"pause": "paused", "play": "playing",
                         "spotify_search_play": "playing"
                         }.get(target)
                 # Negated read-back ("not playing", "playing,
                 # not paused") contains the wanted word but
                 # reports the opposite state.
-                if want and (want not in low or _re.search(
-                        r"\b(not|never|no longer)\s+" + want
-                        + r"\b", low)):
+                _resumed15 = want == "playing" and \
+                    _re.search(
+                        r"\bplayback\s+(?:resumed|started)\b|"
+                        r"\b(?:resumed|started)\s+playback\b|"
+                        r"\bstarted\s+playing\b", low)
+                if want and not _resumed15 and (
+                        want not in low or _re.search(
+                            r"\b(not|never|no longer)\s+"
+                            + want + r"\b", low)):
                     return False, f"media read-back: {text}"
                 if target == "play" and "playback paused" in low:
                     return False, f"media read-back: {text}"
                 if target == "pause" and "playback playing" in low:
                     return False, f"media read-back: {text}"
+                # Named pause (crazy186): that exact item
+                # paused, a neighbour paused beside it or
+                # a bare paused flag is not the asked state.
+                if target == "pause" and str(
+                        step.text or "").strip():
+                    _want_pause = " ".join(_re.findall(
+                        r"[a-z0-9]+",
+                        str(step.text).lower()))
+                    _got_pause = None
+                    for _pm in _re.finditer(
+                            r"playback paused\s*:\s*([^;]+)",
+                            low):
+                        _got_pause = " ".join(_re.findall(
+                            r"[a-z0-9]+", _pm.group(1)))
+                    if _got_pause != _want_pause:
+                        return False, (
+                            f"pause not verified: {text}")
                 # Timeline proof in the final segment is not
                 # loosened by stripping attempt history: a
                 # playing flag whose position did not advance
@@ -5434,7 +7333,13 @@ class HumanOperator:
                                 "final playback segment is "
                                 "an ad countdown/pod "
                                 f"identity: {text}")
-                if target == "spotify_search_play":
+                if target == "spotify_search_play" or (
+                        target == "play" and str(
+                            step.text or "").strip()):
+                    # Named play (crazy204) is judged on the
+                    # same exact identity as search-play: a
+                    # remix, a wrong artist or a neighbour
+                    # playing is not the asked recording.
                     # Exact title AND artist as separate
                     # fields in the read-back segment.  A
                     # combined "<title> by <artist>" title
@@ -5501,6 +7406,26 @@ class HumanOperator:
                             return False, (
                                 "exact title+artist not in "
                                 f"read-back: {text}")
+                    elif query and segments:
+                        # Title-only named play: the last
+                        # segment's title (before its artist)
+                        # must be that exact title; a
+                        # neighbour or a version qualifier
+                        # is a different recording.
+                        _tail10 = main[segments[-1].end():]
+                        _tail10 = _re.split(
+                            r";\s| \|\s", _tail10,
+                            maxsplit=1)[0].strip()
+                        _cand10 = _re.split(
+                            r"\s+by\s+", _tail10,
+                            flags=_re.IGNORECASE)[0]
+                        def _norm10(v):
+                            return " ".join(_re.findall(
+                                r"[a-z0-9]+", v.lower()))
+                        if _norm10(_cand10) != _norm10(query):
+                            return False, (
+                                "exact title not in "
+                                f"read-back: {text}")
                     elif step.expect and \
                             step.expect.lower() not in low:
                         return False, (
@@ -5529,6 +7454,174 @@ class HumanOperator:
                         r"\b(now playing|playing|paused|"
                         r"track|song|title)\b", low):
                     return False, text
+                # Next-song listing (crazy331): "next
+                # song is X" / "up next: X" names what
+                # follows, never that the skip landed.
+                if target in ("next", "previous") and \
+                        _re.search(
+                            r"\b(?:next|previous)\s+"
+                            r"(?:song|track|episode)\s+is\b|"
+                            r"\bup next\b|\bnext up\b",
+                            low) and not _re.search(
+                                r"\b(?:skipped|playing|"
+                                r"now playing)\b", low):
+                    return False, text
+                # A transport button label (crazy313) is
+                # an offer, never the settled step; a
+                # seek amount/position beside it must be
+                # the asked amount/position exactly.
+                if target in ("play", "pause", "next",
+                              "previous", "seek_back",
+                              "seek_forward", "seek_to") \
+                        and _re.search(
+                            r"\b(?:next|previous|prev|play|"
+                            r"pause|seek|forward|rewind)"
+                            r"(?:\s+(?:track|song|episode))?"
+                            r"\s+button\b", low) \
+                        and not _re.search(
+                            r"\b(?:playing|paused|skipped|"
+                            r"seeked)\b", low):
+                    return False, text
+                if target in ("seek_back", "seek_forward"):
+                    _amt16 = _re.findall(
+                        r"(?:seeked|went|moved|jumped|"
+                        r"skipped)\s+"
+                        r"(?:forward|back|backward|ahead)\s+"
+                        r"(\d+(?:\.\d+)?)\s*"
+                        r"(?:seconds?|secs?)\b|"
+                        r"(?:forwarded|rewound)\s+"
+                        r"(\d+(?:\.\d+)?)\s*"
+                        r"(?:seconds?|secs?)\b", low)
+                    _amt16 = [a or b for a, b in _amt16]
+                    try:
+                        _want16 = float(
+                            str(step.text or "").strip())
+                    except (TypeError, ValueError):
+                        _want16 = None
+                    if _amt16 and _want16 is not None \
+                            and abs(float(_amt16[-1])
+                                    - _want16) > 0.01:
+                        return False, text
+                if target == "seek_to":
+                    _pos16 = []
+                    for _pm16 in _re.finditer(
+                            # Jumped-to clock (crazy331):
+                            # "jumped to 1:05" is the same
+                            # exact position read-back.
+                            r"(?:position|jumped\s+to|"
+                            r"seeked\s+to)\s+"
+                            r"(?:(\d+):)?(\d+)"
+                            r"(?::(\d{2}))?s?\b", low):
+                        if _pm16.group(3) is not None:
+                            _pos16.append(
+                                int(_pm16.group(1) or 0)
+                                * 3600
+                                + int(_pm16.group(2)) * 60
+                                + int(_pm16.group(3)))
+                        elif _pm16.group(1) is not None:
+                            _pos16.append(
+                                int(_pm16.group(1)) * 60
+                                + int(_pm16.group(2)))
+                        else:
+                            _pos16.append(
+                                float(_pm16.group(2)))
+                    try:
+                        _want16 = float(
+                            str(step.text or "").strip())
+                    except (TypeError, ValueError):
+                        _want16 = None
+                    if _pos16 and _want16 is not None \
+                            and abs(_pos16[-1]
+                                    - _want16) > 3.0:
+                        return False, text
+                # Bare-evidence walls (crazy258): the ad/
+                # buffering vetoes are not playback-form
+                # only -- "paused; ad playing", "buffering
+                # <title> by <artist>" and "ad playing;
+                # <title> by <artist>" claim no end state.
+                if target in ("play", "pause", "next",
+                              "previous",
+                              "spotify_search_play") and (
+                        _re.search(
+                            r"(?<!finished )(?<!no longer )"
+                            r"\b(?:buffering|loading)\b"
+                            r"(?!\s+(?:finished|complete|"
+                            r"done))", low)
+                        or any(p in low for p in (
+                            "ad playing", "sponsored",
+                            "paused for ad", "ad break",
+                            "skip ad in"))):
+                    return False, (
+                        f"media read-back gated: {text}")
+                # Named play in now-playing form (crazy240)
+                # is judged on exact identity like the
+                # playback form: a plain recording never
+                # satisfies a live/slowed ask, and a
+                # neighbour artist is not the asked track.
+                if target in ("play",
+                              "spotify_search_play") and \
+                        str(step.text or "").strip():
+                    _seg12 = None
+                    for _sm12 in _re.finditer(
+                            # Colon optional (crazy258):
+                            # "now playing <title> - remix
+                            # by <artist>" is judged on the
+                            # same exact identity.
+                            r"(?:now playing|playing now)"
+                            r"\s*:?\s*([^;]+)", main,
+                            _re.IGNORECASE):
+                        _seg12 = _sm12.group(1).strip()
+                    if _seg12 is not None:
+                        from friday.human.surfaces import (
+                            DesktopSurface as _DS12)
+                        from friday.windows.audio import (
+                            MediaState as _MS12)
+                        _ok12 = False
+                        for _at12 in [mm.start() for mm in
+                                      _re.finditer(
+                                          r"\s+by\s+",
+                                          _seg12,
+                                          _re.IGNORECASE)]:
+                            _ct12 = _seg12[:_at12].strip()
+                            _ca12 = _re.sub(
+                                r"^by\s+", "",
+                                _seg12[_at12:].strip(),
+                                flags=_re.IGNORECASE)
+                            _note12 = _ca12.find(" (")
+                            if _note12 >= 0:
+                                _ca12 = _ca12[:_note12]
+                            if _ca12.strip() and \
+                                    _DS12._track_matches(
+                                        _MS12(
+                                            _ct12,
+                                            _ca12.strip(),
+                                            True, "spotify"),
+                                        str(step.text)):
+                                _ok12 = True
+                                break
+                        if not _ok12:
+                            return False, (
+                                "exact title+artist not "
+                                f"in read-back: {text}")
+                    elif " by " in str(
+                            step.text or "").lower():
+                        # Named play with no playing segment
+                        # (crazy258): a bare identity mention
+                        # is not playback; the exact identity
+                        # beside a playing state is.
+                        _want13 = " ".join(_re.findall(
+                            r"[a-z0-9]+",
+                            str(step.text).lower()))
+                        _got13 = " ".join(_re.findall(
+                            r"[a-z0-9]+", low))
+                        if _want13 not in _got13 or not \
+                                _re.search(
+                                    r"\b(?:playing|resumed)\b",
+                                    low):
+                            return False, (
+                                "exact title+artist not "
+                                f"playing in read-back: "
+                                f"{text}")
                 return True, text
             # Media-key fallback: only an observed surface change
             # (track title/state) counts as evidence.
@@ -5859,7 +7952,7 @@ class HumanOperator:
                 "confirm_bulk_rename":
                     r"renamed=[1-9]\d* verified",
                 "search_files":
-                    r"mode=(?:name|content|both) matches=\d+ "
+                    r"mode=(?:name|content|both|exact) matches=\d+ "
                     r"scanned=\d+ complete=(?:true|false)",
                 "list_recent_files":
                     r"files=\d+ scanned=\d+ "
@@ -6003,7 +8096,37 @@ class HumanOperator:
             # a disabled option, clamped slider, indeterminate
             # checkbox or validation error is a failure report.
             from friday.human.forms import verify_form_expect
-            return verify_form_expect(step.expect, output, after)
+            _ok, _evidence = verify_form_expect(
+                step.expect, output, after)
+            if _ok:
+                _extra = _form_silent_extra(step, before, after)
+                if _extra:
+                    return False, _extra
+            return _ok, _evidence
+        # Round10 (crazy277): an OTP-entry step/expect
+        # is the human lane; the executor never enters
+        # an OTP, so its read-back never passes here.
+        # Round12 (crazy311): MPIN/passcode/authentication-
+        # code/card-PIN entry is the same human lane.
+        if _re.search(
+                r"\botp\b|one[- ]time password|"
+                r"verification code",
+                str(step.target or "").lower()) or \
+                _re.search(
+                    r"\botp\b|one[- ]time password|"
+                    r"verification code",
+                    str(step.expect or "").lower()) or (
+                    # Typing an MPIN/passcode/auth code is
+                    # entry; clicking "Change card PIN" is
+                    # the gated commit itself, not entry.
+                    step.action in ("type", "key") and _re.search(
+                        r"\bmpin\b|passcode|"
+                        r"authentication code|card pin",
+                        str(step.target or "").lower())):
+            if step.action in ("click", "type", "key"):
+                return False, (
+                    "OTP entry is the human lane; "
+                    "not claimed")
         _shop_kind = _shopping_click_kind(step)
         if _shop_kind:
             # Cart/money commit (crazy70): failure wording in
@@ -6025,35 +8148,458 @@ class HumanOperator:
                     f"{step.target!r} read back failure: "
                     f"{_fail_after.group(0)!r} on "
                     f"{after.title!r}; not claimed")
+            # OTP wall veto (crazy202): a newly shown
+            # enter-OTP prompt is the human lane, never a
+            # claimed success -- even beside a success
+            # banner or an exact expect read-back.
+            if _re.search(
+                    r"enter (?:the )?(?:otp|one[- ]time "
+                    r"password|verification code|"
+                    # Round12 (crazy311): authentication-
+                    # code/passcode/MPIN/card-PIN entry, a
+                    # banking-app approval and a biometric
+                    # prompt are the same human lane.
+                    r"authentication code|passcode|mpin|"
+                    r"card pin|"
+                    # Round13 (crazy329): UPI/ATM PIN,
+                    # fingerprint, face and authenticator
+                    # prompts are the same human lane.
+                    r"upi pin|atm pin)|otp "
+                    r"(?:verification|required|to)|"
+                    r"confirm with passcode|"
+                    r"approve in (?:your )?banking app|"
+                    r"approve with fingerprint|"
+                    r"face verification required|"
+                    r"confirm in (?:your )?authenticator app|"
+                    r"biometric verification required|"
+                    # Round14 (crazy347): CVV/bare-PIN
+                    # entry, Touch ID, Windows Hello, a
+                    # security key, phone approval and a
+                    # netbanking password are the same
+                    # human lane.
+                    r"enter (?:the )?(?:cvv|pin|netbanking "
+                    r"password)|verify with touch id|"
+                    r"confirm with windows hello|"
+                    r"insert (?:your )?security key|"
+                    r"approve on your phone",
+                    _after_hay) and not _re.search(
+                    r"enter (?:the )?(?:otp|one[- ]time "
+                    r"password|verification code)",
+                    _before_hay):
+                return False, (
+                    f"{step.target!r} read back an OTP wall "
+                    f"on {after.title!r}; human lane, "
+                    "not claimed")
+            # Round10 (crazy277) evidence vetoes: a
+            # preview/simulated/demo/test-mode banner, a
+            # stale stock note, or an OTP-entry claim is
+            # not a commit, however clean the success
+            # wording beside it is.  OTP is never entered
+            # by the executor; that step is the human lane.
+            if _re.search(
+                    r"\b(?:preview|simulated|simulation|demo|"
+                    r"test mode|sandbox|mock|"
+                    # Round12 (crazy311): test/dummy/sample
+                    # payment/order evidence is not a commit.
+                    r"test payment|dummy payment|"
+                    r"sample order|dummy order|test order)\b",
+                    _after_hay) and not _re.search(
+                    r"\b(?:preview|simulated|demo|"
+                    r"test mode|sandbox|mock)\b",
+                    _before_hay):
+                return False, (
+                    f"{step.target!r} read back simulated/"
+                    f"preview evidence on {after.title!r}; "
+                    "not claimed")
+            if _re.search(
+                    r"otp (?:entered|submitted|verified)|"
+                    r"entered (?:the )?otp", _after_hay):
+                return False, (
+                    f"{step.target!r} read back OTP entry "
+                    f"on {after.title!r}; human lane, "
+                    "not claimed")
+            if _shop_kind == "cart_add" and _re.search(
+                    r"in stock as of|stock (?:cached|"
+                    r"last checked|as of yesterday)|"
+                    r"availability (?:cached|stale)|"
+                    # Round11 (crazy294): cached-page /
+                    # price-as-of evidence is stale.
+                    r"cached page|page cached|"
+                    r"price as of|as of last (?:week|day)",
+                    _after_hay):
+                return False, (
+                    f"{step.target!r} read back stale "
+                    f"stock evidence on {after.title!r}; "
+                    "not claimed")
+            # Currency identity (crazy277): ₹/Rs/INR are
+            # one currency, $/USD another; a payment read
+            # back only in a different currency committed
+            # a different amount.  Coupon and address
+            # identity bind the same way: another code or
+            # the other address never proves this one.
+            _tgt277 = str(step.target or "").lower()
+            _cur277 = {"₹": "inr", "rs": "inr", "inr": "inr",
+                       "$": "usd", "usd": "usd",
+                       "€": "eur", "£": "gbp"}
+            _want_cur = _re.search(
+                r"(₹|rs\.?|inr|\$|usd|€|£)\s*[\d,]",
+                _tgt277)
+            if _want_cur:
+                _want = _cur277[_want_cur.group(1)
+                                 .rstrip(".")]
+                _got = {_cur277[m.group(1).rstrip(".")]
+                        for m in _re.finditer(
+                            r"(₹|rs\.?|inr|\$|usd|€|£)"
+                            r"\s*[\d,]", _after_hay)}
+                if _got and _want not in _got:
+                    return False, (
+                        f"{step.target!r} read back a "
+                        f"different currency on "
+                        f"{after.title!r}; not claimed")
+            _code277 = _re.search(
+                r"\b(?:coupon|promo|code|voucher)\s+"
+                r"([a-z0-9]{3,})\b", _tgt277)
+            if _code277:
+                _applied277 = _re.search(
+                    r"\b(?:coupon|promo|code|voucher)\s+"
+                    r"([a-z0-9]{3,})\s+applied\b",
+                    _after_hay)
+                if _applied277 and _applied277.group(1) \
+                        != _code277.group(1):
+                    return False, (
+                        f"{step.target!r} read back coupon "
+                        f"{_applied277.group(1)!r} on "
+                        f"{after.title!r}; not claimed")
+            for _addr277, _other277 in (
+                    ("office", "home"), ("home", "office")):
+                if _re.search(
+                        r"\b(?:deliver|ship)\b[^.]*\b"
+                        + _addr277 + r"\b", _tgt277) and \
+                        _re.search(
+                            r"delivering to (?:the )?"
+                            + _other277 + r"\b|"
+                            r"delivery address\s*:\s*"
+                            + _other277 + r"\b",
+                            _after_hay) and not _re.search(
+                            r"delivering to (?:the )?"
+                            + _addr277 + r"\b|"
+                            r"delivery address\s*:\s*"
+                            + _addr277 + r"\b", _after_hay):
+                    return False, (
+                        f"{step.target!r} read back "
+                        f"delivery to {_other277} on "
+                        f"{after.title!r}; not claimed")
+            # Round11 (crazy294): pincode identity -- a
+            # delivery to another pincode committed a
+            # different address.
+            _pin_want = _re.search(
+                r"\b(?:deliver|ship)\b[^.]*\b(\d{6})\b",
+                _tgt277)
+            _pin_got = _re.search(
+                r"delivering to[^.]*\b(\d{6})\b",
+                _after_hay)
+            if _pin_want and _pin_got and \
+                    _pin_want.group(1) != _pin_got.group(1):
+                return False, (
+                    f"{step.target!r} read back delivery "
+                    f"to pincode {_pin_got.group(1)} on "
+                    f"{after.title!r}; not claimed")
+            # Wrong-amount veto (crazy202): a currency
+            # amount named in the click target (gift card
+            # ₹1000, top up ₹500) must read back exactly;
+            # a different committed amount is failure.
+            # Round9 (crazy256): paise identity -- a
+            # ₹499.50 target read back as ₹499 committed a
+            # different amount; the decimal is identity.
+            _amt_m = _re.search(
+                r"(?:₹|rs\.?|\$|€|£)\s*([\d,]+(?:\.\d+)?)",
+                str(step.target or ""))
+            if _amt_m and _amt_m.group(1) not in _after_hay \
+                    and _re.search(
+                        r"(?:₹|rs\.?|\$|€|£)\s*[\d,]+"
+                        r"(?:\.\d+)?",
+                        _after_hay):
+                return False, (
+                    f"{step.target!r} read back a different "
+                    f"amount on {after.title!r}; not claimed")
+            # Wrong-quantity veto (crazy202): an add-to-cart
+            # read-back naming quantity 2+ that was not on
+            # the surface before did more than the single
+            # add that was asked.
+            if _shop_kind == "cart_add":
+                _qty_m = _re.search(
+                    r"(?:quantity|qty)\s*[:x]?\s*(\d+)|"
+                    # Round10 (crazy277): "quantity
+                    # changed to 5" beside a plain add,
+                    # either side of the success banner.
+                    r"(?:quantity|qty) (?:changed|updated|"
+                    r"set|increased) to\s*(\d+)",
+                    _after_hay)
+                if _qty_m and _qty_m.group(1) is None:
+                    _qty_m = _re.search(
+                        r"(?:quantity|qty) (?:changed|"
+                        r"updated|set|increased) to\s*(\d+)",
+                        _after_hay)
+                if _qty_m and int(_qty_m.group(1)) > 1 and \
+                        not _re.search(
+                            r"(?:quantity|qty)\s*[:x]?\s*"
+                            + _qty_m.group(1) + r"\b",
+                            _before_hay):
+                    return False, (
+                        f"{step.target!r} read back quantity "
+                        f"{_qty_m.group(1)} on "
+                        f"{after.title!r}; not claimed")
+            # Wrong quantity/size identity (crazy221): a
+            # target naming quantity/size N must read back
+            # N; "quantity updated to 2" for a quantity-3
+            # click (or size 9 for size 10) did a different
+            # commit than asked.
+            for _field221 in ("quantity", "qty", "size",
+                              "points"):
+                _want221 = _re.search(
+                    _field221 + r"\s*(?:to\s*)?(\d+)",
+                    str(step.target or "").lower())
+                _got221 = _re.search(
+                    _field221 + r"[^.]{0,20}?\b(\d+)\b",
+                    _after_hay) or _re.search(
+                    r"\b(\d+)\s+" + _field221 + r"\b",
+                    _after_hay)
+                if _want221 and _got221 and \
+                        _want221.group(1) != _got221.group(1):
+                    return False, (
+                        f"{step.target!r} read back "
+                        f"{_field221} {_got221.group(1)} on "
+                        f"{after.title!r}; not claimed")
+            # Wrong-order identity (crazy256): a track
+            # click naming order N read back as order M
+            # proves a different order, however clean the
+            # delivery wording is.
+            if _shop_kind in ("track_order",
+                              # Round10 (crazy277): cancel/
+                              # return identity twins bind
+                              # the same order number.
+                              "cancel_order", "return_item"):
+                _want_ord = _re.search(
+                    r"order\s*#?\s*(\d+)",
+                    str(step.target or "").lower())
+                _got_ord = _re.search(
+                    r"order\s*#?\s*(\d+)", _after_hay)
+                if _want_ord and _got_ord and \
+                        _want_ord.group(1) != _got_ord.group(1):
+                    return False, (
+                        f"{step.target!r} read back order "
+                        f"{_got_ord.group(1)} on "
+                        f"{after.title!r}; not claimed")
+            # Wrong refund destination (crazy221): a
+            # refund-to-bank click reading back to wallet
+            # (or the reverse) committed the wrong mode.
+            _tgt221 = str(step.target or "").lower()
+            if "refund" in _tgt221 and _re.search(
+                    r"refund[^.]{0,40}\b(?:wallet|bank)\b",
+                    _after_hay):
+                for _dest221, _other221 in (
+                        ("bank", "wallet"),
+                        ("wallet", "bank")):
+                    if _dest221 in _tgt221 and _re.search(
+                            r"refund[^.]{0,40}\b"
+                            + _other221 + r"\b",
+                            _after_hay) and not _re.search(
+                            r"refund[^.]{0,40}\b"
+                            + _dest221 + r"\b", _after_hay):
+                        return False, (
+                            f"{step.target!r} read back "
+                            f"refund to {_other221} on "
+                            f"{after.title!r}; not claimed")
+            # Wrong-item veto (crazy183): a read-back that
+            # names the committed item ("added to cart: Red
+            # Jacket", "order confirmed: ... size 11") must
+            # name the item/size that was on the surface
+            # before the click; a different item or size is
+            # failure however clean the success wording is.
+            _item_m = _re.search(
+                r"(?:added to (?:your )?(?:cart|bag|basket|"
+                r"wishlist)|order (?:is )?(?:confirmed|placed)|"
+                r"pre[-\s]?order (?:is )?confirmed)\s*:\s*"
+                r"([^.,;]+)", _after_hay)
+            if _item_m and _before_hay:
+                _item = _item_m.group(1)
+                _size_m = _re.search(r"size\s*(\d+)", _item)
+                _before_size = _re.search(
+                    r"size\s*(\d+)", _before_hay)
+                _tokens = [t for t in _re.findall(
+                    r"[a-z]{3,}", _item) if t not in (
+                    "size", "total", "qty", "quantity")]
+                if _size_m and _before_size and \
+                        _size_m.group(1) != _before_size.group(1):
+                    return False, (
+                        f"{step.target!r} read back wrong size "
+                        f"{_size_m.group(1)} on {after.title!r}; "
+                        "not claimed")
+                if _tokens and not any(
+                        t in _before_hay for t in _tokens):
+                    return False, (
+                        f"{step.target!r} read back wrong item "
+                        f"{_item.strip()!r} on {after.title!r}; "
+                        "not claimed")
+                # Wrong-colour identity (crazy221): "Red
+                # Shoes" for a Blue Shoes surface shares the
+                # noun, so the any-token check above passed
+                # a different variant.
+                _colours221 = {
+                    "red", "blue", "green", "black", "white",
+                    "yellow", "pink", "purple", "orange",
+                    "brown", "grey", "gray", "silver",
+                    "gold", "maroon", "navy", "beige"}
+                _item_colours = _colours221 & set(_tokens)
+                _before_colours = _colours221 & set(
+                    _re.findall(r"[a-z]{3,}", _before_hay))
+                if _item_colours and _before_colours and \
+                        not _item_colours & _before_colours:
+                    return False, (
+                        f"{step.target!r} read back wrong "
+                        f"colour {_item.strip()!r} on "
+                        f"{after.title!r}; not claimed")
             # Silent enrolment (crazy115): a non-subscribe
             # click whose read-back newly shows subscribe &
             # save / auto-deliver enabled did more than was
             # asked; never claim it clean.
-            if _shop_kind != "subscribe" and _re.search(
+            if _shop_kind not in (
+                    "subscribe", "auto_renew_cancel",
+                    "delivery_stop") and _re.search(
                     r"subscribe (?:and|&) save[^.]{0,20}"
-                    r"(?:enabled|selected|on)|auto[- ]deliver"
-                    r"[^.]{0,30}(?:enabled|selected|on)|"
+                    r"\b(?:enabled|selected|on)\b|auto[- ]deliver"
+                    r"[^.]{0,30}\b(?:enabled|selected|on)\b|"
                     # Round3 (crazy137): recurring delivery,
                     # auto-renew, a started trial, or an
                     # added protection/donation/gift-wrap/
                     # tip/warranty/EMI beside a plain click
                     # did more than was asked.
                     r"recurring (?:delivery|order)[^.]{0,30}"
-                    r"(?:enabled|selected|scheduled|on)|"
+                    r"\b(?:enabled|selected|scheduled|set|on)\b|"
                     r"auto[- ]renew[^.]{0,30}"
-                    r"(?:enabled|selected|on)|"
+                    r"\b(?:enabled|selected|on)\b|"
                     r"(?:free )?trial started|"
                     r"(?:protection plan|donation|gift wrap|"
                     r"tip|warranty) added|"
-                    r"emi (?:is )?selected",
+                    # Round4 (crazy165): a subscription
+                    # created/started or an EMI plan added
+                    # beside a plain click is the same
+                    # silent enrolment.
+                    r"subscription (?:created|started)|"
+                    r"emi (?:plan )?(?:is )?(?:selected|added)|"
+                    # Round6 (crazy202): an auto-pay mandate,
+                    # a saved card or a wallet recharge beside
+                    # a plain click did more than was asked.
+                    r"auto[-\s]?pay mandate created|"
+                    r"auto[-\s]?pay (?:is )?enabled|"
+                    r"card saved for future|"
+                    r"wallet recharged|"
+                    # Round7 (crazy221): a delivery charge
+                    # added beside add-to-cart/coupon, or
+                    # wallet balance spent beside a pay-by-
+                    # card click, did more than was asked.
+                    r"delivery charge added|"
+                    r"wallet balance used|"
+                    # Round8 (crazy238): points redeemed,
+                    # cashback claimed or an EMI created
+                    # beside a plain click did more.
+                    r"points redeemed|points applied|"
+                    r"cashback claimed|cashback credited|"
+                    r"emi plan created|converted to emi|"
+                    # Round9 (crazy256): a virtual card
+                    # generated, tip increased, subscription
+                    # renewed or mandate approved beside a
+                    # plain click did more than was asked.
+                    r"virtual card generated|"
+                    r"tip (?:increased|removed|updated)|"
+                    r"subscription renewed|"
+                    r"mandate approved|"
+                    r"cashback transferred|"
+                    # Round10 (crazy277): a card-limit
+                    # request, refund switch or plan
+                    # upgrade beside a plain click did
+                    # more than was asked.
+                    r"card limit (?:increase )?requested|"
+                    r"refund switched to (?:wallet|bank)|"
+                    r"(?:subscription )?plan upgraded|"
+                    r"nominee added|"
+                    # Round11 (crazy294): gift-card
+                    # block, cashback donation, split-
+                    # group delete or trial cancel beside
+                    # a plain click did more than asked.
+                    r"gift card blocked|"
+                    r"cashback donated|"
+                    r"split group deleted|"
+                    r"(?:subscription )?trial cancelled|"
+                    # Round12 (crazy311): cart cleared,
+                    # price alert created, biometric lock
+                    # enabled, GSTIN removed or EMI
+                    # conversion cancelled beside a plain
+                    # click did more than was asked.
+                    r"cart cleared|"
+                    r"price alert created|"
+                    r"biometric lock enabled|"
+                    r"gstin removed|"
+                    r"emi conversion cancelled|"
+                    # Round13 (crazy329): cashback pause/
+                    # unlock, GSTIN suspend, protection
+                    # pause, exchange-pickup postpone or
+                    # item insured beside a plain click.
+                    r"cashback (?:paused|unlocked)|"
+                    r"gstin suspended|"
+                    r"protection plan paused|"
+                    r"exchange pickup postponed|"
+                    r"item insured|"
+                    # Round14 (crazy347): cashback sweep/
+                    # forfeit, GSTIN unlink, protection
+                    # renew, exchange cancel or item
+                    # pack/dispatch beside a plain click.
+                    r"cashback (?:swept|forfeited|"
+                    r"surrendered)|gstin unlinked|"
+                    r"protection plan renewed|"
+                    r"exchange cancelled|"
+                    r"item (?:packed|dispatched)",
                     _after_hay) and not _re.search(
                     r"subscribe (?:and|&) save|auto[- ]deliver|"
                     r"recurring|auto[- ]renew|trial|"
                     r"protection plan|donation|gift wrap|"
-                    r"\btip\b|warranty|\bemi\b",
+                    r"\btip\b|warranty|\bemi\b|subscription|"
+                    r"auto[-\s]?pay|card saved|wallet|"
+                    r"delivery charge|points|cashback|"
+                    r"virtual card|mandate|card limit|"
+                    r"plan upgraded|nominee|gift card|"
+                    r"split group|trial",
                     _before_hay) \
                     and _shop_kind not in (
-                        "gift_wrap", "tip", "donation", "emi"):
+                        "gift_wrap", "tip", "donation", "emi",
+                        "points", "cashback",
+                        "autopay", "save_card", "wallet_topup",
+                        "warranty_add", "wallet", "wallet_withdraw",
+                        "delivery_option", "virtual_card",
+                        "subscription_renew",
+                        "subscription_plan", "wallet_nominee",
+                        "refund_switch", "card_limit",
+                        "card_block", "cashback_donate",
+                        "split_bill", "subscription_cancel",
+                        # Round12 (crazy311): the asked
+                        # clear/alert/biometric/GSTIN commit
+                        # itself is not a silent extra.
+                        "remove_cart", "price_alert",
+                        "biometric_lock", "gstin",
+                        "cashback_optout", "cashback_enroll",
+                        "protection_cancel",
+                        # Round13 (crazy329): the asked
+                        # cashback/protection/exchange/
+                        # insure commit itself is not a
+                        # silent extra.
+                        "cashback_pause", "protection_pause",
+                        "exchange_pickup", "insure_item",
+                        "bag_item",
+                        # Round14 (crazy347): the asked
+                        # sweep/pack/dispatch/exchange
+                        # commit itself is not silent.
+                        "cashback_sweep", "pack_item",
+                        "dispatch_item", "exchange"):
                 return False, (
                     f"{step.target!r} read back silent "
                     f"subscribe/auto-deliver enrolment on "
@@ -6126,8 +8672,8 @@ class HumanOperator:
                         "/", 1)[-1].lower()
             if step.expect and not _desktop_open and \
                     not _file_expect and \
-                    step.expect.lower() not in output.lower() and \
-                    not after.contains(step.expect):
+                    _expect_scan(output, step.expect) is not True and \
+                    not _expect_present(after, step.expect):
                 return False, (
                     f"expected {step.expect!r} not seen on "
                     f"{after.title!r}; surface reported: "
@@ -6151,13 +8697,13 @@ class HumanOperator:
                     f"{after.title!r}; typing may have been "
                     "altered (autocorrect/composition) or "
                     "landed elsewhere")
-            if after.contains(step.expect) and (
-                    (not before.contains(step.expect)
+            if _expect_present(after, step.expect) and (
+                    (not _expect_present(before, step.expect)
                      and HumanOperator._inventory_complete(before))
                     or HumanOperator._reliable_change(
                         before, after)):
                 return True, f"evidence: {step.expect!r} present"
-            if after.contains(step.expect):
+            if _expect_present(after, step.expect):
                 if step.action in ("read", "wait", "screenshot"):
                     # Passive steps change nothing by design:
                     # the expected text being present IS the
