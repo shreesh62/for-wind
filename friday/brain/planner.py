@@ -2359,13 +2359,15 @@ _TOGGLE_SPOKEN = (r"(wi[\s-]?fi|bluetooth|airplane\s+mode|"
                   # mode, quiet mode/suchana notifications.
                   r"jahaj\s+mode|udaan\s+mode|"
                   r"ratri\s+prakash|andhar\s+mode|"
-                  r"quiet\s+mode|suchana|"
+                  # Longest identity first: suchana mode is
+                  # do-not-disturb, bare suchana is
+                  # notifications (inverted).
+                  r"quiet\s+mode|suchana\s+mode|suchana|"
                   # Round13 spoken identities (crazy340).
                   r"shantata\s+mode|ratri\s+mode|"
                   r"hawai\s+mode|"
                   # Round14 spoken identities (crazy358).
                   r"ratricha\s+mode|andhar\s+theme|"
-                  r"suchana\s+mode|"
                   r"night\s?light|dark\s?mode|dark\s+theme|"
                   r"light\s?mode|light\s+theme|"
                   r"do\s+not\s+disturb|focus\s+assist|focus\s+mode|"
@@ -2420,7 +2422,10 @@ def _plan_settings_toggle(clause: str):
             # Marathi la frame and trailing na softener
             # (crazy197): "wifi la band kara" / "wifi on kar
             # do na" are the same set-state command.
-            + r"(?:\s+(?:ko|la))?\s+"
+            # A trailing "mode" names the same toggle
+            # ("do not disturb mode on karo"), never a
+            # different settings concept.
+            + r"(?:\s+mode)?(?:\s+(?:ko|la))?\s+"
             r"(on|off|bandh?|chalu|suru|shuru|start|"
             r"enable|disable)"
             r"(?:\s+(?:karo|kar|kara|kar\s+do|thev|theva|rakho|"
@@ -3022,19 +3027,24 @@ def _plan_settings_toggle(clause: str):
             # enabling it were gated work.
             "quiet hours",
             # Bare action/capability/permission identities
-            # keep their own lanes (run7 cluster B):
-            # sleep/hibernate/sign-in/scan/restart are
-            # power/auth/document/app actions, email
-            # access is the JARVIS capability frame, and
-            # a bare permission band/allow is gated
+            # keep their own lanes, never a settings page
+            # open dressed as doing it: sleep/hibernate/
+            # shutdown/restart are gated power work,
+            # sign-in is the auth human lane, bare scan is
+            # document-or-defender ambiguous (explicit
+            # defender/full/quick scan concepts still land
+            # their page), email/messaging access is the
+            # JARVIS capability toggle identity (crazy83),
+            # and a bare permission band/allow is gated
             # operator work with no proven surface
-            # (browser vs Windows), never a page open
-            # planned blind.  Compound concepts (sleep
-            # timeout, restart options, sign in options,
-            # camera permission settings kholo) still land
+            # (browser vs Windows), never a page planned
+            # blind.  Compound concepts (sleep timeout,
+            # restart options, sign in options, camera
+            # permission settings kholo) still land
             # through their own frames.
-            "sleep", "hibernate", "sign in", "sign-in",
-            "scan", "restart", "email access",
+            "sleep", "hibernate", "shutdown", "restart",
+            "sign in", "sign-in", "scan",
+            "email access", "messaging access",
             "camera permission", "camera permissions",
             "mic permission", "microphone permission",
             "location permission",
@@ -3045,7 +3055,14 @@ def _plan_settings_toggle(clause: str):
                     # Clipboard clear/voice/level identities
                     # keep their own lanes (crazy215/251).
                     and not k.startswith("clipboard")
-                    and k not in ("awaaz", "awaz", "mic")]
+                    and k not in ("awaaz", "awaz", "mic")
+                    # Device-permission changes are the
+                    # permission-dialog human lane (browser
+                    # allow/deny identity is unproven here);
+                    # opening a privacy page is not turning
+                    # a permission off.
+                    and not k.endswith(
+                        (" permission", " permissions"))]
         _pm358 = re.fullmatch(
             r"(" + "|".join(
                 re.escape(k).replace(r"\ ", r"\s+")
@@ -3081,22 +3098,36 @@ def _plan_settings_toggle(clause: str):
             if _concept358 in (
                     "volume", "brightness",
                     "screen brightness",
-                    "display brightness", "sound") and \
+                    "display brightness", "sound",
+                    "brightness level", "volume level",
+                    "speaker volume", "system volume",
+                    "sound and volume",
+                    "display and brightness") and (
                     re.match(
                         r"(?:kami|kam|vadhav|vadha|badhao|"
                         r"ghatao|motha|lahan|full|half|"
                         r"nimma|paav|pav|ardha|aadha|\d)",
-                        _rest358):
-                # Level identity (run7 cluster B):
-                # brightness/volume/sound kami-vadhav-
-                # number is the verified level step/set
-                # below, never the settings page as a
-                # gated unsupported change.
+                        _rest358) or re.search(
+                        # Level identity, relative or
+                        # absolute, is the verified level
+                        # lane below (read current, step/
+                        # set, read back), never the sound/
+                        # display page as a gated
+                        # unsupported change.  A bare change
+                        # frame with no direction or value
+                        # ("brightness badla") still lands
+                        # the exact page.
+                        r"\b(?:badhao|vadhav|kami|kam|"
+                        r"ghatao|up|down|increase|decrease|"
+                        r"percent|takke)\b|\s\d",
+                        _rest358)):
                 return None
             if _concept358 == "font" and re.match(
                     r"(?:motha|lahan)\b", _rest358):
                 # Font motha/lahan is the browser zoom
-                # key below, never the fonts page.
+                # key below, never the fonts page; the
+                # qualified "font size motha kara"
+                # concept keeps its exact page.
                 return None
             if _concept358 in (
                     "wifi", "wi-fi", "bluetooth",
@@ -12630,9 +12661,9 @@ def _plan_clause(text: str, context: str = "", vehicle=None,
          r"full\s+screen\s+(?:band\s+kar|band\s+karo)",
          "escape", "exit fullscreen routine"),
         (r"(?:page|font|akshar|text)\s+(?:motha|bada)\s+"
-         r"(?:kar|karo)", "ctrl+=", "zoom in routine"),
+         r"(?:kar|karo|kara)", "ctrl+=", "zoom in routine"),
         (r"(?:page|font|akshar|text)\s+(?:lahan|chhota)\s+"
-         r"(?:kar|karo)", "ctrl+-", "zoom out routine"),
+         r"(?:kar|karo|kara)", "ctrl+-", "zoom out routine"),
     )
     # Next/previous/tab-search/find keys (crazy241): bare
     # next/previous and tab-search are exact chrome keys
@@ -14604,6 +14635,28 @@ def _plan_goal_clauses(text: str, preferred_apps=None,
                 r".+?\s+nako\s+(.+)", _low358)
         if _m358:
             _pos358 = _m358.group(1)
+    if _pos358:
+        # A bare scope+verb remainder ("report.pdf delete
+        # nako fakt ughda") carries no object of its own:
+        # the object is the file the negated head named,
+        # never an app named "fakt".  Likewise a bare
+        # antonym remainder ("volume vadhavu nako kami
+        # kar") scopes the level noun in the head.
+        _bare358 = re.fullmatch(
+            r"(?:fakt|fakta|sirf|only)\s+"
+            r"(ughda|ughad|kholo|khol\s+do|open)", _pos358)
+        _file358 = re.search(
+            r"(\S+\.[a-z0-9]{1,8})\b", _low358)
+        if _bare358 and _file358:
+            _pos358 = f"{_file358.group(1)} ughda"
+        elif re.fullmatch(
+                r"(?:kami|kam|badhao|vadhav|ghatao)"
+                r"(?:\s+(?:kar|kara|karo))?", _pos358):
+            _noun358 = re.match(
+                r"(volume|brightness|awaz|awaaz)\b",
+                _low358)
+            if _noun358:
+                _pos358 = f"{_noun358.group(1)} {_pos358}"
     if _pos358 and _pos358 != _low358:
         _planned358 = _plan_clause(
             _pos358, preferred_apps=preferred_apps)

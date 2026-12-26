@@ -61,6 +61,8 @@ def _not_toggle(text):
     ("disable mail", "email", False),
     ("email ko band karo", "email", False),
     ("email access band karo", "email", False),
+    ("email access band kara", "email", False),
+    ("email access chalu kara", "email", True),
     ("email use karna band karo", "email", False),
     ("please email band karo", "email", False),
     ("email band karo please", "email", False),
@@ -70,6 +72,12 @@ def _not_toggle(text):
     ("मेल बंद करा", "email", False),
     # messaging family
     ("messaging band karo", "messaging", False),
+    # access names the capability itself, parity with
+    # email access above (run9 suite4 adjudication): the
+    # gerund guard must not read "access" as a person.
+    ("messaging access band karo", "messaging", False),
+    ("messaging access band kara", "messaging", False),
+    ("messaging access chalu kara", "messaging", True),
     ("message band karo", "messaging", False),
     ("message band kara", "messaging", False),
     ("message chalu karo", "messaging", True),

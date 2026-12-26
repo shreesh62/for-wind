@@ -2589,12 +2589,13 @@ class ConversationEngine:
             _force359 = True
             _t262 = _pan359
         # Shared-object compound stays one planner goal
-        # (crazy208/228, run7 cluster B): "chrome aur
-        # calculator kholo" is one clause whose plan
-        # opens both apps with read-back; distributing
-        # the verb here split a dependent/shared-object
-        # clause into two goals and would split titles
-        # ("tom and jerry chalao") the same way.
+        # (crazy208/228): "chrome aur calculator kholo"
+        # is one clause whose plan opens both apps with
+        # read-back; distributing the verb here split a
+        # dependent/shared-object clause into two goals
+        # (cancel/partial scope names the whole shared
+        # goal) and would split titles ("tom and jerry
+        # chalao") the same way, so it is never split.
         # Mat-head beside an aur sibling: "gaana mat bajao
         # chrome kholo aur calculator kholo" acked the
         # negation and dropped the chrome.
@@ -12299,6 +12300,12 @@ class ConversationEngine:
     def _do_memory_forget(self, parsed, *, session, original):
         query = parsed.slots["query"]
         everything = parsed.slots.get("everything")
+        # Forget-but-remember compound: "remember Y"
+        # beside a forget is retention scope, handled
+        # below where hits are known (matching hits are
+        # excluded and named as kept); the bare scope is
+        # never stored as a new junk fact.  A remember
+        # half carrying a value arrives as replacement.
         # Pronoun forget (crazy232): bind to the unique
         # non-owner antecedent (then the normal confirm
         # flow names the exact fact); ambiguous/none

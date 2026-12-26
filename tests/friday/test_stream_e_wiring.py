@@ -109,6 +109,10 @@ def test_daemon_maintenance_syncs_cloud_and_prospective(tmp_path):
     panel.cloud_client = SimpleNamespace(
         sync=lambda: synced.append(True) or {"status": "ok"})
     daemon = JarvisDaemon(panel)
+    # Pin presence (see outcomes twin): wiring, not host
+    # CPU/battery/psutil state, is under test here.
+    from friday.router.buddy import Presence
+    daemon.presence_probe = lambda: Presence()
     daemon._maintenance_tick()
     # Second tick must not duplicate the prospective notification.
     daemon._maintenance_tick()

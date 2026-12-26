@@ -250,11 +250,19 @@ def _canon_claim(name):
     return "".join(_claim_tokens(name))
 
 
-def _is_claim_name(name, claims):
+def _is_claim_name(name, claims, exempt=()):
     tokens = _claim_tokens(name)
     if not tokens:
         return False
-    if "".join(tokens) in claims:
+    canon = "".join(tokens)
+    if canon in exempt:
+        # A known lane-legitimate name (legacy planner
+        # data) is that name under any respelling that
+        # canonicalises to it; the token heuristic below
+        # must not reclassify it as a gate claim merely
+        # for carrying a token like "verified".
+        return False
+    if canon in claims:
         return True
     if any(t in _CLAIM_TOKENS for t in tokens):
         return True
@@ -262,31 +270,30 @@ def _is_claim_name(name, claims):
                for pair in zip(tokens, tokens[1:]))
 
 
-def _param_claim(params, claims, depth=0, tolerated=()):
+def _param_claim(params, claims, depth=0, exempt=()):
     """Claim key anywhere in nested parameters metadata.
 
-    ``tolerated`` canonical names are legacy planner data
-    on the capability lane (run7 cluster B): human-only
-    evidence names inside parameters never release a
-    legacy gate, so they are not bricked there; the
-    human lane passes no tolerance and refuses them.
+    ``exempt`` canonical names are legacy planner data on
+    the capability lane: human-only evidence names inside
+    parameters never release a legacy gate, so they are
+    not bricked there; the human lane passes no exemption
+    and refuses them.
     """
     if depth > 4:
         return None
     if isinstance(params, dict):
         for key, value in params.items():
             if isinstance(key, str) and \
-                    _canon_claim(key) not in tolerated and \
-                    _is_claim_name(key, claims):
+                    _is_claim_name(key, claims, exempt):
                 return key
             found = _param_claim(
-                value, claims, depth + 1, tolerated)
+                value, claims, depth + 1, exempt)
             if found is not None:
                 return found
     elif isinstance(params, (list, tuple)):
         for item in params:
             found = _param_claim(
-                item, claims, depth + 1, tolerated)
+                item, claims, depth + 1, exempt)
             if found is not None:
                 return found
     return None
@@ -321,6 +328,16 @@ def bypass_claim(step, allow_confidence=False, human=False):
     claims = {_canon_claim(n) for n in names}
     if allow_confidence:
         claims.discard("confidence")
+    # On the legacy lane the human-only names are
+    # legitimate planner data (see HUMAN_ONLY_CLAIMS):
+    # exempt their exact canonical forms from the token
+    # heuristic, so "selector_verified" /
+    # "deterministic_workflow" parameters do not brick
+    # legacy steps.  Confidence keys stay claims in
+    # parameters on both lanes, so they are not exempt.
+    exempt = frozenset() if human else frozenset(
+        _canon_claim(n) for n in HUMAN_ONLY_CLAIMS
+        if n not in ("confidence", "act_min_confidence"))
     # Attribute names the step actually carries: instance
     # state plus class-level declarations, never a dir() walk
     # that would fire foreign properties.
@@ -336,7 +353,7 @@ def bypass_claim(step, allow_confidence=False, human=False):
     for attr in attrs:
         if allow_confidence and attr == "confidence":
             continue
-        if _is_claim_name(attr, claims):
+        if _is_claim_name(attr, claims, exempt):
             return attr
     # Known exact names may also arrive via __getattr__.
     for attr in names:
@@ -345,11 +362,8 @@ def bypass_claim(step, allow_confidence=False, human=False):
         if hasattr(step, attr):
             return attr
     param_claims = claims | {"confidence", "actminconfidence"}
-    tolerated = () if human else {
-        _canon_claim(n) for n in HUMAN_ONLY_CLAIMS
-        if n not in ("confidence", "act_min_confidence")}
     found = _param_claim(getattr(step, "parameters", None),
-                         param_claims, tolerated=tolerated)
+                         param_claims, exempt=exempt)
     if found is not None:
         return f"parameters.{found.strip().lower()}"
     return None

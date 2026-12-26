@@ -136,17 +136,11 @@ class BrowserKillProbe:
                 ),
             )
 
-        try:
-            import psutil  # noqa: F401 — needed to attribute and confirm the kill
-        except ImportError as exc:
-            return ProbeVerdict(
-                probe_id=PROBE_ID, result=RESULT_FAIL,
-                error=(
-                    "cannot attribute or confirm an OS-level kill without psutil: "
-                    f"{exc}"
-                ),
-            )
-
+        # Mode first (step 2): a real-profile session is skipped
+        # without touching it, whatever optional deps happen to
+        # be installed.  psutil is only needed at the kill step
+        # below, so its absence must not turn a skip into a fail
+        # or pre-empt the disposable-mode attribution verdict.
         mode = getattr(controller, "connection_mode", None)
         assertions: List[str] = [f"pre-kill connection_mode: {mode!r}"]
 
@@ -193,6 +187,18 @@ class BrowserKillProbe:
                 error=(
                     "no process attributable to this controller is reachable "
                     f"({why}); refusing to kill by image name or fake a kill"
+                ),
+            )
+
+        try:
+            import psutil  # noqa: F401 — needed to attribute and confirm the kill
+        except ImportError as exc:
+            return ProbeVerdict(
+                probe_id=PROBE_ID, result=RESULT_FAIL,
+                assertions=tuple(assertions),
+                error=(
+                    "cannot attribute or confirm an OS-level kill without psutil: "
+                    f"{exc}"
                 ),
             )
 

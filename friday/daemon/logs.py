@@ -919,8 +919,14 @@ def setup_daemon_logging(log_dir: Path, *, max_bytes: int = 2_000_000,
     if not any(isinstance(f, RedactingFilter)
                for f in handler.filters):
         handler.addFilter(RedactingFilter())
-    if handler not in logger.handlers:
-        logger.addHandler(handler)
+    # The daemon file handler is the primary handler on both
+    # loggers: foreign handlers (embedding app, test capture
+    # attached to non-propagating loggers) are preserved, but
+    # they must not displace ours from the head of the list
+    # just because a previous setup was closed first.
+    if handler in logger.handlers:
+        logger.removeHandler(handler)
+    logger.handlers.insert(0, handler)
     # Every jarvis.* logger (panel, voice, operator, paint),
     # not just jarvis.daemon: attach the same redacted file
     # handler + filter at the jarvis parent, and a filter on
@@ -929,8 +935,9 @@ def setup_daemon_logging(log_dir: Path, *, max_bytes: int = 2_000_000,
     # added after an earlier setup must not stay unredacted
     # just because the file handler already existed.
     parent.setLevel(level)
-    if handler not in parent.handlers:
-        parent.addHandler(handler)
+    if handler in parent.handlers:
+        parent.removeHandler(handler)
+    parent.handlers.insert(0, handler)
     if not any(isinstance(f, RedactingFilter)
                for f in parent.filters):
         parent.addFilter(RedactingFilter())

@@ -364,10 +364,11 @@ def match_desktop_command(text: str,
             # settings-toggle clause joined to media is
             # the planner's compound, never a Spotify
             # search for the whole sentence.  A level
-            # clause (volume/brightness/sound) keeps the
-            # desktop compound lane below, which plans
-            # the level step beside media play (run7
-            # cluster B).
+            # clause (volume/brightness/sound) joined to
+            # media is this lane's own media compound
+            # below, which plans the level step beside
+            # media play in order ("volume 60 kar do aur
+            # gaana baja do" plans both halves).
             r"(?:wifi|bluetooth|dark mode|dnd|"
             r"night light|airplane mode)\b.*"
             r"\b(?:ani|aani|aur|mag|"

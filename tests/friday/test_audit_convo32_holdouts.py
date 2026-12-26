@@ -82,7 +82,12 @@ def test_make_event_corrupt_fields_raise():
     from friday.events.event import make_event
     for kwargs in ({"logical_time": -1}, {"logical_time": HUGE},
                    {"wall_time": HUGE}, {"correlation_id": 42},
-                   {"parent_id": 42}, {"event_type": "x" * 5000}):
+                   {"parent_id": 42}, {"event_type": "x" * 5000},
+                   # Canonical payload bound: ints past 127 bits
+                   # are refused at construction, never reach a
+                   # handler (m17/m20/m22 property scope).
+                   {"payload": {"junk": 2 ** 127}},
+                   {"payload": {"junk": HUGE}}):
         base = {"event_type": "goal.created", "source": "t",
                 "logical_time": 1}
         base.update(kwargs)

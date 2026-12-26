@@ -579,8 +579,8 @@ def home(tmp_path):
 
 def test_fullwidth_name_search_finds_file(home):
     from friday.human import file_ops
-    (home / "Documents" / "report.pdf").write_text("x")
-    (home / "Documents" / "other.txt").write_text("y")
+    (home / "Documents" / "report.pdf").write_text("x", encoding="utf-8")
+    (home / "Documents" / "other.txt").write_text("y", encoding="utf-8")
     out = file_ops.search_files(
         "Documents", "ｒｅｐｏｒｔ.pdf", home=home, mode="name")
     assert [m["path"] for m in out["matches"]] == [
@@ -594,7 +594,11 @@ def test_fullwidth_name_search_finds_file(home):
 def test_exact_case_twins_all_named(home):
     from friday.human import file_ops
     for name in ("Report.PDF", "report.pdf", "REPORT.pdf"):
-        (home / "Documents" / name).write_text(name)
+        (home / "Documents" / name).write_text(name, encoding="utf-8")
+    if len([p for p in (home / "Documents").iterdir()
+            if p.name.lower() == "report.pdf"]) < 3:
+        pytest.skip("case-insensitive filesystem cannot "
+                    "hold case twins")
     out = file_ops.search_files(
         "Documents", "Report.PDF", home=home, mode="exact")
     assert sorted(m["path"] for m in out["matches"]) == [

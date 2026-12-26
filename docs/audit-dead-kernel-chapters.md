@@ -219,3 +219,17 @@ were not rewritten.
   `layout_restore_plan` restores stranded windows in the
   desktop-awareness pass. `DEAD_DEFS` is empty again. Real
   Win32 enumeration proof remains PC-only.
+
+## suite4 addendum (2026-12-26)
+
+- **WIRED:** exec-substrate `classify_substrate_envelope` and
+  `validate_snapshot_refs` (friday.human.executor_core) now judge
+  production agent-desktop envelopes and snapshot refs in
+  `friday/human/agent_desktop.py`, not only the trial harness.
+- **SCAN SCOPE:** `substrate_trial_verdict` is called only by
+  `scripts/windows_substrate_trial.py`, which the Windows proof
+  workflow runs in CI. The guard now counts scripts a workflow
+  actually runs as def users (parsed from
+  `.github/workflows/*.yml`); arbitrary `scripts/` files still
+  do not make a def live, and module candidacy remains a
+  production-importer question. `DEAD_DEFS` stays empty.

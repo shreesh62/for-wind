@@ -32,6 +32,8 @@ import sys
 from pathlib import Path
 
 from friday.exc_note import exc_note
+from friday.human.executor_core import (
+    classify_substrate_envelope, validate_snapshot_refs)
 
 PINNED_VERSION = "1.4.1"
 _REF_RE = re.compile(r"^@[A-Za-z0-9_-]+:e\d+$")
@@ -126,24 +128,28 @@ class AgentDesktopClient:
         except (ValueError, TypeError):
             raise AgentDesktopError(
                 "BAD_ENVELOPE", "non-JSON output withheld") from None
-        if not isinstance(env, dict) or not isinstance(
-                env.get("ok"), bool):
-            raise AgentDesktopError("BAD_ENVELOPE",
-                                    "envelope ok is not bool")
-        if env["ok"] is True:
-            if code not in (0, None):
-                raise AgentDesktopError(
-                    "BAD_ENVELOPE", "ok with nonzero exit")
+        # One strict envelope judge for production and the
+        # trial harness (executor_core): ok exactly bool,
+        # agreeing with the exit code, no error beside ok,
+        # error codes upper-snake only.  A contradictory
+        # envelope is BAD_ENVELOPE, never a success and never
+        # a trusted error code.
+        ok, verdict_code = classify_substrate_envelope(env, code)
+        if ok:
             return env.get("data")
-        if code in (0, None):
+        if isinstance(env, dict) and env.get("ok") is False \
+                and isinstance(code, int) \
+                and not isinstance(code, bool) and code != 0:
+            err = env.get("error") if isinstance(
+                env.get("error"), dict) else {}
+            disp = err.get("disposition") if isinstance(
+                err.get("disposition"), dict) else {}
             raise AgentDesktopError(
-                "BAD_ENVELOPE", "error envelope with zero exit")
-        err = env.get("error") if isinstance(
-            env.get("error"), dict) else {}
-        disp = err.get("disposition") if isinstance(
-            err.get("disposition"), dict) else {}
-        raise AgentDesktopError(err.get("code"), err.get("message"),
-                                retry=disp.get("retry"))
+                verdict_code, err.get("message"),
+                retry=disp.get("retry"))
+        raise AgentDesktopError(
+            "BAD_ENVELOPE",
+            f"contradictory envelope ({verdict_code})")
 
     def version(self):
         data = self.call("version")
@@ -192,7 +198,11 @@ class AgentDesktopClient:
     @staticmethod
     def _ref(ref):
         ref = str(ref or "")
-        if not _REF_RE.match(ref):
+        # Same snapshot-ref fence as the trial harness:
+        # qualified, bounded, argv-safe; a bare ref is a
+        # stale-identity claim and never reaches argv.
+        valid, _code = validate_snapshot_refs([ref])
+        if not valid:
             raise AgentDesktopError(
                 "INVALID_ARGS", "ref must be @<snapshot>:e<N>")
         return ref
@@ -360,6 +370,17 @@ class AgentDesktopSurface:
                 raise AgentDesktopError(
                     "WINDOW_NOT_FOUND",
                     "empty snapshot is not a blank screen")
+            # Every live ref must belong to one shared
+            # snapshot (mixed ids are stale by construction);
+            # duplicates were already dropped as ambiguous
+            # twins by snapshot_elements.
+            _valid, ref_code = validate_snapshot_refs(
+                [str(r.get("ref_id") or r.get("ref"))
+                 for r in rows])
+            if not _valid:
+                raise AgentDesktopError(
+                    ref_code or "STALE_REF",
+                    "snapshot refs are not one live snapshot")
             def _text(v, cap):
                 # Only real text/numbers are identity; a dict or
                 # list stringified would fabricate a label.

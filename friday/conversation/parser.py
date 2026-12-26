@@ -41014,14 +41014,16 @@ def _parse_impl(text: str, *, now: Optional[float] = None, tz=None) -> Parsed:
             r"(?:papa|mummy|mitra|teacher|tyane|tine|"
             r"bhau|bahin|aai|baba)\s+ne\s+.*\b(?:kela|"
             r"kele|vadhavla|vadhavli|band|chalu)\b.*|"
-            # Need-conditional only (run7 cluster B): a
-            # bare asel-tar frame is a conditional
-            # instruction whose condition must be kept
-            # and gated (battery-low shutdown, shopping
-            # fakt-asel-tar, jar-shakya-asel-tar schedule
-            # softener), never one inert ack.  Only the
-            # vague need frame (garaj padli/asel tar)
-            # orders nothing now.
+            # Need-conditional only: a bare asel-tar
+            # frame is a conditional instruction whose
+            # condition must be kept and gated (battery-
+            # low shutdown, shopping fakt-asel-tar, jar-
+            # shakya-asel-tar schedule softener), never
+            # one inert ack; likewise a concrete-event
+            # conditional (page load zala tar, ad aala
+            # tar) keeps its condition in its own lane.
+            # Only the vague need frame (garaj padli/
+            # asel tar) orders nothing now.
             r"(?:garaj|jarurat|zaroorat)\s+"
             r"(?:padli|padla|asel|asli|ho)\s+tar\b.*|"
             r"(?:swapnat|dream\s+madhe|kalpanet|"
@@ -41116,6 +41118,16 @@ def _parse_impl(text: str, *, now: Optional[float] = None, tz=None) -> Parsed:
         p.slots["goal"] = clean
         p.consequential = False
         return p
+    # Negation scope: the general scoped-negation lane
+    # below already splits a prohibition from its positive
+    # sibling with constraints ("song chalao pan volume
+    # vadhavu nako", "volume vadhavu nako kami kar"); this
+    # lane only claims the shared-subject state replacement
+    # that lane reads as a standalone noop ("wifi band
+    # nako chalu theva", "dark mode nako light mode
+    # theva").  Every-clause-negated ("volume vadhavu
+    # nako, kami pan karu nako") stays a noop.
+    _eff358n, _cons358n, _stand358n = _scoped_negation(clean)
     if re.fullmatch(
             r".+?\s+nako\s+.+\b(?:kara|karo|theva|thev|"
             r"vadhav|badhao)\b.*|"
@@ -41133,7 +41145,9 @@ def _parse_impl(text: str, *, now: Optional[float] = None, tz=None) -> Parsed:
             r"night\s+light|airplane\s+mode|"
             r"notifications?)\b", low) and re.search(
             r"\b(?:chalu|band|on|off|theva|thev|"
-            r"light\s+mode|dark\s+mode)\b", low):
+            r"light\s+mode|dark\s+mode)\b", low) and \
+            not _cons358n and \
+            len(re.findall(r"\bnako\b", low)) == 1:
         p.intent, p.confidence = "operator_task", 0.94
         p.slots["goal"] = clean
         p.consequential = False
@@ -41280,6 +41294,22 @@ def _parse_impl(text: str, *, now: Optional[float] = None, tz=None) -> Parsed:
                 r"(?:\s+(?:karo|kar|kara|kar\s+do|theva|"
                 r"thev|rakho|taka))?(?:\s+na)?",
                 _rest358) and not (
+                # Verb concepts / capability access /
+                # device permission keep their own lanes
+                # for a change frame (state reads above
+                # still read their exact page): restart
+                # <app> is app restart, sign-in is auth,
+                # bare scan is ambiguous, email/messaging
+                # access is the capability toggle, and a
+                # permission change is the dialog human
+                # lane.  Planner derivation mirrors this.
+                _concept358 in (
+                    "restart", "scan", "sign in",
+                    "sign-in", "email access",
+                    "messaging access")
+                or _concept358.endswith(
+                    (" permission", " permissions"))) and \
+                not (
                 _concept358 in (
                     "wifi", "wi-fi", "bluetooth",
                     "dark mode", "light mode",
@@ -41289,37 +41319,55 @@ def _parse_impl(text: str, *, now: Optional[float] = None, tz=None) -> Parsed:
                     "brightness", "volume")
                 and re.fullmatch(
                     r"(?:(?:mode|settings)\s+)?"
+                    # "do not disturb mode on karo": the
+                    # mode word names the same verified
+                    # toggle (quiet-hours lane below owns
+                    # it), never an unsupported change.
                     r"(?:on|off|bandh?|chalu|suru|shuru|"
                     r"enable|disable)(?:\s+(?:karo|kar|"
                     r"kara|kar\s+do|theva|thev|rakho))?",
                     _rest358)) and _concept358 not in (
                 # Bare action/capability change frames
-                # keep their own lanes (run7 cluster B):
-                # sleep/hibernate/sign-in/scan/restart
-                # are power/auth/document/app actions,
-                # email access is the JARVIS capability
-                # frame (crazy83); their state reads above
-                # and compound concepts (sleep timeout,
+                # keep their own lanes: sleep/hibernate/
+                # sign-in/scan/restart are power/auth/
+                # document/app actions, email/messaging
+                # access is the JARVIS capability frame
+                # (crazy83); their state reads above and
+                # compound concepts (sleep timeout,
                 # restart options) still land.
                 "sleep", "hibernate", "sign in",
                 "sign-in", "scan", "restart",
-                "email access") and not (
-                # Level/font frames keep their verified
-                # lanes (run7 cluster B): brightness/
-                # volume/sound kami-vadhav-number is the
-                # level step/set, font motha/lahan is the
-                # browser zoom key, never a gated page
-                # change.  Badla/band/settings frames on
-                # the same nouns still gate above.
+                "email access", "messaging access") and \
+                not (
+                # Level identity, relative or absolute,
+                # is the direct verified level lane
+                # (ungated like "volume 60 karo"), never
+                # a gated unsupported settings change;
+                # badla/band/settings frames on the same
+                # nouns still gate above.
                 _concept358 in (
                     "volume", "brightness",
                     "screen brightness",
-                    "display brightness", "sound")
-                and re.match(
+                    "display brightness", "sound",
+                    "brightness level", "volume level",
+                    "speaker volume", "system volume",
+                    "sound and volume",
+                    "display and brightness")
+                and (re.match(
                     r"(?:kami|kam|vadhav|vadha|badhao|"
                     r"ghatao|motha|lahan|full|half|nimma|"
                     r"paav|pav|ardha|aadha|\d)",
-                    _rest358)) and not (
+                    _rest358) or re.search(
+                    r"\b(?:badhao|vadhav|kami|kam|"
+                    r"ghatao|up|down|increase|decrease|"
+                    r"percent|takke)\b|\d",
+                    _rest358))) and not (
+                # Zoom identity (crazy205): bare font
+                # with a size direction is the ungated
+                # browser zoom key, never a gated fonts
+                # change; qualified "font size motha
+                # kara" keeps the gated exact page.
+                # Planner derivation mirrors this.
                 _concept358 == "font" and re.match(
                     r"(?:motha|lahan)\b", _rest358)):
             p.intent, p.confidence = "operator_task", 0.94
@@ -44204,10 +44252,13 @@ def _parse_impl(text: str, *, now: Optional[float] = None, tz=None) -> Parsed:
             # म्हणाली, past de-diya-tha/kela-hota and
             # Devanagari past, auto-pay status and a bare
             # address-mat-badlo negation order nothing now.
-            # Canonical reported verbs (run7 cluster B):
-            # म्हणाला canonicalises to mhanala before
-            # this lane, so the Devanagari alternative
-            # alone never fired for it.
+            # Canonical reported verbs: म्हणाला
+            # canonicalises to mhanala before this lane,
+            # so the Devanagari alternative alone never
+            # fired for it; masculine mhanala is the
+            # same reported frame as mhanali/mhanale
+            # (crazy221), and said/told likewise report
+            # rather than order.
             r"\b(?:boli|bola|mhanala|mhanali|mhanale|"
             r"said|told)\b|म्हणाली|"
             r"म्हणाला|"
@@ -44543,7 +44594,7 @@ def _parse_impl(text: str, *, now: Optional[float] = None, tz=None) -> Parsed:
                 r"thinking|maybe|shayad|reminder|translate|"
                 # Round8 (crazy238): reported boli/bola/
                 # mhanali frames order nothing now.
-                r"boli|bola|mhanali|mhanale|"
+                r"boli|bola|mhanala|mhanali|mhanale|"
                 r"compare|tulna|sasta|swast|"
                 # Round10 (crazy277): a past frame
                 # ("wallet nominee joda tha") commits
@@ -50812,11 +50863,15 @@ def _parse_impl(text: str, *, now: Optional[float] = None, tz=None) -> Parsed:
                 # ("messaging Aarav band karo"), never the
                 # bare capability frame.
                 r"\b(?:emailing|messaging|texting)\s+"
-                # Level words are capability frames too
-                # (crazy113): "messaging ask karo" was read
-                # as messaging a person named Ask.
+                # Level/access words are capability frames
+                # too (crazy113): "messaging ask karo" was
+                # read as messaging a person named Ask, and
+                # "messaging access band kara" as messaging
+                # a person named Access; access names the
+                # capability itself, exactly like the
+                # pinned "email access band karo" (crazy83).
                 r"(?!(?:band|bandh|chalu|on|off|karo|kara|"
-                r"ask|notify|free|pooch)\b)"
+                r"ask|notify|free|pooch|access)\b)"
                 r"[a-z]+\b",
                 low) and not re.search(
                 r"\b(band|chalu) ho gaya( hai)?\b", low) and \

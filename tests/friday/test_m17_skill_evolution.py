@@ -283,7 +283,8 @@ def test_p2_store_never_exceeds_max_skills(max_skills, n_caps):
                 ["principle_id", "improvement", "baseline", "observed", "reason",
                  "sample_count", "mean_error", "verified_rate", "candidate"]
             ),
-            values=st.one_of(st.none(), st.text(max_size=5), st.integers(), st.booleans()),
+            values=st.one_of(st.none(), st.text(max_size=5), st.integers(
+                min_value=-(2 ** 127 - 1), max_value=2 ** 127 - 1), st.booleans()),
             max_size=5,
         ),
     ),

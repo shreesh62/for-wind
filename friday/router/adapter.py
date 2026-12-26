@@ -1744,63 +1744,91 @@ def _error_detail(resp: TransportResponse) -> str:
 
 def redact(text: str) -> str:
     """Defensive redaction of key-shaped strings in any text that
-    might reach logs, panel or prompts."""
+    might reach logs, panel or prompts.
+
+    Every pattern below is gated on a cheap necessary-condition
+    substring check, and the label-prefix repetitions are
+    bounded: the compound/glued label patterns otherwise
+    backtrack quadratically over a long alphanumeric run with
+    no label in it (20k chars took ~21s; a 1000-notification
+    burst of 1k-char texts took ~1 minute), which is exactly
+    the shape of provider error bodies and command output.
+    The guards cannot skip a real match -- each is a literal
+    the pattern itself requires -- and a glued label can
+    always match starting within 64 chars of the label, so
+    bounding its prefix loses no redaction."""
     import re
     if not isinstance(text, str):
         text = str(text or "")
-    text = re.sub(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?"
-                  r"-----END [A-Z ]*PRIVATE KEY-----",
-                  "[redacted]", text, flags=re.S)
-    text = re.sub(r"(nvapi|gsk|sk-or|sk|AIza)[-_A-Za-z0-9]{8,}",
-                  r"\1-[redacted]", text)
-    text = re.sub(r"\b(AKIA[0-9A-Z]{16}|ghp_[A-Za-z0-9]{20,}|"
-                  r"github_pat_[A-Za-z0-9_]{20,}|"
-                  r"xox[baprs]-[A-Za-z0-9-]{10,}|"
-                  r"eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\."
-                  r"[A-Za-z0-9_-]{8,})\b", "[redacted]", text)
+    if "-----BEGIN" in text:
+        text = re.sub(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?"
+                      r"-----END [A-Z ]*PRIVATE KEY-----",
+                      "[redacted]", text, flags=re.S)
+    if any(m in text for m in ("nvapi", "gsk", "sk", "AIza")):
+        text = re.sub(r"(nvapi|gsk|sk-or|sk|AIza)[-_A-Za-z0-9]{8,}",
+                      r"\1-[redacted]", text)
+    if any(m in text for m in
+           ("AKIA", "ghp_", "github_pat_", "xox", "eyJ")):
+        text = re.sub(r"\b(AKIA[0-9A-Z]{16}|ghp_[A-Za-z0-9]{20,}|"
+                      r"github_pat_[A-Za-z0-9_]{20,}|"
+                      r"xox[baprs]-[A-Za-z0-9-]{10,}|"
+                      r"eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\."
+                      r"[A-Za-z0-9_-]{8,})\b", "[redacted]", text)
     # URL userinfo + secret query params leak in error text.
-    text = re.sub(r"(://)[^/@\s:]+(?::[^/@\s]*)?@",
-                  r"\1[redacted]@", text)
-    text = re.sub(
-        r"(?i)([?&](?:api[_-]?key|access[_-]?token|token|secret|"
-        r"password|passwd|auth|session|key|sig|signature)=)"
-        r"[^&\s\"']+", r"\1[redacted]", text)
-    text = re.sub(r"(?i)\b(Bearer|Basic|Digest)\s+\S+",
-                  r"\1 [redacted]", text)
-    text = re.sub(r"(?i)\b(set-cookie|cookie)\s*:\s*[^\r\n]+",
-                  r"\1: [redacted]", text)
-    text = re.sub(r"(?i)\b(cookie|session)\s*=\s*[^;\s,]+",
-                  r"\1=[redacted]", text)
-    text = re.sub(r'(?i)("?(?:user_id|account_id|api_key|token|'
-                  r'password|passwd|secret|authorization|'
-                  r'x-api-key)"?\s*[:=]\s*"?)[^"\s,}]+',
-                  r"\1[redacted]", text)
-    # Compound/variant key names: apikey, api-key,
-    # client_secret, refresh_token, otp, pin, cvv, auth...
-    text = re.sub(
-        r"(?i)(\b(?:[a-z0-9]+[_-])*(?:api[_-]?key|apikey|"
-        r"client[_-]?secret|secret(?:[_-]?key)?|"
-        r"(?:access|refresh|auth|bearer|id)[_-]?token|token\d*|"
-        r"password|passwd|otp|pin|cvv|cvc|private[_-]?key|"
-        r"session(?:[_-]?id)?|cookie\d*|auth)"
-        r"(?:[_-][a-z0-9]+)?\s*[:=]\s*['\"]?)"
-        r"[^'\"\s,}]+", r"\1[redacted]", text)
-    # Glued camelCase / fullwidth / zero-width labels:
-    # xApiKey=, tokenValue:, secretKey=, fullwidth apikey=.
-    text = re.sub(
-        r"(?i)((?:[A-Za-z0-9_\u200b-]*?"
-        r"(?:api[_\u200b-]?key|secret[_\u200b-]?key|"
-        r"access[_\u200b-]?token|refresh[_\u200b-]?token|"
-        r"auth[_\u200b-]?token|token|password|passwd|"
-        r"credential|private[_\u200b-]?key)"
-        r"(?:value|hash)?)\s*[:=]\s*['\"]?)"
-        r"[^'\"\s,}]+", r"\1[redacted]", text)
-    text = re.sub(
-        r"((?:\uff41\uff50\uff49\uff4b\uff45\uff59|"
-        r"\uff54\uff4f\uff4b\uff45\uff4e|"
-        r"\uff50\uff41\uff53\uff53\uff57\uff4f\uff52\uff44)"
-        r"\s*[:=]\s*['\"]?)[^'\"\s,}\]]+",
-        r"\1[redacted]", text)
+    if "://" in text and "@" in text:
+        text = re.sub(r"(://)[^/@\s:]+(?::[^/@\s]*)?@",
+                      r"\1[redacted]@", text)
+    if ("?" in text or "&" in text) and "=" in text:
+        text = re.sub(
+            r"(?i)([?&](?:api[_-]?key|access[_-]?token|token|secret|"
+            r"password|passwd|auth|session|key|sig|signature)=)"
+            r"[^&\s\"']+", r"\1[redacted]", text)
+    lower = text.lower()
+    if any(m in lower for m in ("bearer", "basic", "digest")):
+        text = re.sub(r"(?i)\b(Bearer|Basic|Digest)\s+\S+",
+                      r"\1 [redacted]", text)
+        lower = text.lower()
+    if "cookie" in lower:
+        text = re.sub(r"(?i)\b(set-cookie|cookie)\s*:\s*[^\r\n]+",
+                      r"\1: [redacted]", text)
+        lower = text.lower()
+    if "cookie" in lower or "session" in lower:
+        text = re.sub(r"(?i)\b(cookie|session)\s*=\s*[^;\s,]+",
+                      r"\1=[redacted]", text)
+    if ":" in text or "=" in text:
+        text = re.sub(r'(?i)("?(?:user_id|account_id|api_key|token|'
+                      r'password|passwd|secret|authorization|'
+                      r'x-api-key)"?\s*[:=]\s*"?)[^"\s,}]+',
+                      r"\1[redacted]", text)
+        # Compound/variant key names: apikey, api-key,
+        # client_secret, refresh_token, otp, pin, cvv, auth...
+        # Prefix segments are bounded (real compound labels
+        # are short; the glued pattern below still catches a
+        # label glued behind a longer run).
+        text = re.sub(
+            r"(?i)(\b(?:[a-z0-9]{1,64}[_-]){0,6}(?:api[_-]?key|apikey|"
+            r"client[_-]?secret|secret(?:[_-]?key)?|"
+            r"(?:access|refresh|auth|bearer|id)[_-]?token|token\d*|"
+            r"password|passwd|otp|pin|cvv|cvc|private[_-]?key|"
+            r"session(?:[_-]?id)?|cookie\d*|auth)"
+            r"(?:[_-][a-z0-9]{1,64})?\s*[:=]\s*['\"]?)"
+            r"[^'\"\s,}]+", r"\1[redacted]", text)
+        # Glued camelCase / fullwidth / zero-width labels:
+        # xApiKey=, tokenValue:, secretKey=, fullwidth apikey=.
+        text = re.sub(
+            r"(?i)((?:[A-Za-z0-9_\u200b-]{0,64}?"
+            r"(?:api[_\u200b-]?key|secret[_\u200b-]?key|"
+            r"access[_\u200b-]?token|refresh[_\u200b-]?token|"
+            r"auth[_\u200b-]?token|token|password|passwd|"
+            r"credential|private[_\u200b-]?key)"
+            r"(?:value|hash)?)\s*[:=]\s*['\"]?)"
+            r"[^'\"\s,}]+", r"\1[redacted]", text)
+        text = re.sub(
+            r"((?:\uff41\uff50\uff49\uff4b\uff45\uff59|"
+            r"\uff54\uff4f\uff4b\uff45\uff4e|"
+            r"\uff50\uff41\uff53\uff53\uff57\uff4f\uff52\uff44)"
+            r"\s*[:=]\s*['\"]?)[^'\"\s,}\]]+",
+            r"\1[redacted]", text)
     return text
 
 def _usage_count(value) -> int:

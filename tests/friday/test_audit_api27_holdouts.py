@@ -4,6 +4,7 @@ Fake/monkeypatch/TestClient only; no real API calls, no PC.
 Each test names a defect class that failed on base e05b748.
 """
 import asyncio
+import sys
 import threading
 import time
 from types import SimpleNamespace
@@ -607,12 +608,16 @@ def test_resolve_host_port_strict():
 def test_start_server_loopback_range_needs_no_key(monkeypatch):
     import friday.api.server as server
     monkeypatch.delenv("REMOTE_API_KEY", raising=False)
+    # Hermetic: no real .env load (a generated key there
+    # would defeat the no-key refusal below) and no real
+    # uvicorn install needed to pin the launcher contract.
+    monkeypatch.setattr(server, "load_env", lambda: None)
     monkeypatch.setattr(server, "create_app", lambda: object())
     calls = []
-    import uvicorn
-    monkeypatch.setattr(
-        uvicorn, "run",
-        lambda app, host, port, **kw: calls.append((host, kw)))
+    fake_uvicorn = SimpleNamespace(
+        run=lambda app, host, port, **kw:
+        calls.append((host, kw)))
+    monkeypatch.setitem(sys.modules, "uvicorn", fake_uvicorn)
     server.start_server(host="127.0.0.2", port=8801)
     assert calls and calls[0][0] == "127.0.0.2"
     assert calls[0][1].get("ws_max_size", 10 ** 9) <= 262144

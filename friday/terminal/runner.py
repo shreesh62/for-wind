@@ -369,14 +369,23 @@ class CommandResult:
             # card in command output must not ride into
             # panel/log/history serialisation. Raw stdout on
             # the result object is untouched for the user.
-            value = re.sub(
-                r"\b[\w.+-]+@[\w-]+(?:\.[\w-]+)+\b",
-                "[redacted]", value)
-            # UPI handles carry no dot ("name@okhdfcbank").
-            value = re.sub(
-                r"\b[\w.+-]+@(?:ok\w+|paytm|ybl|ibl|axl|"
-                r"upi|apl|yapl)\b", "[redacted]", value,
-                flags=re.IGNORECASE)
+            # Local part / domain labels are bounded to
+            # their real maxima (64 / 63): unbounded, the
+            # local-part run backtracks quadratically over a
+            # huge alphanumeric output with no "@" in it
+            # (500k chars took ~2 minutes), and serialised
+            # output is capped at 200k, not small.
+            if "@" in value:
+                value = re.sub(
+                    r"\b[\w.+-]{1,64}@[\w-]{1,63}"
+                    r"(?:\.[\w-]{1,63})+\b",
+                    "[redacted]", value)
+                # UPI handles carry no dot
+                # ("name@okhdfcbank").
+                value = re.sub(
+                    r"\b[\w.+-]{1,64}@(?:ok\w+|paytm|ybl|"
+                    r"ibl|axl|upi|apl|yapl)\b", "[redacted]",
+                    value, flags=re.IGNORECASE)
             value = re.sub(
                 r"\b\d{4}[\s-]\d{4}[\s-]\d{4}[\s-]\d{4}\b",
                 "[redacted]", value)
@@ -757,7 +766,10 @@ class CommandResult:
                 r"AKIA|://[^/@\s]+:[^/@\s]+@|"
                 r"\b(?:pin|dob|pan|phone|mobile|upi|ifsc|"
                 r"address)\b|\d{10,}|[A-Z]{5}\d{4}[A-Z]|"
-                r"[\w.+-]+@[\w-]+|"
+                # Bounded local part: unbounded, this
+                # trigger scan itself backtracks
+                # quadratically over glued output.
+                r"[\w.+-]{1,64}@[\w-]{1,63}|"
                 r"\d{4}[\s-]\d{4}[\s-]\d{4})",
                 re.IGNORECASE)
             spans = []

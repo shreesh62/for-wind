@@ -2945,6 +2945,41 @@ _ENV_ALLOWLIST = (
 )
 
 
+def _interpreter_import_roots() -> List[str]:
+    """Third-party import roots of THIS interpreter, for the
+    proof child.
+
+    The child runs ``sys.executable -m pytest`` with a scrubbed
+    env and a sandbox HOME, so a user-site install
+    (``~/.local/lib/.../site-packages``) or an operator
+    PYTHONPATH root (e.g. a hypothesis pylibs dir) vanished
+    and every proof failed with "No module named pytest" --
+    the gate rejected good patches for an environment reason.
+    Import roots are not credentials: the child already runs
+    patch code, and these are exactly the directories the
+    parent interpreter imports its own dependencies from.
+    Relative entries (``""``/cwd spellings) and stdlib dirs
+    are dropped: the child resolves the patched tree from
+    its own cwd, never the parent's checkout."""
+    import sysconfig
+    stdlib = {sysconfig.get_path("stdlib"),
+              sysconfig.get_path("platstdlib")}
+    roots: List[str] = []
+    for entry in sys.path:
+        if not entry or not os.path.isabs(entry):
+            continue
+        if entry in stdlib or entry in roots:
+            continue
+        # A checkout root on sys.path (pytest prepend mode)
+        # must not leak the unpatched tree into the proof.
+        if os.path.isfile(os.path.join(
+                entry, "friday", "__init__.py")):
+            continue
+        if os.path.isdir(entry):
+            roots.append(entry)
+    return roots
+
+
 def _sandbox_env(cwd: Path) -> Dict[str, str]:
     env = {k: os.environ[k] for k in _ENV_ALLOWLIST
            if k in os.environ}
@@ -2959,6 +2994,13 @@ def _sandbox_env(cwd: Path) -> Dict[str, str]:
         "HTTP_PROXY": "", "HTTPS_PROXY": "",
         "PYTHONDONTWRITEBYTECODE": "1",
         "PYTHONNOUSERSITE": "1",
+        # Explicit import roots replace the user-site /
+        # PYTHONPATH discovery the scrub above disables, so
+        # pytest and the tree's deps resolve in the child
+        # exactly as in the parent (see helper).  HOME stays
+        # the sandbox: no config/credential discovery.
+        "PYTHONPATH": os.pathsep.join(
+            _interpreter_import_roots()),
         "HOME": str(sandbox_home),
         "USERPROFILE": str(sandbox_home),
         "TMP": str(sandbox_tmp), "TEMP": str(sandbox_tmp),

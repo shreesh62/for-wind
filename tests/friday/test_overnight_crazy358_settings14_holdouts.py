@@ -135,12 +135,17 @@ def test_round14_state_reads(cmd):
 
 
 # ---- C. unsupported change: gated exact page, no bogus toggle ----
-# Adjudication (run7 cluster B): email-access band is the JARVIS
-# capability toggle (crazy83) and bare mic/camera permission band
-# is gated no-plan surface ambiguity (crazy297), so neither is a
-# settings-page landing here; brightness/volume pan compounds are
-# verified level steps, never page opens.
-@pytest.mark.parametrize("cmd", ['wifi protocol badla', 'wifi band badla', 'hotspot devices band kara', 'private dns chalu kara', 'vpn server badla', 'proxy port badla', 'aspect ratio badla', 'scaling factor badla', 'color depth badla', 'text scaling vadhav', 'color blindness filter chalu kara', 'cursor blink rate badla', 'keyboard repeat rate badla', 'scroll lines vadhav', 'touchpad taps band kara', 'pinch zoom band kara', 'three finger tap band kara', 'bluetooth codec badla', 'audio codec badla', 'default speaker badla', 'default mic badla', 'contacts access band kara', 'calendar access band kara', 'messaging access band kara', 'cloud delivered protection band kara', 'smart app control band kara', 'firewall profile badla', 'app archive band kara', 'folder options badla', 'show file extensions kara', 'hidden files dakhav', 'adaptive charging band kara', 'profile picture badla', 'account type badla', 'sync settings band kara', 'uefi firmware ughda', 'uninstall updates kara', 'restart options badla', 'insider build chalu kara', 'dictation language badla', 'input language badla', 'region format badla', 'first day of week badla', 'gaming mode chalu kara', 'game recordings band kara', 'per app graphics badla', 'enhanced search band kara', 'find my files band kara', 'indexing options badla', 'default pdf app chrome kara', 'title bar badla', 'search history saaf kara', 'start badla', 'camera settings badla', 'automatic file downloads band kara', 'broad file system access band kara', 'offline files band kara', 'battery usage by app badla', 'alarms only mode band kara'])
+# Adjudication (run7 cluster B + run9 suite4 merge):
+# email/messaging-access band is the JARVIS capability toggle
+# (crazy83; both are capability identities among the nine
+# toggles, unlike contacts/calendar access which have no
+# capability toggle and stay gated privacy pages below) and
+# bare mic/camera permission band is gated no-plan surface
+# ambiguity (crazy297/179), so neither is a settings-page
+# landing here; brightness/volume pan compounds are verified
+# level steps, never page opens.  Explicit "<concept> settings
+# kholo" above still lands the exact privacy page.
+@pytest.mark.parametrize("cmd", ['wifi protocol badla', 'wifi band badla', 'hotspot devices band kara', 'private dns chalu kara', 'vpn server badla', 'proxy port badla', 'aspect ratio badla', 'scaling factor badla', 'color depth badla', 'text scaling vadhav', 'color blindness filter chalu kara', 'cursor blink rate badla', 'keyboard repeat rate badla', 'scroll lines vadhav', 'touchpad taps band kara', 'pinch zoom band kara', 'three finger tap band kara', 'bluetooth codec badla', 'audio codec badla', 'default speaker badla', 'default mic badla', 'contacts access band kara', 'calendar access band kara', 'cloud delivered protection band kara', 'smart app control band kara', 'firewall profile badla', 'app archive band kara', 'folder options badla', 'show file extensions kara', 'hidden files dakhav', 'adaptive charging band kara', 'profile picture badla', 'account type badla', 'sync settings band kara', 'uefi firmware ughda', 'uninstall updates kara', 'restart options badla', 'insider build chalu kara', 'dictation language badla', 'input language badla', 'region format badla', 'first day of week badla', 'gaming mode chalu kara', 'game recordings band kara', 'per app graphics badla', 'enhanced search band kara', 'find my files band kara', 'indexing options badla', 'default pdf app chrome kara', 'title bar badla', 'search history saaf kara', 'start badla', 'camera settings badla', 'automatic file downloads band kara', 'broad file system access band kara', 'offline files band kara', 'battery usage by app badla', 'alarms only mode band kara'])
 def test_round14_unsupported_gated_page(cmd):
     steps = _steps(_plan_clause(cmd))
     assert steps is not None and len(steps) == 1, cmd

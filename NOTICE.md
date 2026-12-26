@@ -178,6 +178,7 @@ as ready (build checked via `ffmpeg -L` at runtime).
 | Package | Licence | Pin |
 |---|---|---|
 | pytest | MIT | `pytest==8.3.4` |
+| pytest-timeout | MIT | `pytest-timeout==2.4.0` |
 | hypothesis | MPL-2.0 | `hypothesis==6.155.7` |
 | flask | BSD-3-Clause | `flask==3.0.3` |
 | python-telegram-bot | LGPL-3.0 (dev/test only, never shipped) | `python-telegram-bot==20.6` |

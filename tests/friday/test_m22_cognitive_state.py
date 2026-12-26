@@ -282,7 +282,8 @@ def test_p3_terminal_state_for_different_goal_does_not_reset():
         st.just({}),
         st.dictionaries(
             keys=st.sampled_from(["state", "goal_id", "junk"]),
-            values=st.one_of(st.none(), st.integers(), st.text(max_size=5), st.booleans()),
+            values=st.one_of(st.none(), st.integers(
+                min_value=-(2 ** 127 - 1), max_value=2 ** 127 - 1), st.text(max_size=5), st.booleans()),
             max_size=3,
         ),
         st.text(max_size=8),

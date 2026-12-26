@@ -203,6 +203,12 @@ def test_terminal_outcome_real_output(tmp_path):
 
 def test_cloud_sync_outcome_claims_ready_task(tmp_path):
     panel = make_panel(tmp_path)
+    # Pin presence: this pins cloud-sync wiring, not the
+    # host's CPU/battery/psutil state (unknown presence
+    # correctly defers maintenance; that gate is pinned
+    # in the daemon holdouts).
+    from friday.router.buddy import Presence
+    panel.daemon.presence_probe = lambda: Presence()
     panel.cloud_queue.enqueue("open gmail", kind="gui")
     panel.cloud_queue._conn.execute(
         "UPDATE tasks SET status='ready_gui'")

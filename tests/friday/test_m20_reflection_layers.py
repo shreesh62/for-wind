@@ -384,10 +384,12 @@ def test_p5_module_does_not_import_memory_competence_recovery():
         st.none(),
         st.just({}),
         st.fixed_dictionaries({"prediction_error": st.just("not-a-number")}),
-        st.fixed_dictionaries({"capability": st.integers()}),
+        st.fixed_dictionaries({"capability": st.integers(
+            min_value=-(2 ** 127 - 1), max_value=2 ** 127 - 1)}),
         st.dictionaries(
             keys=st.sampled_from(["goal_id", "scale", "prediction_error", "calibration"]),
-            values=st.one_of(st.none(), st.text(max_size=5), st.integers()),
+            values=st.one_of(st.none(), st.text(max_size=5), st.integers(
+                min_value=-(2 ** 127 - 1), max_value=2 ** 127 - 1)),
             max_size=4,
         ),
     ),

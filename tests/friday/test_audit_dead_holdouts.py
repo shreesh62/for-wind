@@ -306,7 +306,8 @@ def _production_scan():
 
     mods = {modname(p): p for p in paths}
     info = {}
-    for mod, path in mods.items():
+
+    def parse(mod, path, want_defs=True):
         tree = ast.parse(path.read_text(errors="ignore", encoding="utf-8"))
         imports, names, attrs, defs = [], set(), set(), []
         for node in ast.walk(tree):
@@ -332,15 +333,44 @@ def _production_scan():
                 names.add(node.id)
             elif isinstance(node, ast.Attribute):
                 attrs.add(node.attr)
-        for node in tree.body:
-            if isinstance(node, (ast.ClassDef, ast.FunctionDef,
-                                 ast.AsyncFunctionDef)):
-                defs.append((node.name, node.lineno,
-                             getattr(node, "end_lineno",
-                                     node.lineno)))
-        info[mod] = {"imports": imports, "names": names,
-                     "attrs": attrs, "defs": defs,
-                     "is_init": path.name == "__init__.py"}
+        if want_defs:
+            for node in tree.body:
+                if isinstance(node, (ast.ClassDef, ast.FunctionDef,
+                                     ast.AsyncFunctionDef)):
+                    defs.append((node.name, node.lineno,
+                                 getattr(node, "end_lineno",
+                                         node.lineno)))
+        return {"imports": imports, "names": names,
+                "attrs": attrs, "defs": defs,
+                "is_init": path.name == "__init__.py",
+                "user_only": not want_defs}
+
+    for mod, path in mods.items():
+        info[mod] = parse(mod, path)
+    # CI workflow entrypoint scripts are live callers, not
+    # dead code's hiding place: a def only the Windows proof
+    # trial calls (substrate_trial_verdict) is used in
+    # production CI.  Scripts a workflow actually runs count
+    # as def users; arbitrary scripts/ files do not (legacy
+    # script-only surfaces were retired, see the doc).
+    # user_only entries are def users only: they are not
+    # scanned for dead defs and do not count as module
+    # importers in the module scan below.
+    workflows = ROOT / ".github" / "workflows"
+    if workflows.is_dir():
+        for wf in sorted(workflows.iterdir()):
+            if wf.suffix not in (".yml", ".yaml"):
+                continue
+            text = wf.read_text(errors="ignore",
+                                encoding="utf-8")
+            for rel in re.findall(
+                    r"python3?\s+(scripts/[\w./-]+\.py)", text):
+                path = ROOT / rel
+                if path.is_file():
+                    mod = ".".join(
+                        Path(rel).with_suffix("").parts)
+                    info[mod] = parse(mod, path,
+                                      want_defs=False)
     _SCAN_CACHE = (mods, info)
     return _SCAN_CACHE
 
@@ -350,14 +380,21 @@ def _ancestors(mod):
     return [".".join(parts[:i]) for i in range(1, len(parts) + 1)]
 
 
-def _live_def_users(info, mod, name):
+def _live_def_users(info, mod, name, script_users=True):
     """Non-__init__ production modules outside DEAD_MODULES that
     import `name` from `mod`/an ancestor package, or import
-    `mod`/ancestor and reference the name."""
+    `mod`/ancestor and reference the name.  CI workflow
+    entrypoint scripts count as def users unless
+    ``script_users`` is False (module candidacy stays a
+    production-importer question, so ENTRYPOINT_ONLY
+    modules a workflow script calls remain inventoried
+    there, e.g. friday.shell.validate via build_installer)."""
     users = set()
     for other, data in info.items():
         if other == mod or data["is_init"] \
                 or other in DEAD_MODULES:
+            continue
+        if data.get("user_only") and not script_users:
             continue
         imp_mods = {m for m, _ in data["imports"]}
         imp_names = {(m, n) for m, n in data["imports"] if n}
@@ -373,7 +410,7 @@ def test_dead_module_inventory_matches_scan():
     mods, info = _production_scan()
     importers = {m: set() for m in mods}
     for mod, data in info.items():
-        if data["is_init"]:
+        if data["is_init"] or data.get("user_only"):
             continue
         for target, _name in data["imports"]:
             for anc in _ancestors(target):
@@ -387,7 +424,8 @@ def test_dead_module_inventory_matches_scan():
             continue
         live_defs = [n for n, _lo, _hi in info[mod]["defs"]
                      if not n.startswith("_")
-                     and _live_def_users(info, mod, n)]
+                     and _live_def_users(info, mod, n,
+                                         script_users=False)]
         if not live_defs:
             candidates.add(mod)
     expected = DEAD_MODULES | ENTRYPOINT_ONLY

@@ -139,20 +139,48 @@ jobs:
       - name: Run shard
         shell: pwsh
         run: |
+          # Balance shards by total test-file bytes (greedy
+          # longest-processing-time assignment, deterministic
+          # tie-breaks) instead of alphabetical modulo: modulo
+          # reshuffles every shard whenever one file is added
+          # early in the alphabet and can cluster the heavy
+          # holdout files. Every test file lands in exactly
+          # one shard; execution order inside a shard stays
+          # alphabetical. Run8 evidence: shard sums predicted
+          # from per-file junit durations were 525-1290s under
+          # modulo vs 594-1116s under byte-LPT.
+          $root = (Get-Location).Path
           $files = Get-ChildItem tests -Recurse -Filter "test_*.py" |
-            Sort-Object FullName |
-            ForEach-Object { $_.FullName.Substring((Get-Location).Path.Length + 1) }
-          $shard = @()
-          for ($i = 0; $i -lt $files.Count; $i++) {
-            if (($i % 8) -eq ${{ matrix.shard }}) { $shard += $files[$i] }
+            Sort-Object @{ Expression = "Length"; Descending = $true },
+              FullName
+          $loads = @(0L) * 8
+          $mine = @()
+          foreach ($file in $files) {
+            $target = 0
+            for ($k = 1; $k -lt 8; $k++) {
+              if ($loads[$k] -lt $loads[$target]) { $target = $k }
+            }
+            $loads[$target] += $file.Length
+            if ($target -eq ${{ matrix.shard }}) {
+              $mine += $file.FullName.Substring($root.Length + 1)
+            }
           }
-          Write-Host "shard ${{ matrix.shard }}: $($shard.Count) files"
+          $shard = @($mine | Sort-Object)
+          Write-Host "shard ${{ matrix.shard }}: $($shard.Count) files, $($loads[${{ matrix.shard }}]) bytes (loads: $($loads -join ', '))"
           $shard | Out-File shard-files.txt
-          python -m pytest @shard -q -p no:cacheprovider `
-            --junitxml=shard-${{ matrix.shard }}.xml `
-            > shard-${{ matrix.shard }}.log 2>&1
+          # python -u + a cmd-level redirect: dots reach the
+          # log file as they are written, so a cancelled job
+          # still leaves its exact progress (pwsh redirection
+          # is line-oriented and drops the partial dot line).
+          # --timeout is a per-test hang guard only: the
+          # slowest legitimate test on Windows was ~250s
+          # before the redaction fixes, so 600s names a hang
+          # without failing slow-but-real tests, and the rest
+          # of the shard still runs and reports.
+          $quoted = ($shard | ForEach-Object { '"' + $_ + '"' }) -join " "
+          cmd /c "python -u -m pytest $quoted -q -p no:cacheprovider --timeout=600 --durations=50 --junitxml=shard-${{ matrix.shard }}.xml > shard-${{ matrix.shard }}.log 2>&1"
           $code = $LASTEXITCODE
-          Get-Content shard-${{ matrix.shard }}.log -Tail 30
+          Get-Content shard-${{ matrix.shard }}.log -Tail 60
           exit $code
       - name: Upload shard artifacts
         if: always()
