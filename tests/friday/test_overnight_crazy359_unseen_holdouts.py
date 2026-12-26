@@ -95,12 +95,16 @@ def facts(panel):
      ["chrome kholo"]),
     ("chrome pan nako calculator pan nako, fakt gaana vajav",
      ["fakt gaana vajav"]),
+    # Shared-object compound stays one planner goal
+    # (crazy208/228 adjudication, run7 cluster B): the
+    # plan opens both apps; distributing the verb split
+    # dependent/shared-object clauses and titles.
     ("chrome ani calculator ughad",
-     ["chrome kholo", "calculator kholo"]),
+     ["chrome ani calculator kholo"]),
     ("chrome aur calculator kholo",
-     ["chrome kholo", "calculator kholo"]),
+     ["chrome aur calculator kholo"]),
     ("open chrome and calculator",
-     ["open chrome", "open calculator"]),
+     ["open chrome and calculator"]),
 ])
 def test_compound_negation_unseen(tmp_path, text, want):
     panel = make_panel(tmp_path)

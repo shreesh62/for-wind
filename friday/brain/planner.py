@@ -3021,6 +3021,24 @@ def _plan_settings_toggle(clause: str):
             # does not exist; never land its page as if
             # enabling it were gated work.
             "quiet hours",
+            # Bare action/capability/permission identities
+            # keep their own lanes (run7 cluster B):
+            # sleep/hibernate/sign-in/scan/restart are
+            # power/auth/document/app actions, email
+            # access is the JARVIS capability frame, and
+            # a bare permission band/allow is gated
+            # operator work with no proven surface
+            # (browser vs Windows), never a page open
+            # planned blind.  Compound concepts (sleep
+            # timeout, restart options, sign in options,
+            # camera permission settings kholo) still land
+            # through their own frames.
+            "sleep", "hibernate", "sign in", "sign-in",
+            "scan", "restart", "email access",
+            "camera permission", "camera permissions",
+            "mic permission", "microphone permission",
+            "location permission",
+            "location permissions",
         }
         _keys358 = [k for k in _pages358
                     if k not in _amb358
@@ -3056,14 +3074,47 @@ def _plan_settings_toggle(clause: str):
             # Clipboard content read (crazy358), never
             # the clipboard settings page.
             return None
-        if _pm358 and " ".join(
-                _pm358.group(1).split()) in (
-                "volume", "brightness") and re.search(
-                r"\s\d", low):
-            # Numeric level identity (crazy358): volume
-            # 50% kara is the level lane, never the sound
-            # page as a gated unsupported change.
-            return None
+        if _pm358:
+            _concept358 = " ".join(
+                _pm358.group(1).split())
+            _rest358 = low[len(_pm358.group(1)):].strip()
+            if _concept358 in (
+                    "volume", "brightness",
+                    "screen brightness",
+                    "display brightness", "sound") and \
+                    re.match(
+                        r"(?:kami|kam|vadhav|vadha|badhao|"
+                        r"ghatao|motha|lahan|full|half|"
+                        r"nimma|paav|pav|ardha|aadha|\d)",
+                        _rest358):
+                # Level identity (run7 cluster B):
+                # brightness/volume/sound kami-vadhav-
+                # number is the verified level step/set
+                # below, never the settings page as a
+                # gated unsupported change.
+                return None
+            if _concept358 == "font" and re.match(
+                    r"(?:motha|lahan)\b", _rest358):
+                # Font motha/lahan is the browser zoom
+                # key below, never the fonts page.
+                return None
+            if _concept358 in (
+                    "wifi", "wi-fi", "bluetooth",
+                    "dark mode", "light mode",
+                    "night light", "airplane mode",
+                    "do not disturb", "dnd",
+                    "notifications", "notification") and \
+                    re.fullmatch(
+                        r"(?:(?:mode|settings)\s+)?"
+                        r"(?:on|off|bandh?|chalu|suru|"
+                        r"shuru|enable|disable)"
+                        r"(?:\s+(?:karo|kar|kara|kar\s+do|"
+                        r"theva|thev|rakho))?",
+                        _rest358):
+                # Verified-toggle / quiet-absence frame:
+                # do-not-disturb mode on is the scheduler
+                # quiet-hours absence, never a page open.
+                return None
         if _pm358:
             _puri358 = _pages358[
                 " ".join(_pm358.group(1).split())]
@@ -14557,7 +14608,16 @@ def _plan_goal_clauses(text: str, preferred_apps=None,
         _planned358 = _plan_clause(
             _pos358, preferred_apps=preferred_apps)
         if _planned358 and _planned358[1] and \
-                _planned358[0] == "system_control":
+                _planned358[0] == "system_control" and \
+                all(s.action in (
+                    "settings_toggle", "volume",
+                    "brightness", "media", "wait")
+                    for s in _planned358[1]):
+            # Settings/level/media remainder only (run7
+            # cluster B): "report.pdf delete nako fakt
+            # ughda" extracted "fakt ughda" and opened a
+            # fake app named fakt; the file-open lane
+            # below owns that anaphoric remainder.
             return _planned358
     if re.fullmatch(
             r"(?:copy|move|rename)\s+.+?\s+and\s+open\s+it"

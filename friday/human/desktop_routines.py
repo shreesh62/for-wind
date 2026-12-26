@@ -361,12 +361,16 @@ def match_desktop_command(text: str,
         return None
     if re.fullmatch(
             # Round14 compound identity (crazy358): a
-            # settings clause joined to media is the
-            # planner's compound, never a Spotify search
-            # for the whole sentence.
+            # settings-toggle clause joined to media is
+            # the planner's compound, never a Spotify
+            # search for the whole sentence.  A level
+            # clause (volume/brightness/sound) keeps the
+            # desktop compound lane below, which plans
+            # the level step beside media play (run7
+            # cluster B).
             r"(?:wifi|bluetooth|dark mode|dnd|"
-            r"night light|airplane mode|brightness|"
-            r"volume|sound)\b.*\b(?:ani|aani|aur|mag|"
+            r"night light|airplane mode)\b.*"
+            r"\b(?:ani|aani|aur|mag|"
             r"pan)\b.*\b(?:gaana|gana|song|music|"
             r"video)\b.*", low):
         return None

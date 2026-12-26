@@ -2588,43 +2588,13 @@ class ConversationEngine:
         if _pan359 != _t262:
             _force359 = True
             _t262 = _pan359
-        # Shared-verb ani/aur/and compound (crazy359):
-        # "chrome ani calculator ughad" queued one goal
-        # naming both apps; the verb distributes over
-        # each object exactly as if repeated.  Single-
-        # token objects and open/close verbs only, so
-        # noun phrases ("fish and chips") keep their lane.
-        _shared359 = re.fullmatch(
-            r"(?P<objs>\S+(?:\s*,\s*\S+)*\s+"
-            r"(?:ani|aani|aur|and)\s+\S+)\s+"
-            r"(?P<verb>ughad|kholo|chalao|band karo|close)",
-            _t262, flags=re.IGNORECASE)
-        if _shared359:
-            _objs359 = [o.strip() for o in re.split(
-                r"\s*,\s*|\s+(?:ani|aani|aur|and)\s+",
-                _shared359.group("objs"),
-                flags=re.IGNORECASE) if o.strip()]
-            if len(_objs359) >= 2 and all(
-                    " " not in o for o in _objs359):
-                _force359 = True
-                _t262 = ", ".join(
-                    o + " " + _shared359.group("verb")
-                    for o in _objs359)
-        _shared_en359 = re.fullmatch(
-            r"(?P<verb>open|close)\s+"
-            r"(?P<objs>\S+(?:\s*,\s*\S+)*\s+and\s+\S+)",
-            _t262, flags=re.IGNORECASE)
-        if _shared_en359:
-            _objs359 = [o.strip() for o in re.split(
-                r"\s*,\s*|\s+and\s+",
-                _shared_en359.group("objs"),
-                flags=re.IGNORECASE) if o.strip()]
-            if len(_objs359) >= 2 and all(
-                    " " not in o for o in _objs359):
-                _force359 = True
-                _t262 = ", ".join(
-                    _shared_en359.group("verb") + " " + o
-                    for o in _objs359)
+        # Shared-object compound stays one planner goal
+        # (crazy208/228, run7 cluster B): "chrome aur
+        # calculator kholo" is one clause whose plan
+        # opens both apps with read-back; distributing
+        # the verb here split a dependent/shared-object
+        # clause into two goals and would split titles
+        # ("tom and jerry chalao") the same way.
         # Mat-head beside an aur sibling: "gaana mat bajao
         # chrome kholo aur calculator kholo" acked the
         # negation and dropped the chrome.
@@ -12661,6 +12631,32 @@ class ConversationEngine:
                     "memory_forget",
                     "Wo wala ab memory mein nahi hai, kuch "
                     "delete nahi kiya.", status="idle")
+        # Remember-scope retention (crazy359, run7
+        # cluster B): "forget X but remember Y" names Y
+        # as kept scope, not a new fact to store beside
+        # the dead one.  Hits matching Y are excluded
+        # from the forget set and named as kept.
+        _scope359 = parsed.slots.get("remember_scope")
+        if _scope359 and not everything:
+            _scope_toks = [
+                t.lower() for t in re.findall(
+                    r"[^\W_]+", str(_scope359), re.UNICODE)
+                if t.lower() not in (
+                    "my", "mera", "meri", "mere", "maza",
+                    "majha", "majhi", "the")]
+            def _kept359(text):
+                _toks = set(re.findall(
+                    r"[^\W_]+", text.lower(), re.UNICODE))
+                return bool(_scope_toks) and all(
+                    _equiv(t) & _toks for t in _scope_toks)
+            hits = [h for h in hits
+                    if not _kept359(h["text"])]
+            if not hits:
+                return self._out(
+                    "memory_forget",
+                    f"'{query}' matching kuch mila nahi, "
+                    f"{_scope359} yaad rakha hai, kuch "
+                    "delete nahi kiya.", status="idle")
         summary = ("forget EVERYTHING in memory (all facts, "
                    "events, preferences and brain items)?"
                    if everything else
@@ -12670,6 +12666,12 @@ class ConversationEngine:
             summary = summary[:-1] + (
                 f", and remember instead: "
                 f"{parsed.slots['replacement']}?")
+        if parsed.slots.get("remember_scope") \
+                and not everything:
+            summary = summary[:-1] + (
+                f", and remember "
+                f"{parsed.slots['remember_scope']} "
+                "(kept, not deleted)?")
         def action():
             deleted = 0
             if everything:
@@ -12763,6 +12765,11 @@ class ConversationEngine:
                     original=str(_replacement))
                 _answer += " " + str(
                     _rep_out.get("answer") or "")
+            if parsed.slots.get("remember_scope") \
+                    and not everything:
+                _answer += (
+                    f" {parsed.slots['remember_scope']} "
+                    "yaad rakha hai.")
             return self._out("memory_forget", _answer,
                              deleted=deleted)
         return self._confirm(session, parsed, summary, action)

@@ -58,6 +58,25 @@ def record_legacy_fallback(lane: str, reason: str = "") -> dict:
     return event
 
 
+def _normalise_newlines(text: str) -> str:
+    """CRLF and lone CR are the same line break as LF.
+
+    A writer using the platform default text mode (Windows:
+    ``write_text``/``open("w")`` without ``newline=""``) stores
+    every ``\\n`` in the produced content as ``\\r\\n`` on disk.
+    That translation is not a content change, so read-back
+    verification compares modulo newline spelling only; every
+    other character (including trailing spaces, a missing or
+    extra line break, and a final-newline difference) must
+    still match exactly.
+    """
+    return text.replace("\r\n", "\n").replace("\r", "\n")
+
+
+def _same_text_modulo_newlines(disk: str, content: str) -> bool:
+    return _normalise_newlines(disk) == _normalise_newlines(content)
+
+
 @dataclass
 class ExecutionContext:
     """Accumulates data as steps execute. Steps read from and write to this."""
@@ -1691,7 +1710,7 @@ class GoalExecutor:
                     return ("File creation failed: created "
                             "file unreadable on read-back "
                             f"({type(exc).__name__})")
-                if _disk != content:
+                if not _same_text_modulo_newlines(_disk, content):
                     return ("File creation failed: created "
                             "file content differs on "
                             "read-back (outcome unverified)")
@@ -1740,7 +1759,7 @@ class GoalExecutor:
                     return ("File edit failed/unverified: "
                             "unreadable on read-back "
                             f"({type(exc).__name__})")
-                if _disk != content:
+                if not _same_text_modulo_newlines(_disk, content):
                     return ("File edit failed/unverified: "
                             "content differs on read-back")
             _m = getattr(result, "message", "")

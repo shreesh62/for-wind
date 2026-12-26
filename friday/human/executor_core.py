@@ -262,21 +262,31 @@ def _is_claim_name(name, claims):
                for pair in zip(tokens, tokens[1:]))
 
 
-def _param_claim(params, claims, depth=0):
-    """Claim key anywhere in nested parameters metadata."""
+def _param_claim(params, claims, depth=0, tolerated=()):
+    """Claim key anywhere in nested parameters metadata.
+
+    ``tolerated`` canonical names are legacy planner data
+    on the capability lane (run7 cluster B): human-only
+    evidence names inside parameters never release a
+    legacy gate, so they are not bricked there; the
+    human lane passes no tolerance and refuses them.
+    """
     if depth > 4:
         return None
     if isinstance(params, dict):
         for key, value in params.items():
             if isinstance(key, str) and \
+                    _canon_claim(key) not in tolerated and \
                     _is_claim_name(key, claims):
                 return key
-            found = _param_claim(value, claims, depth + 1)
+            found = _param_claim(
+                value, claims, depth + 1, tolerated)
             if found is not None:
                 return found
     elif isinstance(params, (list, tuple)):
         for item in params:
-            found = _param_claim(item, claims, depth + 1)
+            found = _param_claim(
+                item, claims, depth + 1, tolerated)
             if found is not None:
                 return found
     return None
@@ -335,8 +345,11 @@ def bypass_claim(step, allow_confidence=False, human=False):
         if hasattr(step, attr):
             return attr
     param_claims = claims | {"confidence", "actminconfidence"}
+    tolerated = () if human else {
+        _canon_claim(n) for n in HUMAN_ONLY_CLAIMS
+        if n not in ("confidence", "act_min_confidence")}
     found = _param_claim(getattr(step, "parameters", None),
-                         param_claims)
+                         param_claims, tolerated=tolerated)
     if found is not None:
         return f"parameters.{found.strip().lower()}"
     return None

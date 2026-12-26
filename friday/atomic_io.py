@@ -141,7 +141,9 @@ def write_text_atomic(path: Union[str, Path], text: str, *,
                                prefix=prefix,
                                suffix=".tmp")
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        # newline="" so the stored bytes are exactly the
+        # given text on Windows too (no \n -> \r\n rewrite).
+        with os.fdopen(fd, "w", encoding="utf-8", newline="") as fh:
             fh.write(text)
             fh.flush()
             # Durable before the rename: a crash must not leave

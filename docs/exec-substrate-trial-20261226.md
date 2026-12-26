@@ -46,16 +46,24 @@ IO in `scripts/windows_substrate_trial.py`, Windows only:
    with a basename fence so an override cannot point the
    trial at an arbitrary program; a rejected override does
    not fall back to PATH).
-3. agent-desktop (preferred, crazy155): `version`, `status`,
-   `snapshot [--app X] [--window-id Y] -i --compact`, a
-   read-only ref drill (`snapshot --root <ref>` on a
-   non-twin ref; twin identities refuse before any action),
-   then stale (`@s000000000000:e999999` must return exactly
-   STALE_REF) and bare-ref (`@e8` must refuse) probes.
-   Ambiguity is fenced harness-side (duplicate/twin refusal)
-   and recorded separately from the CLI stale probe. An
-   AMBIGUOUS_TARGET snapshot is an honest refusal, not a
-   pass: narrow `--app`/`--window-id` and re-run.
+3. agent-desktop (preferred, crazy155): pinned `version`
+   (1.4.1 exactly; another version is another contract),
+   `status`, then a snapshot on the proven client lane:
+   `--window-id` wins, else `--app`, else `list-windows`
+   and an accessible window (focused first), always
+   `snapshot -i --compact <target>`. Element rows carry
+   `ref_id` (legacy `ref` also read). The read-only drill
+   is `snapshot -i --compact --root <ref>`, unique-identity
+   refs first; an AMBIGUOUS_TARGET/STALE_REF drill refusal
+   tries the next ref/window (bounded: 8 drills, 5 windows)
+   instead of false-failing an honest refusal, while
+   corrupt refs (duplicate/mixed/bare) refuse immediately
+   with no window-shopping. Stale probe: a nonexistent
+   element inside the observed snapshot id (STALE_REF, or
+   SNAPSHOT_NOT_FOUND if it expired); bare `@e8` must refuse
+   INVALID_ARGS/STALE_REF/SNAPSHOT_NOT_FOUND. Generic
+   failures never count as a refusal. A drill that never
+   succeeds still fails, last code recorded.
 4. Cua Driver: `--version`, `list-tools`, `describe` for
    `get_window_state`/`click`, and a snapshot only for an
    operator-named `--pid`/`--window-id`
@@ -64,7 +72,8 @@ IO in `scripts/windows_substrate_trial.py`, Windows only:
    stay unattempted and `cli_ok` stays False — prep
    evidence, never a claimed pass.
 5. Every invocation: argv list, `shell=False`, per-command
-   timeout (1-60s), 256k output cap, stderr never surfaced,
+   timeout (1-60s), 4M output cap (client-lane cap),
+   stderr never surfaced,
    version string reduced to a version-shaped token,
    element names/values never printed. No click/type/key,
    no `--headed`, ever.
@@ -75,7 +84,13 @@ false; exit 0 unless `--require-cli`), `windows_cli_ok`.
 A present-but-broken or incomplete CLI fails the whole
 trial; it cannot be ignored into a green. `--cli none`
 reports `cli_status: disabled` and fails under
-`--require-cli`.
+`--require-cli`. `JARVIS_REQUIRE_AGENT_DESKTOP=1` (CI)
+requires agent-desktop specifically: the drill is forced
+onto it (no Cua/builtin substitute, `--cli none` fails),
+the pinned version must match, and the client lane
+(`friday.human.agent_desktop`, same discovered binary:
+vendored/`JARVIS_AGENT_DESKTOP_BIN`/PATH) must reach a
+snapshot with elements, not status alone.
 
 ## Running it on Windows (operator step)
 
@@ -94,15 +109,20 @@ honestly instead of claiming a CLI trial.
 
 ## Caveats
 
-- CLI command shapes are from upstream docs read
-  2026-12-26, not from a real binary: no Windows/PC proof
-  in this stream. First real run may surface syntax drift;
-  the harness fails closed with the envelope code recorded.
+- Run7 real Windows (cluster C fix): the client lane was
+  ok (1.4.1, snapshot 21 elements via `--window-id`) while
+  the drill false-failed `NO_REFS`/ref_count 0 (it read
+  `ref`, real rows carry `ref_id`, and it snapshotted with
+  no window) and its fabricated-snapshot stale probe was
+  refused `SNAPSHOT_NOT_FOUND`, not STALE_REF. The drill
+  now uses the proven lane/shapes above; fake-CLI holdouts
+  pin the real envelope. Next Windows run is the proof;
+  PC untouched, voice off, T21 gated.
 - Cua ref-action/stale probing needs the pinned `describe`
   schema from a real Windows install before it can pass.
 - Tests are fakes only (`test_exec_substrate_20261226_
-  holdouts.py`, 15 tests) plus executor_core neighbours;
+  holdouts.py`) plus agent-desktop/executor neighbours;
   pytest was unavailable on the VM, so they were run with a
-  minimal parametrize shim (561 passed across new + suite +
-  crazy150/153/155/158/159/160; crazy151 120 passed with 4
-  pre-existing shim/env failures identical on the base).
+  minimal shim (counts in the cluster C commit report;
+  neighbour failures identical on the 5170ce1f base are
+  shim/env, e.g. missing fastapi).

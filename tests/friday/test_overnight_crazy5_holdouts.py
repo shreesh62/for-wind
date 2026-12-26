@@ -284,6 +284,18 @@ def test_forget_and_remember_compound_dispatches_both(
                          "my old name is Old",
                          "mom ne jo kaha woh baat"])
     out = engine.handle(text)
+    if "but remember" in text:
+        # Retention scope (crazy359 adjudication, run7
+        # cluster B): "remember my name" beside a forget
+        # names kept scope, not a new fact; storing the
+        # bare scope was junk beside the retained fact.
+        # Both halves dispatch: forget confirm names the
+        # kept scope and nothing junk is stored.
+        assert not memory.added, (text, memory.added)
+        assert "remember my name" in \
+            out.get("answer", "").lower(), (text, out)
+        assert out.get("status") == "confirm", (text, out)
+        return
     # Remember half stored cleanly (no forget clause inside it);
     # forget half reached its confirm/idle lane, never dropped.
     assert memory.added, (text, out)

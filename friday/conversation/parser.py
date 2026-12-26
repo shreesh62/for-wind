@@ -41014,9 +41014,16 @@ def _parse_impl(text: str, *, now: Optional[float] = None, tz=None) -> Parsed:
             r"(?:papa|mummy|mitra|teacher|tyane|tine|"
             r"bhau|bahin|aai|baba)\s+ne\s+.*\b(?:kela|"
             r"kele|vadhavla|vadhavli|band|chalu)\b.*|"
-            r".*\b(?:padli|padla|ala|ali)\s+tar\b.*|"
-            r"(?!.*\basel\s+tar\s+(?:band|on)\b)"
-            r".*\basel\s+tar\b.*|"
+            # Need-conditional only (run7 cluster B): a
+            # bare asel-tar frame is a conditional
+            # instruction whose condition must be kept
+            # and gated (battery-low shutdown, shopping
+            # fakt-asel-tar, jar-shakya-asel-tar schedule
+            # softener), never one inert ack.  Only the
+            # vague need frame (garaj padli/asel tar)
+            # orders nothing now.
+            r"(?:garaj|jarurat|zaroorat)\s+"
+            r"(?:padli|padla|asel|asli|ho)\s+tar\b.*|"
             r"(?:swapnat|dream\s+madhe|kalpanet|"
             r"swapna\s+madhe)\s+.*|"
             r"(?:brightness|volume|wifi|dark\s+mode|"
@@ -41114,10 +41121,19 @@ def _parse_impl(text: str, *, now: Optional[float] = None, tz=None) -> Parsed:
             r"vadhav|badhao)\b.*|"
             r"(?:fakt|fakta)\s+.+\s+nako|"
             r".+\s+pan\s+.+\s+nako", low) and re.search(
+            # Toggle identities only (run7 cluster B):
+            # a level/media prohibition beside a live
+            # clause (song chalao pan volume vadhavu
+            # nako, volume vadhavu nako kami kar, every
+            # clause negated) keeps its constraint/noop
+            # lanes below; this lane is the verified
+            # toggle set-state beside its nako sibling.
             r"\b(?:wifi|bluetooth|dark\s+mode|"
-            r"light\s+mode|brightness|volume|dnd|"
+            r"light\s+mode|dnd|"
             r"night\s+light|airplane\s+mode|"
-            r"notifications?)\b", low):
+            r"notifications?)\b", low) and re.search(
+            r"\b(?:chalu|band|on|off|theva|thev|"
+            r"light\s+mode|dark\s+mode)\b", low):
         p.intent, p.confidence = "operator_task", 0.94
         p.slots["goal"] = clean
         p.consequential = False
@@ -41272,12 +41288,40 @@ def _parse_impl(text: str, *, now: Optional[float] = None, tz=None) -> Parsed:
                     "notifications", "notification",
                     "brightness", "volume")
                 and re.fullmatch(
+                    r"(?:(?:mode|settings)\s+)?"
                     r"(?:on|off|bandh?|chalu|suru|shuru|"
                     r"enable|disable)(?:\s+(?:karo|kar|"
                     r"kara|kar\s+do|theva|thev|rakho))?",
+                    _rest358)) and _concept358 not in (
+                # Bare action/capability change frames
+                # keep their own lanes (run7 cluster B):
+                # sleep/hibernate/sign-in/scan/restart
+                # are power/auth/document/app actions,
+                # email access is the JARVIS capability
+                # frame (crazy83); their state reads above
+                # and compound concepts (sleep timeout,
+                # restart options) still land.
+                "sleep", "hibernate", "sign in",
+                "sign-in", "scan", "restart",
+                "email access") and not (
+                # Level/font frames keep their verified
+                # lanes (run7 cluster B): brightness/
+                # volume/sound kami-vadhav-number is the
+                # level step/set, font motha/lahan is the
+                # browser zoom key, never a gated page
+                # change.  Badla/band/settings frames on
+                # the same nouns still gate above.
+                _concept358 in (
+                    "volume", "brightness",
+                    "screen brightness",
+                    "display brightness", "sound")
+                and re.match(
+                    r"(?:kami|kam|vadhav|vadha|badhao|"
+                    r"ghatao|motha|lahan|full|half|nimma|"
+                    r"paav|pav|ardha|aadha|\d)",
                     _rest358)) and not (
-                _concept358 in ("volume", "brightness")
-                and _rest358[:1].isdigit()):
+                _concept358 == "font" and re.match(
+                    r"(?:motha|lahan)\b", _rest358)):
             p.intent, p.confidence = "operator_task", 0.94
             p.slots["goal"] = clean
             p.slots.pop("toggle", None)
@@ -44160,7 +44204,12 @@ def _parse_impl(text: str, *, now: Optional[float] = None, tz=None) -> Parsed:
             # म्हणाली, past de-diya-tha/kela-hota and
             # Devanagari past, auto-pay status and a bare
             # address-mat-badlo negation order nothing now.
-            r"\b(?:boli|bola|mhanali|mhanale)\b|म्हणाली|"
+            # Canonical reported verbs (run7 cluster B):
+            # म्हणाला canonicalises to mhanala before
+            # this lane, so the Devanagari alternative
+            # alone never fired for it.
+            r"\b(?:boli|bola|mhanala|mhanali|mhanale|"
+            r"said|told)\b|म्हणाली|"
             r"म्हणाला|"
             r"\bde\s+diya\s+tha\b|\bkela\s+hota\b|"
             r"\bbhar\s+diya\s+tha\b|\bhataya\s+tha\b|"
