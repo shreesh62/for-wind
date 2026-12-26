@@ -2363,6 +2363,9 @@ _TOGGLE_SPOKEN = (r"(wi[\s-]?fi|bluetooth|airplane\s+mode|"
                   # Round13 spoken identities (crazy340).
                   r"shantata\s+mode|ratri\s+mode|"
                   r"hawai\s+mode|"
+                  # Round14 spoken identities (crazy358).
+                  r"ratricha\s+mode|andhar\s+theme|"
+                  r"suchana\s+mode|"
                   r"night\s?light|dark\s?mode|dark\s+theme|"
                   r"light\s?mode|light\s+theme|"
                   r"do\s+not\s+disturb|focus\s+assist|focus\s+mode|"
@@ -2428,6 +2431,15 @@ def _plan_settings_toggle(clause: str):
             name = m.group(1)
             want = "off" if m.group(2) in (
                 "off", "band", "bandh", "disable") else "on"
+    if want is None:
+        # Round14 mode-value theva (crazy358): naming the
+        # mode itself with keep/set is the radio value.
+        m = re.fullmatch(
+            r"(dark|light)\s+(?:mode|theme)\s+"
+            r"(?:theva|thev|rakho|kara|karo|kar)", low)
+        if m:
+            name = "dark mode"
+            want = "on" if m.group(1) == "dark" else "off"
     if want is None:
         # Theme set-state (crazy136): "system theme dark
         # karo" / "windows theme light karo" is the dark-mode
@@ -2985,6 +2997,80 @@ def _plan_settings_toggle(clause: str):
                     [RoutineStep("open", _uuri215,
                                  expect="Settings")],
                     "open settings page routine")
+        # Round14 general unsupported derivation (crazy358):
+        # the exact-page concept table is the single source
+        # of settings identity.  Any known concept carrying
+        # a change verb/value, with no verified toggle spec
+        # above, lands gated on its exact page -- never a
+        # fake flip, fake app, web search or capability
+        # toggle.  Bare ambiguous nouns (search/start/
+        # restart/phone/face/hello...) are excluded: their
+        # compound concepts still land, the bare word keeps
+        # its own lane.
+        from friday.human.fast_steps import (
+            _SETTINGS_PAGES as _pages358)
+        if low in ("restart kara", "restart karo",
+                   "restart kar", "search kara",
+                   "search karo", "delivery kara",
+                   "delivery karo"):
+            return None
+        _amb358 = {
+            "search", "phone", "tablet", "face", "hello",
+            "delivery",
+            # Quiet-hours absence (crazy358): the feature
+            # does not exist; never land its page as if
+            # enabling it were gated work.
+            "quiet hours",
+        }
+        _keys358 = [k for k in _pages358
+                    if k not in _amb358
+                    # Clipboard clear/voice/level identities
+                    # keep their own lanes (crazy215/251).
+                    and not k.startswith("clipboard")
+                    and k not in ("awaaz", "awaz", "mic")]
+        _pm358 = re.fullmatch(
+            r"(" + "|".join(
+                re.escape(k).replace(r"\ ", r"\s+")
+                for k in sorted(_keys358, key=len,
+                                reverse=True)) + r")"
+            r"(?:\s+(?:settings|mode))?\s+"
+            r"(?:on|off|bandh?|chalu|suru|shuru|enable|"
+            r"disable|badla|badlo|badal|kara|karo|kar|"
+            r"saaf|rikama|kadha|delete|reset|install|"
+            r"setup|fix|sync|add|pin|pause|visra|scan|"
+            r"download|vadhav|badhao|kami|kam|motha|"
+            r"lahan|ulta|swap|lapva|theva|thev|rakho|"
+            r"taka|banva|automatic|manual|basic|never|"
+            r"always|portrait|landscape|private|public|"
+            r"left|right|center|centre|top|bottom|"
+            r"chrome|edge|firefox|brave|dakhav|dikhao|"
+            r"\d+(?:hz|p|takke|percent|%)?|"
+            r"kadhun\s+(?:taka|tak|de)|kar\s+do)"
+            r"(?:\s+(?:karo|kar|kara|kar\s+do|theva|thev|"
+            r"rakho|taka))?(?:\s+na)?", low)
+        if _pm358 and " ".join(
+                _pm358.group(1).split()).startswith(
+                    "clipboard") \
+                and re.search(
+                    r"\s(?:dakhav|dikhao|dakhva)$", low):
+            # Clipboard content read (crazy358), never
+            # the clipboard settings page.
+            return None
+        if _pm358 and " ".join(
+                _pm358.group(1).split()) in (
+                "volume", "brightness") and re.search(
+                r"\s\d", low):
+            # Numeric level identity (crazy358): volume
+            # 50% kara is the level lane, never the sound
+            # page as a gated unsupported change.
+            return None
+        if _pm358:
+            _puri358 = _pages358[
+                " ".join(_pm358.group(1).split())]
+            return ("system_control",
+                    [RoutineStep("open", _puri358,
+                                 expect="Settings")],
+                    "open settings page routine")
         return None
     name = {
         "hawai jahaj mode": "airplane mode",
@@ -3002,6 +3088,10 @@ def _plan_settings_toggle(clause: str):
         "shantata mode": "do not disturb",
         "ratri mode": "night light",
         "hawai mode": "airplane mode",
+        # Round14 mode aliases (crazy358).
+        "ratricha mode": "night light",
+        "andhar theme": "dark mode",
+        "suchana mode": "do not disturb",
     }.get(" ".join(name.split()), name)
     if name.replace(" ", "") in ("lightmode", "lighttheme"):
         # Light mode is the same radio inverted (crazy136).
@@ -10546,7 +10636,10 @@ def _plan_clause(text: str, context: str = "", vehicle=None,
     if re.fullmatch(
             r"(?:lock\s+screen|screen\s+lock|pc\s+lock|"
             r"laptop\s+lock|computer\s+lock|windows\s+lock)\s+"
-            r"(?:kara|karo|kar\s+do|kar|karun\s+taka)", _clow):
+            r"(?:kara|karo|kar\s+do|kar|karun\s+taka)|"
+            # Round14 lock (crazy358): bare lock kara is
+            # the same gated Win+L as screen lock.
+            r"lock\s+(?:kara|karo|kar\s+do|kar)", _clow):
         return ("system_control",
                 [RoutineStep("key", "win+l",
                              expect="window:lock")],
@@ -11096,6 +11189,65 @@ def _plan_clause(text: str, context: str = "", vehicle=None,
                             expect="Settings"),
                 RoutineStep("read")],
                 "read settings toggle state routine")
+    # Round14 general state-read derivation (crazy358):
+    # a known Settings concept plus a question frame is
+    # read on its exact page, never answered from chat,
+    # a model or the orb.  Bare clock/identity nouns and
+    # secret-bearing keys keep their own lanes.
+    _amb358s = {
+        "search", "phone", "tablet", "face", "hello",
+        "delivery", "time", "date", "start", "project",
+        "preview", "maps", "snap", "energy", "cleanup",
+        "hearing", "sensing", "focus", "pen", "theme",
+        "about", "gaming", "apps", "accounts", "region",
+        "language", "power", "product key",
+    }
+    _skeys358 = [k for k in _pages163
+                 if k not in _amb358s
+                 and "password" not in k
+                 and not k.startswith("clipboard")]
+    _sm358 = re.fullmatch(
+        r"(" + "|".join(
+            re.escape(k).replace(r"\ ", r"\s+")
+            for k in sorted(_skeys358, key=len,
+                            reverse=True)) + r")\s+"
+        r"(?:(?:last\s+)?(?:kiti|kay|konta|konti|konte|"
+        r"kashi|kasa|kevha|kitna|kitni|kitne|kya|"
+        r"kaunsa|kaunsi|kaun)\s+"
+        r"(?:(?:takke|percent|gb|mb|inch|minute|tas|"
+        r"hz|urla|urli|bharla|rikama|free|jodle|"
+        r"connected)\s+)?"
+        r"(?:ahe|ahet|hai|hain|zala|zali|zale)"
+        r"(?:\s+ka)?|"
+        r"(?:chalu|band|on|off|ready|connected|free|"
+        r"bharla|rikama|urla|urli)\s+"
+        r"(?:ahe|ahet|hai)(?:\s+(?:ka|kya))?|"
+        r"(?:status|level|nav|name)\s+"
+        r"(?:kay|kya|kiti)\s+(?:ahe|hai)|"
+        r"(?:ahe|hai)\s+(?:ka|kya)|"
+        r"konta\s+(?:connected|app\s+la)\s+ahe|"
+        r"kiti\s+(?:urla|urli|bharla|free|zala|zali|"
+        r"jodle)\s+(?:ahe|ahet)|"
+        # Round14 frame orders (crazy358): unit-first,
+        # bare remaining, konta-app, choice and
+        # madhe-last questions read the same page.
+        r"(?:takke|percent|gb|inch|hz)\s+"
+        r"(?:kiti|kitna)\s+(?:ahe|hai)|"
+        r"kiti\s+(?:urla|urli|bharla|free|rikama)|"
+        r"konta\s+app|"
+        r"(?:ahe|hai)\s+(?:ka|kya)\s+[a-z ]+\s+"
+        r"(?:ahe|hai)|"
+        r"(?:madhe|me)\s+last\s+(?:[a-z]+\s+)?"
+        r"(?:konta|kay|kevha)(?:\s+ahe)?|"
+        r"(?:sanga|sang|batao))", _clow)
+    if _sm358:
+        _suri358 = _pages163[
+            " ".join(_sm358.group(1).split())]
+        return ("system_control", [
+            RoutineStep("open", _suri358,
+                        expect="Settings"),
+            RoutineStep("read")],
+            "read settings toggle state routine")
     # Negated clauses are prohibitions, never actions. The caller
     # drops them; a lone negated goal plans nothing here.
     if _is_negated_clause(clause):
@@ -11545,6 +11697,16 @@ def _plan_clause(text: str, context: str = "", vehicle=None,
     _paste_app_vf = re.fullmatch(
         r"(.+?)\s+(?:me|mein|madhe|madhye|var|par)\s+paste\s+"
         r"(?:karo|kara|kar|kar\s+do)", clause, flags=re.IGNORECASE)
+    if _paste_app_vf and re.fullmatch(
+            # Round14 clipboard device identity (crazy358):
+            # phone/dusrya-device paste is cross-device
+            # clipboard work, never a fake app named phone
+            # plus a blind ctrl+v here.
+            r"(?:phone|mobile|tablet|dusrya\s+device|"
+            r"dusrya\s+pc|dusrya\s+laptop|dusra\s+device)",
+            _clean_clause(_paste_app_vf.group(1)).lower()):
+        return ("system_control", [],
+                "clipboard device paste not planned blind")
     if _paste_app_vf:
         opened = _open_app_steps(
             _clean_clause(_paste_app_vf.group(1)),
@@ -11692,7 +11854,18 @@ def _plan_clause(text: str, context: str = "", vehicle=None,
             r"last\s+copy\s+kay\s+hota|"
             r"clipboard\s+cha\s+majkur\s+"
             r"(?:dakhav|dikhao)|"
-            r"कॉपी\s+केलेला\s+मजकूर\s+सांग",
+            r"कॉपी\s+केलेला\s+मजकूर\s+सांग|"
+            # Round14 clipboard read (crazy358): bare
+            # copy-kelela/last-copy dakhav-sanga and the
+            # Devanagari dakhav twin are the same read.
+            r"copy\s+kelela\s+"
+            r"(?:dakhav|dakhva|dikhao|sanga|sang)|"
+            r"last\s+copy\s+"
+            r"(?:dakhav|dakhva|dikhao|sanga|sang)|"
+            r"clipboard\s+(?:dakhav|dakhva|dikhao)|"
+            r"clipboard\s+history\s+"
+            r"(?:dakhav|dakhva|dikhao)|"
+            r"कॉपी\s+केलेला\s+दाखव",
             _clow):
         return ("system_control",
                 [RoutineStep("key", "win+v"),
@@ -11736,6 +11909,12 @@ def _plan_clause(text: str, context: str = "", vehicle=None,
         r"(?:window|khidki)\s+"
         r"(davikade|ujavikade|var)\s+ardhi\s+"
         r"(?:theva|thev|kara|karo)|"
+        # Round14 snap (crazy358): ardhi-side order is
+        # the same fixed chord.  Khali-theva stays inert:
+        # bottom flips by unobserved state (crazy215).
+        r"(?:window|khidki)\s+ardhi\s+"
+        r"(?:davikade|ujvikade|ujavikade)\s+"
+        r"(?:kara|karo|kar|theva|thev)|"
         r"(?:window|khidki)\s+dusrya\s+"
         r"(?:monitor|screen)\s+var\s+"
         r"(?:theva|thev|taka|tak)|"
@@ -11931,7 +12110,16 @@ def _plan_clause(text: str, context: str = "", vehicle=None,
             "var": "win+up",
         }.get(_g235)
         if _key235 is None:
-            _key235 = ("win+shift+right"
+            _key235 = ("win+left"
+                       if "ardhi davikade" in _clow
+                       else "win+right"
+                       if "ardhi ujvikade" in _clow
+                       or "ardhi ujavikade" in _clow
+                       else "win+down"
+                       if "khali theva" in _clow
+                       or "khali thev" in _clow
+                       or "khali rakho" in _clow
+                       else "win+shift+right"
                        if "dusrya" in _clow else
                        "win+d" if _clow.startswith("desktop")
                        else "win+tab"
@@ -12074,6 +12262,15 @@ def _plan_clause(text: str, context: str = "", vehicle=None,
         clause, flags=re.IGNORECASE)
     if _chalao:
         _x = _clean_clause(_chalao.group(1))
+        if _x.lower() in (
+                # Round14 bare media identity (crazy358):
+                # gaana/song/music vajav is transport play,
+                # never a fake app of that name.
+                "gaana", "gana", "song", "music", "video",
+                "track"):
+            return ("system_control",
+                    [RoutineStep("media", "play")],
+                    "media transport routine")
         if re.search(r"\b(?:kholo|ughda|open|launch)\b", _x,
                      flags=re.IGNORECASE):
             pass  # earlier clause swallowed; implicit owns it
@@ -12729,7 +12926,16 @@ def _plan_clause(text: str, context: str = "", vehicle=None,
     elif re.match(r"(?:resume|continue|play)(?:\s+(?:the|this))?\s*"
                   r"(?:music|song|track|video|playback|it)"
                   r"(?:\s+again)?$", low) or low in (
-            "play it again", "play again", "resume"):
+            "play it again", "play again", "resume") or \
+            re.fullmatch(
+                # Round14 bare media (crazy358): gaana
+                # vajav/aikav, song play kara, music lav
+                # and video dakhav are transport play,
+                # never fake apps named gaana/music.
+                r"(?:gaana|gana|song|music|video|track)\s+"
+                r"(?:vajav|vajva|aikav|aikva|sunao|"
+                r"play\s+kara|play\s+karo|lav|lagao|"
+                r"chalao|dakhav|dikhao)", _clow):
         media = "play"
     elif re.match(r"(?:next|skip)(?:\s+(?:the|this))?\s*"
                   r"(?:track|song|video|reel)?(?:\s+please)?$", low):
@@ -12774,6 +12980,16 @@ def _plan_clause(text: str, context: str = "", vehicle=None,
     # Devanagari digits are the same level (crazy215).
     _blow = _clow.translate(str.maketrans(
         "०१२३४५६७८९", "0123456789"))
+    # Round14 Devanagari fraction nouns (crazy358) are the
+    # same fraction identity as their roman spellings.
+    for _dev358, _rom358 in (
+            ("चतुर्थांश", "chaturthansh"),
+            ("तृतीयांश", "trutiyansh"),
+            ("पंचमांश", "panchmansh"),
+            ("षष्ठांश", "shashthansh"),
+            ("सप्तमांश", "saptmansh"),
+            ("अष्टमांश", "ashtmansh")):
+        _blow = _blow.replace(_dev358, _rom358)
     _bwords = {"pachas": 50, "pachaas": 50, "pannas": 50,
                "fifty": 50, "tees": 30, "thirty": 30,
                "chaalis": 40, "chalis": 40, "forty": 40,
@@ -12815,7 +13031,37 @@ def _plan_clause(text: str, context: str = "", vehicle=None,
                # Round13 level spellings (crazy340).
                "unchalis": 39, "unchaas": 49,
                "panchchalis": 45, "aththechalis": 48,
-               "ekavan": 51}
+               "ekavan": 51,
+               # Round14 level spellings (crazy358):
+               # ekun-/aththa-/sattya- Marathi variants and
+               # chaubis/pachchis/bayanve Hindi variants.
+               "ekuntis": 29, "tehtis": 33,
+               "chavvalis": 44, "shechalis": 46,
+               "sattaavan": 57, "aththavan": 58,
+               "ekunsath": 59, "ekunainshi": 79,
+               "bayainshi": 82, "sattyainshi": 87,
+               "aththyainshi": 88, "ekunnnavvad": 89,
+               "chaurannav": 94, "sattyannav": 97,
+               "aththyannav": 98, "navyannav": 99,
+               "chaubis": 24, "pachchis": 25,
+               "bayanve": 92}
+    # Round14 English compounds (crazy358): twenty-five
+    # style spoken levels are tens plus ones, computed
+    # generally; one hundred is full scale.
+    for _tens358, _tv358 in (
+            ("twenty", 20), ("thirty", 30),
+            ("forty", 40), ("fifty", 50),
+            ("sixty", 60), ("seventy", 70),
+            ("eighty", 80), ("ninety", 90)):
+        for _ones358, _ov358 in (
+                ("one", 1), ("two", 2), ("three", 3),
+                ("four", 4), ("five", 5), ("six", 6),
+                ("seven", 7), ("eight", 8), ("nine", 9)):
+            _bwords[f"{_tens358} {_ones358}"] = \
+                _tv358 + _ov358
+            _bwords[f"{_tens358}-{_ones358}"] = \
+                _tv358 + _ov358
+    _bwords["one hundred"] = 100
     # Round7 nouns (crazy215): ujed/prakash is brightness,
     # awaz/awaaz is volume, word levels and par-rakho tails
     # are the same absolute set as the percent spelling.
@@ -12827,7 +13073,7 @@ def _plan_clause(text: str, context: str = "", vehicle=None,
         r"(\d{1,3}|" + "|".join(_bwords) + r")"
         r"\s*(?:percent|%|takke|takka)?"
         r"(?:\s+(?:par|var))?"
-        r"(?:\s+(?:karo|kara|kar\s+do|theva|rakho|"
+        r"(?:\s+(?:karo|kara|kar\s+do|theva|thev|rakho|"
         r"set\s+karo|set\s+kara))?$", _blow)
     if m:
         _bv = _bwords.get(m.group(2))
@@ -12848,9 +13094,9 @@ def _plan_clause(text: str, context: str = "", vehicle=None,
         # teen chaturthansh three quarters.
         r"\s+(?:ekdam\s+)?(full|max|maximum|poora|pura|aadhi|"
         r"aadha|ardhi|ardha|ardhya|half|zero|min|minimum|pav|"
-        r"teen\s+chaturthansh)"
+        r"paav|nimma|teen\s+chaturthansh)"
         r"(?:\s+var)?"
-        r"(?:\s+(?:karo|kara|kar\s+do|theva|rakho|"
+        r"(?:\s+(?:karo|kara|kar\s+do|theva|thev|rakho|"
         r"thevun\s+taka|karun\s+taka))?|"
         # Round9 purna-band (crazy251): fully off is zero.
         r"(?:screen\s+|display\s+)?(?:chi\s+|ki\s+)?"
@@ -12864,6 +13110,7 @@ def _plan_clause(text: str, context: str = "", vehicle=None,
                "aadha": 50, "ardhi": 50, "ardha": 50,
                "ardhya": 50,
                "half": 50, "zero": 0, "pav": 25,
+               "paav": 25, "nimma": 50,
                "teen chaturthansh": 75,
                "min": 0, "minimum": 0}[
                    " ".join((m.group(2) or "").split())
@@ -12874,6 +13121,47 @@ def _plan_clause(text: str, context: str = "", vehicle=None,
         return ("system_control",
                 [RoutineStep(_lact, f"{_bv / 100.0:.2f}")],
                 f"set {_lact} routine")
+    # Round14 general fractions (crazy358): a named
+    # numerator over a named/numeric denominator is an
+    # exact absolute fraction of full scale, computed --
+    # never a guessed percent.  Fraction of an unknown
+    # current level (ardha kami) still refuses below.
+    _frac358 = re.fullmatch(
+        r"(?:screen\s+|display\s+)?(?:chi\s+|ki\s+)?"
+        + _lnoun + r"\s+"
+        r"(?:(\d{1,2})\s*/\s*(\d{1,3})|"
+        r"(ek|don|do|teen|char|chaar|pach|paach|panch|"
+        r"saat|sat|aath|ath)\s+"
+        r"(trutiyansh|tihai|chaturthansh|chauthai|"
+        r"panchmansh|shashthansh|saptmansh|ashtmansh|"
+        r"navmansh|dashmansh))"
+        r"(?:\s+(?:karo|kara|kar\s+do|theva|thev|"
+        r"rakho))?", _blow)
+    if _frac358:
+        _num358 = {"ek": 1, "don": 2, "do": 2, "teen": 3,
+                   "char": 4, "chaar": 4, "pach": 5,
+                   "paach": 5, "panch": 5, "saat": 7,
+                   "sat": 7, "aath": 8, "ath": 8}
+        _den358 = {"trutiyansh": 3, "tihai": 3,
+                   "chaturthansh": 4, "chauthai": 4,
+                   "panchmansh": 5, "shashthansh": 6,
+                   "saptmansh": 7, "ashtmansh": 8,
+                   "navmansh": 9, "dashmansh": 10}
+        if _frac358.group(2):
+            _n358 = int(_frac358.group(2))
+            _d358 = int(_frac358.group(3))
+        else:
+            _n358 = _num358[_frac358.group(4)]
+            _d358 = _den358[_frac358.group(5)]
+        if 0 < _n358 <= _d358 <= 100:
+            _lact = "brightness" if _frac358.group(1) in (
+                "brightness", "ujed", "prakash", "ujala") \
+                else "volume"
+            return ("system_control",
+                    [RoutineStep(
+                        _lact, f"{_n358 / _d358:.2f}")],
+                    f"set {_lact} routine")
+        return None
     # Relative brightness/volume, EN/HI/MR: the surface reads
     # the current level and steps it, with read-back.
     m = re.fullmatch(
@@ -12884,7 +13172,7 @@ def _plan_clause(text: str, context: str = "", vehicle=None,
         r"(?:thoda\s+sa\s+|thodi\s+si\s+|thoda\s+ajun\s+|"
         r"ajun\s+thoda\s+|thoda\s+phir\s+|aur\s+thoda\s+|"
         # Round11 halka relative (crazy304).
-        r"halka\s+|"
+        r"halka\s+|halu\s+|"
         r"thoda\s+|thodi\s+|"
         r"zara\s+|jara\s+|khup\s+|ekdam\s+|bahut\s+|ajun\s+)?"
         r"(badhao|badha do|vadhav|vadhva|vadha|up|increase|"
@@ -12919,8 +13207,10 @@ def _plan_clause(text: str, context: str = "", vehicle=None,
             r"(?:(?:\d{1,3}\s*%|"
             # Round13 relative amounts (crazy340): daha/
             # vis takke kami steps from the read level.
+            # Round14 (crazy358): any spoken level word is
+            # the same relative amount identity.
             r"(?:ek|don|teen|char|pach|paach|panch|das|daha|"
-            r"vis|\d{1,3})\s+"
+            r"vis|" + "|".join(_bwords) + r"|\d{1,3})\s+"
             r"(?:payri|payrya|notch|takke|percent))"
             r"(?:\s+ne)?\s+)?"
             r"(?:vadhav|badhao|kami\s+(?:kara|karo|kar)|"
@@ -12938,7 +13228,8 @@ def _plan_clause(text: str, context: str = "", vehicle=None,
                  "sound": "volume"}.get(
                      _what, _what)
         _dir = "down" if re.search(
-            r"\b(kam|kami|ghatao|down|decrease|halu|andhar)\b",
+            r"\b(kam|kami|ghatao|down|decrease|andhar)\b|"
+            r"\bhalu\s+(?:kara|karo|kar)\b",
             _blow) else "up"
         if _blow.startswith(("andhar kami", "andhar kam")):
             # Less darkness is brighter (crazy269).
@@ -14233,6 +14524,41 @@ def _plan_goal_clauses(text: str, preferred_apps=None,
             and re.search(r"\bsave\b", text, re.IGNORECASE):
         return ("system_control", [],
                 "screenshot save destination not planned blind")
+    # Round14 negation scope (crazy358): a nako segment
+    # scopes only its own noun/verb; the positive clause
+    # beside it still plans, and the negated surface is
+    # never touched.  Only a positive remainder that
+    # itself plans as a settings/level/media clause is
+    # lifted out -- everything else keeps prior lanes.
+    _low358 = " ".join(_clean_clause(text).lower().split())
+    _pos358 = None
+    _m358 = re.fullmatch(
+        r"(.+?)\s+(?:band|chalu|on|off)\s+nako\s+"
+        r"(chalu|band|on|off)\s+"
+        r"(?:theva|thev|rakho|kara|karo|kar)", _low358)
+    if _m358 and " " not in _m358.group(1).strip() or \
+            (_m358 and _m358.group(1).split()[-1]
+             in ("wifi", "bluetooth", "mode", "light",
+                 "notifications", "dnd")):
+        _pos358 = f"{_m358.group(1)} {_m358.group(2)} kara"
+    if _pos358 is None:
+        _m358 = re.fullmatch(
+            r"(?:fakt|fakta|only)\s+"
+            r"(.+?\b(?:kara|karo|kar|theva|thev|rakho|"
+            r"vadhav|badhao))\s+.+?\s+nako", _low358) or \
+            re.fullmatch(
+                r"(.+?\b(?:kara|karo|kar|theva|thev|"
+                r"rakho|vadhav|badhao))\s+pan\s+.+?\s+nako",
+                _low358) or re.fullmatch(
+                r".+?\s+nako\s+(.+)", _low358)
+        if _m358:
+            _pos358 = _m358.group(1)
+    if _pos358 and _pos358 != _low358:
+        _planned358 = _plan_clause(
+            _pos358, preferred_apps=preferred_apps)
+        if _planned358 and _planned358[1] and \
+                _planned358[0] == "system_control":
+            return _planned358
     if re.fullmatch(
             r"(?:copy|move|rename)\s+.+?\s+and\s+open\s+it"
             r"|.+?\s+(?:documents|downloads|desktop|pictures|"
@@ -14582,7 +14908,10 @@ def _plan_goal_clauses(text: str, preferred_apps=None,
         r"(?=[^,;]*\b(?:kholo|ughad|ughda)\b"
         r"|[^,;]*\b(?:delete|copy|rename|halav)\s+"
         r"(?:karo|kar|kara)\b)|"
-        r",?\s+(?:and\s+also|and|aur|ani|aani)\s+"
+        # Round14 compound (crazy358): mag is the Marathi
+        # then-conjunction between clauses, and bare media
+        # / dnd / sound starters are second clauses.
+        r",?\s+(?:and\s+also|and|aur|ani|aani|mag|pan)\s+"
         r"(?=(?:open|launch|play|pause|resume|search|"
         r"write|type|save|close|scroll|set|go|switch|click|press|"
         r"reload|refresh|back|forward|"
@@ -14594,6 +14923,7 @@ def _plan_goal_clauses(text: str, preferred_apps=None,
         r"undo|redo|screenshot|snap|select|show|extract|unzip|"
         r"confirm|check|preview|"
         r"wifi|bluetooth|dark|night|airplane|"
+        r"gaana|gana|song|music|video|dnd|sound|"
         r"just\s+tell)\b)|,\s+(?=(?:open|search|go|scroll|pause|"
         r"play|set|close|write|type|save|do\s+not|never|tell|find|"
         r"seek|exit|make|turn|create|rename|copy|move|delete|"

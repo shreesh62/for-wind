@@ -368,15 +368,50 @@ def _tz(tz_name):
     if tz_name.strip().lower() in ("utc", "gmt", "z"):
         from datetime import timezone as _timezone
         return _timezone.utc
+    first_error = None
     try:
         from zoneinfo import ZoneInfo
-        return ZoneInfo(tz_name)
-    except Exception as exc:
-        # An invalid timezone silently becoming local time
-        # would fire a daily job at the wrong hour.
-        raise ValueError(
-            f"unknown timezone {_safe_text(tz_name, 64)!r} "
-            f"({type(exc).__name__})") from exc
+        return ZoneInfo(tz_name.strip())
+    except Exception as exc:  # canonical spelling may resolve
+        first_error = exc
+    # Spelling variants of a real zone are that zone
+    # (crazy359): dictation/model casing, padding and
+    # spaces for underscores ("america/new_york",
+    # "America/New York", "Asia/Kolkata ") must not
+    # quarantine the job or fall back to the profile zone.
+    # Identity is still exact after canonicalisation: an
+    # unknown name refuses below, never local time.
+    from zoneinfo import ZoneInfo, available_timezones
+    wanted = re.sub(r"\s+", "_", tz_name.strip()).lower()
+    global _TZ_CANON
+    try:
+        canon = _TZ_CANON
+    except NameError:
+        canon = {name.lower(): name
+                 for name in available_timezones()}
+        # Link names some tzdata builds omit.
+        for alias, real in (
+                ("us/eastern", "America/New_York"),
+                ("us/central", "America/Chicago"),
+                ("us/mountain", "America/Denver"),
+                ("us/pacific", "America/Los_Angeles"),
+                ("us/alaska", "America/Anchorage"),
+                ("us/hawaii", "Pacific/Honolulu"),
+                ("asia/calcutta", "Asia/Kolkata"),
+                ("gmt", "UTC"), ("utc", "UTC")):
+            canon.setdefault(alias, real)
+        _TZ_CANON = canon
+    real = canon.get(wanted)
+    if real is not None:
+        try:
+            return ZoneInfo(real)
+        except Exception as exc:
+            first_error = exc
+    # An invalid timezone silently becoming local time
+    # would fire a daily job at the wrong hour.
+    raise ValueError(
+        f"unknown timezone {_safe_text(tz_name, 64)!r} "
+        f"({type(first_error).__name__})") from first_error
 
 
 def _resolve_wall(dt: datetime) -> float:

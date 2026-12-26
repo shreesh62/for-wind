@@ -63,8 +63,11 @@ def test_substrate_assess_windows_requires_real_substrate():
         dict(base, desktop_error="OSError"), "win32")
     assert not assess(dict(base, verdict_ok=False), "win32")
     off = dict(base)
-    assert assess(off, "linux")
+    # exec-substrate-20261226: off Windows is never a green
+    # substrate trial, whatever the contract checks claim.
+    assert not assess(off, "linux")
     assert off["substrate_status"] == "not_windows"
+    assert off["cli_status"] == "not_windows"
 
 
 def test_workflow_substrate_step_not_continue_on_error():

@@ -114,7 +114,8 @@ class TestGoalExecutor:
         result = executor.execute_plan(plan, "Create a report")
 
         assert result.success is True
-        assert len(result.created_files) == 1
+        assert len(result.created_files) == 1, (
+            result.step_log, result.withheld)
         assert result.steps_executed == 2
 
     def test_skipped_steps_counted(self, tmp_dir):
@@ -147,7 +148,8 @@ class TestGoalExecutor:
         result = executor.execute_plan(plan, "Generate and save content")
 
         # Read the created file — should contain the generated content
-        assert len(result.created_files) == 1
+        assert len(result.created_files) == 1, (
+            result.step_log, result.withheld)
         read = ft.read_file(result.created_files[0])
         assert "UNIQUE_CONTENT_12345" in read.message
 

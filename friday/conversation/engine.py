@@ -2529,6 +2529,17 @@ class ConversationEngine:
         # A whole single-fact memory store never decomposes:
         # splitting "mera pin code yaad rakho 400601" left a
         # confirm for the label beside the stored value.
+        # Crazy359 whole-scoped memory shapes: forget-but-
+        # remember / forget-with-replacement and multi-clause
+        # corrections are one dispatch; splitting stored the
+        # retained scope as junk or queued a fact clause.
+        if _whole_secret.intent == "memory_forget" and (
+                _whole_secret.slots.get("remember_scope")
+                or _whole_secret.slots.get("replacement")):
+            return None
+        if _whole_secret.intent == "memory_remember" and \
+                _whole_secret.slots.get("texts"):
+            return None
         if _whole_secret.intent == "memory_remember" and \
                 not re.search(
                     r"[,;]|\b(?:aur|and|ani|aani|phir|then|mag|"
@@ -2564,6 +2575,56 @@ class ConversationEngine:
         _verb262 = (r"(?:kholo|ughad|bajao|vajav|chalao|"
                     r"band karo|open|play|close|delete|pay|"
                     r"bhejo|lagao|karo)")
+        # Repeated pan-nako negation without commas
+        # (crazy359): "chrome pan nako calculator pan
+        # nako, fakt gaana vajav" bound a polluted
+        # "nako calculator" constraint and lost chrome.
+        # Each negated clause is its own clause.
+        _force359 = False
+        _pan359 = re.sub(
+            r"(\S+\s+(?:pan|hi|bhi)\s+nako)\s+"
+            r"(?=\S+\s+(?:pan|hi|bhi)\s+nako\b)",
+            r"\1, ", _t262, flags=re.IGNORECASE)
+        if _pan359 != _t262:
+            _force359 = True
+            _t262 = _pan359
+        # Shared-verb ani/aur/and compound (crazy359):
+        # "chrome ani calculator ughad" queued one goal
+        # naming both apps; the verb distributes over
+        # each object exactly as if repeated.  Single-
+        # token objects and open/close verbs only, so
+        # noun phrases ("fish and chips") keep their lane.
+        _shared359 = re.fullmatch(
+            r"(?P<objs>\S+(?:\s*,\s*\S+)*\s+"
+            r"(?:ani|aani|aur|and)\s+\S+)\s+"
+            r"(?P<verb>ughad|kholo|chalao|band karo|close)",
+            _t262, flags=re.IGNORECASE)
+        if _shared359:
+            _objs359 = [o.strip() for o in re.split(
+                r"\s*,\s*|\s+(?:ani|aani|aur|and)\s+",
+                _shared359.group("objs"),
+                flags=re.IGNORECASE) if o.strip()]
+            if len(_objs359) >= 2 and all(
+                    " " not in o for o in _objs359):
+                _force359 = True
+                _t262 = ", ".join(
+                    o + " " + _shared359.group("verb")
+                    for o in _objs359)
+        _shared_en359 = re.fullmatch(
+            r"(?P<verb>open|close)\s+"
+            r"(?P<objs>\S+(?:\s*,\s*\S+)*\s+and\s+\S+)",
+            _t262, flags=re.IGNORECASE)
+        if _shared_en359:
+            _objs359 = [o.strip() for o in re.split(
+                r"\s*,\s*|\s+and\s+",
+                _shared_en359.group("objs"),
+                flags=re.IGNORECASE) if o.strip()]
+            if len(_objs359) >= 2 and all(
+                    " " not in o for o in _objs359):
+                _force359 = True
+                _t262 = ", ".join(
+                    _shared_en359.group("verb") + " " + o
+                    for o in _objs359)
         # Mat-head beside an aur sibling: "gaana mat bajao
         # chrome kholo aur calculator kholo" acked the
         # negation and dropped the chrome.
@@ -5193,6 +5254,15 @@ class ConversationEngine:
                             == self._goal_norm(
                                 _parts[_op_idx[0]]
                                 .slots.get("goal")):
+                        if _force359:
+                            # The normalisation repaired
+                            # the whole parse (polluted
+                            # constraint / lost clause);
+                            # returning None would dispatch
+                            # the original polluted parse.
+                            return self._dispatch(
+                                _whole, session=session,
+                                source="multi", original=text)
                         return None
                     _keep = [i for i in range(len(_clauses))
                              if i not in _folded]
@@ -5309,6 +5379,7 @@ class ConversationEngine:
                              or _same_lane or _gate_split
                              or _indep208
                              or _control_split or _force_split
+                             or _force359
                              or (_folded
                                  and len(_clauses) >= 2)) \
                         and _schedule_scoped \
@@ -5495,6 +5566,15 @@ class ConversationEngine:
                     original=text)["answer"])
             return self._out("memory_remember", "; ".join(outs),
                              multi=True)
+        if _force359:
+            # Crazy359 normalisation repaired the whole
+            # parse (shared-verb distribution, pan-nako
+            # clause boundaries); returning None would
+            # dispatch the original polluted parse, so
+            # dispatch the normalised whole instead.
+            return self._dispatch(
+                _whole, session=session, source="multi",
+                original=text)
         return None
 
     # -- pending dialogue ---------------------------------------------------
@@ -7892,9 +7972,27 @@ class ConversationEngine:
                 if task.status in ("queued", "running",
                                    "waiting_approval"):
                     task.status = "killed"
+        # Kill-first compound (crazy359): "kill kar pan
+        # gaana vajav" tripped the switch and silently
+        # dropped the sibling.  Like pause-first, the
+        # sibling is named and held unqueued, never run
+        # behind the kill and never swallowed.
+        _sibling = re.search(
+            r"\b(?:pan|lekin|magar|but|ani|aani|aur|and)\b"
+            r"[, ]+(.+)$", str(original or ""),
+            flags=re.IGNORECASE)
+        _note = ""
+        if _sibling and re.search(
+                r"\b(?:vajav|bajao|ughad|kholo|open|play|"
+                r"chalao|chalav|band|close|bhejo|pathav)\b",
+                _sibling.group(1), flags=re.IGNORECASE):
+            _note = (" Kill switch tripped hai, isliye ye "
+                     "task nahi chalaya: "
+                     + _sibling.group(1).strip() + ".")
         return self._out("kill",
                          "Kill switch tripped. Everything stopped. "
-                         "Say 'reset kill switch' when ready.",
+                         "Say 'reset kill switch' when ready."
+                         + _note,
                          killed=True)
 
     def _do_kill_reset(self, parsed, *, session, original):
@@ -10065,11 +10163,20 @@ class ConversationEngine:
             # a refused clause never hides the stored ones.
             import copy as _copy131
             _outs, _bad = [], False
-            for _t in _texts:
+            for _idx131, _t in enumerate(_texts):
                 _sub = _copy131.copy(parsed)
                 _sub.slots = {k: v for k, v in
                               parsed.slots.items()
                               if k != "texts"}
+                if _idx131:
+                    # A correction scopes its first clause
+                    # (crazy359): later clauses are added
+                    # facts, not further corrections of the
+                    # same attribute ("majhi bahin Sneha
+                    # ahe, Priya majhi chulat bahin ahe"
+                    # must not supersede Sneha).
+                    _sub.slots.pop("correction_of", None)
+                    _sub.slots.pop("whole_scope", None)
                 _sub.slots["text"] = _t
                 _r = self._do_memory_remember(
                     _sub, session=session, original=_t)
@@ -11915,7 +12022,15 @@ class ConversationEngine:
                 {"bhai", "bhau", "brother"},
                 {"behen", "bahin", "sister"},
                 {"mom", "maa", "aai", "mother"},
-                {"dost", "mitra", "friend"})
+                {"dost", "mitra", "friend"},
+                # Crazy359 cross-language scope: kutte/
+                # naam and avadta-rang-nila queries must
+                # find the English-stored fact.
+                {"dog", "kutta", "kutte", "kutra"},
+                {"blue", "nila", "neela", "nile"},
+                {"avadta", "avadte", "favourite",
+                 "favorite"},
+                {"cat", "billi", "manjar"})
             def _equiv(tok):
                 for _g in _syn_groups:
                     if tok in _g:
@@ -12460,7 +12575,11 @@ class ConversationEngine:
             {"bhai", "bhau", "brother"},
             {"maa", "aai", "mom", "mother"},
             {"papa", "dad", "father"},
-            {"dost", "mitra", "friend"})
+            {"dost", "mitra", "friend"},
+            {"dog", "kutta", "kutte", "kutra"},
+            {"blue", "nila", "neela", "nile"},
+            {"avadta", "avadte", "favourite", "favorite"},
+            {"cat", "billi", "manjar"})
 
         def _equiv(tok):
             for _g in _syn_groups:
@@ -12498,7 +12617,8 @@ class ConversationEngine:
                 r"[^\W_]+", text.lower(), re.UNICODE))
             _need = [t for t in _qtokens if t not in (
                 "favourite", "favorite", "date", "day",
-                "time", "name", "mera", "meri")]
+                "time", "name", "mera", "meri",
+                "hai", "ahe", "is", "are")]
             return bool(_qtokens) and all(
                 _equiv(t) & _toks for t in _need) and any(
                 _equiv(t) & _toks for t in _qtokens)
@@ -12546,6 +12666,10 @@ class ConversationEngine:
                    if everything else
                    f"forget {len(hits)} item(s): " + "; ".join(
                        h["text"][:60] for h in hits[:3]) + "?")
+        if parsed.slots.get("replacement") and not everything:
+            summary = summary[:-1] + (
+                f", and remember instead: "
+                f"{parsed.slots['replacement']}?")
         def action():
             deleted = 0
             if everything:
@@ -12622,9 +12746,24 @@ class ConversationEngine:
                     brain = self.panel.memory_brain.forget(
                         contains=hit["text"])
                     deleted += brain.get("deleted", 0)
-            return self._out("memory_forget",
-                             f"Forgotten. {deleted} item(s) "
-                             "deleted and tombstoned.",
+            _answer = (f"Forgotten. {deleted} item(s) "
+                       "deleted and tombstoned.")
+            _replacement = parsed.slots.get("replacement")
+            if _replacement and not everything:
+                # Forget-that-plus-replacement (crazy359):
+                # the replacement fact is stored only
+                # after the confirmed forget lands, never
+                # beside the dead fact.
+                _rep = Parsed("memory_remember",
+                              raw=str(_replacement),
+                              confidence=0.94)
+                _rep.slots = {"text": str(_replacement)}
+                _rep_out = self._do_memory_remember(
+                    _rep, session=session,
+                    original=str(_replacement))
+                _answer += " " + str(
+                    _rep_out.get("answer") or "")
+            return self._out("memory_forget", _answer,
                              deleted=deleted)
         return self._confirm(session, parsed, summary, action)
 

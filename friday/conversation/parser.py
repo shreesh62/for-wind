@@ -795,8 +795,10 @@ _CONSEQUENTIAL = re.compile(
     r"\b(?:band|chalu|on|off|vadhav|kami|badhao|kam)\b"
     # Scoped adjust (crazy322): any app/device qualifier
     # before volume/brightness vadhav/kami gates; plain
-    # adjust and Hindi badhao/kam stay direct.
-    r"|\b(?:(?!(?:aur|ani|phir|then|thoda|thodi|jara|"
+    # adjust, Hindi badhao/kam and a clause-initial adjust
+    # after a conjunction (pan/mag/aani/and: the previous
+    # clause is not a device qualifier) stay direct.
+    r"|\b(?:(?!(?:aur|ani|aani|pan|mag|and|nantar|phir|then|thoda|thodi|jara|"
     r"zara|please|mera|meri|mere|my|maza|mazi|majha|"
     r"majhi|apna|apni)\b)[a-z][a-z0-9-]*\s+){1,3}"
     r"(?:volume|brightness|awaaz|awaz)\s+"
@@ -2769,6 +2771,8 @@ _DEV_COMMAND_WORDS = {
     "पुढे": "pudhe", "ढकल": "dhakal",
     "उद्यापर्यंत": "udyaparyant",
     "वायफाय": "wifi", "ब्लूटूथ": "bluetooth",
+    "बँड": "band", "सायकल": "cycle", "साईज": "size",
+    "लॉग": "log", "आउट": "out",
     "ब्राइटनेस": "brightness", "डार्क": "dark",
     "मोड": "mode", "सेटिंग्ज": "settings",
     "सेटिंग्स": "settings", "सेटिंग्ज़": "settings",
@@ -3359,6 +3363,12 @@ _DEV_COMMAND_WORDS = {
     "लखनऊ": "lucknow", "इंदूर": "indore",
     "भोपाळ": "bhopal", "सुरत": "surat", "पटना": "patna",
     "गुवाहाटी": "guwahati", "कोची": "kochi",
+    # Crazy359: Marathi negative imperatives nakos (you
+    # don't) / naka (don't, formal) are the same negation
+    # as nako in either script; without them a negated
+    # first clause queued whole beside its live sibling.
+    "nakos": "nako", "naka": "nako",
+    "नकोस": "nako", "नका": "nako",
 }
 # Split-verb stems: "gaana suna do" is "gaana sunao" with
 # the imperative split across two tokens, exactly like
@@ -11379,7 +11389,7 @@ def _scoped_adjust_gate(raw_low):
     operator work, while plain adjust and Hindi badhao/kam
     stay on the direct system-volume lane (crazy322)."""
     return bool(re.search(
-        r"\b(?:(?!(?:aur|ani|phir|then|thoda|thodi|jara|"
+        r"\b(?:(?!(?:aur|ani|aani|pan|mag|and|nantar|phir|then|thoda|thodi|jara|"
         r"zara|please|mera|meri|mere|my|maza|mazi|majha|"
         r"majhi|apna|apni)\b)[a-z][a-z0-9-]*\s+){1,3}"
         r"(?:volume|brightness|awaaz|awaz)\s+"
@@ -32759,7 +32769,28 @@ def _softened_panel_control(low: str):
             + r"|wait\s+(?:karo|kar)\s+thoda\s+jarvis"
             + r"|(?:thamba|thambav|thamb|ruko|ruk jao)"
             r"[, ]+cancel\s+(?:karu\s+nako|mat\s+karo|"
-            r"karu\s+nakos)",
+            r"karu\s+nakos)"
+            # Crazy359: kaam-object pause ("kaam thambav",
+            # "pause kar kaam", "kaam pause kar" queued as
+            # a task), for-a-while frames in Marathi/Hindi
+            # ("thodya velasathi thamb", "kuch der ke liye
+            # ruk jao", "thodi der rukna") and break-ghe
+            # with its duration are the same present pause.
+            + r"|jarvis\s+kaam\s+(?:thambav|thambva|band|"
+            r"pause)(?:\s+(?:kar|karo))?"
+            + r"|jarvis\s+(?:pause|band|thambav)\s+"
+            r"(?:kar|karo)\s+kaam"
+            + r"|jarvis\s+(?:thodya|thoda|thodi)\s+"
+            r"(?:velasathi|vel|der)\s+(?:thamb|thamba|"
+            r"ruk|ruko|rukna|thambna)"
+            + r"|jarvis\s+(?:kuch|thodi|thoda)\s+der\s+"
+            r"(?:ke\s+liye\s+)?(?:ruk|thamb)\s+"
+            r"(?:jao|ja|jaa)"
+            + r"|jarvis\s+thodi\s+der\s+(?:rukna|thambna)"
+            + r"|jarvis\s+break\s+(?:ghe|le|lo)\s+"
+            r"(?:thoda|thodi|zara|jara)(?:\s+vel)?"
+            + r"|jarvis\s+kaam\s+band\s+(?:kar|karo)\s+"
+            r"(?:thodya|thoda|thodi)\s+(?:velasathi|vel|der)",
             low):
         return "pause"
     if re.fullmatch(
@@ -32881,7 +32912,14 @@ def _softened_panel_control(low: str):
             + r"|jarvis\s+resume\s+ho\s+(?:ja|jaa|jao)"
             + r"|jarvis\s+(?:chalu|suru|shuru)\s+ho\s+ja\s+"
             r"(?:parat|punha|dubara)"
-            + r"|jarvis\s+(?:chalu|suru|shuru)\s+raha",
+            + r"|jarvis\s+(?:chalu|suru|shuru)\s+raha"
+            # Crazy359: parat-suru-kar-sagla and
+            # kaam-pudhe-chalu-thev are the same resume;
+            # they clarified / queued as a task.
+            + r"|jarvis\s+(?:parat|punha)\s+"
+            r"(?:suru|shuru|chalu)\s+(?:kar|karo)\s+"
+            r"(?:sagla|sab|sagla\s+kaam)"
+            + r"|jarvis\s+kaam\s+pudhe\s+chalu\s+thev",
             low):
         return "resume"
     if re.fullmatch(
@@ -32924,6 +32962,9 @@ def _softened_panel_control(low: str):
             # kahan-tak / kuthe-paryant / update-de
             # status forms went to a model or clarified.
             + r"|(?:jarvis\s+)?kay\s+chalalay(?:\s+jarvis)?"
+            # Crazy359: challay/challay spelling of the
+            # same kay-chalalay status question.
+            + r"|(?:jarvis\s+)?kay\s+chall?ay(?:\s+jarvis)?"
             + r"|(?:jarvis\s+)?kya\s+ho\s+raha\s+hai"
             r"(?:\s+jarvis)?"
             + r"|jarvis\s+kitna\s+hua"
@@ -36241,6 +36282,41 @@ def _parse_impl(text: str, *, now: Optional[float] = None, tz=None) -> Parsed:
             classify_live_followup, classify_live_info,
             is_pronoun_live_followup)
         _live = classify_live_info(clean)
+        if _live is not None:
+            # Round14 settings state (crazy358): a known
+            # Settings concept plus a question frame is
+            # read on its exact page, never live price/
+            # weather ("sample rate kiti ahe" was price,
+            # "cpu temperature kiti ahe" was weather).
+            from friday.human.fast_steps import (
+                _SETTINGS_PAGES as _pages358live)
+            if "sample rate" in low and re.search(
+                    r"\b(?:kiti|kitna)\b", low):
+                _live = None
+            for _k358live in sorted(
+                    _pages358live, key=len, reverse=True):
+                if low.startswith(_k358live + " "):
+                    _rest358live = low[
+                        len(_k358live):].strip()
+                    if re.fullmatch(
+                            r"(?:(?:last\s+)?(?:kiti|kay|"
+                            r"konta|konti|konte|kashi|kasa|"
+                            r"kevha|kitna|kitni|kitne|kya|"
+                            r"kaunsa|kaunsi|kaun)\s+"
+                            r"(?:(?:takke|percent|gb|mb|"
+                            r"inch|minute|tas|hz|urla|urli|"
+                            r"bharla|rikama|free|jodle|"
+                            r"connected)\s+)?"
+                            r"(?:ahe|ahet|hai|hain|zala|"
+                            r"zali|zale)(?:\s+ka)?|"
+                            r"(?:chalu|band|on|off|ready|"
+                            r"connected|free|bharla|"
+                            r"rikama|urla|urli)\s+"
+                            r"(?:ahe|ahet|hai)"
+                            r"(?:\s+(?:ka|kya))?)",
+                            _rest358live):
+                        _live = None
+                    break
         _curr_shape = re.search(
             r"\b(dollars?|usd|euros?|eur|pounds?|gbp|yen|"
             r"rupees?|rupaye|inr|dirhams?|aed)\b[^.?!]{0,30}"
@@ -40272,6 +40348,14 @@ def _parse_impl(text: str, *, now: Optional[float] = None, tz=None) -> Parsed:
             and re.search(r"\b(kitna|kitni|usage|bacha|bachi|"
                           r"batao|check|status)\b", low) \
             and not re.search(r"\bpercent\b|%", low) \
+            and not re.search(
+                # Round14 page identity (crazy358): ram
+                # usage settings kholo opens its page,
+                # never JARVIS status.
+                r"\bsettings\s+(?:kholo|ughda|open)\b|"
+                r"\b(?:badla|badlo|band|chalu)"
+                r"(?:\s+(?:kara|karo|kar))?\b",
+                low) \
             and not re.fullmatch(
                 # Round6 (crazy197): exact settings-status
                 # shape reads the battery page below.
@@ -40438,7 +40522,16 @@ def _parse_impl(text: str, *, now: Optional[float] = None, tz=None) -> Parsed:
             r"clipboard\s+madhe\s+number\s+ahe\s+ka|"
             r"last\s+copy\s+kay\s+hota|"
             r"clipboard\s+cha\s+majkur\s+(?:dakhav|dikhao)|"
-            r"कॉपी\s+केलेला\s+मजकूर\s+सांग",
+            r"कॉपी\s+केलेला\s+मजकूर\s+सांग|"
+            # Round14 clipboard read (crazy358).
+            r"copy\s+kelela\s+(?:dakhav|dikhao|sanga|"
+            r"sang)|"
+            r"last\s+copy\s+(?:dakhav|dikhao|sanga|"
+            r"sang)|"
+            r"clipboard\s+history\s+"
+            r"(?:dakhav|dikhao|dakhva)|"
+            r"copy\s+history\s+(?:dakhav|dikhao)|"
+            r"clipboard\s+(?:dakhav|dikhao|dakhva)",
             low):
         p.intent, p.confidence = "operator_task", 0.92
         p.slots["goal"] = clean
@@ -40452,7 +40545,15 @@ def _parse_impl(text: str, *, now: Optional[float] = None, tz=None) -> Parsed:
         if re.fullmatch(
                 # Round12 (crazy322): kay-save-ahe asks what
                 # is saved; the read commits nothing.
-                r"clipboard\s+madhe\s+kay\s+save\s+ahe", low):
+                r"clipboard\s+madhe\s+kay\s+save\s+ahe|"
+                # Round14 (crazy358): history/content show
+                # is the same read.
+                r"clipboard\s+history\s+"
+                r"(?:dakhav|dikhao|dakhva)|"
+                r"copy\s+kelela\s+(?:dakhav|dikhao|sanga)|"
+                r"last\s+copy\s+(?:dakhav|dikhao|sanga)|"
+                r"clipboard\s+(?:dakhav|dikhao|dakhva)",
+                low):
             p.consequential = False
         return p
     # Browser chrome verbs (crazy74): back/forward/refresh/
@@ -40856,7 +40957,14 @@ def _parse_impl(text: str, *, now: Optional[float] = None, tz=None) -> Parsed:
         if " ".join(_page322.group(1).split()) in _pages322:
             p.intent, p.confidence = "operator_task", 0.94
             p.slots["goal"] = clean
-            p.consequential = False
+            # Admin surfaces (crazy358): tpm/secure-boot/
+            # bitlocker/uefi page opens gate like their
+            # change shapes, never free page opens.
+            p.consequential = " ".join(
+                _page322.group(1).split()) in (
+                "tpm", "secure boot", "bitlocker",
+                "uefi firmware", "uefi", "bios",
+                "registry", "firmware settings")
             return p
     # Round13 inert/bounded heads (crazy340): reported
     # video/reel past, screenshot state, paus-ala-tar
@@ -40891,6 +40999,290 @@ def _parse_impl(text: str, *, now: Optional[float] = None, tz=None) -> Parsed:
         p.slots["goal"] = clean
         p.consequential = True
         return p
+    # Round14 settings lane (crazy358): inert reported/
+    # conditional/dream/past/planning frames, quiet-time
+    # absence synonyms, voice starts, clipboard read vs
+    # gated clear/paste, compound settings+media,
+    # negation scope, flip/app/device identity, bounded
+    # levels, and the general concept-table derivation
+    # for state reads and unsupported changes.  The
+    # concept table is the single settings identity
+    # source; a question frame reads its exact page and
+    # a change frame gates on it, never a capability
+    # toggle, shopping slot or chat answer.
+    if re.fullmatch(
+            r"(?:papa|mummy|mitra|teacher|tyane|tine|"
+            r"bhau|bahin|aai|baba)\s+ne\s+.*\b(?:kela|"
+            r"kele|vadhavla|vadhavli|band|chalu)\b.*|"
+            r".*\b(?:padli|padla|ala|ali)\s+tar\b.*|"
+            r"(?!.*\basel\s+tar\s+(?:band|on)\b)"
+            r".*\basel\s+tar\b.*|"
+            r"(?:swapnat|dream\s+madhe|kalpanet|"
+            r"swapna\s+madhe)\s+.*|"
+            r"(?:brightness|volume|wifi|dark\s+mode|"
+            r"bluetooth|dnd|night\s+light)\s+.*\b(?:hoti|"
+            r"hota|hotya)\b|"
+            r".*\b(?:vadhavaycha|band\s+karaycha|"
+            r"chalu\s+karaycha|kami\s+karaycha)\s+"
+            r"(?:plan|vichar)\s+ahe", low) and not re.search(
+            # Compound siblings (crazy358): a conditional
+            # head beside live clauses is the engine's
+            # split, never one inert ack for the whole.
+            r",|\b(?:ani|aani|aur|and)\b", low):
+        p.intent, p.confidence = "answer", 0.94
+        p.slots["answer_intent"] = "ack"
+        p.slots["ack_text"] = (
+            "Theek hai, ye reported/conditional hai -- "
+            "abhi kuch nahi kar raha.")
+        p.consequential = False
+        return p
+    if re.fullmatch(
+            r"(?:quiet\s+time|silent\s+hours|shant\s+vel|"
+            r"shantata\s+vel)\s+(?:chalu|band|on|off)\s+"
+            r"(?:kara|karo|kar)", low):
+        p.intent, p.confidence = "answer", 0.94
+        p.slots["answer_intent"] = \
+            "quiet_hours_unavailable"
+        p.slots["answer_text"] = (
+            "Quiet hours / do-not-disturb feature abhi "
+            "nahi hai, isliye main use on nahi kar sakta "
+            "aur reminders apne time par aayenge. Kisi "
+            "khaas reminder ko pause/snooze karna hai to "
+            "bolo, woh kar dunga.")
+        p.consequential = False
+        return p
+    if re.fullmatch(
+            r"(?:bolayla\s+lag|sunna\s+suru\s+"
+            r"(?:kara|karo|kar)|awaaz\s+aikayla\s+lag|"
+            r"awaz\s+aikayla\s+lag|mic\s+aikayla\s+lag|"
+            r"jarvis\s+sunna\s+suru\s+(?:kara|karo|kar))",
+            low) or _raw_low in (
+            "hey jarvis chalu kara", "hey jarvis chalu karo",
+            "hey jarvis suru kara"):
+        p.intent, p.confidence = "toggle_set", 0.95
+        p.slots["toggle"] = "voice_listening"
+        p.slots["enabled"] = True
+        p.consequential = True
+        return p
+    if re.fullmatch(
+            r"copy\s+kelela\s+(?:dakhav|dakhva|sanga|sang)|"
+            r"last\s+copy\s+(?:dakhav|dakhva|sanga|sang)|"
+            r"copy\s+history\s+(?:dakhav|dakhva|dikhao)|"
+            r"clipboard\s+(?:history\s+)?"
+            r"(?:dakhav|dakhva|dikhao)|"
+            r"clipboard\s+cha\s+itihas\s+"
+            r"(?:dakhav|dakhva|dikhao)", low):
+        p.intent, p.confidence = "operator_task", 0.94
+        p.slots["goal"] = clean
+        p.slots["read_only"] = True
+        p.consequential = False
+        return p
+    if re.fullmatch(
+            r"clipboard\s+(?:saaf|rikama|clear|band|khali)"
+            r"(?:\s+(?:kara|karo|kar))?|"
+            r"clipboard\s+(?:history|sync|share|pin)\s+"
+            r"(?:saaf|band|kara|karo|kar)(?:\s+kara)?|"
+            r"(?:dusra|tisra|pahila|dusri|tisri)\s+copy\s+"
+            r"paste\s+(?:kara|karo|kar)|"
+            r"(?:phone|dusrya\s+device|dusrya\s+pc|"
+            r"dusrya\s+laptop)\s+var\s+paste\s+"
+            r"(?:kara|karo|kar)|"
+            r"clipboard\s+dusrya\s+(?:device|pc|laptop)\s+"
+            r"(?:la|var)\s+(?:pathva|pathav|sync\s+kara)", low):
+        p.intent, p.confidence = "operator_task", 0.94
+        p.slots["goal"] = clean
+        p.consequential = True
+        return p
+    if re.fullmatch(
+            r"(?:wifi|bluetooth|dark\s+mode|dnd|"
+            r"night\s+light|airplane\s+mode|brightness|"
+            r"volume|sound|wifi\s+settings|"
+            r"sound\s+settings)\b.*\b(?:ani|aani|aur|mag|"
+            r"pan)\b.*\b(?:gaana|gana|song|music|video|"
+            r"play|vajav|aikav)\b.*|"
+            r"(?:gaana|gana|song|music|video)\b.*\b"
+            r"(?:ani|aani|aur|mag)\b.*\b(?:wifi|bluetooth|"
+            r"dark\s+mode|dnd|night\s+light|"
+            r"airplane\s+mode|brightness|volume)\b.*",
+            low):
+        p.intent, p.confidence = "operator_task", 0.94
+        p.slots["goal"] = clean
+        p.consequential = False
+        return p
+    if re.fullmatch(
+            r".+?\s+nako\s+.+\b(?:kara|karo|theva|thev|"
+            r"vadhav|badhao)\b.*|"
+            r"(?:fakt|fakta)\s+.+\s+nako|"
+            r".+\s+pan\s+.+\s+nako", low) and re.search(
+            r"\b(?:wifi|bluetooth|dark\s+mode|"
+            r"light\s+mode|brightness|volume|dnd|"
+            r"night\s+light|airplane\s+mode|"
+            r"notifications?)\b", low):
+        p.intent, p.confidence = "operator_task", 0.94
+        p.slots["goal"] = clean
+        p.consequential = False
+        return p
+    if re.fullmatch(
+            r"(?:brightness|volume)\s+"
+            r"(?:ulta|flip|toggle|switch|palat)\s+"
+            r"(?:kara|karo|kar)|"
+            r"(?:signal|calculator|paint|notepad|"
+            r"hospital|station|bike|dusrya\s+pc|"
+            r"bajucha\s+laptop|bajuchya\s+laptop)\b.*\b"
+            r"(?:dark\s+mode|notifications?|wifi|"
+            r"bluetooth|hotspot|volume|brightness|"
+            r"camera|mic)\b.*\b(?:band|chalu|on|off|"
+            r"vadhav|kami|badhao|kam)\b.*|"
+            # Round14 all-but-one (crazy358): sodun sagle
+            # is a bulk change, gated like wifi sodun.
+            r".+\s+sodun\s+sagle\s+.*|"
+            r"(?:uefi|bios|firmware|tpm|secure\s+boot|"
+            r"bitlocker|registry)"
+            r"(?:\s+(?:firmware|settings))?\s+"
+            r"(?:ughda|kholo|open\s+karo|open)|"
+            r"(?:start|taskbar)\s+(?:badla|badlo|badal)", low):
+        p.intent, p.confidence = "operator_task", 0.94
+        p.slots["goal"] = clean
+        p.consequential = True
+        return p
+    if re.fullmatch(
+            r"(?:brightness|volume)\s+"
+            r"(?:sava|dedh|adich|paune|sade)\s+"
+            r"(?:(?:takke|percent)\s+)?(?:kara|karo|"
+            r"theva|thev|rakho)|"
+            r"(?:brightness|volume)\s+\.\d+\s+"
+            r"(?:kara|karo|theva|thev|rakho)|"
+            r"(?:brightness|volume)\s+"
+            r"(?:ardha|nimma|aadha|ek\s+trutiyansh|"
+            r"ek\s+chaturthansh)\s+"
+            r"(?:kami|kam|vadhav|badhao)"
+            r"(?:\s+(?:kara|karo|kar))?", low):
+        p.intent, p.confidence = "operator_task", 0.94
+        p.slots["goal"] = clean
+        p.consequential = True
+        return p
+    if re.fullmatch(
+            # Round14 timezone abbreviations (crazy358):
+            # gst/pst-style abbreviations are ambiguous
+            # identities, never guessed and never a
+            # shopping capability slot.
+            r"(?:timezone|time\s+zone|vel\s+kshetra|"
+            r"samay\s+kshetra)\s+"
+            r"(?:pst|est|cst|mst|akst|hst|bst|cet|eest|"
+            r"aest|acst|awst|nzst|kst|jst|sgt|hkt|pht|"
+            r"wib|gst|ast|eat|sast|wat|cat)"
+            r"(?:\s+(?:set\s+karo|set\s+kara|karo|kara|"
+            r"theva|rakho|set))?", low):
+        p.intent, p.confidence = "operator_task", 0.94
+        p.slots["goal"] = clean
+        p.slots.pop("toggle", None)
+        p.consequential = True
+        return p
+    # General concept derivation (crazy358): longest
+    # known concept prefix plus a question or change
+    # frame.  Verified toggles keep their own lanes
+    # (their polarity grammar already ran / runs below
+    # for exact shapes); this lane only claims frames
+    # the planner lands on the exact page.
+    from friday.human.fast_steps import (
+        _SETTINGS_PAGES as _pages322)
+    _concept358 = None
+    _rest358 = ""
+    for _k358 in sorted(_pages322, key=len, reverse=True):
+        if low == _k358 or low.startswith(_k358 + " "):
+            _concept358 = _k358
+            _rest358 = low[len(_k358):].strip()
+            break
+    if _concept358 and _concept358 not in (
+            "search", "phone", "tablet", "face", "hello",
+            "delivery", "time", "date", "start",
+            "project", "preview", "maps", "snap",
+            "energy", "cleanup", "hearing", "sensing",
+            "focus", "pen", "theme", "about", "gaming",
+            "apps", "accounts", "region", "language",
+            "power", "product key", "quiet hours",
+            "awaaz", "awaz", "mic") and \
+            not _concept358.startswith("clipboard") and \
+            "password" not in _concept358:
+        if re.fullmatch(
+                r"(?:(?:last\s+)?(?:kiti|kay|konta|konti|"
+                r"konte|kashi|kasa|kevha|kitna|kitni|"
+                r"kitne|kya|kaunsa|kaunsi|kaun)\s+"
+                r"(?:(?:takke|percent|gb|mb|inch|minute|"
+                r"tas|hz|urla|urli|bharla|rikama|free|"
+                r"jodle|connected)\s+)?"
+                r"(?:ahe|ahet|hai|hain|zala|zali|zale)"
+                r"(?:\s+ka)?|"
+                r"(?:chalu|band|on|off|ready|connected|"
+                r"free|bharla|rikama|urla|urli)\s+"
+                r"(?:ahe|ahet|hai)(?:\s+(?:ka|kya))?|"
+                r"(?:status|level|nav|name)\s+"
+                r"(?:kay|kya|kiti)\s+(?:ahe|hai)|"
+                r"(?:ahe|hai)\s+(?:ka|kya)|"
+                r"konta\s+(?:connected|app\s+la)\s+ahe|"
+                r"kiti\s+(?:urla|urli|bharla|free|zala|"
+                r"zali|jodle)\s+(?:ahe|ahet)|"
+                r"(?:takke|percent|gb|inch|hz)\s+"
+                r"(?:kiti|kitna)\s+(?:ahe|hai)|"
+                r"kiti\s+(?:urla|urli|bharla|free|"
+                r"rikama)|"
+                r"konta\s+app|"
+                r"(?:ahe|hai)\s+(?:ka|kya)\s+[a-z ]+\s+"
+                r"(?:ahe|hai)|"
+                r"(?:madhe|me)\s+last\s+(?:[a-z]+\s+)?"
+                r"(?:konta|kay|kevha)(?:\s+ahe)?|"
+                r"(?:sanga|sang|batao))",
+                _rest358):
+            p.intent, p.confidence = "operator_task", 0.94
+            p.slots["goal"] = clean
+            p.slots["read_only"] = True
+            # Pure machine-state question on an exact
+            # Settings page (clipboard/password concepts
+            # excluded above): truly read-only, so it
+            # stays responsive behind pause/kill like the
+            # crazy338 state reads, unlike read-only
+            # surface work.
+            p.slots["state_read"] = True
+            p.slots.pop("toggle", None)
+            p.consequential = False
+            return p
+        if re.fullmatch(
+                r"(?:(?:settings|mode)\s+)?"
+                r"(?:on|off|bandh?|chalu|suru|shuru|"
+                r"enable|disable|badla|badlo|badal|kara|"
+                r"karo|kar|saaf|rikama|kadha|delete|"
+                r"reset|install|setup|fix|sync|add|pin|"
+                r"pause|visra|scan|download|vadhav|"
+                r"badhao|kami|kam|motha|lahan|ulta|swap|"
+                r"lapva|theva|thev|rakho|taka|banva|"
+                r"automatic|manual|basic|never|always|"
+                r"portrait|landscape|private|public|left|"
+                r"right|center|centre|top|bottom|chrome|"
+                r"edge|firefox|brave|dakhav|dikhao|"
+                r"\d+(?:hz|p|takke|percent|%)?|"
+                r"kadhun\s+(?:taka|tak|de)|kar\s+do)"
+                r"(?:\s+(?:karo|kar|kara|kar\s+do|theva|"
+                r"thev|rakho|taka))?(?:\s+na)?",
+                _rest358) and not (
+                _concept358 in (
+                    "wifi", "wi-fi", "bluetooth",
+                    "dark mode", "light mode",
+                    "night light", "airplane mode",
+                    "do not disturb", "dnd",
+                    "notifications", "notification",
+                    "brightness", "volume")
+                and re.fullmatch(
+                    r"(?:on|off|bandh?|chalu|suru|shuru|"
+                    r"enable|disable)(?:\s+(?:karo|kar|"
+                    r"kara|kar\s+do|theva|thev|rakho))?",
+                    _rest358)) and not (
+                _concept358 in ("volume", "brightness")
+                and _rest358[:1].isdigit()):
+            p.intent, p.confidence = "operator_task", 0.94
+            p.slots["goal"] = clean
+            p.slots.pop("toggle", None)
+            p.consequential = True
+            return p
     # Admin/automatic-time/power commits (crazy235):
     # registry/bios/boot/safe-recovery/restore/license-key/
     # password-change/new-user/format/bitlocker-secureboot-
@@ -49900,6 +50292,43 @@ def _parse_impl(text: str, *, now: Optional[float] = None, tz=None) -> Parsed:
         "burhanpur": "Asia/Kolkata",
         "dharashiv": "Asia/Kolkata",
         "osmanabad": "Asia/Kolkata",
+        # Round14 cities (crazy358): Maharashtra towns and
+        # remaining Indian cities are Asia/Kolkata; mexico
+        # is its capital zone identity.
+        "aurangabad": "Asia/Kolkata",
+        "bhusawal": "Asia/Kolkata",
+        "badlapur": "Asia/Kolkata",
+        "ambernath": "Asia/Kolkata",
+        "karjat": "Asia/Kolkata",
+        "khopoli": "Asia/Kolkata",
+        "lonavala": "Asia/Kolkata",
+        "mahabaleshwar": "Asia/Kolkata",
+        "panchgani": "Asia/Kolkata",
+        "shirdi": "Asia/Kolkata",
+        "pandharpur": "Asia/Kolkata",
+        "tuljapur": "Asia/Kolkata",
+        "jejuri": "Asia/Kolkata",
+        "alandi": "Asia/Kolkata", "dehu": "Asia/Kolkata",
+        "trimbak": "Asia/Kolkata",
+        "bhandardara": "Asia/Kolkata",
+        "malshej": "Asia/Kolkata",
+        "igatpuri": "Asia/Kolkata",
+        "kasara": "Asia/Kolkata",
+        "asangaon": "Asia/Kolkata",
+        "titwala": "Asia/Kolkata",
+        "mumbra": "Asia/Kolkata", "diva": "Asia/Kolkata",
+        "kopar": "Asia/Kolkata",
+        "nala sopara": "Asia/Kolkata",
+        "boisar": "Asia/Kolkata",
+        "palghar": "Asia/Kolkata",
+        "dahanu": "Asia/Kolkata",
+        "jawhar": "Asia/Kolkata",
+        "mokhada": "Asia/Kolkata",
+        "ludhiana": "Asia/Kolkata",
+        "varanasi": "Asia/Kolkata",
+        "prayagraj": "Asia/Kolkata",
+        "jodhpur": "Asia/Kolkata", "kota": "Asia/Kolkata",
+        "mexico": "America/Mexico_City",
     }
     _tzhead215 = (r"(?:timezone|time\s+zone|vel\s+kshetra|"
                   r"samay\s+kshetra)\s+")
@@ -49926,6 +50355,7 @@ def _parse_impl(text: str, *, now: Optional[float] = None, tz=None) -> Parsed:
         if int(_tzoff215.group(4) or 0) >= 60:
             p.intent, p.confidence = "operator_task", 0.92
             p.slots["goal"] = clean
+            p.slots.pop("toggle", None)
             p.consequential = True
             return p
         _off215 = {330: "Asia/Kolkata",
@@ -49956,6 +50386,7 @@ def _parse_impl(text: str, *, now: Optional[float] = None, tz=None) -> Parsed:
             # never save plain UTC/GMT instead.
             p.intent, p.confidence = "operator_task", 0.92
             p.slots["goal"] = clean
+            p.slots.pop("toggle", None)
             p.consequential = True
             return p
         p.intent, p.confidence = "settings_set", 0.94
@@ -49973,6 +50404,7 @@ def _parse_impl(text: str, *, now: Optional[float] = None, tz=None) -> Parsed:
         if int(_tzspace269.group(3)) >= 60:
             p.intent, p.confidence = "operator_task", 0.92
             p.slots["goal"] = clean
+            p.slots.pop("toggle", None)
             p.consequential = True
             return p
         _smins269 = (1 if _tzspace269.group(1) != "-"
@@ -50028,6 +50460,7 @@ def _parse_impl(text: str, *, now: Optional[float] = None, tz=None) -> Parsed:
         # mangled zone; gated operator work instead.
         p.intent, p.confidence = "operator_task", 0.92
         p.slots["goal"] = clean
+        p.slots.pop("toggle", None)
         p.consequential = True
         return p
     _tzslash251 = re.fullmatch(
@@ -51177,4 +51610,96 @@ def parse(text: str, *, now=None, tz=None) -> Parsed:
         _p.slots["goal"] = _m.group("main").strip()
         _p.slots["constraints"] = [_m.group("neg").strip()]
         _p.slots.pop("answer_intent", None)
+    # Crazy359 memory correction/forget shapes the monolith
+    # lanes miss: a forget head over a fact-shaped tail
+    # stored the fact ("bhool jao mere kutte ka naam Bruno
+    # hai"), visar-ja queued as work, forget-that-plus-
+    # replacement matched nothing, forget-but-remember
+    # stored the retained scope as a junk fact, a Marathi
+    # correction's second clause queued as a task, a
+    # negated favourite acked as a no-op beside the dead
+    # fact, and "remember I like X" queued as work.
+    _orig359 = (text or "").strip().strip(".!?")
+    _forget359 = None
+    _m359 = re.match(
+        r"^(?:forget|bhool\s+jao)\s+(.+?)\s+"
+        r"(?:but|lekin|pan)\s+(?:remember|yaad\s+rakho)\s+"
+        r"(.+)$", _orig359, re.IGNORECASE)
+    if _m359:
+        _forget359 = (_m359.group(1), None, _m359.group(2))
+    else:
+        _m359 = re.match(
+            r"^forget\s+(?:that\s+)?(.+?),\s*"
+            r"((?:i|my|majha|majhi|mera|meri|mala|mujhe)\b"
+            r".+)$", _orig359, re.IGNORECASE)
+        if _m359 and _p.intent == "memory_forget":
+            _forget359 = (_m359.group(1), _m359.group(2),
+                          None)
+    if _forget359 is None and _p.intent in (
+            "memory_remember", "operator_task", "answer"):
+        _m359 = re.match(
+            r"^(?:bhool\s+jao|visar\s+ja|visarun\s+ja)\s+"
+            r"(?:ki\s+|that\s+)?(.+)$", _orig359,
+            re.IGNORECASE)
+        if _m359 and len(_m359.group(1).split()) >= 2 \
+                and not re.search(
+                    r"\b(?:kholo|bajao|ughad|vajav|open|"
+                    r"play|chalao|chalav)\b",
+                    _m359.group(1), re.IGNORECASE):
+            _forget359 = (_m359.group(1), None, None)
+    if _forget359 is not None:
+        _p.intent, _p.confidence = "memory_forget", 0.94
+        _p.consequential = True
+        _p.needs, _p.ambiguous = [], None
+        _p.slots = {"query": _forget359[0].strip(" ,"),
+                    "everything": False}
+        if _forget359[1]:
+            _p.slots["replacement"] = _forget359[1].strip()
+        if _forget359[2]:
+            _p.slots["remember_scope"] = \
+                _forget359[2].strip()
+        return _p
+    _m359 = re.match(
+        r"^remember\s+(?:that\s+)?"
+        r"(i\s+(?:like|love|prefer|hate|dislike)\s+.+)$",
+        _orig359, re.IGNORECASE)
+    if _m359 and _p.intent != "memory_remember":
+        _p.intent, _p.confidence = "memory_remember", 0.94
+        _p.consequential = False
+        _p.needs, _p.ambiguous = [], None
+        _p.slots = {"text": _m359.group(1).strip()}
+        return _p
+    _m359 = re.match(
+        r"^(?:nahi|nahin)[, ]+mala\s+(\S+)\s+avadat\s+"
+        r"nahi,\s*(\S+)\s+avadto$", _orig359,
+        re.IGNORECASE) or re.match(
+        r"^(?:nahi|nahin)[, ]+mujhe\s+(\S+)\s+pasand\s+"
+        r"nahi,\s*(\S+)\s+pasand\s+hai$", _orig359,
+        re.IGNORECASE) or re.match(
+        r"^actually\s+i\s+do\s+not\s+like\s+(\S+),\s*"
+        r"i\s+like\s+(\S+)$", _orig359, re.IGNORECASE)
+    if _m359:
+        _p.intent, _p.confidence = "memory_remember", 0.94
+        _p.consequential = False
+        _p.needs, _p.ambiguous = [], None
+        _p.slots = {
+            "text": _orig359,
+            "bare_correction": (_m359.group(1),
+                                _m359.group(2))}
+        return _p
+    if _p.intent == "memory_remember" \
+            and _p.slots.get("correction_of") \
+            and isinstance(_p.slots.get("text"), str) \
+            and ", " in _p.slots["text"]:
+        _clauses359 = [c.strip() for c in
+                       _p.slots["text"].split(", ")
+                       if c.strip()]
+        if len(_clauses359) >= 2 and all(
+                re.match(r"(?:majhi|majha|mera|meri|my|"
+                         r"priya|rahul)\b", c, re.IGNORECASE)
+                or re.search(r"\b(?:majhi|majha|mera|"
+                             r"meri|my)\b", c,
+                             re.IGNORECASE)
+                for c in _clauses359):
+            _p.slots["texts"] = _clauses359
     return _p

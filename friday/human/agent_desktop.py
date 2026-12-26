@@ -17,6 +17,9 @@ vendor/agent-desktop/manifest.json).  Binary discovery:
 $JARVIS_AGENT_DESKTOP_BIN, vendored vendor/agent-desktop/,
 then PATH.  $JARVIS_DESKTOP_SUBSTRATE=pywinauto disables;
 =agent-desktop makes absence an error instead of fallback.
+$JARVIS_REQUIRE_AGENT_DESKTOP=1 likewise requires the
+substrate (CI/proof lanes): absence or wrong version is an
+error, never a silent pywinauto fallback.
 """
 from __future__ import annotations
 
@@ -27,6 +30,8 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
+
+from friday.exc_note import exc_note
 
 PINNED_VERSION = "1.4.1"
 _REF_RE = re.compile(r"^@[A-Za-z0-9_-]+:e\d+$")
@@ -41,6 +46,10 @@ class AgentDesktopError(RuntimeError):
 
     @property
     def not_delivered(self):
+        # A contradictory "unsafe" disposition always wins:
+        # retrying a possibly-landed action can double-deliver.
+        if self.retry == "unsafe":
+            return False
         return self.retry == "safe" or self.code in (
             "STALE_REF", "AMBIGUOUS_TARGET", "INVALID_ARGS",
             "APP_NOT_FOUND", "WINDOW_NOT_FOUND")
@@ -51,6 +60,20 @@ def find_binary(env=None, root=None):
     explicit = str(env.get("JARVIS_AGENT_DESKTOP_BIN") or "").strip()
     if explicit:
         return explicit if Path(explicit).is_file() else None
+    # Trial-harness spelling (executor_core
+    # SUBSTRATE_ENV_OVERRIDES): same relocation, basename-
+    # fenced so it cannot point JARVIS at another program,
+    # and a rejected override never falls back to PATH.
+    override = str(
+        env.get("JARVIS_AGENT_DESKTOP_PATH") or "").strip()
+    if override:
+        base = Path(override).name.lower()
+        if base in ("agent-desktop", "agent-desktop.exe",
+                    "agent-desktop.cmd") and \
+                "\n" not in override and \
+                Path(override).is_file():
+            return override
+        return None
     root = Path(root) if root else Path(__file__).resolve().parents[2]
     names = (["agent-desktop-win32-x64.exe", "agent-desktop.exe"]
              if sys.platform == "win32" else ["agent-desktop"])
@@ -112,6 +135,9 @@ class AgentDesktopClient:
                 raise AgentDesktopError(
                     "BAD_ENVELOPE", "ok with nonzero exit")
             return env.get("data")
+        if code in (0, None):
+            raise AgentDesktopError(
+                "BAD_ENVELOPE", "error envelope with zero exit")
         err = env.get("error") if isinstance(
             env.get("error"), dict) else {}
         disp = err.get("disposition") if isinstance(
@@ -198,43 +224,61 @@ class AgentDesktopClient:
         self.ensure_pinned()
         direction = direction if direction in (
             "up", "down", "left", "right") else "down"
-        amount = max(1, min(50, int(amount or 3)))
+        if isinstance(amount, bool) or not isinstance(
+                amount, (int, float)) or amount != amount:
+            raise AgentDesktopError("INVALID_ARGS", "bad amount")
+        amount = max(1, min(50, int(amount)))
         return self.call("scroll", self._ref(ref),
                          "--direction", direction,
                          "--amount", str(amount))
 
 
-def _walk(node, out, cap=800):
-    if len(out) >= cap:
-        return True
+def _walk(data, out, cap=800, max_depth=64):
+    """Iterative walk: hostile nesting cannot exhaust the stack.
+
+    Truncated is honest: only when elements/depth were actually
+    dropped, never merely for landing exactly on the cap."""
     truncated = False
-    if isinstance(node, list):
-        for item in node:
-            truncated = _walk(item, out, cap) or truncated
-        return truncated
-    if not isinstance(node, dict):
-        return False
-    ref = node.get("ref_id") or node.get("ref")
-    if isinstance(ref, str) and _REF_RE.match(ref):
-        out.append(node)
-    for key in ("children", "elements", "tree", "nodes"):
-        child = node.get(key)
-        if isinstance(child, (list, dict)):
-            truncated = _walk(child, out, cap) or truncated
-    return truncated or len(out) >= cap
+    stack = [(data, 0)]
+    while stack:
+        node, depth = stack.pop()
+        if depth > max_depth:
+            truncated = True
+            continue
+        if isinstance(node, list):
+            stack.extend((item, depth + 1)
+                         for item in reversed(node))
+            continue
+        if not isinstance(node, dict):
+            continue
+        ref = node.get("ref_id") or node.get("ref")
+        if isinstance(ref, str) and _REF_RE.match(ref):
+            if len(out) >= cap:
+                truncated = True
+            else:
+                out.append(node)
+        for key in ("nodes", "tree", "elements", "children"):
+            child = node.get(key)
+            if isinstance(child, (list, dict)):
+                stack.append((child, depth + 1))
+    return truncated
 
 
 def snapshot_elements(data):
-    """(raw element dicts, truncated) from any snapshot shape."""
+    """(raw element dicts, truncated) from any snapshot shape.
+
+    A ref claimed by two rows is ambiguous: drop every twin
+    rather than first-wins clicking a guessed identity."""
     out = []
     truncated = _walk(data, out)
-    seen, unique = set(), []
+    counts = {}
     for row in out:
         ref = row.get("ref_id") or row.get("ref")
-        if ref in seen:
-            continue
-        seen.add(ref)
-        unique.append(row)
+        counts[ref] = counts.get(ref, 0) + 1
+    unique = [row for row in out
+              if counts[row.get("ref_id") or row.get("ref")] == 1]
+    if len(unique) != len(out):
+        truncated = True
     return unique, truncated
 
 
@@ -252,10 +296,18 @@ class AgentDesktopSurface:
                    or "auto").strip().lower()
         self._mode = mode if mode in (
             "auto", "agent-desktop", "pywinauto") else "auto"
+        if str(env.get("JARVIS_REQUIRE_AGENT_DESKTOP")
+               or "").strip() == "1":
+            # Required-substrate lane: a missing/wrong binary
+            # must surface, not degrade silently to fallback.
+            self._mode = "agent-desktop"
         self._client = client or AgentDesktopClient()
         self.substrate = "pywinauto"
         self.last_substrate_error = ""
         self._window_id = ""
+        # Refs from the latest successful agent-desktop observe
+        # only; a fallback/unexpected screen invalidates them.
+        self._live_refs = frozenset()
 
     def __getattr__(self, item):
         return getattr(self.__dict__["_fallback"], item)
@@ -265,6 +317,8 @@ class AgentDesktopSurface:
 
     def observe(self):
         if not self._enabled():
+            self._live_refs = frozenset()
+            self.substrate = "pywinauto"
             if self._mode == "agent-desktop":
                 raise AgentDesktopError(
                     "NOT_INSTALLED", "required substrate missing")
@@ -274,27 +328,64 @@ class AgentDesktopSurface:
             windows = self._client.list_windows()
             accessible = [w for w in windows
                           if w.get("accessible") is not False
-                          and w.get("id")]
+                          and isinstance(w.get("id"),
+                                         (str, int))
+                          and not isinstance(w.get("id"), bool)
+                          and str(w.get("id"))]
             if not accessible:
                 raise AgentDesktopError(
                     "WINDOW_NOT_FOUND", "no accessible window")
-            win = next((w for w in accessible
-                        if w.get("is_focused") is True),
-                       accessible[0])
+            focused = [w for w in accessible
+                       if w.get("is_focused") is True]
+            if len(focused) == 1:
+                win = focused[0]
+            elif not focused and len(accessible) == 1:
+                win = accessible[0]
+            else:
+                # Unexpected screen: never guess which window
+                # the user is looking at.
+                raise AgentDesktopError(
+                    "AMBIGUOUS_TARGET",
+                    "focused window is ambiguous")
             self._window_id = str(win["id"])[:128]
             data = self._client.snapshot(window_id=self._window_id)
+            if isinstance(data, dict):
+                got = data.get("window_id", data.get("windowId"))
+                if got is not None and str(got) != self._window_id:
+                    raise AgentDesktopError(
+                        "AMBIGUOUS_TARGET",
+                        "snapshot is for another window")
             rows, truncated = snapshot_elements(data)
+            if not rows:
+                raise AgentDesktopError(
+                    "WINDOW_NOT_FOUND",
+                    "empty snapshot is not a blank screen")
+            def _text(v, cap):
+                # Only real text/numbers are identity; a dict or
+                # list stringified would fabricate a label.
+                if isinstance(v, str):
+                    return v[:cap]
+                if isinstance(v, (int, float)) and not isinstance(
+                        v, bool) and v == v:
+                    return str(v)[:cap]
+                return ""
+
             elements = []
             for row in rows:
-                role = str(row.get("role") or row.get("type")
-                           or "")[:128]
-                name = str(row.get("name") or row.get("title")
-                           or row.get("label") or "")[:1000]
-                password = bool(row.get("is_password")
-                                or row.get("password")
-                                or "password" in role.lower())
-                value = "" if password else str(
-                    row.get("value") or "")[:2000]
+                role = _text(row.get("role") or row.get("type"),
+                             128)
+                name = _text(row.get("name") or row.get("title")
+                             or row.get("label"), 1000)
+                secret = bool(
+                    row.get("is_password") is True
+                    or row.get("password") is True
+                    or re.search(
+                        r"(?i)\b(password|passcode|pin code|otp|"
+                        r"one[- ]time code|secret)\b",
+                        f"{role} {name}"))
+                value = "" if secret else _text(
+                    row.get("value"), 2000)
+                text = "" if secret else _text(row.get("text"), 2000)
                 bounds = row.get("bounds") or row.get("rect")
                 if isinstance(bounds, dict):
                     bounds = (bounds.get("x"), bounds.get("y"),
@@ -306,13 +397,17 @@ class AgentDesktopSurface:
                             and not isinstance(v, bool)
                             for v in bounds)):
                     bounds = None
+                # Strict bools: "false"/"true" strings or other
+                # corrupt spellings never enable a control.
+                enabled = (
+                    row.get("enabled", True) is True
+                    and row.get("disabled", False) is False)
                 elements.append(Element(
                     ref=str(row.get("ref_id") or row.get("ref")),
                     role=role, name=name,
-                    text=str(row.get("text") or "")[:2000],
+                    text=text,
                     value=value,
-                    enabled=row.get("enabled") is not False
-                    and row.get("disabled") is not True,
+                    enabled=enabled,
                     bounds=tuple(bounds) if bounds else None,
                     attrs={"agent_desktop_ref":
                            str(row.get("ref_id")
@@ -320,18 +415,20 @@ class AgentDesktopSurface:
                            "substrate": "agent-desktop"}))
             self.substrate = "agent-desktop"
             self.last_substrate_error = ""
+            self._live_refs = frozenset(e.ref for e in elements)
             return Observation(
                 surface="desktop",
-                title=str(win.get("title") or "")[:1024],
-                url=str(win.get("app_name") or win.get("app")
-                        or "")[:4096],
+                title=_text(win.get("title"), 1024),
+                url=_text(win.get("app_name") or win.get("app"),
+                          4096),
                 elements=tuple(elements), source="uia",
                 truncated=truncated, total_seen=len(rows),
-                process=str(win.get("app_name") or "")[:256])
+                process=_text(win.get("app_name"), 256))
         except Exception as exc:  # noqa: BLE001 - fallback lane
-            self.last_substrate_error = (
-                f"{type(exc).__name__}: {exc}")[:400]
+            self.last_substrate_error = exc_note(
+                exc, limit=400)
             self.substrate = "pywinauto"
+            self._live_refs = frozenset()
             if self._mode == "agent-desktop":
                 raise
             return self._fallback.observe()
@@ -345,8 +442,21 @@ class AgentDesktopSurface:
                 return ref
         return ""
 
-    def click(self, element):
+    def _live_ref(self, element):
         ref = self._ad_ref(element)
+        if not ref:
+            return ""
+        if (self.substrate != "agent-desktop"
+                or ref not in self._live_refs):
+            # Element from an older/unexpected screen: refuse
+            # so the executor re-observes and replans.
+            raise AgentDesktopError(
+                "STALE_REF", "ref not in latest observation",
+                retry="safe")
+        return ref
+
+    def click(self, element):
+        ref = self._live_ref(element)
         if ref and self._enabled():
             # Stale/ambiguous raises: executor re-observes and
             # replans; never blind-fallback-click a twin.
@@ -359,7 +469,7 @@ class AgentDesktopSurface:
         from friday.human.surfaces import _refuse_submit_keys
         _refuse_submit_keys(str(text or ""), allow_submit_keys,
                             "agent-desktop field")
-        ref = self._ad_ref(element) if element is not None else ""
+        ref = self._live_ref(element) if element is not None else ""
         if ref and self._enabled():
             self._client.type_text(ref, str(text or ""))
             return
@@ -374,7 +484,7 @@ class AgentDesktopSurface:
             except AgentDesktopError as exc:
                 if not exc.not_delivered:
                     raise
-                self.last_substrate_error = str(exc)[:400]
+                self.last_substrate_error = exc_note(exc, limit=400)
         return self._fallback.press_key(key)
 
     def scroll(self, direction="down", amount=3):
@@ -393,8 +503,9 @@ class AgentDesktopSurface:
         base = ""
         try:
             base = str(self._fallback.status())
-        except Exception:  # noqa: BLE001
-            base = "desktop"
+        except Exception as exc:  # noqa: BLE001
+            base = ("desktop (fallback status unreadable: "
+                    + exc_note(exc, limit=200) + ")")
         return (f"{base}; substrate={self.substrate}"
                 + (f" ({self.last_substrate_error})"
                    if self.last_substrate_error else ""))

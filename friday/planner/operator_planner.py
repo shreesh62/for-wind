@@ -102,6 +102,29 @@ def _terminal_goal_text(text: str) -> str:
     return out
 
 
+def _unbalanced_quotes(command: str) -> bool:
+    """True when a command string ends inside a quote.
+
+    Backslash escapes the next character outside single
+    quotes (the POSIX shape these command strings use);
+    inside single quotes nothing escapes.  Balanced quoted
+    separators ("a;b", 'my folder') are exact and pass."""
+    quote = ""
+    escaped = False
+    for ch in command:
+        if escaped:
+            escaped = False
+            continue
+        if ch == "\\" and quote != "'":
+            escaped = True
+        elif quote:
+            if ch == quote:
+                quote = ""
+        elif ch in ("'", '"'):
+            quote = ch
+    return bool(quote)
+
+
 @dataclass
 class OperatorStep:
     """A single step in an operator plan.
@@ -429,6 +452,16 @@ class OperatorPlanner:
             # binding. Target/desc are redacted for display;
             # parameters are the execution binding itself.
             cap, target, desc = _entry[0], _entry[1], _entry[2]
+            if cap == ToolCapability.RUN_COMMAND and \
+                    _unbalanced_quotes(str(target)):
+                # An unclosed quote is not a command
+                # (crazy359): running it would let the shell
+                # regroup the rest of the line into an
+                # argument nobody asked for.  Drop the step
+                # and say the plan is incomplete; quoted
+                # separators with balanced quotes stay exact.
+                plan.incomplete = True
+                continue
             _params = _entry[3] if len(_entry) > 3 else {}
             if not isinstance(_params, dict):
                 _params = {}

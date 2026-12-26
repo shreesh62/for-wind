@@ -142,6 +142,13 @@ TOGGLE_ALIASES = {
     "ratri mode": "night_light",
     "hawai mode": "airplane_mode",
     "रात्री मोड": "night_light",
+    # Round14 spoken identities (crazy358).
+    "ratricha mode": "night_light",
+    "andhar theme": "dark_mode",
+    "suchana mode": "do_not_disturb",
+    "रात्री प्रकाश": "night_light",
+    "अंधार थीम": "dark_mode",
+    "सूचना मोड": "do_not_disturb",
 }
 
 

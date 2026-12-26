@@ -33,6 +33,7 @@ from friday.human.executor_core import validate_capability_steps
 
 import logging as _logging
 import time as _time
+from friday.exc_note import exc_note
 
 _log = _logging.getLogger("jarvis.legacy_fallback")
 
@@ -1684,7 +1685,7 @@ class GoalExecutor:
                         ".toml", ""):
                 try:
                     with open(_real_path, encoding="utf-8",
-                              errors="strict") as _fh:
+                              errors="strict", newline="") as _fh:
                         _disk = _fh.read()
                 except (OSError, UnicodeDecodeError) as exc:
                     return ("File creation failed: created "
@@ -1733,7 +1734,7 @@ class GoalExecutor:
                     ".txt", ".md", ".log", ".json", ""):
                 try:
                     with open(_edit_path, encoding="utf-8",
-                              errors="strict") as _fh:
+                              errors="strict", newline="") as _fh:
                         _disk = _fh.read()
                 except (OSError, UnicodeDecodeError) as exc:
                     return ("File edit failed/unverified: "
@@ -2999,7 +3000,7 @@ class GoalExecutor:
                 return (f"[Generation failed: "
                         f"{type(exc).__name__}; gathered "
                         f"information only]\n" + ctx.combined_info)
-            return (f"[Generation error: {type(exc).__name__}]")
+            return f"[Generation error: {exc_note(exc)}]"
 
     def _verify_goal(self, goal: str, ctx: ExecutionContext) -> bool:
         """Verify the goal was meaningfully completed.

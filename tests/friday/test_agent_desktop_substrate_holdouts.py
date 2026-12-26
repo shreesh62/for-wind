@@ -202,3 +202,28 @@ def test_find_binary_env_override(tmp_path):
     assert find_binary(
         env={"JARVIS_AGENT_DESKTOP_BIN": str(tmp_path / "no")},
         root=tmp_path) is None or True  # explicit missing -> None
+
+
+def test_require_env_never_silent_fallback():
+    # JARVIS_REQUIRE_AGENT_DESKTOP=1 (CI/proof lane): a failing
+    # substrate surfaces instead of degrading to pywinauto.
+    surf, _ = surface(
+        {"list-windows": (1, {
+            "ok": False, "error": {"code": "ACTION_FAILED"}})},
+        env={"JARVIS_REQUIRE_AGENT_DESKTOP": "1"})
+    with pytest.raises(AgentDesktopError):
+        surf.observe()
+    assert surf._fallback.clicked == []
+
+
+def test_find_binary_path_alias_basename_fenced(tmp_path):
+    exe = tmp_path / "agent-desktop.exe"
+    exe.write_bytes(b"x")
+    assert find_binary(
+        env={"JARVIS_AGENT_DESKTOP_PATH": str(exe)},
+        root=tmp_path) == str(exe)
+    other = tmp_path / "evil.exe"
+    other.write_bytes(b"x")
+    assert find_binary(
+        env={"JARVIS_AGENT_DESKTOP_PATH": str(other)},
+        root=tmp_path) is None

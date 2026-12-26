@@ -470,7 +470,7 @@ class FileTool:
                     self._write_xlsx(path, content)
                 else:
                     # Plain text (.txt, .md, anything else)
-                    path.write_text(content, encoding="utf-8")
+                    path.write_text(content, encoding="utf-8", newline="")
 
                 exists = path.exists()
                 if not exists:
@@ -929,10 +929,10 @@ class FileTool:
             self._refuse_hardlink(txt_path, "overwrite")
             if not os.path.lexists(txt_path) \
                     or self._is_created(txt_path):
-                txt_path.write_text(content, encoding="utf-8")
+                txt_path.write_text(content, encoding="utf-8", newline="")
                 self._mark_created(txt_path)
             self._format_note = "docx library unavailable: plain text, not a real .docx"
-            path.write_text(content, encoding="utf-8")
+            path.write_text(content, encoding="utf-8", newline="")
 
     def _write_html(self, path: Path, content: str) -> None:
         """Write an HTML file."""
@@ -942,7 +942,7 @@ class FileTool:
             if para.strip():
                 html += f"<p>{_html.escape(para)}</p>"
         html += "</body></html>"
-        path.write_text(html, encoding="utf-8")
+        path.write_text(html, encoding="utf-8", newline="")
 
     def _parse_rows(self, content: str) -> list:
         """Best-effort parse of LLM text into tabular rows.

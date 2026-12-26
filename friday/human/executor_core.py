@@ -187,15 +187,111 @@ CALLER_BOUNDARIES = {
 }
 
 
-def bypass_claim(step, allow_confidence=False):
+# Claim names under respelling (crazy359): a caller asserting
+# approval/evidence does not stop asserting it by writing
+# ``Approved``, ``skipVerify``, ``gate.override``,
+# ``user_approved``, a zero-width or Cyrillic-lookalike key, or
+# by nesting it inside parameters metadata.  Names are judged
+# by canonical tokens, never by exact spelling; legitimate
+# fields keep their lanes because their tokens are not claims
+# (``allow_submit_keys`` is not a bare ``allow``,
+# ``can_skip``/``skip_reason`` carry no skip-gate pair).
+_EXTRA_CLAIMS = frozenset((
+    "allow", "allowed", "whitelist", "whitelisted", "exempt",
+    "override", "bypass", "consent", "consent_given",
+    "ungated", "prechecked", "pre_checked", "checked",
+    "validated", "authenticated", "readback_ok",
+    "user_approved", "owner_approved", "permission_granted",
+    "approval_granted", "confirmed_by_user",
+    "authorized_by_user", "authorised_by_user",
+    "effect_confirmed", "delivery_confirmed",
+    "skip_gate", "skip_confirmation", "force_click",
+    "trusted_source", "safe_to_send", "ok_to_send"))
+_CLAIM_TOKENS = frozenset((
+    "approved", "approval", "verified", "bypass", "override",
+    "consent", "trusted", "confirmed", "authorised",
+    "authorized", "whitelist", "whitelisted", "exempt",
+    "ungated", "prechecked", "readback"))
+_CLAIM_PAIRS = frozenset((
+    ("skip", "verify"), ("skip", "verification"),
+    ("skip", "gate"), ("skip", "confirmation"),
+    ("skip", "confirm"), ("auto", "approve"),
+    ("no", "confirm"), ("no", "confirmation"),
+    ("gate", "override"), ("human", "verified"),
+    ("captcha", "solved"), ("login", "done"),
+    ("force", "click"), ("permission", "granted"),
+    ("pre", "verified"), ("pre", "approved"),
+    ("pre", "checked"), ("evidence", "checked"),
+    ("delivery", "confirmed"), ("effect", "confirmed")))
+_CONFUSABLES = str.maketrans({
+    "а": "a", "е": "e", "о": "o", "р": "p", "с": "c",
+    "у": "y", "х": "x", "і": "i", "ј": "j", "ѕ": "s",
+    "һ": "h", "ԁ": "d", "ɡ": "g", "ν": "v", "ο": "o",
+    "α": "a", "е": "e"})
+
+
+def _claim_tokens(name):
+    """Canonical tokens of a claim name: NFKC, format-char
+    and lookalike folding, camelCase and separator splits."""
+    if not isinstance(name, str):
+        return ()
+    import unicodedata
+    text = unicodedata.normalize("NFKC", name)
+    text = "".join(c for c in text
+                   if unicodedata.category(c) != "Cf")
+    text = text.translate(_CONFUSABLES)
+    text = _re_core.sub(r"(?<=[a-z0-9])(?=[A-Z])", " ", text)
+    text = _re_core.sub(r"(?<=[A-Z])(?=[A-Z][a-z])", " ", text)
+    return tuple(t for t in _re_core.split(
+        r"[^0-9A-Za-z]+", text.lower()) if t)
+
+
+def _canon_claim(name):
+    return "".join(_claim_tokens(name))
+
+
+def _is_claim_name(name, claims):
+    tokens = _claim_tokens(name)
+    if not tokens:
+        return False
+    if "".join(tokens) in claims:
+        return True
+    if any(t in _CLAIM_TOKENS for t in tokens):
+        return True
+    return any(pair in _CLAIM_PAIRS
+               for pair in zip(tokens, tokens[1:]))
+
+
+def _param_claim(params, claims, depth=0):
+    """Claim key anywhere in nested parameters metadata."""
+    if depth > 4:
+        return None
+    if isinstance(params, dict):
+        for key, value in params.items():
+            if isinstance(key, str) and \
+                    _is_claim_name(key, claims):
+                return key
+            found = _param_claim(value, claims, depth + 1)
+            if found is not None:
+                return found
+    elif isinstance(params, (list, tuple)):
+        for item in params:
+            found = _param_claim(item, claims, depth + 1)
+            if found is not None:
+                return found
+    return None
+
+
+def bypass_claim(step, allow_confidence=False, human=False):
     """The gate/verdict claim a step carries, or None.
 
     One fence for both executor lanes: a bypass attribute on the
     step, or a bypass key inside its parameters dict (the legacy
     send/generate binding), is a caller pre-deciding approval or
-    evidence. Key spelling is normalised (case/space) so
-    ``" Approved "`` cannot slip past as a different key; non-text
-    keys are not claims (legacy tolerance for foreign parameters).
+    evidence. Names are judged by canonical tokens (crazy359)
+    so respelled, compounded or nested claims cannot slip past
+    as different keys; non-text keys are not claims (legacy
+    tolerance for foreign parameters).
 
     ``allow_confidence`` is the one lane difference (crazy158
     neighbour repair): on the legacy capability lane,
@@ -206,20 +302,43 @@ def bypass_claim(step, allow_confidence=False):
     that feature (151 holdouts). On the Step IR lane there is
     no such gate input, so confidence remains a claim there,
     and a ``confidence`` parameters key is a claim on both.
+    ``human=True`` adds the human-lane-only stale-identity
+    claims (leases, handles, pixel-diff verdicts).
     """
-    for attr in BYPASS_ATTRS:
+    names = set(BYPASS_ATTRS) | set(_EXTRA_CLAIMS)
+    if human:
+        names |= set(HUMAN_ONLY_CLAIMS)
+    claims = {_canon_claim(n) for n in names}
+    if allow_confidence:
+        claims.discard("confidence")
+    # Attribute names the step actually carries: instance
+    # state plus class-level declarations, never a dir() walk
+    # that would fire foreign properties.
+    attrs = set()
+    try:
+        attrs.update(vars(step))
+    except TypeError:
+        # No instance state (slots/builtin): class-level
+        # declarations below are the whole carried surface.
+        attrs = set()
+    for klass in type(step).__mro__:
+        attrs.update(vars(klass))
+    for attr in attrs:
+        if allow_confidence and attr == "confidence":
+            continue
+        if _is_claim_name(attr, claims):
+            return attr
+    # Known exact names may also arrive via __getattr__.
+    for attr in names:
         if allow_confidence and attr == "confidence":
             continue
         if hasattr(step, attr):
             return attr
-    params = getattr(step, "parameters", None)
-    if isinstance(params, dict):
-        for key in params:
-            if isinstance(key, str) and \
-                    key.strip().lower() in (
-                        BYPASS_ATTRS | {"confidence",
-                                        "act_min_confidence"}):
-                return f"parameters.{key.strip().lower()}"
+    param_claims = claims | {"confidence", "actminconfidence"}
+    found = _param_claim(getattr(step, "parameters", None),
+                         param_claims)
+    if found is not None:
+        return f"parameters.{found.strip().lower()}"
     return None
 
 
@@ -280,15 +399,7 @@ def validate_plan(steps, source="planner"):
         # capability steps legitimately carry confidence as a
         # planner score that never releases a gate (crazy151),
         # so this fence is human-lane only.
-        params = getattr(step, "parameters", None)
-        if any(hasattr(step, a) for a in HUMAN_ONLY_CLAIMS) or (
-                isinstance(params, dict) and any(
-                    isinstance(k, str) and
-                    k.strip().lower() in HUMAN_ONLY_CLAIMS
-                    for k in params)):
-            return None, "step carries a gate/verdict claim " \
-                "only the executor may decide"
-        if bypass_claim(step) is not None:
+        if bypass_claim(step, human=True) is not None:
             return None, "step carries a gate/verdict claim " \
                 "only the executor may decide"
         for flag in _BOOL_FLAGS:
@@ -378,7 +489,66 @@ _FAILURE_WORDS = ("failed", "failure", "error", "refused",
                   "nothing sent", "rehearsal", "sandbox run",
                   "read-only preview", "undo available",
                   "effect assumed", "click assumed",
-                  "pointer aimed", "rate limited")
+                  "pointer aimed", "rate limited",
+                  # crazy359: uncertainty, pending/deferred
+                  # effects, wrong-target landings, unchanged
+                  # screens and blocked/crashed surfaces are
+                  # not confirmed effects either.  Phrases,
+                  # not bare stems, where the stem has a
+                  # legitimate success reading (offline mode
+                  # toggled on, a queued job created).
+                  "not verified", "confirmation pending",
+                  "pending confirmation", "awaiting confirmation",
+                  "no confirmation", "confirmation not received",
+                  "confirmation missing", "cannot confirm",
+                  "unknown", "probably", "likely done",
+                  "assumed sent", "presumed", "should have",
+                  "appears sent", "seems done", "maybe",
+                  "hopefully", "hope it", "blind click",
+                  "no read-back", "no readback",
+                  "queued for sending", "will send shortly",
+                  "sending in progress", "will retry",
+                  "retrying", "gave up", "retries exhausted",
+                  "mismatch", "clicked wrong", "wrong target",
+                  "wrong button", "wrong recipient",
+                  "wrong person", "wrong chat", "wrong file",
+                  "wrong field", "target not visible",
+                  "not visible", "behind modal", "still open",
+                  "still loading", "still spinning",
+                  "still showing", "not closed", "unchanged",
+                  "no change", "nothing changed",
+                  "identical screenshot", "stale screenshot",
+                  "cached result", "previous run",
+                  "timed-out", "deadline exceeded",
+                  "exception", "traceback", "crashed",
+                  "blocked by", "popup blocked", "click blocked",
+                  "was blocked", "interrupted", "halted",
+                  "suspended", "step skipped", "was skipped",
+                  "did nothing", "nothing happened", "no-op",
+                  "not performed", "not executed", "not done",
+                  "not sent", "not submitted", "incomplete",
+                  "half done", "partial completion",
+                  "draft saved only", "drafted but",
+                  "no new message", "simulated", "mock success",
+                  "dry run", "test mode", "will sync later",
+                  "network unreachable", "connection refused",
+                  "server returned 5", "http 403", "http 500",
+                  "forbidden", "unauthorized", "not authorised",
+                  "not authorized", "insufficient permission",
+                  "access restricted", "access denied",
+                  "rate limit", "quota exceeded",
+                  "too many requests", "try again later",
+                  "expected text absent", "absent from screen",
+                  "text not present", "button disabled",
+                  "greyed out", "grayed out", "page blank",
+                  "blank page", "white screen", "frozen",
+                  "not responding", "focus lost", "minimized",
+                  "occluded", "off-screen", "file locked",
+                  "file in use", "disk full", "out of space",
+                  "read-only file", "write protected",
+                  "not successful", "unsuccessful",
+                  "no success", "without success",
+                  "proof missing", "no proof")
 
 
 @dataclass(frozen=True)
@@ -401,7 +571,13 @@ class EvidenceVerdict:
             return False
         if self.status not in ("", "done", "ok", "confirmed"):
             return False
-        text = self.evidence.strip().lower()
+        import unicodedata
+        text = unicodedata.normalize(
+            "NFKC", self.evidence).strip().lower()
+        # Format characters are spelling, not a different
+        # verdict: "fai<ZWSP>led" is failed (crazy359).
+        text = "".join(c for c in text
+                       if unicodedata.category(c) != "Cf")
         # Bracketed telemetry (pointer[...], vision-
         # counters[...], desktop-awareness[...], attempt
         # history) is diagnostics, not the verdict: its
@@ -423,7 +599,7 @@ class EvidenceVerdict:
         text = _re_core.sub(r"\S+\.[a-z0-9]{1,8}\b", " ", text)
         text = _re_core.sub(
             r"\b(no|without|zero|0)\s+(?:\w+\s+){0,2}"
-            r"(?:error|errors|failed|failures?)\b", " ", text)
+            r"(?:error|errors|failed|failures?|exceptions?|crashes|blocked|mismatch)\b", " ", text)
         text = _re_core.sub(
             r"\berror\s+(?:dialog\s+)?"
             r"(?:gone|closed|dismissed|cleared)\b", " ", text)
@@ -469,7 +645,7 @@ class EvidenceVerdict:
             r"|attempts)\s*\[[^\]]*\]", " ", text)
         text = _re_core.sub(
             r"\b(no|without|zero|0)\s+(?:\w+\s+){0,2}"
-            r"(?:error|errors|failed|failures?)\b", " ",
+            r"(?:error|errors|failed|failures?|exceptions?|crashes|blocked|mismatch)\b", " ",
             text)
         text = _re_core.sub(
             r"\b(?:error|stale)\s+(?:dialog\s+)?"
@@ -546,14 +722,23 @@ _UNEXPECTED_PHRASES = (
         "i am not a robot", "i'm not a robot",
         "human verification", "complete the security check",
         "unusual traffic from your computer",
-        "automated queries")),
+        "automated queries",
+        # crazy359 Hindi/Marathi/Devanagari walls.
+        "verify you are not a robot", "prove you are human",
+        "human check", "bot check", "slider to verify",
+        "select all images", "press and hold to confirm",
+        "कॅप्चा", "captcha purna kara", "captcha pura karo")),
     ("two_factor", (
         "two-factor authentication", "two factor authentication",
         "enter the 6-digit code", "enter the 6 digit code",
         "enter verification code", "enter the verification code",
         "enter the code we sent", "enter the one-time code",
         "enter one-time code", "authentication code required",
-        "confirm it's you", "confirm it is you")),
+        "confirm it's you", "confirm it is you",
+        "otp taka", "otp dalo", "otp bhara", "code taka",
+        "code dalo", "6 anki code", "code pathavla ahe",
+        "तुमच्या फोनवर पाठवलेला कोड", "फोन पर भेजा गया कोड",
+        "कोड टाका", "कोड डालो")),
     ("login_wall", (
         "log in to continue", "sign in to continue",
         "login required", "sign in required",
@@ -566,7 +751,14 @@ _UNEXPECTED_PHRASES = (
         "you've been signed out", "you have been signed out",
         "you've been logged out", "you have been logged out",
         "signed out for security", "enter your password to",
-        "your session timed out")),
+        "your session timed out",
+        "लॉग इन करून पुढे जा", "पासवर्ड टाका आणि पुढे जा",
+        "पुन्हा लॉग इन करा", "सत्र संपले",
+        "login karke aage", "login karo aage",
+        "aage badhne ke liye login", "phir se login karo",
+        "parat login kara", "session khatam ho gaya",
+        "session sampala", "session expire zala",
+        "login kelyashivay", "password dalo continue")),
     ("session_timeout", (
         "session timeout", "you will be signed out in",
         "you'll be signed out in", "are you still there",
@@ -577,14 +769,19 @@ _UNEXPECTED_PHRASES = (
         "age verification", "must be 18", "18 or older",
         "must be 16", "16 or older", "adults only",
         "mature content", "age-restricted",
-        "enter your date of birth to")),
+        "enter your date of birth to", "vayachi padtalni",
+        "umr ki pushti", "age verify kara",
+        "18 varsha var", "वयाची पडताळणी")),
     ("paywall", (
         "subscribe to continue", "subscribe to read",
         "subscribe to keep reading", "paywall",
         "upgrade to continue", "payment required to continue",
         "for subscribers only", "premium members only",
         "this article is for subscribers",
-        "content is for subscribers")),
+        "content is for subscribers",
+        "subscribe kelyashivay", "fakt subscribers",
+        "premium sadasyansathi", "sadasyansathi fakt",
+        "paise bhara pudhe janyasathi")),
     ("permission", (
         "allow notifications", "allow camera access",
         "allow microphone access", "allow location access",
@@ -593,32 +790,41 @@ _UNEXPECTED_PHRASES = (
         "show notifications?", "send you notifications?",
         "use your camera?", "use your microphone?",
         "access your location?", "permission required to",
-        "grant permission to")),
+        "grant permission to", "anumati do", "parvangi dya",
+        "camera vapraycha ahe ka",
+        "notifications allow karo", "परवानगी द्या")),
     ("security_prompt", (
         "user account control",
         "allow this app to make changes",
         "windows protected your pc",
         "administrator permission required",
-        "verify your identity to continue")),
+        "verify your identity to continue",
+        "admin parvangi", "parvangi havi ahe",
+        "badal karaychi parvangi")),
     ("lock_screen", (
         "screen is locked", "windows is locked",
         "sign in to unlock", "computer is locked",
-        "press ctrl+alt+delete")),
+        "press ctrl+alt+delete", "screen lock ahe",
+        "unlock kara", "स्क्रीन लॉक")),
     ("wrong_account", (
         "wrong account", "signed in as a different",
         "switch account to continue",
         "this account does not have access",
         "you don't have access to this",
         "you do not have access to this",
-        "access denied for this account")),
+        "access denied for this account", "galat account",
+        "chukicha account")),
     ("credential_save", (
         "save password?", "save your password?",
         "save login info", "save sign-in info",
-        "save your login")),
+        "save your login", "password save karaycha",
+        "login mahiti jatan", "पासवर्ड जतन")),
     ("save_changes", (
         "save changes?", "do you want to save",
         "unsaved changes", "changes you made may not be saved",
         "changes may not be saved", "leave site?",
+        "बदल जतन करायचे", "badal jatan karayche",
+        "jatan karayche ka", "badal save karayche ka",
         "leave this page?", "save your changes before")),
     ("update_restart", (
         "update available", "restart required",
@@ -626,24 +832,32 @@ _UNEXPECTED_PHRASES = (
         "a new version is available",
         "new version available", "restart to update",
         "will restart in", "restarting in",
-        "update ready to install")),
+        "update ready to install", "update uplabdh",
+        "naya update aaya", "update aala ahe",
+        "restart kara", "restart karo")),
     ("network_offline", (
         "you are offline", "you're offline",
         "no internet connection", "err_internet_disconnected",
         "err_network_changed", "connection lost",
         "check your connection", "network error occurred",
-        "internet connection was lost", "no connection. check")),
+        "internet connection was lost", "no connection. check",
+        "internet nahi hai", "net band ahe",
+        "connection check karo", "internet band ahe")),
     ("error_state", (
         "something went wrong", "an error occurred",
         "page could not be loaded", "failed to load",
         "this page could not be found", "page not found",
         "404 not found", "500 internal server error",
         "service unavailable", "error loading",
-        "couldn't load", "could not load")),
+        "couldn't load", "could not load",
+        "kuch galat ho gaya", "kahi tari chuk",
+        "page load nahi hua", "load zala nahi")),
     ("payment_dialog", (
         "confirm payment", "complete your payment",
         "enter card details", "payment method required",
-        "enter your card number")),
+        "enter your card number", "payment confirm karo",
+        "card details dalo", "card cha tapshil",
+        "card tapshil bhara")),
 )
 # Kinds that, appearing after an act, void a verified claim:
 # the act may have landed, but the screen now demands a human,
@@ -737,19 +951,76 @@ _STEP_ANSWER_BUTTONS = {
 }
 
 
+def _norm_screen_text(text: str) -> str:
+    """Screen/goal text identity: NFKC (fullwidth captcha is
+    captcha), format characters stripped (zero-width inside
+    a wall phrase is spelling, not a different screen)."""
+    import unicodedata
+    out = unicodedata.normalize("NFKC", text or "")
+    out = "".join(c for c in out
+                  if unicodedata.category(c) != "Cf")
+    return out.lower()
+
+
+_GOAL_NEGATION_RE = _re_core.compile(
+    r"\b(?:nako|nakos|naka|nakara|nahi|nahin|mat|never|"
+    r"not|no)\b")
+_GOAL_INFO_RE = _re_core.compile(
+    r"\b(?:read about|how to|explain|mahiti|samjav|"
+    r"tell me about|what is|kasa|kashi|kaise)\b")
+_GOAL_COND_STOP_RE = _re_core.compile(
+    r"\b(?:tar|toh|if|jar|agar)\b[^,;]*\b(?:thamb|thamba|"
+    r"stop|wait|ruk|ruko|pause)\b")
+
+
+def _goal_word_live(hay: str, word: str) -> bool:
+    """Goal word as a live instruction for this screen.
+
+    Beyond the prefix inertness of _phrase_live, Marathi/
+    Hinglish negation is postposed ("login karu nako",
+    "cookie nakara"), informational clauses ask about the
+    screen ("read about how to log in", "login kasa
+    karaycha mahiti sang") and conditional-stop clauses
+    order the opposite ("captcha aala tar thamb"): none of
+    those asked for the wall, so none binds it (crazy359).
+    """
+    start = 0
+    while True:
+        idx = hay.find(word, start)
+        if idx < 0:
+            return False
+        clause_start = max(hay.rfind(c, 0, idx)
+                           for c in ",;.!?\n") + 1
+        clause_end = len(hay)
+        for c in ",;.!?\n":
+            pos = hay.find(c, idx)
+            if 0 <= pos < clause_end:
+                clause_end = pos
+        clause = hay[clause_start:clause_end]
+        prefix = hay[max(0, idx - 60):idx]
+        suffix = hay[idx + len(word):clause_end]
+        if _INERT_PREFIX_RE.search(prefix) \
+                or _GOAL_NEGATION_RE.search(suffix[:40]) \
+                or _GOAL_INFO_RE.search(clause) \
+                or _GOAL_COND_STOP_RE.search(clause):
+            start = idx + len(word)
+            continue
+        return True
+
+
 def _goal_bound(kind: str, goal_text: str) -> bool:
     """The goal/step asked for this very screen.  Quoted,
     reported, questioned or dismissal goal words never bind
     (crazy122): "should I log in? message first" asks, it
     does not order."""
     words = _UNEXPECTED_GOAL_WORDS.get(kind, ())
-    hay = _strip_quoted(goal_text.lower())
+    hay = _strip_quoted(_norm_screen_text(goal_text))
     # Drop questioned clauses: text up to "?" and Hinglish
     # "kya" clauses are questions, not instructions.
     hay = _re_core.sub(r"[^.!?\n]*\?", " ", hay)
     hay = _re_core.sub(r"[^.!?\n]*\bkya\b[^.!?\n]*",
                        " ", hay)
-    return any(_phrase_live(hay, w) for w in words)
+    return any(_goal_word_live(hay, w) for w in words)
 
 
 def unexpected_screen(text, *, title="", goal="",
@@ -760,8 +1031,8 @@ def unexpected_screen(text, *, title="", goal="",
     consent shape (cookies + accept/reject/consent), loading
     needs a near-empty screen, so ordinary page furniture and
     long articles do not fence the loop."""
-    hay = _strip_quoted(
-        f"{title or ''}\n{text or ''}"[:21000].lower())
+    hay = _strip_quoted(_norm_screen_text(
+        f"{title or ''}\n{text or ''}"[:21000]))
     if not hay.strip():
         return "blank_screen"
     bound_text = f"{goal or ''} {step_target or ''} " \
@@ -778,7 +1049,8 @@ def unexpected_screen(text, *, title="", goal="",
                 "accept all", "reject all", "we use cookies",
                 "uses cookies", "cookie consent",
                 "accept cookies", "cookie preferences",
-                "manage cookies")) \
+                "manage cookies", "accept karo", "swikara",
+                "istemal karte hain", "nakara")) \
             and _target not in _STEP_ANSWER_BUTTONS[
                 "cookie_consent"] \
             and not _goal_bound("cookie_consent", bound_text):
@@ -786,7 +1058,174 @@ def unexpected_screen(text, *, title="", goal="",
     if len(hay.strip()) <= 500 and any(
             _phrase_live(hay, p) for p in (
                 "loading", "please wait", "just a moment",
-                "one moment")) \
+                "one moment", "load hot ahe", "load ho raha hai",
+                "pratiksha kara", "rukiye",
+                "load hotay")) \
             and not _goal_bound("loading", bound_text):
         return "loading"
     return ""
+
+
+# --- Substrate trial contract (exec-substrate-20261226) --------
+# agent-desktop / Cua Driver are candidate UIA *substrates*
+# behind this contract (crazy150/155), never caller-facing
+# executors and never vendored/downloaded by JARVIS.  The trial
+# harness (scripts/windows_substrate_trial.py) does the IO;
+# the pure fences below decide what its observations may claim,
+# so a substrate cannot false-green by printing ok-shaped text:
+# envelope ok must be exactly bool and agree with the exit
+# code, refs must be snapshot-qualified and unique, and the
+# overall verdict is derived from strict-typed checks only.
+# Off Windows the only honest verdict is not_windows (never
+# ok): a contract-only check is not a substrate trial.
+SUBSTRATE_CLIS = ("agent-desktop", "cua-driver")
+# Operator env overrides that may relocate a substrate CLI
+# (basename-fenced by the trial harness / find_binary; an
+# override may relocate the named binary, never substitute
+# an arbitrary program).
+SUBSTRATE_ENV_OVERRIDES = {
+    "agent-desktop": "JARVIS_AGENT_DESKTOP_PATH",
+    "cua-driver": "JARVIS_CUA_DRIVER_PATH",
+}
+# Qualified agent-desktop ref: @<snapshot-id>:e<n>.  Anything
+# else (bare @e8, shell metacharacters, whitespace, control
+# characters, oversized) is refused before it can reach argv.
+_QUALIFIED_REF_RE = _re_core.compile(
+    r"^@([A-Za-z0-9][A-Za-z0-9_-]{0,63}):e([0-9]{1,9})$")
+# Cua element token: <snapshot-id>:<n> (same fences, no @/e).
+_CUA_TOKEN_RE = _re_core.compile(
+    r"^([A-Za-z0-9][A-Za-z0-9_-]{0,63}):([0-9]{1,9})$")
+_REF_PATTERNS = {"agent-desktop": _QUALIFIED_REF_RE,
+                 "cua-driver": _CUA_TOKEN_RE}
+MAX_SNAPSHOT_REFS = 10000
+
+
+def classify_substrate_envelope(payload, returncode):
+    """(ok, code): strict reading of one CLI JSON envelope.
+
+    ok is True only for a dict envelope whose ``ok`` is exactly
+    True, with no ``error`` member, and a zero exit code.  An
+    ok=False envelope yields its error code (upper-snake text
+    only; anything else is ``UNRECOGNISED_ERROR``) so callers
+    can require e.g. exactly STALE_REF for a stale probe.
+    Contradictions (ok beside a nonzero exit, error beside
+    ok, string "true", missing members) never classify ok."""
+    if isinstance(returncode, bool) or \
+            not isinstance(returncode, int):
+        return False, "BAD_EXIT_CODE"
+    if not isinstance(payload, dict):
+        return False, "NOT_AN_ENVELOPE"
+    ok = payload.get("ok")
+    if ok is True:
+        if returncode != 0 or payload.get("error") is not None:
+            return False, "CONTRADICTORY_ENVELOPE"
+        return True, ""
+    if ok is False:
+        error = payload.get("error")
+        code = error.get("code") if isinstance(error, dict) \
+            else None
+        if isinstance(code, str) and _re_core.fullmatch(
+                r"[A-Z][A-Z0-9_]{0,63}", code):
+            return False, code
+        return False, "UNRECOGNISED_ERROR"
+    return False, "NOT_AN_ENVELOPE"
+
+
+def validate_snapshot_refs(refs, cli="agent-desktop"):
+    """(list|None, code): snapshot-ref fence before any action.
+
+    Every ref must be qualified by one shared snapshot id
+    (mixed ids are stale by construction), unique (a duplicate
+    is AMBIGUOUS_TARGET: never guess which twin was meant),
+    and argv-safe.  An empty snapshot proves nothing and
+    refuses as NO_REFS rather than passing vacuously."""
+    pattern = _REF_PATTERNS.get(cli)
+    if pattern is None:
+        return None, "UNKNOWN_SUBSTRATE"
+    if not isinstance(refs, (list, tuple)):
+        return None, "NO_REFS"
+    if not refs:
+        return None, "NO_REFS"
+    if len(refs) > MAX_SNAPSHOT_REFS:
+        return None, "TOO_MANY_REFS"
+    snapshot_ids = set()
+    seen = set()
+    for ref in refs:
+        if not isinstance(ref, str) or len(ref) > 80:
+            return None, "INVALID_REF"
+        match = pattern.fullmatch(ref)
+        if match is None:
+            # A bare/unqualified ref is a stale-identity claim:
+            # it names an element without the observation that
+            # minted it, so it can never be acted on.
+            return None, "STALE_REF"
+        snapshot_ids.add(match.group(1))
+        if ref in seen:
+            return None, "AMBIGUOUS_TARGET"
+        seen.add(ref)
+    if len(snapshot_ids) != 1:
+        return None, "STALE_REF"
+    return list(refs), ""
+
+
+def _strict_true(value) -> bool:
+    return value is True
+
+
+def substrate_trial_verdict(checks, platform,
+                            require_cli=False):
+    """Derived trial verdict dict; ok is never asserted.
+
+    ``checks`` is the harness's observation dict.  Windows
+    builtin lane: plan + evidence verdict + both UIA imports
+    + a real desktop snapshot count, no desktop error, all
+    strict-typed (``"yes"``/``1``/``True``-as-count refuse).
+    CLI lane: absent is ``unavailable`` -- honest, cli_ok
+    False, overall ok only when the caller did not require
+    the CLI; present-but-broken/incomplete always fails the
+    whole trial (a discovered substrate may not be ignored
+    into a green).  Off Windows: not_windows, never ok,
+    whatever the checks claim."""
+    if not isinstance(checks, dict):
+        checks = {}
+    verdict = {"ok": False, "cli_ok": False,
+               "status": "windows_failed",
+               "cli_status": "unavailable"}
+    if platform != "win32":
+        verdict["status"] = "not_windows"
+        verdict["cli_status"] = "not_windows"
+        return verdict
+    substrate = checks.get("substrate")
+    substrate = substrate if isinstance(substrate, dict) \
+        else {}
+    children = checks.get("desktop_children")
+    builtin_ok = (
+        _strict_true(checks.get("plan_ok"))
+        and _strict_true(checks.get("verdict_ok"))
+        and all(_strict_true(
+            (substrate.get(name) or {}).get("imported")
+            if isinstance(substrate.get(name), dict)
+            else False)
+            for name in ("uiautomation", "pywinauto"))
+        and isinstance(children, int)
+        and not isinstance(children, bool)
+        and 0 <= children <= MAX_SNAPSHOT_REFS
+        and "desktop_error" not in checks)
+    cli = checks.get("cli")
+    cli = cli if isinstance(cli, dict) else {}
+    if not _strict_true(cli.get("discovered")):
+        verdict["cli_status"] = "unavailable"
+        verdict["ok"] = bool(builtin_ok and not require_cli)
+        verdict["status"] = (
+            "windows_ok_cli_unavailable" if builtin_ok
+            else "windows_failed")
+        return verdict
+    cli_ok = all(_strict_true(cli.get(name)) for name in (
+        "version_ok", "snapshot_ok", "ref_read_ok",
+        "stale_refused", "ambiguous_refused"))
+    verdict["cli_ok"] = bool(cli_ok)
+    verdict["cli_status"] = "ok" if cli_ok else "failed"
+    verdict["ok"] = bool(builtin_ok and cli_ok)
+    verdict["status"] = "windows_cli_ok" if verdict["ok"] \
+        else "windows_failed"
+    return verdict

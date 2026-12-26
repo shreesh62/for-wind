@@ -183,7 +183,7 @@ def test_licence_claims_match_license_and_notice():
 
 def test_env_vars_named_in_current_docs_exist_in_code():
     code = ""
-    for base in ("friday", "jarvis", "packaging"):
+    for base in ("friday", "jarvis", "packaging", "scripts"):
         for p in (ROOT / base).rglob("*.py"):
             code += _text(p)
     # External tools' variables, not read by this codebase.
@@ -195,7 +195,7 @@ def test_env_vars_named_in_current_docs_exist_in_code():
                 continue
             assert name in code, (
                 f"{p.relative_to(ROOT)} names env var {name} "
-                "that no production code reads")
+                "that no shipped code reads")
 
 
 def test_nine_toggles_claim_matches_profile_model():

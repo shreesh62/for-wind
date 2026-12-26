@@ -1022,6 +1022,25 @@ def _exact_fold(name: str) -> str:
         "NFC", name).translate(_UNICODE_SPACES).lower()
 
 
+def _search_fold(name: str) -> str:
+    """Substring-search fold (crazy359): like _fold_name
+    plus compatibility spelling -- a fullwidth query
+    ("ｒｅｐｏｒｔ．pdf" from dictation/another keyboard)
+    searches the same name as its ASCII spelling, and
+    stray format characters in the query are padding.
+    Search only: exact identity and sibling-twin identity
+    keep their narrower folds, so a fullwidth twin on
+    disk is still a different file there.  ZWNJ/ZWJ are
+    kept: they are legal, meaning-bearing name characters
+    (crazy342), not padding."""
+    out = unicodedata.normalize("NFKC", name)
+    out = "".join(
+        c for c in out
+        if unicodedata.category(c) != "Cf"
+        or c in ("\u200c", "\u200d"))
+    return out.translate(_UNICODE_SPACES).casefold()
+
+
 def search_files(root, query, *, home=None, mode="name",
                  limit=100,
                  max_content_bytes=MAX_CONTENT_BYTES,
@@ -1051,7 +1070,7 @@ def search_files(root, query, *, home=None, mode="name",
     # Unicode identity (crazy214): an NFC query is the same
     # name/content as its NFD spelling on disk, exactly as
     # sibling-twin identity already folds both.
-    needle = _fold_name(query)
+    needle = _search_fold(query)
     # An extension-shaped name query (".pdf", "*.pdf") is a
     # suffix identity: report.pdf.bak and report.pdfx are not
     # PDFs, and "*.pdf" is not a literal file name.
@@ -1069,7 +1088,7 @@ def search_files(root, query, *, home=None, mode="name",
         examined += 1
         _folded_name = _name_fold_cache.get(path.name)
         if _folded_name is None:
-            _folded_name = _fold_name(path.name)
+            _folded_name = _search_fold(path.name)
             _name_fold_cache[path.name] = _folded_name
         if mode == "exact":
             # Full-name identity (crazy162): report.pdf is
@@ -1126,7 +1145,7 @@ def search_files(root, query, *, home=None, mode="name",
                                     i + 1 for i, line in
                                     enumerate(text.splitlines())
                                     if needle in
-                                    _fold_name(line)]
+                                    _search_fold(line)]
                                 lines = all_lines[:20]
                                 # A capped line list is named,
                                 # never silently complete.
