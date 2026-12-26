@@ -2376,7 +2376,6 @@ class TaskResult:
         if not isinstance(self.steps, (list, tuple)) \
                 or len(self.steps) > 500:
             return False
-        _confirmed = 0
         for step in self.steps:
             if not isinstance(step, StepResult):
                 return False
@@ -2384,10 +2383,12 @@ class TaskResult:
                 continue
             if step.to_dict()["ok"] is not True:
                 return False
-            _confirmed += 1
-        # Zero confirmed steps is fabricated success, however
-        # the ok flag was set (suite3 executor audit).
-        return _confirmed > 0
+        # Vacuous completion (zero steps, or only optional steps
+        # skipped) is pinned ok: goal already satisfied / no-op.
+        # Any non-optional step present must serialise confirmed
+        # ok above, so bare-ok steps still cannot fabricate a
+        # successful task (suite3 executor audit, win5).
+        return True
 
     def to_dict(self) -> dict:
         steps = self.steps[:500] \

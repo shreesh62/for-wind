@@ -14,11 +14,11 @@ production wiring.
 
 Entrypoints: main.py, start_jarvis.py, python -m friday.api.server,
 python -m jarvis.api.server, python -m friday.daemon.
-317 production modules (friday/ + jarvis/) **as of 2026-12-26
+318 production modules (friday/ + jarvis/) **as of 2026-12-26
 (hygiene93 re-derivation; the memtiers retirement had taken
 the 309 count to 307, then verdict/live_info/
 forms/window_state/live_lookup/send_lane/protected_roots lanes landed)**:
-303 reachable from production entrypoints, 14
+304 reachable from production entrypoints, 14
 explicit-CLI/packaging-only (benchmarks, shell validation,
 overlay/motor evidence harnesses), **zero
 quarantined-unreachable**. (The 2026-12-20 matrix was

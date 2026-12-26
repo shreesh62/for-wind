@@ -62,7 +62,7 @@ def _counts():
 
 # -- matrix / guards ---------------------------------------------------
 
-def test_module_matrix_unchanged_317_303_14_0():
+def test_module_matrix_unchanged_318_304_14_0():
     spec = importlib.util.spec_from_file_location(
         "wiring_guard120",
         ROOT / "tests/friday/test_nonvoice_wiring_guard.py")
@@ -78,15 +78,15 @@ def test_module_matrix_unchanged_317_303_14_0():
         "friday.benchmarks.__main__", "friday.benchmarks.speed",
         "friday.hardening.doctor", "friday.overlay.harness",
         "friday.motor.harness", "scripts.build_installer"])
-    assert len(prod) == 317, len(prod)
-    assert len(reach & prod) == 303, len(reach & prod)
+    assert len(prod) == 318, len(prod)
+    assert len(reach & prod) == 304, len(reach & prod)
     assert (cli - reach) & prod == guard.CLI_ONLY
     assert len(guard.CLI_ONLY) == 14
     assert prod - reach - (cli - reach) == set()
     for doc in ("docs/legacy-quarantine.md",
                 "docs/spec-compliance.md"):
         text = (ROOT / doc).read_text(encoding="utf-8")
-        assert "317" in text and "303" in text, doc
+        assert "318" in text and "304" in text, doc
 
 
 def test_dead_defs_inventory_still_empty():

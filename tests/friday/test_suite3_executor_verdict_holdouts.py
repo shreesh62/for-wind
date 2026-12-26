@@ -23,8 +23,15 @@ def test_confirmed_failure_evidence_not_success():
     assert r.to_dict()["ok"] is False
 
 
-def test_zero_step_task_not_success():
-    assert TaskResult("goal", True, []).to_dict()["ok"] is False
+def test_zero_step_task_vacuous_ok_but_contradictions_not():
+    # Pinned by fixes42/45/52 holdouts: zero-step / optional-only
+    # done is vacuous completion, not fabricated success. Any
+    # contradictory status/detail still beats the ok flag.
+    assert TaskResult("goal", True, []).to_dict()["ok"] is True
+    assert TaskResult(
+        "goal", True, [], status="failed").to_dict()["ok"] is False
+    assert TaskResult(
+        "goal", True, [], detail="timed out").to_dict()["ok"] is False
 
 
 def test_task_with_confirmed_step_success():

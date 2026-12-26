@@ -1391,6 +1391,12 @@ def make_surface(settings: Optional[Dict[str, Any]] = None, *,
                 collect_protected_roots)
             desktop._protected_roots = collect_protected_roots(
                 settings=settings)
+            # agent-desktop (Apache-2.0) primary UIA substrate
+            # behind executor_core; pywinauto DesktopSurface is
+            # fallback + launch/media/file routines.
+            from friday.human.agent_desktop import (
+                AgentDesktopSurface)
+            desktop = AgentDesktopSurface(desktop)
         if not _is_surface_like(desktop):
             desktop = None
         status["desktop"] = "attached" if desktop is not None \

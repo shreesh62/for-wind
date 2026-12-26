@@ -65,8 +65,15 @@ jobs:
           python scripts/windows_panel_boot_probe.py
           > panel-boot.json; cat panel-boot.json
         shell: pwsh
+      - name: Install pinned agent-desktop substrate
+        shell: pwsh
+        run: |
+          npm install -g agent-desktop@1.4.1
+          agent-desktop version
       - name: Substrate trial behind executor_core
         shell: pwsh
+        env:
+          JARVIS_REQUIRE_AGENT_DESKTOP: "1"
         run: |
           python scripts/windows_substrate_trial.py `
             > substrate-trial.json 2>&1

@@ -15,6 +15,7 @@ from types import SimpleNamespace
 import pytest
 
 from friday.motor.executor import MotorResult
+from friday.motor import paint as _paint
 from friday.motor.paint import PaintElement, unique_path
 from friday.motor.paths import PathSample, telemetry
 from friday.motor.video_verify import ExportExpectation
@@ -316,18 +317,19 @@ def test_motor_result_to_dict_strict_bounded_redacted():
     assert data["elapsed_ms"] == 0.0
 
 
-def test_unique_path_exhaustion_never_returns_existing(tmp_path):
+def test_unique_path_exhaustion_never_returns_existing(
+        tmp_path, monkeypatch):
     base = tmp_path / "draw.png"
     base.write_bytes(b"x")
-    # Cover a window of stamps: creating ~1000 files can cross a
-    # second boundary under load, and unique_path stamps at call time.
-    now = time.time()
-    for offset in range(-2, 31):
-        stamp = time.strftime("%Y%m%d-%H%M%S",
-                              time.localtime(now + offset))
-        (tmp_path / f"draw-{stamp}.png").write_bytes(b"x")
-        for n in range(2, 1001):
-            (tmp_path / f"draw-{stamp}-{n}.png").write_bytes(b"x")
+    # Pin the stamp: covering a wall-clock window needed ~33k
+    # files, and creating them on Windows outran the window, so
+    # a genuinely unused later-stamp path was returned (win5).
+    stamp = "20261226-120000"
+    monkeypatch.setattr(
+        _paint.time, "strftime", lambda *a, **k: stamp)
+    (tmp_path / f"draw-{stamp}.png").write_bytes(b"x")
+    for n in range(2, 1001):
+        (tmp_path / f"draw-{stamp}-{n}.png").write_bytes(b"x")
     with pytest.raises(FileExistsError, match="no unused save path"):
         unique_path(base)
 

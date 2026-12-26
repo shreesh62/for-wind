@@ -1,0 +1,400 @@
+"""agent-desktop substrate behind executor_core.
+
+agent-desktop (vercel-labs, Apache-2.0, Rust) is the best
+Windows Skydive-alternative substrate: real UIA tree, snapshot
+refs, STALE_REF/AMBIGUOUS_TARGET refusal, headless actions.
+JARVIS stays major: planner -> Step IR -> executor_core gates
+-> HumanOperator -> this substrate.  It never decides approval
+or evidence; a click here is only delivery, HumanOperator's
+re-observation is the verdict.  pywinauto DesktopSurface is
+the fallback for app launching (RustyFiles/Chrome-profile
+resolution), media/file routines, and any agent-desktop
+unavailability.  Stale/ambiguous refs refuse, never fall back
+to a blind click on a guessed twin.
+
+Pinned: agent-desktop 1.4.1 (npm integrity in
+vendor/agent-desktop/manifest.json).  Binary discovery:
+$JARVIS_AGENT_DESKTOP_BIN, vendored vendor/agent-desktop/,
+then PATH.  $JARVIS_DESKTOP_SUBSTRATE=pywinauto disables;
+=agent-desktop makes absence an error instead of fallback.
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+PINNED_VERSION = "1.4.1"
+_REF_RE = re.compile(r"^@[A-Za-z0-9_-]+:e\d+$")
+_MAX_OUT = 4_000_000
+
+
+class AgentDesktopError(RuntimeError):
+    def __init__(self, code, message="", *, retry=""):
+        super().__init__(f"agent-desktop {code}: {message}"[:400])
+        self.code = str(code or "UNKNOWN")[:64]
+        self.retry = str(retry or "")[:32]
+
+    @property
+    def not_delivered(self):
+        return self.retry == "safe" or self.code in (
+            "STALE_REF", "AMBIGUOUS_TARGET", "INVALID_ARGS",
+            "APP_NOT_FOUND", "WINDOW_NOT_FOUND")
+
+
+def find_binary(env=None, root=None):
+    env = os.environ if env is None else env
+    explicit = str(env.get("JARVIS_AGENT_DESKTOP_BIN") or "").strip()
+    if explicit:
+        return explicit if Path(explicit).is_file() else None
+    root = Path(root) if root else Path(__file__).resolve().parents[2]
+    names = (["agent-desktop-win32-x64.exe", "agent-desktop.exe"]
+             if sys.platform == "win32" else ["agent-desktop"])
+    for name in names:
+        cand = root / "vendor" / "agent-desktop" / name
+        if cand.is_file():
+            return str(cand)
+    return shutil.which("agent-desktop")
+
+
+class AgentDesktopClient:
+    """One JSON envelope per command; strict ok/data/error."""
+
+    def __init__(self, binary=None, *, runner=None, timeout_s=20.0):
+        self.binary = binary or find_binary()
+        self._runner = runner or self._run
+        self.timeout_s = max(1.0, min(120.0, float(timeout_s)))
+        self._version_checked = False
+
+    @property
+    def available(self):
+        return bool(self.binary)
+
+    def _run(self, argv, stdin_text=None):
+        proc = subprocess.run(
+            argv, input=stdin_text, capture_output=True, text=True,
+            encoding="utf-8", errors="replace",
+            timeout=self.timeout_s, shell=False)
+        return proc.returncode, proc.stdout or "", proc.stderr or ""
+
+    def call(self, *args, stdin_text=None):
+        if not self.binary:
+            raise AgentDesktopError("NOT_INSTALLED",
+                                    "agent-desktop binary not found")
+        argv = [self.binary, *[str(a) for a in args]]
+        try:
+            code, out, _err = self._runner(argv, stdin_text)
+        except subprocess.TimeoutExpired:
+            raise AgentDesktopError(
+                "TIMEOUT", "command timed out; may have landed",
+                retry="unsafe") from None
+        except OSError as exc:
+            raise AgentDesktopError("SPAWN_FAILED",
+                                    type(exc).__name__) from None
+        if len(out) > _MAX_OUT:
+            raise AgentDesktopError("OUTPUT_TOO_LARGE",
+                                    "envelope over cap; withheld")
+        try:
+            env = json.loads(out)
+        except (ValueError, TypeError):
+            raise AgentDesktopError(
+                "BAD_ENVELOPE", "non-JSON output withheld") from None
+        if not isinstance(env, dict) or not isinstance(
+                env.get("ok"), bool):
+            raise AgentDesktopError("BAD_ENVELOPE",
+                                    "envelope ok is not bool")
+        if env["ok"] is True:
+            if code not in (0, None):
+                raise AgentDesktopError(
+                    "BAD_ENVELOPE", "ok with nonzero exit")
+            return env.get("data")
+        err = env.get("error") if isinstance(
+            env.get("error"), dict) else {}
+        disp = err.get("disposition") if isinstance(
+            err.get("disposition"), dict) else {}
+        raise AgentDesktopError(err.get("code"), err.get("message"),
+                                retry=disp.get("retry"))
+
+    def version(self):
+        data = self.call("version")
+        if isinstance(data, dict):
+            return str(data.get("version") or "")
+        return str(data or "")
+
+    def ensure_pinned(self):
+        if self._version_checked:
+            return True
+        got = self.version()
+        if got != PINNED_VERSION:
+            raise AgentDesktopError(
+                "VERSION_MISMATCH",
+                f"pinned {PINNED_VERSION}, found {got or 'unknown'}")
+        self._version_checked = True
+        return True
+
+    def status(self):
+        self.ensure_pinned()
+        return self.call("status")
+
+    def list_windows(self):
+        self.ensure_pinned()
+        data = self.call("list-windows")
+        rows = data if isinstance(data, list) else (
+            data.get("windows") if isinstance(data, dict) else None)
+        if not isinstance(rows, list):
+            raise AgentDesktopError("BAD_ENVELOPE",
+                                    "list-windows not a list")
+        return [r for r in rows if isinstance(r, dict)][:200]
+
+    def snapshot(self, *, window_id="", app=""):
+        self.ensure_pinned()
+        args = ["snapshot", "-i", "--compact"]
+        if window_id:
+            args += ["--window-id", str(window_id)[:128]]
+        elif app:
+            args += ["--app", str(app)[:256]]
+        data = self.call(*args)
+        if not isinstance(data, (dict, list)):
+            raise AgentDesktopError("BAD_ENVELOPE",
+                                    "snapshot not an object")
+        return data
+
+    @staticmethod
+    def _ref(ref):
+        ref = str(ref or "")
+        if not _REF_RE.match(ref):
+            raise AgentDesktopError(
+                "INVALID_ARGS", "ref must be @<snapshot>:e<N>")
+        return ref
+
+    def click(self, ref):
+        self.ensure_pinned()
+        return self.call("click", self._ref(ref))
+
+    def type_text(self, ref, text):
+        self.ensure_pinned()
+        # --stdin keeps typed text (possibly secret) out of argv.
+        return self.call("type", self._ref(ref), "--stdin",
+                         stdin_text=str(text))
+
+    def set_value(self, ref, text):
+        self.ensure_pinned()
+        return self.call("set-value", self._ref(ref), "--stdin",
+                         stdin_text=str(text))
+
+    def press(self, key):
+        self.ensure_pinned()
+        key = str(key or "").strip()
+        if not key or len(key) > 64 or any(
+                ord(c) < 32 for c in key):
+            raise AgentDesktopError("INVALID_ARGS", "bad key")
+        return self.call("press", key)
+
+    def scroll(self, ref, direction="down", amount=3):
+        self.ensure_pinned()
+        direction = direction if direction in (
+            "up", "down", "left", "right") else "down"
+        amount = max(1, min(50, int(amount or 3)))
+        return self.call("scroll", self._ref(ref),
+                         "--direction", direction,
+                         "--amount", str(amount))
+
+
+def _walk(node, out, cap=800):
+    if len(out) >= cap:
+        return True
+    truncated = False
+    if isinstance(node, list):
+        for item in node:
+            truncated = _walk(item, out, cap) or truncated
+        return truncated
+    if not isinstance(node, dict):
+        return False
+    ref = node.get("ref_id") or node.get("ref")
+    if isinstance(ref, str) and _REF_RE.match(ref):
+        out.append(node)
+    for key in ("children", "elements", "tree", "nodes"):
+        child = node.get(key)
+        if isinstance(child, (list, dict)):
+            truncated = _walk(child, out, cap) or truncated
+    return truncated or len(out) >= cap
+
+
+def snapshot_elements(data):
+    """(raw element dicts, truncated) from any snapshot shape."""
+    out = []
+    truncated = _walk(data, out)
+    seen, unique = set(), []
+    for row in out:
+        ref = row.get("ref_id") or row.get("ref")
+        if ref in seen:
+            continue
+        seen.add(ref)
+        unique.append(row)
+    return unique, truncated
+
+
+class AgentDesktopSurface:
+    """Surface protocol: agent-desktop observe/click/type,
+    pywinauto fallback for everything else (delegated)."""
+
+    name = "desktop"
+
+    def __init__(self, fallback, client=None, *, env=None):
+        self._fallback = fallback
+        self.desktop = fallback
+        env = os.environ if env is None else env
+        mode = str(env.get("JARVIS_DESKTOP_SUBSTRATE")
+                   or "auto").strip().lower()
+        self._mode = mode if mode in (
+            "auto", "agent-desktop", "pywinauto") else "auto"
+        self._client = client or AgentDesktopClient()
+        self.substrate = "pywinauto"
+        self.last_substrate_error = ""
+        self._window_id = ""
+
+    def __getattr__(self, item):
+        return getattr(self.__dict__["_fallback"], item)
+
+    def _enabled(self):
+        return self._mode != "pywinauto" and self._client.available
+
+    def observe(self):
+        if not self._enabled():
+            if self._mode == "agent-desktop":
+                raise AgentDesktopError(
+                    "NOT_INSTALLED", "required substrate missing")
+            return self._fallback.observe()
+        try:
+            from friday.human.perception import Element, Observation
+            windows = self._client.list_windows()
+            accessible = [w for w in windows
+                          if w.get("accessible") is not False
+                          and w.get("id")]
+            if not accessible:
+                raise AgentDesktopError(
+                    "WINDOW_NOT_FOUND", "no accessible window")
+            win = next((w for w in accessible
+                        if w.get("is_focused") is True),
+                       accessible[0])
+            self._window_id = str(win["id"])[:128]
+            data = self._client.snapshot(window_id=self._window_id)
+            rows, truncated = snapshot_elements(data)
+            elements = []
+            for row in rows:
+                role = str(row.get("role") or row.get("type")
+                           or "")[:128]
+                name = str(row.get("name") or row.get("title")
+                           or row.get("label") or "")[:1000]
+                password = bool(row.get("is_password")
+                                or row.get("password")
+                                or "password" in role.lower())
+                value = "" if password else str(
+                    row.get("value") or "")[:2000]
+                bounds = row.get("bounds") or row.get("rect")
+                if isinstance(bounds, dict):
+                    bounds = (bounds.get("x"), bounds.get("y"),
+                              bounds.get("width"),
+                              bounds.get("height"))
+                if not (isinstance(bounds, (list, tuple))
+                        and len(bounds) == 4 and all(
+                            isinstance(v, (int, float))
+                            and not isinstance(v, bool)
+                            for v in bounds)):
+                    bounds = None
+                elements.append(Element(
+                    ref=str(row.get("ref_id") or row.get("ref")),
+                    role=role, name=name,
+                    text=str(row.get("text") or "")[:2000],
+                    value=value,
+                    enabled=row.get("enabled") is not False
+                    and row.get("disabled") is not True,
+                    bounds=tuple(bounds) if bounds else None,
+                    attrs={"agent_desktop_ref":
+                           str(row.get("ref_id")
+                               or row.get("ref")),
+                           "substrate": "agent-desktop"}))
+            self.substrate = "agent-desktop"
+            self.last_substrate_error = ""
+            return Observation(
+                surface="desktop",
+                title=str(win.get("title") or "")[:1024],
+                url=str(win.get("app_name") or win.get("app")
+                        or "")[:4096],
+                elements=tuple(elements), source="uia",
+                truncated=truncated, total_seen=len(rows),
+                process=str(win.get("app_name") or "")[:256])
+        except Exception as exc:  # noqa: BLE001 - fallback lane
+            self.last_substrate_error = (
+                f"{type(exc).__name__}: {exc}")[:400]
+            self.substrate = "pywinauto"
+            if self._mode == "agent-desktop":
+                raise
+            return self._fallback.observe()
+
+    @staticmethod
+    def _ad_ref(element):
+        attrs = getattr(element, "attrs", None)
+        if isinstance(attrs, dict):
+            ref = attrs.get("agent_desktop_ref")
+            if isinstance(ref, str) and _REF_RE.match(ref):
+                return ref
+        return ""
+
+    def click(self, element):
+        ref = self._ad_ref(element)
+        if ref and self._enabled():
+            # Stale/ambiguous raises: executor re-observes and
+            # replans; never blind-fallback-click a twin.
+            self._client.click(ref)
+            return
+        return self._fallback.click(element)
+
+    def type_text(self, element, text, *,
+                  allow_submit_keys=False):
+        from friday.human.surfaces import _refuse_submit_keys
+        _refuse_submit_keys(str(text or ""), allow_submit_keys,
+                            "agent-desktop field")
+        ref = self._ad_ref(element) if element is not None else ""
+        if ref and self._enabled():
+            self._client.type_text(ref, str(text or ""))
+            return
+        return self._fallback.type_text(
+            element, text, allow_submit_keys=allow_submit_keys)
+
+    def press_key(self, key):
+        if self.substrate == "agent-desktop" and self._enabled():
+            try:
+                self._client.press(key)
+                return
+            except AgentDesktopError as exc:
+                if not exc.not_delivered:
+                    raise
+                self.last_substrate_error = str(exc)[:400]
+        return self._fallback.press_key(key)
+
+    def scroll(self, direction="down", amount=3):
+        return self._fallback.scroll(direction, amount)
+
+    def open(self, target):
+        # Launch resolution stays JARVIS (RustyFiles, real
+        # Chrome Profile 1, app registry); agent-desktop
+        # observes/acts once the window exists.
+        return self._fallback.open(target)
+
+    def screenshot(self):
+        return self._fallback.screenshot()
+
+    def status(self):
+        base = ""
+        try:
+            base = str(self._fallback.status())
+        except Exception:  # noqa: BLE001
+            base = "desktop"
+        return (f"{base}; substrate={self.substrate}"
+                + (f" ({self.last_substrate_error})"
+                   if self.last_substrate_error else ""))

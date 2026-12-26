@@ -267,3 +267,10 @@ pointer-only refusal.
 Open Interface (GPL-3.0) was mechanism awareness only: no code,
 no assets, nothing derived. No CAPTCHA/anti-bot mechanism is
 used anywhere in the motor layer.
+
+agent-desktop (vercel-labs, Apache-2.0) is also used unmodified
+as a pinned external CLI substrate (v1.4.1) behind
+friday/human/executor_core.py via friday/human/agent_desktop.py.
+No agent-desktop source is copied; attribution and npm integrity
+pin live in vendor/agent-desktop/. JARVIS gates/verification
+remain JARVIS code; pywinauto is the fallback substrate.

@@ -1,0 +1,10 @@
+{
+  "name": "agent-desktop",
+  "version": "1.4.1",
+  "license": "Apache-2.0",
+  "upstream": "https://github.com/vercel-labs/agent-desktop",
+  "npm_package": "agent-desktop@1.4.1",
+  "npm_integrity": "sha512-LgqsrBxJlaSb7cFoBL1O5zKJLeCCUJ9h7geFGKCAAAlSKINBwvHy41aZGlTLJiKB2D9igg1T3PbbKt/TPa7Yaw==",
+  "windows_binary": "agent-desktop-win32-x64.exe",
+  "note": "Binary is not committed (19MB multi-platform npm tarball, unsigned Windows exe). Install pinned via scripts/install_agent_desktop.py or npm; JARVIS verifies version 1.4.1 before use and falls back to pywinauto when absent."
+}
