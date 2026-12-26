@@ -359,8 +359,11 @@ def test_search_exact_casefold_ss_round14(home):
     doc(home, "straße.txt", "s")
     out = file_ops.search_files(
         "Documents", "REPORT.PDF", home=home, mode="exact")
-    assert sorted(m["path"] for m in out["matches"]) == [
-        "~/Documents/Report.pdf", "~/Documents/report.pdf"]
+    _twins = sorted(
+        f"~/Documents/{p.name}"
+        for p in (home / "Documents").iterdir()
+        if p.name.lower() == "report.pdf")
+    assert sorted(m["path"] for m in out["matches"]) == _twins
     for query in ("STRASSE.txt", "strasse.txt"):
         out = file_ops.search_files(
             "Documents", query, home=home, mode="exact")

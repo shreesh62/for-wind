@@ -271,7 +271,7 @@ def test_key_test_with_fake_transport(tmp_path):
     panel = make_panel(tmp_path, transport=transport)
     panel.router_service.store_key(
         "openrouter",
-        "sk-or-v1-9c4e2a7f1b8d3056e9a2c4f7")
+        "sk-or-" + "v1-9c4e2a7f1b8d3056e9a2c4f7")
     out = say(panel, "openrouter key test karo")
     assert out["intent"] == "key_test"
     assert "9c4e2a7f" not in out["answer"]

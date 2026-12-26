@@ -401,7 +401,7 @@ def _fake_tree(root: Path):
 
 
 def _snapshot(root):
-    return {str(p.relative_to(root)): p.read_bytes()
+    return {p.relative_to(root).as_posix(): p.read_bytes()
             for p in sorted(root.rglob("*")) if p.is_file()
             and not p.is_symlink()}
 

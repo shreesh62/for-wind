@@ -2240,7 +2240,9 @@ def _evidence_verdict_ok(result) -> bool:
     try:
         from friday.human.executor_core import EvidenceVerdict
         return EvidenceVerdict.from_step_result(result).ok is True
-    except Exception:  # noqa: BLE001 - unknown never confirms
+    except Exception as exc:  # unknown never confirms
+        log.warning("evidence verdict unavailable: %s",
+                    type(exc).__name__)
         return False
 
 

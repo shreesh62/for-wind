@@ -152,6 +152,9 @@ def test_compress_extract_roundtrip_keeps_empty_folders(home):
 def test_compress_parent_component_twin_refused(home):
     doc(home, "Proj/Upper/x.txt", "1")
     doc(home, "Proj/upper/y.txt", "2")
+    if len(list((home / "Documents/Proj").iterdir())) < 2:
+        pytest.skip("case-insensitive filesystem cannot "
+                    "hold parent-component twins")
     with pytest.raises(FileOpsError):
         file_ops.compress_archive(
             "Documents/Proj", "Downloads/p.zip", home=home)

@@ -786,7 +786,9 @@ def test_kill_reset_confirm_preserves_pause356(
 def _script_approval(panel, client, name="job356.py",
                      body="print('v1-356')\n"):
     script = Path(panel.terminal.root) / name
-    script.write_text(body, encoding="utf-8")
+    # Exact bytes: text mode on Windows writes CRLF, which
+    # would make the CRLF swap below a no-op identical file.
+    script.write_bytes(body.encode("utf-8"))
     resp = client.post("/api/panel/terminal", headers=H,
                        json={"command": f"python {name}"})
     assert resp.status_code == 200, resp.text

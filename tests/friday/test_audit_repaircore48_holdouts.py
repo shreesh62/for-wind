@@ -407,10 +407,17 @@ def test_rollback_duplicate_effective_paths_refused(tmp_path):
                 body.encode()).hexdigest()}
     (work / "snapshots" / "snap1" / "manifest.json").write_text(
         json.dumps(manifest), encoding="utf-8")
+    # On a case-insensitive filesystem A.txt/a.txt are one
+    # file (last write wins in setup); the gate is that the
+    # refused rollback leaves whatever is there untouched.
+    _before = (source / "A.txt").read_text(encoding="utf-8")
     pipe = RepairPipeline(source, work)
     assert pipe.rollback("snap1") is False
-    assert (source / "A.txt").read_text(encoding="utf-8") == "orig-A"
-    assert (source / "a.txt").read_text(encoding="utf-8") == "orig-a"
+    assert (source / "A.txt").read_text(
+        encoding="utf-8") == _before
+    if len(list(source.iterdir())) > 1:
+        assert (source / "a.txt").read_text(
+            encoding="utf-8") == "orig-a"
 
 
 # ---------------------------------------------------------- hardening

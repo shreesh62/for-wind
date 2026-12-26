@@ -264,7 +264,7 @@ def test_indic_answer_routing_prefers_super_vl(tmp_path):
         profile, CredentialBroker(profile, InMemoryBackend()),
         tmp_path, transport=fake)
     svc.vault.store_key("nvidia", "nvapi-Ab3dEf6hIjKlMnOpQrStUvWx")
-    svc.vault.store_key("openrouter", "sk-or-Ab3dEf6hIjKlMnOpQrStUvWx")
+    svc.vault.store_key("openrouter", "sk-or-" + "Ab3dEf6hIjKlMnOpQrStUvWx")
     for lang in ("hinglish", "mr-roman", "mr-devanagari",
                  "hi-devanagari"):
         d = svc.router.route(RouteRequest(

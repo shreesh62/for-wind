@@ -28,10 +28,11 @@ def make_tree(tmp_path):
     src = tmp_path / "src"
     (src / "friday").mkdir(parents=True)
     (src / "tests").mkdir()
-    (src / "friday" / "calc.py").write_text(ORIGINAL,
-                                            encoding="utf-8")
+    (src / "friday" / "calc.py").write_text(
+        ORIGINAL, encoding="utf-8", newline="")
     (src / "tests" / "test_golden.py").write_text(
-        "def test_ok():\n    assert True\n", encoding="utf-8")
+        "def test_ok():\n    assert True\n",
+        encoding="utf-8", newline="")
     return src
 
 
@@ -558,8 +559,9 @@ def test_promote_failure_restores_create_modify_delete(tmp_path):
     assert not (src / "friday" / "newmod.py").exists()
     assert (src / "friday" / "old.py").read_text(
         encoding="utf-8") == "OLD = 1\n"
-    assert oct((src / "friday" / "calc.py").stat().st_mode
-               & 0o777) == oct(0o751)
+    if os.name != "nt":  # POSIX mode bits inapplicable on Windows
+        assert oct((src / "friday" / "calc.py").stat().st_mode
+                   & 0o777) == oct(0o751)
 
 
 def test_rollback_byte_exact_binary_and_mode(tmp_path):
@@ -572,8 +574,9 @@ def test_rollback_byte_exact_binary_and_mode(tmp_path):
     assert out.status == "promoted", out
     assert p.rollback(out.snapshot_id) is True
     assert (src / "friday" / "calc.py").read_bytes() == raw
-    assert oct((src / "friday" / "calc.py").stat().st_mode
-               & 0o777) == oct(0o640)
+    if os.name != "nt":
+        assert oct((src / "friday" / "calc.py").stat().st_mode
+                   & 0o777) == oct(0o640)
 
 
 def test_failed_repair_leaves_last_good_and_rollback(tmp_path):

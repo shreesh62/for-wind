@@ -289,6 +289,25 @@ def test_type_text_all_routes_fail_typed_not_nameerror():
         raise RuntimeError("route down")
     surface._win = lambda: SimpleNamespace(type_keys=boom)
     surface._send_unicode = boom
+    # Second route is pywinauto keyboard: on a real Windows
+    # desktop it would actually type into the foreground.
+    import sys as _sys
+    import types as _types
+    _fake = _types.ModuleType("pywinauto")
+    _fake.keyboard = SimpleNamespace(send_keys=boom)
+    _old = _sys.modules.get("pywinauto")
+    _sys.modules["pywinauto"] = _fake
+    try:
+        with pytest.raises(SurfaceUnavailable) as caught:
+            surface.type_text(None, "hello")
+    finally:
+        if _old is None:
+            _sys.modules.pop("pywinauto", None)
+        else:
+            _sys.modules["pywinauto"] = _old
+    assert "typing failed on every route" in str(caught.value)
+    assert "RuntimeError" in str(caught.value)
+    return
     with pytest.raises(SurfaceUnavailable) as caught:
         surface.type_text(None, "hello")
     assert "typing failed on every route" in str(caught.value)

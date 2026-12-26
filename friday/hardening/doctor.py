@@ -1200,11 +1200,7 @@ def doctor_report(*, bind_host: str = "127.0.0.1",
 
     install_kind = str(install.get("kind") or "") \
         if isinstance(install, dict) else ""
-    if installer_signed is True:
-        checks.append(_check(
-            "installer_signing", "ok",
-            "The installer is signed."))
-    elif install_kind not in ("source", "installer"):
+    if install_kind not in ("source", "installer"):
         checks.append(_check(
             "installer_signing", "warn",
             "Doctor cannot confirm the install kind, so "

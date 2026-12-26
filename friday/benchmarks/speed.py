@@ -455,16 +455,25 @@ def bench_memory(reps: int) -> Dict[str, dict]:
 
     with tempfile.TemporaryDirectory() as tmp:
         brain = MemoryBrain(Path(tmp))
-        for i in range(500):
-            brain.remember(
-                f"Fact {i}: the user likes electronics project {i} "
-                f"and robotics topic {i % 25}")
-        hit = brain.recall("electronics robotics project")
-        entry = summarise(_timeit(
-            lambda: brain.recall("electronics robotics project"),
-            max(5, reps // 2), clock=time.process_time))
-        entry["items_returned"] = len(hit.get("items", []))
-        return {"memory_recall_500": entry}
+        try:
+            return _bench_memory_inner(brain, reps)
+        finally:
+            # Windows cannot delete the temp DB while the
+            # SQLite handle is open (WinError 32).
+            brain.close()
+
+
+def _bench_memory_inner(brain, reps: int) -> Dict[str, dict]:
+    for i in range(500):
+        brain.remember(
+            f"Fact {i}: the user likes electronics project {i} "
+            f"and robotics topic {i % 25}")
+    hit = brain.recall("electronics robotics project")
+    entry = summarise(_timeit(
+        lambda: brain.recall("electronics robotics project"),
+        max(5, reps // 2), clock=time.process_time))
+    entry["items_returned"] = len(hit.get("items", []))
+    return {"memory_recall_500": entry}
 
 
 def bench_panel(reps: int) -> Dict[str, dict]:

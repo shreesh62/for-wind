@@ -533,7 +533,15 @@ def is_purchase_cta(name) -> bool:
     if words[-1] in ("guide", "terms", "faq", "details",
                      "policy", "features") \
             and not any(any(sym in w for sym in "₹$€£")
-                        for w in words):
+                        for w in words) \
+            and not set(words) & {
+                # A commit verb beside a details topic is
+                # the commit, not the topic page ("update
+                # refund bank details"); the bare topic
+                # ("refund bank details") stays read-only.
+                "update", "change", "edit", "transfer",
+                "generate", "renew", "verify", "extend",
+                "regenerate", "request", "reset"}:
         return False
     if words[:2] == ["primary", "cta"] or \
             words == ["cta"] or "primarycta" in words:

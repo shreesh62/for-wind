@@ -283,11 +283,15 @@ def _existing_spelling(candidate: PurePath, *, is_dir: bool = True
     return whichever exists so callers get a usable path.
     """
     text = str(candidate)
-    spellings = [text]
     native = text.replace("\\", "/") if os.sep == "/" \
         else text.replace("/", "\\")
+    # Prefer the host-native spelling when it exists: it is
+    # the usable path on this machine, and string identity
+    # (profile dir comparisons) must not depend on which
+    # separator the simulated layout was spelled with.
+    spellings = [native] if native != text else [text]
     if native != text:
-        spellings.append(native)
+        spellings.append(text)
     probe = os.path.isdir if is_dir else os.path.isfile
     for spelling in spellings:
         if probe(spelling):

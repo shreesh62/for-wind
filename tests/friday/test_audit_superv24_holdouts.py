@@ -98,7 +98,10 @@ def test_lock_record_fixed_size_and_private(tmp_path):
         assert path.stat().st_size >= 4096
         if os.name != "nt":
             assert path.stat().st_mode & 0o777 == 0o600
-        holder = json.loads(path.read_text(encoding="utf-8"))
+        # Record bytes only: the Windows mandatory lock byte
+        # past the record makes a whole-file read fail.
+        holder = json.loads(
+            path.read_bytes()[:4096].decode("utf-8"))
         assert holder["token"] == lock.token
     finally:
         lock.release()

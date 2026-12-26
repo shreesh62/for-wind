@@ -108,10 +108,17 @@ def _statuses(report):
 
 
 def test_doctor_safe_posture_no_fail_and_json_serialisable():
-    report = doctor_report(auth_enabled=True, toggles={"email": True},
-                           installer_signed=True)
+    # Safe posture needs a known install kind: signing
+    # claimed beside an unknown/absent install is warn
+    # (crazy200/220), never ok.
+    report = doctor_report(
+        auth_enabled=True, toggles={"email": True},
+        installer_signed=True,
+        install={"kind": "installer",
+                 "profile_writable": True,
+                 "degraded_notices": []})
     assert report["status"] == "warn"
-    assert report["counts"] == {"ok": 8, "warn": 1, "fail": 0}
+    assert report["counts"] == {"ok": 9, "warn": 1, "fail": 0}
     assert report["counts"]["fail"] == 0
     json.dumps(report)
 

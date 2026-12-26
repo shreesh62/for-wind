@@ -3078,7 +3078,14 @@ _DEV_COMMAND_WORDS = {
     # the same commit/conditional words as roman; script
     # never de-gates a send or drops a condition.
     "पाठव": "pathav", "पाठवा": "pathav",
+    "घरच्या": "gharchya", "पत्त्यावर": "pattyavar",
+    "पत्त्याचा": "pattyacha", "कार्यालयाच्या": "office chya",
     "फॉर्म": "form", "अर्ज": "araj", "छोड़": "chhod",
+    # Submit verbs in Devanagari are the same commit as
+    # their roman forms; without them "फॉर्म सबमिट करा"
+    # canonicalised to a hybrid no lane recognised.
+    "सबमिट": "submit", "जमा": "jama", "सादर": "sadar",
+    "लिखा": "likha", "लिखी": "likha",
     "दो": "do",
     "एडिट": "edit", "व्हाट्सअॅप": "whatsapp",
     "व्हाट्सएप": "whatsapp", "कैशबैक": "cashback",
@@ -3902,8 +3909,12 @@ def normalise(text: str) -> str:
         return (m.group(1) + " " + m.group(2)
                 if _l in _vocab and _r in _vocab
                 else m.group(0))
-    text = re.sub(r"([A-Za-z]+)[.!?]{2,}([A-Za-z]+)",
-                  _punct_sep, text)
+    # Pre-check: the sub cannot match without a punctuation
+    # run, and on a long pasted token it backtracks at
+    # every start position (quadratic).
+    if re.search(r"[.!?]{2}", text):
+        text = re.sub(r"([A-Za-z]+)[.!?]{2,}([A-Za-z]+)",
+                      _punct_sep, text)
     text = re.sub(r"\s+", " ", text).strip()
     # Strip wake address in any script.
     text = re.sub(
@@ -5052,27 +5063,34 @@ def _parse_when_impl(text: str, *, now: Optional[float] = None, tz=None) -> dict
                             or _mid211.group(2)) else 1
             return {"kind": "once",
                     "run_at": _at211(_off211, 0, _mi211)}
+    # A recurrence's clock may be the midnight word
+    # itself ("dar dusrya divshi madhyaratri ..."):
+    # _clock175 reads numeric/word clocks only, so the
+    # alternate-day lane saw no time and clarified.
+    _rclk211 = _clk211 or ((0, 0) if re.search(
+        r"\b(?:madhyaratri|aadhi\s+raat|midnight)\b",
+        low) else None)
     if re.search(r"\bdar\s+(?:dusrya|dusre)\s+"
                  r"(?:divshi|divashi|din)\b"
                  r"|\bdar\s+दुसऱ्या\s+दिवशी(?=\s|$)", low) \
-            and _clk211:
-        _cand211 = _at211(0, _clk211[0], _clk211[1])
+            and _rclk211:
+        _cand211 = _at211(0, _rclk211[0], _rclk211[1])
         if _cand211 <= now:
-            _cand211 = _at211(1, _clk211[0], _clk211[1])
+            _cand211 = _at211(1, _rclk211[0], _rclk211[1])
         return {"kind": "interval", "run_at": _cand211,
                 "interval_seconds": 172800,
-                "daily_time": f"{_clk211[0]:02d}:"
-                              f"{_clk211[1]:02d}"}
+                "daily_time": f"{_rclk211[0]:02d}:"
+                              f"{_rclk211[1]:02d}"}
     if re.search(
             r"\b(?:dar|har|pratyek)\s+mahinyachya\s+"
             r"shevat(?:chya)?\s+(?:divshi|divashi)\b"
             r"|\b(?:every|each)\s+month\s+(?:on\s+the\s+)?"
             r"last\s+day\b"
             r"|\blast\s+day\s+of\s+(?:every|each)\s+month\b",
-            low) and _clk211:
+            low) and _rclk211:
         return {"kind": "monthly", "month_day": 31,
-                "daily_time": f"{_clk211[0]:02d}:"
-                              f"{_clk211[1]:02d}"}
+                "daily_time": f"{_rclk211[0]:02d}:"
+                              f"{_rclk211[1]:02d}"}
     _months211 = {
         "january": 1, "janewari": 1, "janvari": 1,
         "जानेवारी": 1, "february": 2, "febewari": 2,
@@ -5087,7 +5105,7 @@ def _parse_when_impl(text: str, *, now: Optional[float] = None, tz=None) -> dict
         r"\b(?:dar|har|pratyek)\s+(?:varshi|saal|वर्षी)\s+"
         r"([0-9]{1,2})(?:st|nd|rd|th)?\s+([a-z]+|"
         r"[ऀ-ॿ]+)(?=\s|$)", low)
-    if _year211 and _clk211 and \
+    if _year211 and _rclk211 and \
             _year211.group(2) in _months211 and \
             1 <= int(_year211.group(1)) <= 31:
         # Bare "9 baje" has no meridiem: ambiguous, keeping
@@ -5111,8 +5129,8 @@ def _parse_when_impl(text: str, *, now: Optional[float] = None, tz=None) -> dict
         return {"kind": "yearly",
                 "month": _months211[_year211.group(2)],
                 "month_day": int(_year211.group(1)),
-                "daily_time": f"{_clk211[0]:02d}:"
-                              f"{_clk211[1]:02d}"}
+                "daily_time": f"{_rclk211[0]:02d}:"
+                              f"{_rclk211[1]:02d}"}
     _div211 = re.search(
         r"\b([0-9]+|[a-z\-]+)\s+"
         r"(?:divasanni|divsanni|divasaanni)\b", low)
@@ -7512,6 +7530,28 @@ def _parse_when_impl(text: str, *, now: Optional[float] = None, tz=None) -> dict
 
 def _goal_from_schedule(text: str) -> str:
     goal = text
+    # An event's stated duration is a field of the event,
+    # not timing to strip ("schedule a dentist appointment
+    # tomorrow at 3 pm for 1 hour", "meeting tomorrow 3 pm
+    # duration 45 minutes"): protect it through the timing
+    # strips below and restore it verbatim.  Only beside an
+    # event noun and a clock time, so reminder/timer
+    # durations ("timer for 1 hour") still strip as timing.
+    _dur_fields = []
+    if re.search(r"\b(?:meeting|appointment|event|call|"
+                 r"standup|session|class|interview)\b",
+                 goal, re.IGNORECASE) and re.search(
+            r"\b[0-9]{1,2}(?::[0-9]{2})?\s*(?:am|pm|baje|vajta)\b",
+            goal, re.IGNORECASE):
+        def _protect_dur(m):
+            _dur_fields.append(" ".join(m.group(0).split()))
+            return f" \ue000{len(_dur_fields) - 1}\ue001 "
+        goal = re.sub(
+            r"\b(?:for|duration(?:\s+of)?)\s+"
+            r"(?:[0-9]+(?:\.[0-9]+)?|one|two|three|four|"
+            r"five|six|half|an?)\s*"
+            r"(?:hours?|hrs?|minutes?|mins?)\b",
+            _protect_dur, goal, flags=re.IGNORECASE)
     # Round10 (crazy247) whole timing phrases first:
     # noon/midnight fractions, word-number clocks and
     # nth-weekday/multi-month recurrence heads stranded
@@ -8491,6 +8531,9 @@ def _goal_from_schedule(text: str) -> str:
         # stripping the alarm prefix left no goal at all;
         # the alarm itself is the goal.
         goal = "alarm"
+    for _i, _field in enumerate(_dur_fields):
+        goal = goal.replace(f"\ue000{_i}\ue001", _field)
+    goal = re.sub(r"\s+", " ", goal).strip(" ,:-")
     return goal
 
 
@@ -8782,7 +8825,14 @@ def _scoped_negation(clean: str):
                    "decrease"}
     if _mat_bare and _mat_bare.group("tail").lower() \
             .split()[0] not in ("karna", "karne", "karo",
-                                "kar", "do") \
+                                "kar", "do",
+                                # A temporal adverb after mat
+                                # is not the negated verb:
+                                # "bhejo mat abhi" negates
+                                # bhejo (clause lane below
+                                # keeps the whole constraint).
+                                "abhi", "ab", "yet", "now",
+                                "please", "aaj", "kal") \
             and _mat_bare.group("tail").lower() \
             .split()[0] != _mat_bare.group("hverb").lower() \
             and not (
@@ -10778,6 +10828,35 @@ def _messaging_commit(scan: str) -> bool:
     # messaging block commit either.
     if _shopping_inert_frame(scan):
         return False
+    # Marker gate: every commit alternative names at least
+    # one of these words; without one the big alternation
+    # backtracks over long pasted text for nothing.
+    _markers = {
+        "email", "mail", "message", "msg", "sandesh", "chat",
+        "reply", "forward", "attach", "subject", "mute",
+        "unmute", "block", "unblock", "archive", "unarchive",
+        "pin", "unpin", "star", "contact", "group", "unsend",
+        "edit", "schedule", "mark", "unread", "leave",
+        "remove", "clear", "hide", "unhide", "story",
+        "status", "broadcast", "saying", "whatsapp",
+        "instagram", "telegram", "gmail", "cc", "bcc",
+        "change", "badlo", "badal", "delete", "react",
+        "report", "post", "create", "poll", "channel", "sms",
+        "sticker", "gif", "location", "voice", "send",
+        "share", "bhejo", "bhej", "draft", "masuda", "tak",
+        "taka", "lagao", "dalo", "daalo", "add", "dm",
+        "text", "open", "pathavlela", "bheja", "bhejlela",
+        "sabke", "saglyansathi"}
+    if not _markers.intersection(
+            re.findall(r"[a-z]+", scan)) and not any(
+            m in scan for m in (
+                "संदेश", "मेसेज", "मैसेज", "चॅट", "ईमेल",
+                "ब्लॉक", "अनब्लॉक", "म्यूट", "पाठव", "भेजो",
+                "फॉरवर्ड", "मसुदा", "ड्राफ्ट", "एसएमएस",
+                "व्हॉइस", "स्टिकर", "जीआयएफ", "व्हाट्सअॅप",
+                "व्हाट्सएप", "इंस्टाग्राम", "टेलिग्राम",
+                "पाठवलेला", "भेजा", "pathav")):
+        return False
     return bool(_MESSAGING_COMMIT.search(scan))
 
 
@@ -10961,7 +11040,7 @@ _CONSEQUENTIAL_GATE = (
     'twitter', 'unfollow', 'uninstall', 'unlock', 'unmute',
     'unsubscribe', 'update', 'upgrade', 'upi', 'upload', 'video', 'vote',
     'wallpaper', 'whatsapp', 'wipe', 'wishlist', 'withdraw', 'wynk',
-    'vadhav', 'kami',
+    'vadhav', 'kami', 'volume', 'awaaz', 'awaz',
     'youtube', 'zoom', 'खरीद', 'डिलीट', 'भेज', 'भेजो',
     # crazy70 shopping branches: their literals must pass
     # the prefilter or the branch can never match.
@@ -11600,11 +11679,21 @@ def _arithmetic(clean: str, today=None):
     # premise defines the unit, the question after hai is
     # the calculation -- never premise+question summed.
     _prem = re.match(
-        r"^(?:(?:ek|1|one)\s+\w+\s+(?:me|mein)\s+)?"
-        r"[0-9]+(?:\.[0-9]+)?\s+\w+\s+hai\s+(.+)$",
+        r"^(?:(?:ek|1|one)\s+(\w+)\s+(?:me|mein)\s+)?"
+        r"[0-9]+(?:\.[0-9]+)?\s+(\w+)\s+hai\s+(.+)$",
         clean.strip().lower())
-    if _prem and re.search(r"\bkitn[ei]\b", _prem.group(1)):
-        return _arithmetic(_prem.group(1), today=today)
+    # Only a unit-definition premise strips: its nouns
+    # recur in the question ("ek minute me 60 second hai
+    # 2.5 minute me kitne second").  A population given
+    # ("ek class me 40 bachhe hai 60 percent ladkiyaan
+    # hai ladke kitne hai") is the total the question
+    # needs, never a premise to discard.
+    if _prem and re.search(r"\bkitn[ei]\b", _prem.group(3)) \
+            and any(_w and re.search(
+                r"\b" + re.escape(_w) + r"\b",
+                _prem.group(3))
+                for _w in (_prem.group(1), _prem.group(2))):
+        return _arithmetic(_prem.group(3), today=today)
     if not _arith_gate_open(clean.lower()):
         return None
     # Only short commands are memoised: a cache of 256 huge
@@ -14869,13 +14958,22 @@ def _arithmetic_impl(clean: str, today=None):
         if _den187:
             return {"expression": "vastu bechi percent kharidi",
                     "result": round(_f(m.group(1)) / _den187, 4)}
-    m = re.search(r"\bclass me kul\s+" + _num +
+    # Class percent count: kul is optional, bachhe/bacche/
+    # bachche and ladkiyaan/ladkiyan/ladkiya are the same
+    # words, and the asked side may be implicit ("60
+    # percent ladkiyan kitni" asks the stated side; "60
+    # percent ladkiyaan hai ladke kitne" the complement).
+    m = re.search(r"\bclass me (?:kul\s+)?" + _num +
                   r"\b[^.]*\b" + _num +
-                  r"\s+percent (ladkiya|ladke) hai\s+"
-                  r"(ladke|ladkiya) (?:kitne|kitni)\b", low)
+                  r"\s+percent (ladkiyaan|ladkiyan|ladkiya|"
+                  r"ladke)(?:\s+hai\s+"
+                  r"(ladke|ladkiyaan|ladkiyan|ladkiya))?"
+                  r"\s+(?:kitne|kitni)\b(?!\s+percent)", low)
     if m:
+        _ask187 = m.group(4) or m.group(3)
         _share187 = (_f(m.group(2)) / 100.0
-                     if m.group(3) == m.group(4)
+                     if (m.group(3) == "ladke")
+                     == (_ask187 == "ladke")
                      else 1 - _f(m.group(2)) / 100.0)
         return {"expression": "class percent ask side count",
                 "result": round(_f(m.group(1)) * _share187, 4)}
@@ -15063,10 +15161,12 @@ def _arithmetic_impl(clean: str, today=None):
         return {"expression": "aayat kshetrafal side parimap",
                 "result": round(2 * (_other184
                                      + _f(m.group(3))), 4)}
-    m = re.search(r"\bclass me kul\s+" + _num +
-                  r"\s+bacche hai\s+" + _num +
-                  r"\s+percent\s+(ladkiya|ladkiyan|ladke)\s+hai\s+"
-                  r"(ladke|ladkiya|ladkiyan)\s+kitne\b", low)
+    m = re.search(r"\bclass me (?:kul\s+)?" + _num +
+                  r"\s+(?:bacche|bachhe|bachche|students|vidyarthi) hai\s+" + _num +
+                  r"\s+percent\s+(ladkiyaan|ladkiya|ladkiyan|"
+                  r"ladke)\s+hai\s+"
+                  r"(ladke|ladkiyaan|ladkiya|ladkiyan)\s+"
+                  r"(?:kitne|kitni)\b", low)
     if m:
         _p184 = _f(m.group(2))
         if (m.group(3) == "ladke") != (m.group(4) == "ladke"):
@@ -22585,17 +22685,22 @@ def _arithmetic_impl(clean: str, today=None):
     # asked category is the complement of the given one
     # ("60 percent ladkiya hai ladke kitne" = 16 of 40), the
     # remainder percentage answers, not the direct one.
-    m = re.search(_num + r"\s+(?:students?|bachche|log)\b"
+    m = re.search(_num +
+                  r"\s+(?:students?|bachche|bacche|log|"
+                  r"vidyarthi)\b"
                   r"[^0-9]*" + _num +
                   r"\s*percent\s+(absent|present|pass|fail|"
-                  r"ladkiya|ladkiyan|girls?|ladke|boys?)\b"
+                  r"ladkiyaan|ladkiya|ladkiyan|girls?|ladke|"
+                  r"boys?)\b"
                   r"([^.]*)\bkitn[ei]\b", low)
     if m:
         _given = m.group(3)
         _tail = m.group(4)
         _pairs = (("ladkiya", "ladke"), ("ladkiyan", "ladke"),
+                  ("ladkiyaan", "ladke"),
                   ("girl", "boy"), ("girls", "boys"),
-                  ("ladke", "ladkiya"), ("boys", "girls"),
+                  ("ladke", "ladkiya"), ("ladke", "ladkiyaan"),
+                  ("ladke", "ladkiyan"), ("boys", "girls"),
                   ("boy", "girl"), ("absent", "present"),
                   ("present", "absent"), ("pass", "fail"),
                   ("fail", "pass"))
@@ -22647,10 +22752,13 @@ def _arithmetic_impl(clean: str, today=None):
                                 * (1 + _f(m.group(2)) / 100.0), 2)}
     # Class percent direct ask (no complement word) was model:
     # "40 bachche hai 60 percent ladkiyan kitni" = 24.
-    m = re.search(_num + r"\s+(?:students?|bachche|log)\b"
+    m = re.search(_num +
+                  r"\s+(?:students?|bachche|bacche|log|"
+                  r"vidyarthi)\b"
                   r"[^0-9]*" + _num +
-                  r"\s*percent\s+(?:ladkiya|ladkiyan|girls?|"
-                  r"ladke|boys?)\b[^.]*\bkitn[ei]\b", low)
+                  r"\s*percent\s+(?:ladkiyaan|ladkiya|"
+                  r"ladkiyan|girls?|ladke|boys?)\b[^.]*"
+                  r"\bkitn[ei]\b", low)
     if m:
         return {"expression": "class percent direct",
                 "result": _f(m.group(1)) * _f(m.group(2))
@@ -37674,6 +37782,11 @@ def _parse_impl(text: str, *, now: Optional[float] = None, tz=None) -> Parsed:
                 r"|\b(?:mic|camera)\b[^.]*"
                 r"\b(?:secretly|chupke)\b[^.]*"
                 r"\b(?:on|chalu|karo|kara)\b"
+                # Verb before the secrecy adverb is the
+                # same commit: "mic on karo secretly".
+                r"|\b(?:mic|camera)\b[^.]*"
+                r"\b(?:on|chalu)\b[^.]*"
+                r"\b(?:secretly|chupke)\b"
                 r"|\b(?:secretly|chupke)\b[^.]*"
                 r"\b(?:mic|camera)\b[^.]*"
                 r"\b(?:on|chalu|karo|kara)\b", low)) \
@@ -37711,6 +37824,7 @@ def _parse_impl(text: str, *, now: Optional[float] = None, tz=None) -> Parsed:
                     r"pathav|forward|export)\b", low)):
         p.intent, p.confidence = "operator_task", 0.94
         p.slots["goal"] = clean
+        p.slots["sensitive_artefact"] = True
         p.consequential = True
         return p
     from friday.secrets_text import contains_secret as _has_secret
@@ -43694,10 +43808,13 @@ def _parse_impl(text: str, *, now: Optional[float] = None, tz=None) -> Parsed:
     _shop_guard = (
         _arithmetic(clean) is not None
         or (re.search(
+            # Hinglish daal/rakho packing is physical; the
+            # English put/toss-into-basket/bag shape is the
+            # commerce cart commit below, not packing.
             r"\b(?:bag|box|basket|tokri|pishvi)\b[^.]*"
             r"\b(?:mein|me|mai|into|in)\b[^.]*"
-            r"\b(?:daal|dal|dalo|daalo|put|toss|rakho)\b"
-            r"|\b(?:daal|dal|dalo|daalo|put|toss)\b[^.]*"
+            r"\b(?:daal|dal|dalo|daalo|rakho)\b"
+            r"|\b(?:daal|dal|dalo|daalo)\b[^.]*"
             r"\b(?:bag|box|basket|tokri|pishvi)\b", low)
             and not re.search(
                 r"\b(?:cart|wishlist|order|checkout|buy|"
@@ -43801,8 +43918,8 @@ def _parse_impl(text: str, *, now: Optional[float] = None, tz=None) -> Parsed:
         # kato/pathva/rakho/mangao/badal/suru commits.
         r"put|toss|stop|skip|arrange|swap|ship|deliver|"
         r"claim|activate|complete|raise|bhunao|bhar\w*|"
-        r"pura|puri|purna|pakka|nakki|roko|vapra|kapa|"
-        r"kato|pathva|rakho|mangao|badal\w*|suru|vinanti|"
+        r"pura|puri|purna|pakka|nakki|rok\w*|vapra|kapa|"
+        r"kato|pathav\w*|pathva|rakho|mangao|badal\w*|suru|vinanti|"
         r"dya|"
         # Round6 (crazy202): recharge/reserve/reactivate/
         # edit/set/stack/request/take and Hinglish/Marathi
@@ -44946,13 +45063,28 @@ def _parse_impl(text: str, *, now: Optional[float] = None, tz=None) -> Parsed:
                 # First-person preference statement/question
                 # is memory, not a social like commit
                 # ("i like coffee", "sometimes i like
-                # coffee", "do i like coffee", "i used to
-                # like chai but now i like coffee").
+                # coffee", "i occasionally like chai",
+                # "Priya and i both like chai", "do i like
+                # coffee", "which/who do i like", "what do
+                # i dislike", "i used to like chai but now
+                # i like coffee").  The frequency adverb
+                # may sit either side of "i", a joint
+                # subject may precede it, and an open
+                # question word may head the ask.
                 r"(?:(?:sometimes|occasionally|only for "
                 r"today|(?:only\s+)?for (?:two|2|three|3|\d+) "
                 r"days?)\s+)?"
-                r"i\s+(?:really\s+|no longer\s+|used to\s+)?"
-                r"(?:like|love|hate|dislike)\b"
+                r"i\s+(?:really\s+|absolutely\s+|just\s+|"
+                r"sometimes\s+|occasionally\s+|"
+                r"no longer\s+|used to\s+|don't\s+|"
+                r"do not\s+|never\s+)?"
+                r"(?:like|love|hate|dislike|prefer)\b"
+                r"|[\w']+(?:\s+[\w']+){0,2}\s+and\s+i\s+both\s+"
+                r"(?:like|love|hate|dislike|prefer)\b"
+                r"|i\s+and\s+[\w']+(?:\s+[\w']+){0,2}\s+both\s+"
+                r"(?:like|love|hate|dislike|prefer)\b"
+                r"|(?:what|which|who)(?:\s+one)?\s+do\s+i\s+"
+                r"(?:not\s+)?(?:like|love|hate|dislike|prefer)\b"
                 r"|do i (?:like|love|hate|dislike)\b", low) \
             and not (
                 # Plain device-volume routine is ungated
@@ -47124,6 +47256,7 @@ def _parse_impl(text: str, *, now: Optional[float] = None, tz=None) -> Parsed:
             else "pasand"
         if _dislike:
             p.slots["pref_polarity"] = "dislike"
+        p.consequential = False
         return p
     # Owner-scoped preference ask (crazy77): another
     # person's likes are answered from their facts only,
@@ -47199,10 +47332,12 @@ def _parse_impl(text: str, *, now: Optional[float] = None, tz=None) -> Parsed:
                 else "pasand"
             if _dislike:
                 p.slots["pref_polarity"] = "dislike"
+            p.consequential = False
             return p
         p.intent, p.confidence = "memory_ask", 0.94
         p.slots["query"] = f"pasand {_obj}"
         p.slots["pref_object"] = _obj
+        p.consequential = False
         return p
     _member = re.match(
         r"^(?:kya\s+)?(.+?)\s+(?:mera|meri|mere|my)\s+"
@@ -50234,10 +50369,18 @@ def _parse_impl(text: str, *, now: Optional[float] = None, tz=None) -> Parsed:
                     r"pattern\s+lock)\b", low):
                 p.consequential = True
             return p
+    # A status query is one clause: a compound beside it
+    # ("open chrome. play song. what is 2+2" -- the bare
+    # "is" of the arithmetic clause) is work plus a
+    # question, never a toggle-status answer swallowing
+    # every clause.
+    _compound_status = bool(re.search(
+        r"[.;,]\s+\S+\s+\S+", low))
     if ((toggle and re.search(
             r"\b(is|hai kya|status|on hai|off hai)\b", low)) or \
             re.search(r"\b(toggles?|permissions?)\s+(status|list|"
                       r"dikhao|batao)\b", low)) and not \
+            _compound_status and not \
             _terminal_inert(low):
         p.intent, p.confidence = "toggle_status", 0.92
         if toggle:
@@ -50719,9 +50862,13 @@ def _parse_shard3(text: str, *, now: Optional[float] = None, tz=None) -> Parsed:
                 _when.get("interval_seconds") and \
                 _when["interval_seconds"] % 86400 == 0 and \
                 _when["interval_seconds"] < 7 * 86400 and \
+                not _when.get("daily_time") and \
                 not re.search(
                     r"[0-9]{1,2}(?::[0-9]{2})?\s*"
-                    r"(?:am|pm|baje|vajta)\b", low):
+                    r"(?:am|pm|baje|vajta)\b"
+                    r"|\b(?:madhyaratri|aadhi\s+raat|"
+                    r"midnight|noon|midday|dupari|"
+                    r"dopahar)\b", low):
             # Every-N-days with no clock asks the time,
             # like twice/thrice a day; it never guesses
             # now-o'clock as the daily anchor.
@@ -50954,12 +51101,13 @@ def parse(text: str, *, now=None, tz=None) -> Parsed:
     # Marathi vadhav/kami on a named app/device surface
     # is identity-gated; normalisation rewrites it to
     # Hindi badhao/kam, losing the distinction the
-    # consequential lane judges.  Hindi badhao stays
-    # the ungated volume routine.
-    if _p.intent == "operator_task" and re.search(
-            r"\b(?:vadhav|vadha|kami)\b", _raw_low) \
-            and re.search(r"\b(?:volume|brightness|awaaz|"
-                          r"awaz|prakash)\b", _raw_low):
+    # consequential lane judges.  The bare adjust
+    # ("awaaz kami kar") is the same ungated system
+    # volume routine as Hindi kam/badhao -- only a
+    # scoped surface ("spotify madhe volume vadhav")
+    # gates, exactly as _scoped_adjust_gate judges.
+    if _p.intent == "operator_task" \
+            and _scoped_adjust_gate(_raw_low):
         _p.consequential = True
         _p.slots["toggle"] = "system_control"
     # Relation identity ask ("majhi aai kon ahe" /

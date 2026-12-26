@@ -830,7 +830,10 @@ def preview_bulk_rename(root, *, home=None, prefix="",
     # occupied by non-participants. A target that is another
     # participant's source (swap) or the file itself (case-only)
     # is staged safely at apply time.
-    participant_srcs = {e.src for e in entries}
+    # Exact-string identity: Path equality is case-insensitive
+    # on Windows, which would make a case-only target equal
+    # to its own source and every participant check vacuous.
+    participant_srcs = {str(e.src) for e in entries}
     seen_targets = {}
     for e in entries:
         key = (str(e.dst.parent), _sibling_fold(e.dst.name))
@@ -840,14 +843,15 @@ def preview_bulk_rename(root, *, home=None, prefix="",
                 "refusing")
         seen_targets[key] = e
         if (e.dst.exists() or e.dst.is_symlink()) \
-                and e.dst not in participant_srcs:
+                and str(e.dst) not in participant_srcs \
+                and _identity(e.dst) != e.identity:
             raise FileOpsError(
                 f"target {e.dst.name!r} already exists; "
                 "refusing to overwrite")
         parent = e.dst.parent
         for sibling in parent.iterdir():
             if sibling.name == e.dst.name \
-                    or sibling in participant_srcs:
+                    or str(sibling) in participant_srcs:
                 continue
             if _sibling_fold(sibling.name) == _sibling_fold(e.dst.name):
                 raise FileOpsError(
@@ -888,10 +892,11 @@ def apply_bulk_rename(plan, *, confirmed=False,
     # the previewed root. The token binds the preview; these
     # checks bind what a preview may ever contain.
     from friday.human.file_mutation import _EXECUTABLE_EXTS
-    participant_srcs = {e.src for e in plan.entries}
+    participant_srcs = {str(e.src) for e in plan.entries}
     seen_targets = set()
     for e in plan.entries:
-        if e.src.parent != e.dst.parent or e.src == e.dst \
+        if e.src.parent != e.dst.parent \
+                or str(e.src) == str(e.dst) \
                 or plan.root not in e.src.parents:
             raise FileOpsError(
                 "bulk rename plan entry escapes its previewed "
@@ -920,7 +925,7 @@ def apply_bulk_rename(plan, *, confirmed=False,
             siblings = []
         for sibling in siblings:
             if sibling.name == e.dst.name \
-                    or sibling in participant_srcs:
+                    or str(sibling) in participant_srcs:
                 continue
             if _sibling_fold(sibling.name) == _sibling_fold(
                     e.dst.name):
@@ -942,7 +947,8 @@ def apply_bulk_rename(plan, *, confirmed=False,
                 f"{e.src.name!r} changed since the preview; "
                 "re-preview before applying")
         if (e.dst.exists() or e.dst.is_symlink()) \
-                and e.dst not in participant_srcs:
+                and str(e.dst) not in participant_srcs \
+                and _identity(e.dst) != e.identity:
             raise FileOpsError(
                 f"target {e.dst.name!r} appeared since the "
                 "preview; refusing to overwrite it")
@@ -977,7 +983,12 @@ def apply_bulk_rename(plan, *, confirmed=False,
             if e in done:
                 continue
             try:
-                if temp.exists() and not e.src.exists():
+                if temp.exists() and e.src.name not in {
+                        entry.name for entry in
+                        e.src.parent.iterdir()}:
+                    # exact spelling: a case-only destination
+                    # already at e.dst must not block restore
+                    # of the staged temp to e.src
                     _rename_noreplace(temp, e.src)
             except OSError:
                 rollback_failed += 1
@@ -1334,14 +1345,17 @@ def disk_space(path="home", *, home=None,
     # clamping the derived used figure so the reported
     # identity used+free+reserved == total stays exact;
     # gross inconsistency is still refused, never fudged.
+    # An injected backend reports exact figures: any excess
+    # is inconsistency, never rounding. Only the real OS
+    # backend gets the small-excess tolerance above.
+    _excess_limit = 0 if usage is not None else max(
+        1 << 20, total // 200)
     if total == 0 or used > total or free > total \
-            or used + free - total > max(1 << 20, total // 200):
+            or used + free - total > _excess_limit:
         raise FileOpsError(
             "disk space figures are inconsistent "
             f"(total={total}, used={used}, free={free}); "
             "refusing to report them")
-    if used + free > total:
-        used = total - free
     reserved = total - used - free
     return {
         "path": _display(folder, home),

@@ -371,6 +371,10 @@ def test_legacy_profile_schema_migrates(tmp_path):
 
 
 def test_db_files_are_private(tmp_path):
+    import os as _os
+    if _os.name == "nt":
+        pytest.skip("POSIX mode bits inapplicable on Windows; "
+                    "profile-dir ACL governs there")
     brain(tmp_path)
     mode = stat.S_IMODE((tmp_path / "brain" /
                          "memory_brain.db").stat().st_mode)

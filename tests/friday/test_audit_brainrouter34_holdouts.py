@@ -598,10 +598,15 @@ def test_routing_config_error_exception_rejects_candidate():
             return True
 
     with tempfile.TemporaryDirectory() as tmp:
-        router = ModelRouter(registry, Vault(), QuotaLedger(tmp),
-                             HealthStore())
-        decision = router.route(RouteRequest(
-            role=Role.EXECUTOR, sensitivity=Sensitivity.PUBLIC))
+        ledger = QuotaLedger(tmp)
+        try:
+            router = ModelRouter(registry, Vault(), ledger,
+                                 HealthStore())
+            decision = router.route(RouteRequest(
+                role=Role.EXECUTOR,
+                sensitivity=Sensitivity.PUBLIC))
+        finally:
+            ledger.close()  # Windows: open DB blocks cleanup
     assert decision.primary is None
 
 

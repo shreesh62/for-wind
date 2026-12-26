@@ -425,6 +425,9 @@ def test_deadline_exceeded_is_incomplete(tmp_path, monkeypatch):
     # shrink it through the fetch helper's own default lookup.
     monkeypatch.setattr(vault, "_CATALOGUE_POLL_DEADLINE_S",
                         0.000001)
+    _ticks = iter(range(1000, 100000, 10))
+    monkeypatch.setattr(vault.time, "monotonic",
+                        lambda: float(next(_ticks)))
     result = svc.poll_catalogue("nvidia")
     assert_preserved(svc, result)
     assert result["reason"] == "deadline_exceeded"

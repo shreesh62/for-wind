@@ -26,7 +26,7 @@ def _defs(name):
         for node in tree.body:
             if isinstance(node, ast.FunctionDef) and \
                     node.name == name:
-                out.append(str(path.relative_to(ROOT)))
+                out.append(path.relative_to(ROOT).as_posix())
     return out
 
 

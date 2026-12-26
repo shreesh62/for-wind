@@ -414,7 +414,17 @@ def _confined_dest(candidate: Path, home: Path) -> Path:
         raise FileMutationError(
             f"destination {candidate.name!r} is a link; "
             "refusing to write through it")
-    return _confined(candidate, home)
+    resolved = _confined(candidate, home)
+    # Preserve the spelled final component: resolve() on a
+    # case-insensitive filesystem canonicalises A.txt to the
+    # existing a.txt, erasing a case-only rename's identity
+    # (dst == src) before it can be recognised. The parent
+    # is resolved (symlinked parents still confine via the
+    # _confined check above); the name stays as spelled.
+    try:
+        return candidate.parent.resolve() / candidate.name
+    except (OSError, RuntimeError):
+        return resolved
 
 
 def _sha256(path: Path) -> str:
@@ -757,7 +767,10 @@ def mutate_file(op, source="", dest="", *, home=None,
             op in ("rename", "move")
             and overlaps_protected(src, _protected)):
         raise FileMutationError(protected_refusal(op))
-    if dst == src:
+    # Exact spelling: Path equality is case-insensitive on
+    # Windows, so dst == src would also refuse the case-only
+    # rename a.txt -> A.txt, which is a real rename.
+    if str(dst) == str(src):
         raise FileMutationError(
             "destination is the source itself; nothing to do")
     _case_only = (
@@ -854,10 +867,24 @@ def mutate_file(op, source="", dest="", *, home=None,
         raise FileMutationError(
             f"{op} destination {_display(dst, home)} missing "
             "after the operation; not verified")
-    if op in ("rename", "move") and src.exists():
+    if op in ("rename", "move") and src.exists() \
+            and not _case_only:
         raise FileMutationError(
             f"source {_display(src, home)} still exists "
             f"after {op}; not verified")
+    if _case_only:
+        # On a case-insensitive filesystem src.exists() is
+        # true for the renamed file itself; the exact
+        # directory spelling is the proof.
+        try:
+            _names = {entry.name
+                      for entry in dst.parent.iterdir()}
+        except OSError:
+            _names = set()
+        if dst.name not in _names or src.name in _names:
+            raise FileMutationError(
+                f"case-only rename to {dst.name!r} did not "
+                "verify on disk")
     if op == "copy" and not src.exists():
         _cleanup_created(dst, _identity(dst))
         raise FileMutationError(

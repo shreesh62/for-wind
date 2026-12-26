@@ -1754,12 +1754,17 @@ def _plan_write_save(text: str):
                                  expect=_basename(path))],
                     "close and reopen saved file")
     m = re.match(
-        r"open\s+(?:the\s+file\s+)?(.+?)(?:\s+in\s+notepad"
+        r"open\s+(?:the\s+file\s+)?(.+?)(\s+in\s+notepad"
         r"|\s+so\s+i\s+can\s+see\s+it|\s+please)?$",
         text.strip(), flags=re.IGNORECASE)
     if m and re.match(r"[A-Za-z]:\\", m.group(1).strip()):
         path = _extract_path(m.group(1))
-        if path:
+        # Exact drive-path open is the text-editor lane:
+        # a text file, or an explicit viewer tail.  A bare
+        # document path (report.pdf) stays in the confined
+        # known-folder lane and declines in the inert
+        # guard (crazy306), never opened literal.
+        if path and (_is_text_path(path) or m.group(2)):
             return ("files",
                     [RoutineStep("open", path,
                                  expect=_basename(path))],
@@ -2966,8 +2971,11 @@ def _plan_settings_toggle(clause: str):
                 # Bare change with no named value ("default
                 # browser badal") has no target identity;
                 # a named value ("default browser chrome
-                # kara") lands the exact page gated.
-                r"default\s+(?:browser|printer|app|apps)\s+"
+                # kara") lands the exact page gated.  The
+                # printer page itself is the gated landing
+                # where the new default is picked, so
+                # "default printer badla" opens it.
+                r"default\s+(?:browser|app|apps)\s+"
                 r"(?:badal|badla|badlo)", low):
             return None
         if _um215:
@@ -3687,7 +3695,18 @@ def _file_inert_guard(low: str):
                 r"\b(?:terminal|command\s+prompt|cmd|"
                 r"powershell)\b.*\bpython\s+command\b"
                 r".*\bwrites?\b|\bnotepad\b.*\bwrite\b"
-                r".*\bsave\s+(?:it\s+|the\s+file\s+)?as\b|\b(?:open|reopen)\b[^.]*[a-z]:\\[^.]*\.\w{1,8}\b", _bare):
+                r".*\bsave\s+(?:it\s+|the\s+file\s+)?as\b"
+                # Exact text-path / explicit-viewer open
+                # and reopen are the editor lane; a bare
+                # drive-absolute document open declines.
+                r"|\breopen\b[^.]*[a-z]:\\"
+                r"|\bopen\b[^.]*[a-z]:\\[^.]*"
+                r"\.(?:txt|md|markdown|log|csv|tsv|json|"
+                r"ini|cfg|py|js|ts|html|css|xml|yaml|yml|"
+                r"toml|rst)\b"
+                r"|\bopen\b.*?[a-z]:\\.*?"
+                r"(?:in\s+notepad|so\s+i\s+can\s+see\s+it)",
+                _bare):
         return ("files", [],
                 "env/UNC/relative path identity; "
                 "not planned blind")

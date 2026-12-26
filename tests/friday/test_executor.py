@@ -36,7 +36,8 @@ class TestFileTool:
         tool = FileTool(output_dir=tmp_dir)
         result = tool.create_file("test.txt", "Hello FRIDAY")
         assert result.is_success is True
-        assert result.target.endswith("/test.txt")
+        assert result.target.replace("\\", "/").endswith(
+            "/test.txt")
 
     def test_create_and_read(self, tmp_dir):
         tool = FileTool(output_dir=tmp_dir)

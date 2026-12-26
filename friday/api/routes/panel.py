@@ -10205,7 +10205,11 @@ def _submit_task(panel: PanelState, ctx, goal: str,
                         "cancelled", "canceled"):
                     _terminal[str(_row.get("id"))] = \
                         _row.get("state")
-        except Exception:
+        except Exception as exc:
+            # Unreadable progress snapshot: no terminal
+            # states are invented, and the failure is
+            # named rather than silently swallowed.
+            _log_swallowed("terminal task snapshot", exc)
             _terminal = {}
         for _t in panel.tasks.values():
             if _t.id in _terminal and _t.status in (

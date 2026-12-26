@@ -338,11 +338,11 @@ def _resolve_existing_rel(root: Path, safe: str) -> str:
     current = Path(root)
     resolved: List[str] = []
     for index, part in enumerate(parts):
-        candidate = current / part
-        if candidate.exists() or candidate.is_symlink():
-            resolved.append(part)
-            current = candidate
-            continue
+        # Always canonicalise from the directory listing:
+        # candidate.exists() is true for a case variant on a
+        # case-insensitive filesystem, so keeping the spelled
+        # part there never resolved FRIDAY/CALC.PY to the
+        # real friday/calc.py and proof fingerprints diverged.
         match = None
         if current.is_dir() and not current.is_symlink():
             folded = unicodedata.normalize(
@@ -352,11 +352,14 @@ def _resolve_existing_rel(root: Path, safe: str) -> str:
                     entry.name for entry in current.iterdir())
             except OSError:
                 names = []
-            for name in names:
-                if unicodedata.normalize(
-                        "NFC", name).casefold() == folded:
-                    match = name
-                    break
+            if part in names:
+                match = part
+            else:
+                for name in names:
+                    if unicodedata.normalize(
+                            "NFC", name).casefold() == folded:
+                        match = name
+                        break
         if match is None:
             resolved.extend(parts[index:])
             break

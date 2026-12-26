@@ -587,10 +587,12 @@ def test_promotion_and_rollback_preserve_exec_bit(tmp_path):
         {"friday/calc.py": "def add(a, b):\n    return a + b\n"},
         rationale="fix"))
     assert out.status == "promoted", out.detail
-    assert stat.S_IMODE(script.stat().st_mode) & 0o111
+    if os.name != "nt":  # no exec bit on Windows
+        assert stat.S_IMODE(script.stat().st_mode) & 0o111
     assert pipe.rollback(out.snapshot_id) is True
     assert "a - b" in script.read_text(encoding="utf-8")
-    assert stat.S_IMODE(script.stat().st_mode) & 0o111
+    if os.name != "nt":  # no exec bit on Windows
+        assert stat.S_IMODE(script.stat().st_mode) & 0o111
 
 
 def test_rollback_refuses_to_clobber_newer_edit(tmp_path):

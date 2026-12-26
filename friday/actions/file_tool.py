@@ -409,6 +409,24 @@ class FileTool:
                         duration_ms=timer.duration_ms,
                     )
                 existed = os.path.lexists(path)
+                if existed:
+                    # _resolve_path canonicalises to the
+                    # on-disk spelling on case-insensitive
+                    # filesystems, so creating report.txt
+                    # beside Report.txt looked like revising
+                    # our own file. A differently-spelled
+                    # twin name is a collision, never a
+                    # revision, whoever created the original.
+                    _asked = Path(filename).name
+                    if _asked != path.name and unicodedata.normalize(
+                            "NFC", _asked).lower() == \
+                            unicodedata.normalize(
+                                "NFC", path.name).lower():
+                        raise ValueError(
+                            f"refusing to create {_asked!r}: "
+                            f"it collides with existing "
+                            f"{path.name!r} (case/normalisation "
+                            "twin)")
                 if not existed:
                     twin = self._sibling_twin(path)
                     if twin is not None:

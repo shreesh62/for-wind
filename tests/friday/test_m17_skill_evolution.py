@@ -25,7 +25,7 @@ import re
 import uuid
 from typing import Any, Dict, List, Optional, Tuple
 
-from hypothesis import given, settings
+from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
 
 from friday.events.event import make_event
@@ -199,7 +199,7 @@ def test_p1_taxonomy_structure_static():
     assert all(a < b for a, b in zip(ordinals, ordinals[1:]))
 
 
-@settings(max_examples=100)
+@settings(max_examples=100, suppress_health_check=[HealthCheck.too_slow])
 @given(idx=st.integers(min_value=0, max_value=7))
 def test_p1_ordinal_matches_declaration_and_value_json(idx):
     # Feature: m17-skill-evolution, Property 1: for any member, its ordinal equals its
@@ -217,7 +217,7 @@ def test_p1_ordinal_matches_declaration_and_value_json(idx):
 # =============================================================== Property 2
 
 
-@settings(max_examples=100)
+@settings(max_examples=100, suppress_health_check=[HealthCheck.too_slow])
 @given(cap=_LABEL, env=st.sampled_from(["", "web", "local", "sim"]))
 def test_p2_validated_advances_to_generalization(cap, env):
     # Feature: m17-skill-evolution, Property 2: a learning.validated for a skill
@@ -235,7 +235,7 @@ def test_p2_validated_advances_to_generalization(cap, env):
     assert record["generalized"] is True
 
 
-@settings(max_examples=100)
+@settings(max_examples=100, suppress_health_check=[HealthCheck.too_slow])
 @given(cap=_LABEL)
 def test_p2_reflection_skill_sets_candidate_flag(cap):
     # Feature: m17-skill-evolution, Property 2: a reflection.skill sets the candidate
@@ -253,7 +253,7 @@ def test_p2_reflection_skill_sets_candidate_flag(cap):
     assert record["generalized"] is False
 
 
-@settings(max_examples=100)
+@settings(max_examples=100, suppress_health_check=[HealthCheck.too_slow])
 @given(
     max_skills=st.integers(min_value=1, max_value=8),
     n_caps=st.integers(min_value=1, max_value=40),
@@ -272,7 +272,7 @@ def test_p2_store_never_exceeds_max_skills(max_skills, n_caps):
     assert len(pipe.skills()) == min(n_caps, max_skills)
 
 
-@settings(max_examples=150)
+@settings(max_examples=150, suppress_health_check=[HealthCheck.too_slow])
 @given(
     payload=st.one_of(
         st.none(),
@@ -315,7 +315,7 @@ def test_p2_malformed_events_never_raise_and_create_no_junk(payload, event_type)
 # =============================================================== Property 3
 
 
-@settings(max_examples=120)
+@settings(max_examples=120, suppress_health_check=[HealthCheck.too_slow])
 @given(cap=_LABEL)
 def test_p3_dual_signal_validated_then_skill_emits_once(cap):
     # Feature: m17-skill-evolution, Property 3: learning.validated THEN reflection.skill
@@ -347,7 +347,7 @@ def test_p3_dual_signal_validated_then_skill_emits_once(cap):
     assert len(kernel.types_of("skill.candidate")) == 1
 
 
-@settings(max_examples=120)
+@settings(max_examples=120, suppress_health_check=[HealthCheck.too_slow])
 @given(cap=_LABEL)
 def test_p3_dual_signal_skill_then_validated_emits_once(cap):
     # Feature: m17-skill-evolution, Property 3: reverse ordering — reflection.skill THEN
@@ -376,7 +376,7 @@ def test_p3_dual_signal_skill_then_validated_emits_once(cap):
     assert len(kernel.types_of("skill.candidate")) == 1
 
 
-@settings(max_examples=100)
+@settings(max_examples=100, suppress_health_check=[HealthCheck.too_slow])
 @given(cap=_LABEL, which=st.sampled_from(["validated", "skill"]))
 def test_p3_single_signal_never_emits(cap, which):
     # Feature: m17-skill-evolution, Property 3: neither signal alone emits a candidate.
@@ -424,7 +424,7 @@ def test_p4_module_does_not_import_memory_competence_evolution():
     assert re.search(r"\bMemoryStore\b", stripped) is None
 
 
-@settings(max_examples=100)
+@settings(max_examples=100, suppress_health_check=[HealthCheck.too_slow])
 @given(cap=_LABEL, extra=st.integers(min_value=0, max_value=6))
 def test_p4_only_emitted_event_type_is_skill_candidate(cap, extra):
     # Feature: m17-skill-evolution, Property 4: driving a full both-signals stream, the
@@ -445,7 +445,7 @@ def test_p4_only_emitted_event_type_is_skill_candidate(cap, extra):
     assert all(e.event_type == "skill.candidate" for e in emitted)
 
 
-@settings(max_examples=100)
+@settings(max_examples=100, suppress_health_check=[HealthCheck.too_slow])
 @given(cap=_LABEL)
 def test_p4_rejected_clears_generalized_blocks_candidate(cap):
     # Feature: m17-skill-evolution, Property 4: a learning.rejected after a
@@ -483,7 +483,7 @@ def test_p4_attach_without_kernel_is_noop():
 # =============================================================== Property 5
 
 
-@settings(max_examples=150)
+@settings(max_examples=150, suppress_health_check=[HealthCheck.too_slow])
 @given(cap=_LABEL, env=_LABEL)
 def test_p5_generic_keying_dual_signal_one_candidate(cap, env):
     # Feature: m17-skill-evolution, Property 5: skills are keyed only by generic
@@ -514,7 +514,7 @@ def test_p5_generic_keying_dual_signal_one_candidate(cap, env):
     assert len(kernel.types_of("skill.candidate")) == 1
 
 
-@settings(max_examples=100)
+@settings(max_examples=100, suppress_health_check=[HealthCheck.too_slow])
 @given(cap=_LABEL, env1=_LABEL, env2=_LABEL)
 def test_p5_distinct_environments_are_distinct_skills(cap, env1, env2):
     # Feature: m17-skill-evolution, Property 5: the same capability under two DIFFERENT

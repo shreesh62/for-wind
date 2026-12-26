@@ -68,7 +68,11 @@ def test_discard_capture_success_and_named_leak(tmp_path, caplog):
     # A directory cannot be unlinked: leak is named, not erased.
     with caplog.at_level(logging.WARNING, logger="jarvis.surfaces"):
         assert _discard_capture(str(tmp_path)) is False
-    assert "IsADirectoryError" in caplog.text
+    # POSIX names it IsADirectoryError; Windows unlink of a
+    # directory is PermissionError (WinError 5). Either way
+    # the leak is named with its real OS error type.
+    assert ("IsADirectoryError" in caplog.text
+            or "PermissionError" in caplog.text)
     assert tmp_path.exists()
 
 

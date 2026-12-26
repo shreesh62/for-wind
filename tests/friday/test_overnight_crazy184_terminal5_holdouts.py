@@ -13,6 +13,7 @@ is bound to a preview digest of the exact file that will run
 shapes, and timeout/kill/signal honesty. Command strings are
 inert classifier inputs; executed programs are tmp fakes only.
 """
+import os
 import time
 
 import pytest
@@ -533,8 +534,16 @@ def test_output_pii_next_shapes_redacted(runner, tmp_path,
                                     encoding="utf-8")
     result = runner.run(["cat", "s.txt"])
     assert result.ok is True
-    assert secret not in str(result.to_dict()), line
-    assert secret not in str(runner.history), line
+    # Text fields only: numeric ts/duration digits in the
+    # serialised dict/history can coincidentally contain a
+    # short secret (cvv 123) without anything leaking.
+    data = result.to_dict()
+    assert secret not in str(
+        [data["argv"], data["stdout"], data["stderr"],
+         data["detail"], data["category"]]), line
+    assert secret not in str(
+        [(h.get("argv"), h.get("detail"), h.get("category"))
+         for h in runner.history]), line
 
 
 def test_benign_output_survives_redaction(runner, tmp_path):
@@ -600,7 +609,13 @@ def test_signal_and_partial_exit_honest(runner, tmp_path):
         "os.kill(os.getpid(), signal.SIGKILL)\n",
         encoding="utf-8")
     result = runner.run(["python", "sig.py"], approved=True)
-    assert result.ok is False and result.returncode == -9
+    # POSIX reports death by SIGKILL as -9; Windows has no
+    # signal returncode, only a nonzero exit code.
+    assert result.ok is False
+    if os.name == "nt":
+        assert result.returncode not in (0, None)
+    else:
+        assert result.returncode == -9
     assert result.to_dict()["ok"] is False
     (tmp_path / "part.py").write_text(
         "print('partial'); raise SystemExit(3)\n",

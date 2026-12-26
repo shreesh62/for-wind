@@ -244,10 +244,12 @@ def test_health_ok_beside_error_kind_does_not_clear_breaker():
     from friday.router.quota import HealthStore
     store = HealthStore()
     store.observe("p", "m", ok=False, latency_s=0.1,
-                  error_kind="key_invalid")
+                  error_kind="key_invalid",
+                  now=1700000000.0)
     assert store.breaker("p", "m").disabled_reason == "key_invalid"
     store.observe("p", "m", ok=True, latency_s=0.1,
-                  error_kind="key_invalid")
+                  error_kind="key_invalid",
+                  now=1700000000.01)
     assert store.breaker("p", "m").disabled_reason == "key_invalid"
     assert 0 < store.health("p", "m").success_ewma < 0.001
     assert store.health("p", "m").samples == 2

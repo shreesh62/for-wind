@@ -260,6 +260,11 @@ def _clean(text: str) -> str:
     # (bandh spelling, elongated typos, Devanagari/Marathi
     # media words), so a plan exists for every phrasing the
     # parser routes here.
+    # "resume kar" is media shorthand, "resume karo" is
+    # JARVIS resume; canonicalisation folds kar->karo and
+    # would erase that pinned distinction.
+    text = re.sub(r"\bresume\s+kar\b", "resume kara",
+                  text, flags=re.IGNORECASE)
     from friday.conversation.parser import (
         canonicalise_command_tokens)
     text = canonicalise_command_tokens(text.strip())
@@ -340,6 +345,14 @@ def match_desktop_command(text: str,
     if not raw:
         return None
     low = raw.lower()
+    # Bare "resume karo" is JARVIS resume (parser intent
+    # resume), never media play.  Canonicalisation folds
+    # kar/kara into karo, so judge the exact karo form
+    # on the original text; "resume kar" stays media
+    # transport.
+    if " ".join(text.strip().lower().strip(".!?").split()) \
+            == "resume karo":
+        return None
     _page163 = _match_settings_page(raw, low)
     if _page163 is not None:
         return _page163
@@ -1071,7 +1084,10 @@ _MEDIA_PATTERNS = (
      r"podcast|album|reel)"
      r"(?:\s+(?:mujhe|humein|hamein))?$", "play"),
     (r"^play\s+(?:karo|kar\s+do)$", "play"),
-    (r"^(?:resume|unpause)\s+(?:karo|kar|kara|kar\s+do)$",
+    # Bare "resume karo" is JARVIS resume, never media;
+    # resume kar/kara and unpause karo keep transport.
+    (r"^(?:resume\s+(?:kar|kara|kar\s+do)|"
+     r"unpause\s+(?:karo|kar|kara|kar\s+do))$",
      "play"),
     (r"^(?:next|agla)\s+(?:karo|kar\s+do)$", "next"),
     (r"^(?:previous|prev|pichla)\s+(?:karo|kar\s+do)$",
@@ -3281,7 +3297,10 @@ def _match_media(raw: str, low: str) -> Optional[DesktopPlan]:
             {"action": "restart"})
     if re.match(r"^(?:jahirat|jahiraat|ad)\s+sodun\s+de$",
                 low) or re.match(
-            r"^विज्ञापन\s+छोड़\s+do$", low):
+            # Canonicalisation romanises छोड़ दो to
+            # "chhod do" but leaves विज्ञापन in script.
+            r"^(?:विज्ञापन|vigyapan)\s+"
+            r"(?:छोड़\s+(?:do|दो)|chhod\s+do)$", low):
         return _state_plan("skip_ad", expect="ad skipped")
     if re.match(r"^(?:ye|he|yeh|is|iss|this)\s+"
                 r"(?:gaana|gana|song|track|video)\s+"
@@ -6874,6 +6893,10 @@ def _match_form(raw: str, low: str) -> Optional[DesktopPlan]:
                 # same consequential submit, confirm lane.
                 r"form\s+(?:jama|sadar)\s+(?:kara|karo|kar)|"
                 r"form\s+bhej\s+do|arzi\s+submit\s+karo|"
+                # Canonicalised Devanagari: अर्ज सबमिट करा
+                # arrives as "araj submit kara".
+                r"(?:araj|application)\s+submit\s+"
+                r"(?:kara|karo|kar)|"
                 r"form\s+bhar\s+ke\s+submit\s+karo|"
                 r"(?:submit|send)\s+(?:the\s+)?application|"
                 r"अर्ज\s+सबमिट\s+(?:करा|कर|kara|karo)|"
@@ -6887,7 +6910,7 @@ def _match_form(raw: str, low: str) -> Optional[DesktopPlan]:
                 r"final\s+submit\s+kara\s+form|"
                 # Karun-taka / sadar shapes (crazy225).
                 r"form\s+(?:submit|jama|sadar)\s+karun\s+taka|"
-                r"(?:araj|application)\s+sadar\s+kara|"
+                r"(?:araj|application)\s+(?:sadar|submit)\s+(?:kara|karo|kar)|"
                 r"अर्ज\s+सादर\s+(?:करा|कर|kara|karo|kar))$",
                 low):
         return plan([RoutineStep(

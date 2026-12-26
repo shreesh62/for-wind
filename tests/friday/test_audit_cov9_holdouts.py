@@ -41,7 +41,13 @@ def test_sqlite_healthy_db_at_uri_hostile_path_not_quarantined(tmp_path):
     file, and the guard destroys a healthy store."""
     from friday.sqlite_guard import quarantine_if_corrupt
 
-    for name in ("a%20b.db", "a?b.db", "a#b.db", "sp ace.db"):
+    import os as _os
+    # "?" cannot exist in a Windows filename at all; the
+    # other URI-hostile spellings still prove quoting there.
+    _names = ("a%20b.db", "a#b.db", "sp ace.db") \
+        if _os.name == "nt" else \
+        ("a%20b.db", "a?b.db", "a#b.db", "sp ace.db")
+    for name in _names:
         path = tmp_path / name
         _make_db(path)
         assert quarantine_if_corrupt(path) is None, name

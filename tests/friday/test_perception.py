@@ -106,7 +106,9 @@ class TestDesktopPerception:
         """Adapter works without state cache (may use fallback)."""
         perception = DesktopPerception(state_cache=None)
         assert perception.available is False
-        # get_active_window may return data via pyautogui fallback
+        # No cache + no fallback: unknown, not the host's
+        # real foreground window leaking into the test.
+        perception._get_window_fallback = lambda: None
         window = perception.get_active_window()
         assert window is None
         assert perception.get_ui_elements() == []

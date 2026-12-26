@@ -76,8 +76,10 @@ def test_persist_inbox_failure_is_visible(tmp_path):
     panel = make_panel(tmp_path)
     break_inbox(panel)
     assert panel.persist_inbox() is False
+    # Directory-as-file: IsADirectoryError on POSIX,
+    # PermissionError (WinError 5) on Windows.
     assert panel._inbox_persist_error.startswith(
-        "IsADirectoryError: [Errno 21] Is a directory:")
+        ("IsADirectoryError:", "PermissionError:"))
     notices = panel._degraded_notices_view()
     assert len(notices) == 1
     assert notices[0].startswith(
@@ -108,9 +110,11 @@ def test_create_approval_reports_unpersisted(tmp_path):
         "toggle": "browser", "rule_id": ""}
     assert body["persisted"] is False
     assert body["ok"] is False
-    assert body["detail"].startswith(
+    assert body["detail"].startswith((
         "approval is held in memory only; saving it failed "
-        "(IsADirectoryError:")
+        "(IsADirectoryError:",
+        "approval is held in memory only; saving it failed "
+        "(PermissionError:"))
     assert body["detail"].endswith(
         "and it would be lost on restart")
 
@@ -131,8 +135,9 @@ def test_approval_decision_not_executed_when_unpersistable(tmp_path):
         _decide_approval(panel, SimpleNamespace(bridge=None),
                          "ap1", "once")
     assert caught.value.status_code == 503
-    assert caught.value.detail.startswith(
-        "approval decision could not be saved (IsADirectoryError: ")
+    assert caught.value.detail.startswith((
+        "approval decision could not be saved (IsADirectoryError: ",
+        "approval decision could not be saved (PermissionError: "))
     assert "; action not executed, ask again " in \
         caught.value.detail
     assert caught.value.detail.endswith(

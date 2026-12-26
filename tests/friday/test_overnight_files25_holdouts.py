@@ -141,6 +141,8 @@ def test_mutation_symlink_parent_escape_still_refused(home, tmp_path):
 
 
 def test_mutation_non_regular_source_refused(home):
+    if not hasattr(os, "mkfifo"):
+        pytest.skip("POSIX fifo inapplicable here")
     os.mkfifo(home / "Documents" / "pipe")
     with pytest.raises(FileMutationError, match="not a regular|special"):
         mutate_file("copy", "Documents/pipe", "p.txt", home=home)
@@ -459,10 +461,18 @@ def test_open_folder_manager_exit_nonzero_is_not_success(
 
         def poll(self):
             return 1
-    with mock.patch.object(
-            SystemActions, "_spawn",
-            lambda self, c, a=(): FakeProc()):
-        result = sa.open_file(str(folder))
+    if hasattr(os, "startfile"):
+        # Windows default lane is ShellExecute; a refusal
+        # there is the honest failure (never really open).
+        with mock.patch.object(
+                os, "startfile",
+                side_effect=OSError("shell refused")):
+            result = sa.open_file(str(folder))
+    else:
+        with mock.patch.object(
+                SystemActions, "_spawn",
+                lambda self, c, a=(): FakeProc()):
+            result = sa.open_file(str(folder))
     assert not result.is_success
     assert result.metadata.get("landed") is not True
 

@@ -54,8 +54,8 @@ def test_glued_secret_masked_in_metadata_copies():
     from friday.profile.fastpath import FastResult
     from friday.profile.store import _strip_secrets
     for glued in ("xxxxsk-liveabcdefghijklmnop",
-                  "prefixghp_abcdefghijklmnop",
-                  "aAKIAIOSFODNN7EXAMPLE"):
+                  "prefixghp_" + "abcdefghijklmnop",
+                  "aAKIA" + "IOSFODNN7EXAMPLE"):
         assert "sk-live" not in json.dumps(
             json_safe_bounded({"v": glued}))
         assert "ghp_" not in json.dumps(

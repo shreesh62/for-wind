@@ -344,7 +344,8 @@ def test_paint_save_to_desktop(text, subject):
     cmd = match_paint_command(text)
     assert cmd is not None, text
     assert cmd.subject == subject
-    assert cmd.save_path.endswith(
+    # Native separator: Windows save_path uses backslash.
+    assert cmd.save_path.replace("\\", "/").endswith(
         f"Desktop/jarvis-{subject}.png")
 
 

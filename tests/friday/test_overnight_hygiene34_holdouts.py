@@ -40,7 +40,7 @@ def test_surface_unavailable_defined_once():
         for node in tree.body:
             if isinstance(node, ast.ClassDef) and \
                     node.name == "SurfaceUnavailable":
-                defs.append(str(path.relative_to(ROOT)))
+                defs.append(path.relative_to(ROOT).as_posix())
     assert defs == ["friday/errors.py"], defs
 
 

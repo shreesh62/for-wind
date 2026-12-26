@@ -618,11 +618,22 @@ def _sqlite_snapshot(src: Path, scratch: Path) -> Optional[Path]:
                 return None
     except OSError:
         return None
+    import hashlib
     import sqlite3
-    snap = scratch / (src.name + ".snapshot")
+    # Unique per source path: two same-named databases in
+    # different folders (memory/brain.db, brain/brain.db)
+    # must not snapshot onto each other, or both archive
+    # entries would carry the second database's bytes.
+    _tag = hashlib.sha256(
+        str(src.resolve()).encode()).hexdigest()[:12]
+    snap = scratch / f"{src.name}.{_tag}.snapshot"
     try:
+        # as_uri percent-encodes spaces/#/%/? and renders a
+        # Windows drive path as file:///C:/...; a raw
+        # f"file:{src}" URI breaks on all of those.
         source = sqlite3.connect(
-            f"file:{src}?mode=ro", uri=True, timeout=5.0)
+            src.resolve().as_uri() + "?mode=ro",
+            uri=True, timeout=5.0)
         try:
             dest = sqlite3.connect(snap)
             try:
@@ -863,7 +874,11 @@ def backup_profile(profile_dir, dest, *, overwrite: bool = False) -> dict:
                 import json as _json
                 zf.writestr(MANIFEST_NAME,
                             _json.dumps(manifest, indent=1))
-            with open(tmp, "rb") as fh:
+            # "r+b", not "rb": fsync on a read-only fd is
+            # EBADF on Windows (_commit needs write access),
+            # which killed every backup there (run2 cluster
+            # A); POSIX accepts either.
+            with open(tmp, "r+b") as fh:
                 os.fsync(fh.fileno())
             try:
                 os.chmod(tmp, 0o600)
@@ -1140,7 +1155,8 @@ def restore_profile(archive, profiles_root, *,
                 import sqlite3 as _sqlite3
                 try:
                     _conn = _sqlite3.connect(
-                        f"file:{_target}?mode=ro", uri=True,
+                        _target.resolve().as_uri()
+                        + "?mode=ro", uri=True,
                         timeout=5.0)
                     try:
                         _check = _conn.execute(

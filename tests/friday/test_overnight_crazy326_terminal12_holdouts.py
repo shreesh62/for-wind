@@ -589,8 +589,15 @@ def test_output_pii_next8_shapes_redacted(runner, tmp_path,
                                     encoding="utf-8")
     result = runner.run(["cat", "s.txt"])
     assert result.ok is True
-    assert secret not in str(result.to_dict()), line
-    assert secret not in str(runner.history), line
+    # Text fields only: numeric ts/duration digits can
+    # coincidentally contain a short secret (seat 42).
+    data = result.to_dict()
+    assert secret not in str(
+        [data["argv"], data["stdout"], data["stderr"],
+         data["detail"], data["category"]]), line
+    assert secret not in str(
+        [(h.get("argv"), h.get("detail"), h.get("category"))
+         for h in runner.history]), line
 
 
 def test_benign_labels_survive_next8(runner, tmp_path):
@@ -629,8 +636,13 @@ def test_benign_labels_survive_next8(runner, tmp_path):
 ])
 def test_command_pii_redacted_serialised(runner, argv, secret):
     result = runner.run(argv)
-    assert secret not in str(result.to_dict()), argv
-    assert secret not in str(runner.history), argv
+    data = result.to_dict()
+    assert secret not in str(
+        [data["argv"], data["stdout"], data["stderr"],
+         data["detail"], data["category"]]), argv
+    assert secret not in str(
+        [(h.get("argv"), h.get("detail"), h.get("category"))
+         for h in runner.history]), argv
 
 
 # --- J. code-edit identity -------------------------------------

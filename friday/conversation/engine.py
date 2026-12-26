@@ -2531,7 +2531,8 @@ class ConversationEngine:
         # confirm for the label beside the stored value.
         if _whole_secret.intent == "memory_remember" and \
                 not re.search(
-                    r"[,;]|\b(?:aur|and|ani|phir|then|mag)\b",
+                    r"[,;]|\b(?:aur|and|ani|aani|phir|then|mag|"
+                    r"nantar|but|lekin|magar|parantu|par|pan)\b",
                     text, flags=re.IGNORECASE):
             return None
         # No-comma negation head (crazy228): "chrome mat
@@ -7393,9 +7394,20 @@ class ConversationEngine:
             "confirm", parsed, summary, created=self.clock(),
             action=action, summary=summary,
             on_cancel=on_cancel))
+        # A sensitive-artefact transfer confirm carries
+        # the secret warning with the gate: sharing the
+        # card artefact is confirmable operator work,
+        # never a silent queue, and the warning is part
+        # of what the user confirms.
+        _warn = ("Password chat mein mat bhejo; ye "
+                 "sensitive hai, sirf sahi bande ko hi "
+                 "share karna. "
+                 if getattr(parsed, "slots", {}).get(
+                     "sensitive_artefact") else "")
         return self._out(
             parsed.intent,
-            f"Confirm karo: {summary} Haan ya nahi?"
+            _warn
+            + f"Confirm karo: {summary} Haan ya nahi?"
             + (" (ye wala pehle confirm ke baad poochunga)"
                if _queued else ""),
             status="confirm", summary=summary)
@@ -10719,18 +10731,32 @@ class ConversationEngine:
                 "naav": {"naam", "naav", "name"},
                 "gaon": {"gaon", "gaav", "village"},
                 "gaav": {"gaon", "gaav", "village"},
-                "papa": {"papa", "baba", "vadil", "father"},
-                "baba": {"papa", "baba", "vadil", "father"},
+                "papa": {"papa", "baba", "vadil", "father",
+                         "dad"},
+                "baba": {"papa", "baba", "vadil", "father",
+                         "dad"},
+                "vadil": {"papa", "baba", "vadil",
+                          "father", "dad"},
+                "father": {"papa", "baba", "vadil",
+                           "father", "dad"},
+                "dad": {"papa", "baba", "vadil", "father",
+                        "dad"},
                 "maa": {"maa", "aai", "mummy", "mom",
                         "mother"},
                 "aai": {"maa", "aai", "mummy", "mom",
                         "mother"},
                 "mummy": {"maa", "aai", "mummy", "mom",
                           "mother"},
+                "mother": {"maa", "aai", "mummy", "mom",
+                           "mother"},
+                "mom": {"maa", "aai", "mummy", "mom",
+                        "mother"},
                 "behen": {"behen", "bahin", "sister"},
                 "bahin": {"behen", "bahin", "sister"},
+                "sister": {"behen", "bahin", "sister"},
                 "bhai": {"bhai", "bhau", "brother"},
                 "bhau": {"bhai", "bhau", "brother"},
+                "brother": {"bhai", "bhau", "brother"},
                 "dost": {"dost", "mitra", "friend"},
                 "mitra": {"dost", "mitra", "friend"}}
             _hits248 = []
@@ -10841,8 +10867,57 @@ class ConversationEngine:
                                     "ka", "ki", "ke")
                                 for t in toks248
                                 for s in syn248 if len(s) >= 3)
-                        if _tok248(_who248, _toks248) and \
-                                _tok248(_what248, _toks248):
+                        # Relation-name fact without the
+                        # naam word ("majhe vadil Ramesh
+                        # ahet" / "Ramesh majhe vadil
+                        # ahet") answers a naam/who ask
+                        # for that relation only.
+                        _name_shape248 = _what248 in (
+                            "naam", "naav", "name") and bool(
+                            re.match(
+                                r"^(?:mera|meri|mere|majha|"
+                                r"majhi|majhe|majhya|maza|"
+                                r"mazi|my)\s+\S+\s+\S+"
+                                r"(?:\s+\S+)?\s+"
+                                r"(?:hai|hain|ahe|ahet|"
+                                r"aahet)$", _low248)
+                            or re.match(
+                                r"^\S+(?:\s+\S+)?\s+"
+                                r"(?:mera|meri|mere|majha|"
+                                r"majhi|majhe|majhya|maza|"
+                                r"mazi|my)\s+\S+\s+"
+                                r"(?:hai|hain|ahe|ahet|"
+                                r"aahet)$", _low248))
+                        if _tok248(_who248, _toks248) and (
+                                _tok248(_what248, _toks248)
+                                or _name_shape248):
+                            _hits248.append(_item["text"])
+                        elif _what248 in (
+                                "naam", "naav", "name") and \
+                                _tok248(_who248, _toks248) and \
+                                re.match(
+                                    # Who-the-relation-is ask:
+                                    # the relation fact itself
+                                    # carries the name ("Vijay
+                                    # majhe vadil ahet" / "majhi
+                                    # aai Sunita ahe"); requiring
+                                    # a literal naam token
+                                    # missed it.  Owner-scoped
+                                    # shapes only, never a chain
+                                    # about someone else.
+                                    r"^(?:\S+(?:\s+\S+)?\s+"
+                                    r"(?:mera|meri|mere|majha|"
+                                    r"majhi|majhe|majhya|maza|"
+                                    r"mazi)\s+\w+\s+"
+                                    r"(?:hai|hain|ahe|ahet|"
+                                    r"aahet)"
+                                    r"|(?:mera|meri|mere|majha|"
+                                    r"majhi|majhe|majhya|maza|"
+                                    r"mazi)\s+\w+\s+\S+"
+                                    r"(?:\s+\S+)?\s+"
+                                    r"(?:hai|hain|ahe|ahet|"
+                                    r"aahet))$",
+                                    _low248):
                             _hits248.append(_item["text"])
                     else:
                         if all(t in _toks248
@@ -12375,6 +12450,33 @@ class ConversationEngine:
                                       "gmail"):
                         deleted += _people.forget(
                             platform=_platform).get("deleted", 0)
+                # Final sweep: brain/import/people
+                # propagation can re-materialise a profile
+                # fact while it runs (sync/review paths),
+                # resurrecting what the first sweep
+                # deleted -- observed on the slower
+                # Windows shard, where the fact was back
+                # by assert time.  The wipe's end state
+                # is judged after every store, so sweep
+                # profile memory once more and verify.
+                for kind in ("fact", "event", "preference"):
+                    for item in self.panel.memory.list_items(
+                            kind, limit=10000):
+                        if self.panel.memory.delete(kind,
+                                                    item["id"]):
+                            deleted += 1
+                _left = [
+                    item for kind in ("fact", "event",
+                                      "preference")
+                    for item in self.panel.memory.list_items(
+                        kind, limit=10000)]
+                if _left:
+                    return self._out(
+                        "memory_forget",
+                        f"Forget pura nahi hua: "
+                        f"{len(_left)} item(s) abhi bhi "
+                        "memory mein hain; dobara try karo.",
+                        status="error", deleted=deleted)
             else:
                 for hit in hits:
                     if self.panel.memory.delete(hit["kind"],

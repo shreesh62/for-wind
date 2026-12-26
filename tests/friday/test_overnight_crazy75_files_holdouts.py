@@ -253,6 +253,10 @@ def test_compress_secret_link_special_twin_refused(home):
     (home / "Documents/Proj/link.txt").unlink()
     doc(home, "Proj/A.txt", "1")
     doc(home, "Proj/a.txt", "2")
+    if len([p for p in (home / "Documents/Proj").iterdir()
+            if p.name.lower() == "a.txt"]) < 2:
+        pytest.skip("case-insensitive filesystem cannot "
+                    "hold case twins")
     with pytest.raises(FileOpsError):
         compress("Documents/Proj", "Downloads/p.zip", home=home)
     assert not (home / "Downloads/p.zip").exists()

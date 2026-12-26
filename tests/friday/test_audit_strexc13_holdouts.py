@@ -107,7 +107,7 @@ def test_no_sole_diagnostic_str_exc_remains():
     common = {"exc", "e", "err", "error", "ex", "exception"}
     offenders = []
     for path in sorted(root.rglob("*.py")):
-        rel = str(path.relative_to(root))
+        rel = path.relative_to(root).as_posix()
         if rel in allowed_files:
             continue
         src = path.read_text(errors="ignore", encoding="utf-8")

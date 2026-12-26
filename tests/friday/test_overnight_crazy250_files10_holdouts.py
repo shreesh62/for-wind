@@ -424,8 +424,11 @@ def test_search_exact_prefers_case_and_space_twin(home):
     # Case stays folded: both case twins are exact matches.
     out = file_ops.search_files(
         "Documents", "Report.pdf", home=home, mode="exact")
-    assert sorted(m["path"] for m in out["matches"]) == [
-        "~/Documents/Report.pdf", "~/Documents/report.pdf"]
+    _twins = sorted(
+        f"~/Documents/{p.name}"
+        for p in (home / "Documents").iterdir()
+        if p.name.lower() == "report.pdf")
+    assert sorted(m["path"] for m in out["matches"]) == _twins
     out = file_ops.search_files(
         "Documents", "a b.txt", home=home, mode="exact")
     assert [m["path"] for m in out["matches"]] == [

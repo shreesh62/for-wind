@@ -357,8 +357,13 @@ def test_search_exact_full_name_only(home):
         doc(home, name)
     out = file_ops.search_files(
         "Documents", "report.pdf", home=home, mode="exact")
-    assert sorted(m["path"] for m in out["matches"]) == [
-        "~/Documents/REPORT.PDF", "~/Documents/report.pdf"]
+    # Both case twins where the filesystem can hold both;
+    # one file where it cannot (Windows default).
+    _twins = sorted(
+        f"~/Documents/{p.name}"
+        for p in (home / "Documents").iterdir()
+        if p.name.lower() == "report.pdf")
+    assert sorted(m["path"] for m in out["matches"]) == _twins
     assert out["complete"] is True
     with pytest.raises(FileOpsError):
         file_ops.search_files(

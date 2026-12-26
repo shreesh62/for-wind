@@ -406,3 +406,78 @@ def test_large_binary_file_backs_up_and_restores(tmp_path):
     restored = (tmp_path / "fresh" / out["folder"]
                 / "memory" / "blob.bin").read_bytes()
     assert restored == blob
+
+
+def test_backup_fsyncs_writable_fd_windows_semantics(
+        tmp_path, monkeypatch):
+    """Windows run2 cluster A: os.fsync on a read-only fd is
+    EBADF there (_commit needs write access), POSIX allows
+    it. Simulate Windows fsync semantics on any host: a
+    read-only fd raises OSError(9); backup must still land
+    and must actually fsync (durability not dropped)."""
+    import errno
+    import os
+    fcntl = pytest.importorskip("fcntl")
+    real_fsync = os.fsync
+    fsynced = []
+
+    def windows_fsync(fd):
+        flags = fcntl.fcntl(fd, fcntl.F_GETFL)
+        if flags & os.O_ACCMODE == os.O_RDONLY:
+            raise OSError(errno.EBADF, "Bad file descriptor")
+        fsynced.append(fd)
+        return real_fsync(fd)
+
+    monkeypatch.setattr(os, "fsync", windows_fsync)
+    store, folder = make_profile(tmp_path / "root")
+    dest = tmp_path / "b.zip"
+    backup_profile(folder, dest)
+    assert fsynced, "backup dropped its durability fsync"
+    out = restore_profile(dest, tmp_path / "fresh")
+    assert out["profile_name"] == "Exporter"
+
+
+def test_same_named_databases_snapshot_separately(tmp_path):
+    store, folder = make_profile(tmp_path / "root")
+    for sub, value in (("memory", "from-memory"),
+                       ("brain", "from-brain")):
+        (folder / sub).mkdir(exist_ok=True)
+        conn = sqlite3.connect(folder / sub / "state.db")
+        conn.execute("CREATE TABLE t (v TEXT)")
+        conn.execute("INSERT INTO t VALUES (?)", (value,))
+        conn.commit()
+        conn.close()
+    dest = tmp_path / "b.zip"
+    backup_profile(folder, dest)
+    out = restore_profile(dest, tmp_path / "fresh")
+    restored = tmp_path / "fresh" / out["folder"]
+    for sub, value in (("memory", "from-memory"),
+                       ("brain", "from-brain")):
+        conn = sqlite3.connect(restored / sub / "state.db")
+        try:
+            rows = conn.execute("SELECT v FROM t").fetchall()
+        finally:
+            conn.close()
+        assert rows == [(value,)], sub
+
+
+def test_database_under_uri_hostile_path_roundtrips(tmp_path):
+    # Spaces/#/% in the profile path must not break the
+    # SQLite snapshot (backup) or validation (restore) URI.
+    store, folder = make_profile(tmp_path / "root #1 100%")
+    conn = sqlite3.connect(folder / "memory" / "state.db")
+    conn.execute("CREATE TABLE t (v TEXT)")
+    conn.execute("INSERT INTO t VALUES ('kept')")
+    conn.commit()
+    conn.close()
+    dest = tmp_path / "b.zip"
+    backup_profile(folder, dest)
+    out = restore_profile(dest, tmp_path / "fresh #2")
+    db = (tmp_path / "fresh #2" / out["folder"]
+          / "memory" / "state.db")
+    conn = sqlite3.connect(db)
+    try:
+        assert conn.execute(
+            "SELECT v FROM t").fetchall() == [("kept",)]
+    finally:
+        conn.close()

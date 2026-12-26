@@ -452,7 +452,7 @@ const req = new Request("https://queue.example/v1/tasks", {
 const resp = await worker.fetch(req, env);
 const out = await resp.json();
 console.log(resp.status, out.terminal, out.duplicate);
-""" % json.dumps(str(ROOT / "cloudflare-queue" / "worker.js")), encoding="utf-8")
+""" % json.dumps((ROOT / "cloudflare-queue" / "worker.js").as_uri()), encoding="utf-8")
     proc = subprocess.run(
         ["node", str(harness)], capture_output=True, text=True,
         timeout=30, encoding="utf-8")

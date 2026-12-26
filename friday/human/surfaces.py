@@ -23191,8 +23191,7 @@ class OcrFallback:
         return self._backend or str(
             self.backend_status().get("backend") or "")
 
-    @staticmethod
-    def _frame_state(image_path) -> str:
+    def _frame_state(self, image_path) -> str:
         """\"blank\"/\"corrupt\" for a real frame file, else "".
 
         A blank/black/transparent frame proves no absence and
@@ -23348,6 +23347,14 @@ class OcrFallback:
                 "pytesseract+Tesseract; structure-first surfaces "
                 "remain primary") from exc
         cmd = self._find_tesseract()
+        if not cmd:
+            # No binary is no backend, whatever pytesseract
+            # imports: opening the image first reported a
+            # missing-file error as an OCR failure instead.
+            raise SurfaceUnavailable(
+                "no OCR backend: install rapidocr-onnxruntime or "
+                "pytesseract+Tesseract; structure-first surfaces "
+                "remain primary")
         if cmd:
             try:
                 pytesseract.pytesseract.tesseract_cmd = cmd

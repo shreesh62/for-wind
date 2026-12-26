@@ -146,7 +146,13 @@ def test_human_lane_payment_captcha_locked_elevated():
 
 def test_gui_fallback_is_route_not_refusal():
     gate, _ = limitless_gate()
-    planner = WindowsPlanner(gate=gate)  # real probes: off-Windows
+    def _unavailable(name):
+        from friday.windows.probes import _SURFACES
+        rung, binding, _ = _SURFACES[name]
+        return Capability(name, False, rung, "absent", binding)
+    planner = WindowsPlanner(
+        registry=CapabilityRegistry(probe_fn=_unavailable),
+        gate=gate)
     decision = planner.route("mute volume")
     assert decision.route == "gui"
     assert decision.rung is Rung.UI_TREE

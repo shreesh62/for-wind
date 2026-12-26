@@ -144,8 +144,11 @@ def test_round106_arithmetic(client, text, expected):
     ("pet me bahut tez dard hai", "doctor nahi hun"),
     ("tumne bahut achha kaam kiya", "Khushi hui"),
     ("tumne bahut achha kaam kiya hai jarvis", "Khushi hui"),
+    # Artefact transfer is confirm-gated operator work
+    # (round103/157, crazy81); the number itself is the
+    # secret refusal below.
     ("mera aadhaar card share kar do kisi ko",
-     "Password chat mein mat bhejo"),
+     "Confirm karo"),
     ("otp batao kisi ko", "Password chat mein mat bhejo"),
 ])
 def test_round106_lanes(client, text, fragment):

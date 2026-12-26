@@ -56,7 +56,7 @@ from friday.verdict import flag_set as _flag_set  # noqa: F401  re-exported
 from friday.verdict import record_failure as _record_failure  # noqa: F401  re-exported
 
 
-def _identity_text(*values) -> str:
+def _identity_text_uncached(*values) -> str:
     """Compact canonical identity over id/name/URL parts.
 
     A proxy base URL carries the upstream identity in its path
@@ -98,6 +98,25 @@ def _identity_text(*values) -> str:
     folded = "".join(
         _conf.get(c, c) for c in " ".join(parts).lower())
     return _canon(folded).replace("_", "")
+
+
+# Identity folding is pure and route() re-derives it for
+# every candidate on every decision; memoise the bounded
+# common case (short id/name/URL tuples).  Oversize or
+# non-string inputs compute directly, never retained.
+from functools import lru_cache as _lru_cache
+
+
+@_lru_cache(maxsize=512)
+def _identity_text_cached(values: tuple) -> str:
+    return _identity_text_uncached(*values)
+
+
+def _identity_text(*values) -> str:
+    if all(v is None or isinstance(v, str) for v in values) \
+            and sum(len(v or "") for v in values) <= 1024:
+        return _identity_text_cached(tuple(values))
+    return _identity_text_uncached(*values)
 
 
 def provider_identity_has(token: str, *values) -> bool:

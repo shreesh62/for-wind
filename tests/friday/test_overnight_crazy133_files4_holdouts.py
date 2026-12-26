@@ -400,6 +400,8 @@ def test_search_query_surrounding_space_is_not_identity(home):
 
 
 def test_search_special_file_incomplete_not_absent(home):
+    if not hasattr(os, "mkfifo"):
+        pytest.skip("POSIX fifo inapplicable here")
     os.mkfifo(home / "Documents/pipe")
     out = file_ops.search_files("Documents", "pipe", home=home)
     assert out["matches"] == []
@@ -516,6 +518,8 @@ def test_disk_malformed_figures_refused(home, usage):
 
 
 def test_properties_fifo_refused(home):
+    if not hasattr(os, "mkfifo"):
+        pytest.skip("POSIX fifo inapplicable here")
     os.mkfifo(home / "Documents/pipe")
     with pytest.raises(FileOpsError):
         file_ops.file_properties("Documents/pipe", home=home)

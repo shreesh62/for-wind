@@ -1140,6 +1140,7 @@ def _resolve_tool(name: str):
     # cwd: never spawn whatever sits there.
     if not found or not (Path(found).is_absolute()
                          or re.match(r"^[A-Za-z]:[\\/]", found)
+                         or found.startswith("/")
                          or found.startswith("\\\\")):
         return None
     return found

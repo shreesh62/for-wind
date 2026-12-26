@@ -49,10 +49,19 @@ def test_redacting_filter_drops_record_on_failure(monkeypatch):
 def test_pid_alive_unknown_oserror_fails_closed(monkeypatch):
     import friday.daemon.lock as lock
 
-    def boom(_pid, _sig):
+    def boom(_pid, _sig=None):
         raise PermissionError("quux")
 
-    monkeypatch.setattr(lock.os, "kill", boom)
+    if os.name == "nt":
+        # Windows probe is OpenProcess, not os.kill (which
+        # would terminate): an exploding probe is unknown.
+        import ctypes
+        monkeypatch.setattr(
+            ctypes, "WinDLL",
+            lambda *a, **k: (_ for _ in ()).throw(
+                PermissionError("quux")))
+    else:
+        monkeypatch.setattr(lock.os, "kill", boom)
     assert lock._pid_alive(424242) is True
 
 

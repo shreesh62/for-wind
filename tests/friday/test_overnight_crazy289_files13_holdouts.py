@@ -392,6 +392,10 @@ def test_search_exact_twins_round13(home):
 def test_trash_case_twin_identity_round13(home):
     a = doc(home, "Report.pdf", "A")
     b = doc(home, "report.pdf", "B")
+    if len([p for p in (home / "Documents").iterdir()
+            if p.name.lower() == "report.pdf"]) < 2:
+        pytest.skip("case-insensitive filesystem cannot "
+                    "hold case twins")
     recycled = []
 
     def fake_recycle(path):

@@ -394,11 +394,16 @@ def is_phishing_host(host: str, allowed_hosts: Sequence[str]) -> bool:
     if any(host == h or host == "www." + h for h in allowed):
         return False
     if any(host.endswith("." + h) for h in allowed):
-        # Unlisted subdomain of a known service host: service
-        # specs list exact hosts (accounts.google.com), so an
-        # arbitrary subdomain is impersonation-shaped, not
-        # automatically that service.
-        return True
+        # A subdomain that is itself a known real host (a
+        # service spec's credential host or a legitimate SSO
+        # host, e.g. mail/accounts under google.com) is that
+        # service, not impersonation.  An arbitrary unlisted
+        # subdomain (evil.<allowed>) is impersonation-shaped,
+        # not automatically that service.
+        _known = set(SSO_HOSTS)
+        for _spec in SERVICES.values():
+            _known.update(_spec.hosts)
+        return host not in _known
     if _is_punycode(host):
         return True
     if not host.isascii():

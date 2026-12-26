@@ -386,13 +386,28 @@ class OperatorPlanner:
                               ToolCapability.SEND_EMAIL,
                               ToolCapability.SEND_MESSAGE)
                     for _e in capabilities_needed):
+                # Summarise + draft/compose is two produces:
+                # converting the only GENERATE_TEXT into
+                # SUMMARIZE dropped the draft half
+                # ("summarise thread.txt and draft a reply"
+                # planned read+summarise, no generation).
+                # Insert SUMMARIZE before it and keep both;
+                # a bare summarise still converts.
+                _also_draft = bool(re.search(
+                    r"\b(?:draft|compose|write)\b",
+                    _goal_low))
                 _converted = []
                 _done_convert = False
                 for _e in capabilities_needed:
                     if not _done_convert and _e[0] == \
                             ToolCapability.GENERATE_TEXT:
-                        _e = (ToolCapability.SUMMARIZE,) + \
-                            tuple(_e[1:])
+                        if _also_draft:
+                            _converted.append(
+                                (ToolCapability.SUMMARIZE,)
+                                + tuple(_e[1:]))
+                        else:
+                            _e = (ToolCapability.SUMMARIZE,) \
+                                + tuple(_e[1:])
                         _done_convert = True
                     _converted.append(_e)
                 capabilities_needed = _converted

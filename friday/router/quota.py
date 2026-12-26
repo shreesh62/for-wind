@@ -146,6 +146,22 @@ class QuotaLedger:
             self.path, init)
         return conn
 
+    def close(self) -> None:
+        """Release the SQLite handle: on Windows an open
+        connection blocks deleting/replacing router.db
+        (WinError 32), so owners must be able to close."""
+        with self._lock:
+            conn, self._conn = self._conn, None
+            if conn is not None:
+                conn.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+        return False
+
     @staticmethod
     def _create(conn: sqlite3.Connection) -> None:
         conn.execute(

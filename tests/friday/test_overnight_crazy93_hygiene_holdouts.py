@@ -81,15 +81,17 @@ def test_module_matrix_counts_and_docs():
         "friday.motor.harness", "scripts.build_installer"])
     # Re-derive and update both docs when a lane legitimately
     # adds/removes a production module; do not just bump here.
-    assert len(prod) == 316, len(prod)
-    assert len(reach & prod) == 302, len(reach & prod)
+    # Suite2 shard2 re-derivation: 317 prod / 303 reachable /
+    # 14 CLI-only, zero unreachable (executor-core lane).
+    assert len(prod) == 317, len(prod)
+    assert len(reach & prod) == 303, len(reach & prod)
     assert (cli - reach) & prod == guard.CLI_ONLY
     assert len(guard.CLI_ONLY) == 14
     assert prod - reach - (cli - reach) == set()
     for doc in ("docs/legacy-quarantine.md",
                 "docs/spec-compliance.md"):
         text = (ROOT / doc).read_text(encoding="utf-8")
-        assert "316" in text and "302" in text, doc
+        assert "317" in text and "303" in text, doc
         assert "307 production" not in text, doc
         assert "293 reachable" not in text, doc
 
@@ -180,12 +182,12 @@ def test_no_unreachable_statements_beyond_generator_marker():
                                              ast.Break,
                                              ast.Continue)):
                             found.append(
-                                (str(p.relative_to(ROOT)),
+                                (p.relative_to(ROOT).as_posix(),
                                  blk[i + 1].lineno))
             if isinstance(n, (ast.If, ast.While)) \
                     and isinstance(n.test, ast.Constant) \
                     and n.test.value in (False, 0, None):
-                found.append((str(p.relative_to(ROOT)), n.lineno))
+                found.append((p.relative_to(ROOT).as_posix(), n.lineno))
     # The single hit is vault's deliberate `yield` after raise:
     # it makes stream_transport a generator function, so the
     # cloud-disabled error surfaces on iteration, not on call.
@@ -429,7 +431,7 @@ def test_test_file_naming_and_no_shadowing():
                                 (str(p), f"{n.name}.{m.name}"))
                         inner[m.name] = m.lineno
         if count == 0:
-            empty.append(str(p.relative_to(ROOT)))
+            empty.append(p.relative_to(ROOT).as_posix())
     assert shadowed == [], shadowed
     assert empty == [], empty
 

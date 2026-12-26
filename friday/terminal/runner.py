@@ -859,48 +859,87 @@ def _has_ads(value: str) -> bool:
     return False
 
 
+# Characters a backslash can escape in a typed Windows command
+# outside quotes: the quote/grouping and shell-metachar shapes.
+# A backslash before anything else stays a literal path
+# separator (C:\Users), which is why shlex(posix=True) cannot
+# tokenise Windows paths and shlex(posix=False) kept the quotes.
+_WIN_ESCAPABLE = "'\";|&>< \t"
+
+
 def _split_windows_argv(text: str) -> List[str]:
-    """CommandLineToArgvW/MSVC tokenising for typed commands.
+    """Typed-command tokenising for Windows.
 
     ``shlex.split(posix=False)`` keeps the quote characters in
-    argv, so every quoted argument on
-    Windows arrived wrapped in literal quotes.  The real Windows
-    rules: whitespace delimits outside quotes, a double quote
-    toggles quoted mode and is not itself data, a run of
-    backslashes before a quote halves (an odd run leaves one
-    literal quote), and backslashes anywhere else are literal
-    path separators.  An unterminated quote is refused rather
-    than guessed at.
+    argv, so every quoted argument on Windows arrived wrapped in
+    literal quotes.  The typed JARVIS terminal is one syntax on
+    both platforms (no shell ever runs): whitespace delimits
+    outside quotes, double quotes group with the MSVC rule (a
+    backslash run before a double quote halves, an odd run
+    leaves one literal quote), and single quotes group exactly
+    as on POSIX -- a single-quoted metacharacter ('a; b',
+    'fix a > b') is argv data on Windows too, never chaining.
+    Inside single quotes everything is literal; inside double
+    quotes a single quote is literal (an apostrophe path typed
+    with double quotes stays whole).  Outside quotes a backslash
+    escapes only a quote/metacharacter/space (an escaped
+    semicolon is data, an escaped quote is a literal quote);
+    before anything else it is a literal path separator.  An unterminated quote of either kind is
+    refused rather than guessed at.
     """
     argv: List[str] = []
     cur: List[str] = []
     started = False
-    in_quotes = False
+    in_single = in_double = False
     i, n = 0, len(text)
     while i < n:
         ch = text[i]
+        if in_single:
+            if ch == "'":
+                in_single = False
+            else:
+                cur.append(ch)
+            i += 1
+            continue
         if ch == "\\":
             j = i
             while j < n and text[j] == "\\":
                 j += 1
             run = j - i
-            if j < n and text[j] == '"':
+            nxt = text[j] if j < n else ""
+            if nxt == '"':
                 cur.append("\\" * (run // 2))
                 started = True
                 if run % 2:
                     cur.append('"')
                 else:
-                    in_quotes = not in_quotes
+                    in_double = not in_double
                 i = j + 1
+            elif nxt and nxt in _WIN_ESCAPABLE \
+                    and not in_double:
+                cur.append("\\" * (run // 2))
+                started = True
+                if run % 2:
+                    cur.append(nxt)
+                    i = j + 1
+                else:
+                    # Even run: literal backslashes, and the
+                    # next character keeps its own meaning
+                    # (a\\;b still chains, a\\'b' still groups).
+                    i = j
             else:
                 cur.append("\\" * run)
                 started = True
                 i = j
-        elif ch == '"':
-            in_quotes = not in_quotes
+        elif ch == "'" and not in_double:
+            in_single = True
             started = True
             i += 1
-        elif ch in " \t" and not in_quotes:
+        elif ch == '"':
+            in_double = not in_double
+            started = True
+            i += 1
+        elif ch in " \t" and not in_double:
             if started:
                 argv.append("".join(cur))
                 cur, started = [], False
@@ -909,7 +948,7 @@ def _split_windows_argv(text: str) -> List[str]:
             cur.append(ch)
             started = True
             i += 1
-    if in_quotes:
+    if in_single or in_double:
         raise ValueError("unterminated quote in command")
     if started:
         argv.append("".join(cur))
@@ -923,27 +962,42 @@ def _unquoted_redirect(text: str, windows: bool,
     attached spellings like "echo a;b" are chaining too,
     crazy184, while quoted ones are data).
 
-    POSIX: single quotes are literal, backslash escapes the next
-    character outside them. Windows: only double quotes group,
-    and a backslash run before a quote halves (odd run = literal
-    quote), matching _split_windows_argv.
+    Both platforms: single quotes are literal, a double-quoted
+    span groups, and a backslash-escaped metacharacter outside
+    quotes is data. Windows additionally keeps backslashes
+    before ordinary characters as path separators, and a
+    backslash run before a quote halves (odd run = literal
+    quote), matching _split_windows_argv.  Only the unquoted,
+    unescaped shape refuses; quoting never weakens that.
     """
     in_single = in_double = False
     i, n = 0, len(text)
     while i < n:
         ch = text[i]
         if windows:
+            if in_single:
+                if ch == "'":
+                    in_single = False
+                i += 1
+                continue
             if ch == "\\":
                 j = i
                 while j < n and text[j] == "\\":
                     j += 1
-                if j < n and text[j] == '"' and (j - i) % 2 == 0:
+                nxt = text[j] if j < n else ""
+                if nxt == '"' and (j - i) % 2 == 0:
                     in_double = not in_double
                     i = j + 1
                     continue
+                if nxt and nxt in _WIN_ESCAPABLE \
+                        and not in_double and (j - i) % 2:
+                    i = j + 1  # escaped character is data
+                    continue
                 i = j
                 continue
-            if ch == '"':
+            if ch == "'" and not in_double:
+                in_single = True
+            elif ch == '"':
                 in_double = not in_double
             elif ch in chars and not in_double:
                 return True
@@ -971,26 +1025,61 @@ def _quoted_contents(text: str, windows: bool) -> List[str]:
     argv data, not a shell operator (crazy166); the tokeniser
     drops the quotes, so the quoted spellings are recovered
     here and matched by count -- an unquoted twin beside a
-    quoted one ("echo > '>'") still refuses. POSIX single
-    quotes are literal; Windows only double quotes group."""
+    quoted one ("echo > '>'") still refuses. Single quotes
+    group on both platforms; an escaped quote outside a span
+    starts no span, and the other quote kind inside a span is
+    literal content."""
     contents = []
     i, n = 0, len(text)
     while i < n:
         ch = text[i]
-        if not windows and ch == "\\":
-            i += 2
+        if ch == "\\":
+            j = i
+            while j < n and text[j] == "\\":
+                j += 1
+            nxt = text[j] if j < n else ""
+            if windows:
+                # Odd run before an escapable character: that
+                # character is literal data, not a quote span.
+                # Even run: backslashes are data and the next
+                # character is judged on its own.
+                i = j + 1 if nxt and nxt in _WIN_ESCAPABLE \
+                    and (j - i) % 2 else j
+            else:
+                i += 2
             continue
-        if ch == '"' or (ch == "'" and not windows):
+        if ch in ("\"", "'"):
             quote = ch
             i += 1
             buf = []
             while i < n and text[i] != quote:
                 if quote == '"' and text[i] == "\\" \
-                        and i + 1 < n and (
-                            windows or text[i + 1] in '"\\$`'):
-                    buf.append(text[i + 1])
-                    i += 2
-                    continue
+                        and i + 1 < n:
+                    if windows:
+                        # MSVC rule inside the span too: a
+                        # backslash run before the closing
+                        # quote halves (odd run = one literal
+                        # quote, span continues); before
+                        # anything else backslashes are path
+                        # separators and stay in the content.
+                        j = i
+                        while j < n and text[j] == "\\":
+                            j += 1
+                        if j < n and text[j] == '"':
+                            buf.append("\\" * ((j - i) // 2))
+                            if (j - i) % 2:
+                                buf.append('"')
+                                i = j + 1
+                                continue
+                            i = j
+                            break
+                        buf.append(text[i:j])
+                        i = j
+                        continue
+                    if text[i + 1] in '"\\$`':
+                        buf.append(text[i + 1])
+                        i += 2
+                        continue
                 buf.append(text[i])
                 i += 1
             contents.append("".join(buf))

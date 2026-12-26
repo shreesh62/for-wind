@@ -991,6 +991,12 @@ def test_list_windows_off_windows_named():
     from friday.windows.app_launch import list_windows_ctypes
 
     errors = []
-    assert list_windows_ctypes(errors=errors) == []
+    windows = list_windows_ctypes(errors=errors)
     if os.name != "nt":
+        assert windows == []
         assert errors and "unavailable" in errors[0]
+    else:
+        # On Windows the real desktop enumerates; identity
+        # shapes only, never host window titles/counts.
+        assert isinstance(windows, list)
+        assert all(hasattr(w, "hwnd") for w in windows)

@@ -645,8 +645,8 @@ try { await submitCommand("   "); }
 catch { submitResult = "refused"; }
 console.log("whitespacesubmit", submitResult);
 """.replace("__WORKER__", json.dumps(
-        str(ROOT / "cloudflare-queue/worker.js"))).replace(
-        "__BRIDGE__", json.dumps(str(ROOT / "shell/src/bridge.js"))), encoding="utf-8")
+        (ROOT / "cloudflare-queue/worker.js").as_uri())).replace(
+        "__BRIDGE__", json.dumps((ROOT / "shell/src/bridge.js").as_uri())), encoding="utf-8")
     proc = subprocess.run(
         ["node", str(harness)], capture_output=True, text=True,
         timeout=30, encoding="utf-8")

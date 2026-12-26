@@ -402,8 +402,81 @@ class EvidenceVerdict:
         if self.status not in ("", "done", "ok", "confirmed"):
             return False
         text = self.evidence.strip().lower()
-        if not text:
+        # Bracketed telemetry (pointer[...], vision-
+        # counters[...], desktop-awareness[...], attempt
+        # history) is diagnostics, not the verdict: its
+        # error=/stale_closed= counters must not overturn
+        # a conclusive main segment, and a claim that
+        # exists only inside brackets proves nothing.
+        main, depth = [], 0
+        for ch in text:
+            if ch == "[":
+                depth += 1
+            elif ch == "]" and depth:
+                depth -= 1
+            elif not depth:
+                main.append(ch)
+        text = "".join(main).strip(" ;|")
+        # Filename tokens are names, not verdicts, and
+        # negated/dismissed error wording is the success
+        # report (same main-segment law as executor).
+        text = _re_core.sub(r"\S+\.[a-z0-9]{1,8}\b", " ", text)
+        text = _re_core.sub(
+            r"\b(no|without|zero|0)\s+(?:\w+\s+){0,2}"
+            r"(?:error|errors|failed|failures?)\b", " ", text)
+        text = _re_core.sub(
+            r"\berror\s+(?:dialog\s+)?"
+            r"(?:gone|closed|dismissed|cleared)\b", " ", text)
+        text = _re_core.sub(r"\bfailed\s*[:=]\s*0\b", " ", text)
+        if not text.strip():
             return False
+        # Judge the same main segment every other claim
+        # layer judges: attempt-history bracket wording is
+        # superseded history beside a conclusive main
+        # segment, filename tokens are names not verdicts,
+        # and negated/dismissed shapes ("no error",
+        # "error dialog dismissed; sent", "stale dialog
+        # dismissed and verified gone") are the success
+        # report.  Failure wording in the main segment
+        # still fails exactly as before.
+        while True:
+            _m = _re_core.search(
+                r"\[\s*(?:earlier\s+)?attempts\s*:", text)
+            if not _m:
+                break
+            _depth, _end = 0, -1
+            for _i in range(_m.start(), len(text)):
+                if text[_i] == "[":
+                    _depth += 1
+                elif text[_i] == "]":
+                    _depth -= 1
+                    if _depth == 0:
+                        _end = _i
+                        break
+            if _end < 0:
+                text = text[:_m.start()].rstrip(" ;")
+                break
+            text = (text[:_m.start()].rstrip(" ;")
+                    + text[_end + 1:])
+        if not text.strip():
+            return False
+        text = _re_core.sub(r"\S+\.[a-z0-9]{1,8}\b", " ",
+                            text)
+        # Diagnostic brackets are instrumentation, not the
+        # verdict (desktop t02 verified playback).
+        text = _re_core.sub(
+            r"\b(?:pointer|vision-counters|desktop-awareness"
+            r"|attempts)\s*\[[^\]]*\]", " ", text)
+        text = _re_core.sub(
+            r"\b(no|without|zero|0)\s+(?:\w+\s+){0,2}"
+            r"(?:error|errors|failed|failures?)\b", " ",
+            text)
+        text = _re_core.sub(
+            r"\b(?:error|stale)\s+(?:dialog\s+)?"
+            r"(?:gone|closed|dismissed|cleared)\b"
+            r"(?:\s+and\s+verified\s+gone)?", " ", text)
+        text = _re_core.sub(r"\bfailed\s*[:=]\s*0\b", " ",
+                            text)
         return not any(w in text for w in _FAILURE_WORDS)
 
     @classmethod

@@ -139,6 +139,9 @@ def test_deadline_truncated_lower_bound(tmp_path, monkeypatch):
     import friday.router.vault as vault
     monkeypatch.setattr(vault, "_CATALOGUE_POLL_DEADLINE_S",
                         0.000001)
+    _ticks = iter(range(1000, 100000, 10))
+    monkeypatch.setattr(vault.time, "monotonic",
+                        lambda: float(next(_ticks)))
     svc, transport = make_probe_service(tmp_path, [
         page(SEED, next_cursor="c2"),
         page("other-a"),

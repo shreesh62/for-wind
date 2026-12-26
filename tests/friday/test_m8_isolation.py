@@ -381,7 +381,7 @@ def test_no_hardcoded_urls_or_app_names_in_m8():
     docstrings).
     """
     files = _m8_files()
-    assert [str(f.relative_to(_FRIDAY_ROOT)) for f in files] == \
+    assert [f.relative_to(_FRIDAY_ROOT).as_posix() for f in files] == \
         list(_M8_FILE_SET), "M8 file set incomplete"
 
     url_violations = []

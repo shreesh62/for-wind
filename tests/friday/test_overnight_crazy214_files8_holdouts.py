@@ -612,7 +612,10 @@ def test_readonly_copy_rename_recycle(home):
     mutate_file("delete", "Documents/b.txt", home=home,
                 confirmed=True,
                 recycle=lambda path: (
-                    seen.append(path.name), path.unlink()))
+                    seen.append(path.name),
+                    # Shell recycle can remove a read-only
+                    # file; plain unlink cannot on Windows.
+                    os.chmod(path, 0o644), path.unlink()))
     assert seen == ["b.txt"]
 
 

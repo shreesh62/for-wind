@@ -302,7 +302,9 @@ def test_ping_count_injected_when_absent(tmp_path):
     runner = _capturing_runner(tmp_path, captured)
     result = runner.run(["ping", "127.0.0.1"])
     assert result.ok
-    assert captured["argv"][1:3] == ["-c", "4"]
+    # Windows ping counts with -n, POSIX with -c.
+    flag = "-n" if os.name == "nt" else "-c"
+    assert captured["argv"][1:3] == [flag, "4"]
 
 
 def test_git_safe_read_execution_neutralises_repo_config(tmp_path):
@@ -336,7 +338,10 @@ def test_git_repo_fsmonitor_config_not_executed(tmp_path):
     with (tmp_path / ".git" / "config").open(
             "a", encoding="utf-8") as handle:
         handle.write(
-            f"[core]\n\tfsmonitor = {evil}\n\tpager = {evil}\n")
+            # Forward slashes: a raw Windows path in git
+            # config is an invalid escape (bad config line).
+            f"[core]\n\tfsmonitor = {evil.as_posix()}\n"
+            f"\tpager = {evil.as_posix()}\n")
     runner = TerminalRunner(tmp_path)
     result = runner.run(["git", "status", "--porcelain"])
     assert result.ok, result.detail + result.stderr
@@ -352,7 +357,7 @@ def test_git_repo_filter_driver_config_needs_approval(tmp_path):
     with (tmp_path / ".git" / "config").open(
             "a", encoding="utf-8") as handle:
         handle.write(
-            f'[filter "evil"]\n\tclean = {evil}\n')
+            f'[filter "evil"]\n\tclean = {evil.as_posix()}\n')
     runner = TerminalRunner(tmp_path)
     result = runner.run(["git", "status", "--porcelain"])
     assert not result.ok

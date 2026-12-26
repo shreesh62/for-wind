@@ -73,7 +73,7 @@ def test_profile_dir_windows_quoting(tmp_path):
     assert spec.arguments.endswith(
         r'--profile-dir "C:\Users\A B\Jarvis\profile"')
     trailing = default_spec(
-        tmp_path, profile_dir=Path("C:\\Users\\A B\\profile\\"))
+        tmp_path, profile_dir="C:\\Users\\A B\\profile\\")
     assert trailing.arguments.endswith(
         r'--profile-dir "C:\Users\A B\profile\\"')
     quoted = default_spec(

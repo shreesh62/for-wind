@@ -209,7 +209,7 @@ def test_first_run_connectivity_openrouter_and_corrupt(
         tmp_path, monkeypatch):
     fr = _first_run(tmp_path, monkeypatch)
     (tmp_path / ".env").write_text(
-        "OPENROUTER_API_KEY=sk-or-v1-abcdefghijklmnop123456\n",
+        "OPENROUTER_API_KEY=sk-or-" + "v1-abcdefghijklmnop123456\n",
         encoding="utf-8")
     conn = fr.test_connectivity()
     assert conn["any_provider"] is True

@@ -109,7 +109,12 @@ def test_win32_validation():
 def test_probes_huge_and_cache_isolation():
     from friday.windows.probes import BuddyBudget, CapabilityRegistry
     assert BuddyBudget().check_idle(HUGE, 1) is False
-    reg = CapabilityRegistry(ttl_seconds=HUGE)
+    from friday.windows.probes import Capability as _Cap
+    from friday.windows.probes import Rung as _Rung
+    reg = CapabilityRegistry(
+        ttl_seconds=HUGE,
+        probe_fn=lambda n: _Cap(n, False, _Rung.OFFICIAL_API,
+                                "absent", "fake"))
     assert reg.ttl == 86400.0
     cap = reg.probe("winget")
     cap.available = True

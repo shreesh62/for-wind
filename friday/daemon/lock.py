@@ -201,8 +201,13 @@ class SingleInstanceLock:
 
     def _read_holder(self) -> dict:
         try:
-            from friday.bounded_io import read_text_capped
-            raw = read_text_capped(self.path, 65536)
+            # Read only the record: on Windows the mandatory
+            # lock byte sits just past it, and a whole-file
+            # read hits that byte and fails with a sharing
+            # violation, hiding the holder entirely.
+            with open(self.path, "rb") as fh:
+                raw = fh.read(_RECORD_BYTES).decode(
+                    "utf-8", "replace")
         except FileNotFoundError:
             return {}
         except Exception as exc:  # noqa: BLE001
@@ -270,7 +275,10 @@ class SingleInstanceLock:
         if hasattr(os, "O_NOFOLLOW"):
             flags |= os.O_NOFOLLOW
         try:
-            fd = os.open(self.path, flags, 0o600)
+            if os.name == "nt":
+                fd = self._open_windows_share_delete()
+            else:
+                fd = os.open(self.path, flags, 0o600)
         except OSError as exc:
             self.last_error = f"lock open failed: {_note(exc)}"
             raise LockUnavailable(self.last_error) from exc
@@ -291,6 +299,37 @@ class SingleInstanceLock:
             except OSError:
                 pass
             raise
+
+    def _open_windows_share_delete(self) -> int:
+        """CreateFileW with FILE_SHARE_DELETE: like POSIX, the
+        lock file can be unlinked/replaced under us, which is
+        exactly what heartbeat's still-linked check detects.
+        A plain os.open denies delete sharing, so replacement
+        was impossible and the lost-lock lane untestable (and
+        a stale lock file could never be cleared while held).
+        """
+        import ctypes
+        from ctypes import wintypes
+        kernel32 = ctypes.WinDLL("kernel32",
+                                 use_last_error=True)
+        kernel32.CreateFileW.restype = wintypes.HANDLE
+        kernel32.CreateFileW.argtypes = [
+            wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD,
+            ctypes.c_void_p, wintypes.DWORD, wintypes.DWORD,
+            wintypes.HANDLE]
+        handle = kernel32.CreateFileW(
+            str(self.path),
+            0x80000000 | 0x40000000,          # GENERIC_READ|WRITE
+            0x00000001 | 0x00000002 | 0x00000004,  # SHARE R|W|DELETE
+            None, 4,                          # OPEN_ALWAYS
+            0x80,                             # FILE_ATTRIBUTE_NORMAL
+            None)
+        if not handle or handle == wintypes.HANDLE(-1).value:
+            err = ctypes.get_last_error()
+            raise OSError(err, ctypes.FormatError(err),
+                          str(self.path))
+        import msvcrt
+        return msvcrt.open_osfhandle(handle, os.O_RDWR)
 
     def _flock(self, fh) -> None:
         if os.name == "nt":

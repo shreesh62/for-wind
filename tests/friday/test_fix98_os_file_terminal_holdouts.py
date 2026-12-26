@@ -10,6 +10,8 @@ honest no-plans (no read-back surface, no verified file step,
 no generated listing)."""
 from __future__ import annotations
 
+import os
+
 import pytest
 
 from friday.brain.planner import GoalPlanner
@@ -411,7 +413,7 @@ def test_terminal_command_generated_and_quoted(home):
     assert command == (
         "try { Get-ChildItem -LiteralPath '"
         + str(home).replace("'", "''")
-        + "/O''Brien Docs' -Name -ErrorAction Stop; "
+        + os.sep + "O''Brien Docs' -Name -ErrorAction Stop; "
           "Write-Output 'JARVIS_LIST_OK O''Brien Docs' } "
           "catch { Write-Output 'JARVIS_LIST_FAILED' }")
     assert marker == "JARVIS_LIST_OK O'Brien Docs"

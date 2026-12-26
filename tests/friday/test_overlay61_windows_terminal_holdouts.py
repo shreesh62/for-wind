@@ -37,6 +37,40 @@ def test_windows_argv(text, argv):
     assert parse_command_string(text, **W) == argv
 
 
+@pytest.mark.parametrize("text,argv", [
+    # Single quotes group on Windows too: quoted metachars are
+    # argv data, exactly as on POSIX (windows run2 cluster B).
+    ("echo 'a; b'", ["echo", "a; b"]),
+    ("echo 'a && b'", ["echo", "a && b"]),
+    ("grep '>' notes.txt", ["grep", ">", "notes.txt"]),
+    ("grep '|' notes.txt", ["grep", "|", "notes.txt"]),
+    ("git commit -m 'fix a > b'",
+     ["git", "commit", "-m", "fix a > b"]),
+    ("echo 'a  b'", ["echo", "a  b"]),
+    ("echo a'b'c", ["echo", "abc"]),
+    ("echo ''", ["echo", ""]),
+    (r"echo 'it'\''s'", ["echo", "it's"]),
+    (r"echo a\;b", ["echo", "a;b"]),
+    # Backslashes inside single quotes / before ordinary
+    # characters stay literal path separators.
+    (r"echo 'C:\My Docs\a;b.txt'",
+     ["echo", r"C:\My Docs\a;b.txt"]),
+    # A single quote inside double quotes is literal data.
+    ('echo "it\'s > fine"', ["echo", "it's > fine"]),
+])
+def test_windows_single_quoted_metachars_are_data(text, argv):
+    assert parse_command_string(text, **W) == argv
+
+
+def test_windows_unquoted_chaining_still_refused_beside_quotes():
+    # Quoting one metachar never licenses an unquoted twin.
+    for text in ("echo 'a|b' | cat", "echo > '>'",
+                 "echo ';' ; rm x", r"echo a\\;b",
+                 "echo 'unterminated"):
+        with pytest.raises(ValueError):
+            parse_command_string(text, **W)
+
+
 def test_windows_unterminated_quote_refused():
     with pytest.raises(ValueError):
         parse_command_string('git commit -m "never ends', **W)
