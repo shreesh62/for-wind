@@ -128,6 +128,45 @@ def test_long_pasted_text_parse_latency_budget(text):
     assert result.intent
 
 
+def test_span_gate_derived_only_when_literal_gate_opens(
+        monkeypatch):
+    # Run9: deriving every span gate up front made the
+    # first long paste pay for hundreds of derivations
+    # whose literal gate already proved no match.
+    from friday import re_gate
+
+    calls = []
+    real = re_gate.derive_span_gate
+    monkeypatch.setattr(
+        re_gate, "derive_span_gate",
+        lambda p, f=0: calls.append(p) or real(p, f))
+    gated = re_gate.GatedRe()
+    pattern = r"zqxalpha[^.]*zqxbeta"
+    re_gate._CACHE.pop((pattern, 0), None)
+    long_text = "x" * 5000
+    # Literal gate closed: no span derivation, no match.
+    assert gated.search(pattern, long_text) is None
+    assert calls == []
+    # match/fullmatch never consult the span gate either.
+    assert gated.match(pattern, long_text) is None
+    assert gated.fullmatch(pattern, long_text) is None
+    assert calls == []
+    # Gate opens (both literals present, wrong order):
+    # span gate derives once, proves no match, caches.
+    opened = "zqxbeta " + long_text + " zqxalpha"
+    assert gated.search(pattern, opened) is None
+    assert calls == [pattern]
+    assert gated.search(pattern, opened) is None
+    assert calls == [pattern]
+    # A real match still returns the real match object.
+    hit = gated.search(
+        pattern, "zqxalpha " + long_text + " zqxbeta")
+    assert hit is not None and hit.group(0).startswith(
+        "zqxalpha")
+    assert calls == [pattern]
+    re_gate._CACHE.pop((pattern, 0), None)
+
+
 def test_negation_semantics_survive_marker_gates():
     from friday.conversation.parser import parse
 

@@ -75,6 +75,18 @@ _MAX_CACHE = 16384
 # case-insensitive patterns.
 _CACHE: dict = {}
 
+# Span-gate derivation is the expensive half of _derive
+# (AST walk + alternative expansion + fragment compiles),
+# and it can only matter for a search whose literal gate
+# already opened: a closed literal gate proves no match
+# without it, and match/fullmatch never consult it.  So a
+# checker starts with this sentinel and the span gate is
+# derived on first such search, then cached in its place.
+# Deriving both up front made the first long paste pay
+# for ~500 span derivations it never used (Windows run9:
+# 2.45s parse against the 2.0s budget).
+_SPAN_PENDING = object()
+
 # Unicode fold variants beyond ASCII upper/lower, verified
 # exhaustively against re.IGNORECASE: i also matches
 # U+0130/U+0131, k matches U+212A, s matches U+017F.  Of
@@ -1026,20 +1038,35 @@ def _derive_gate(pattern, flags):
 
 def _derive(pattern, flags):
     """(gate branches or None, case_insensitive, span
-    gate or None).  The literal gate and the span gate
-    are derived independently: either may exist without
-    the other, and each only ever skips work it proves
-    unnecessary."""
+    gate, None, or _SPAN_PENDING).  The literal gate and
+    the span gate are derived independently: either may
+    exist without the other, and each only ever skips
+    work it proves unnecessary.  A pattern that could
+    have a span gate gets _SPAN_PENDING; _span_gate
+    derives it only when a search actually needs it."""
     gate, icase = _derive_gate(pattern, flags)
     span = None
     if isinstance(pattern, str) and (
             "[^" in pattern or ".*" in pattern
             or ".+" in pattern):
-        try:
-            span = derive_span_gate(pattern, flags)
-        except Exception:  # noqa: BLE001 - plain regex
-            span = None
+        span = _SPAN_PENDING
     return gate, icase, span
+
+
+def _span_gate(pattern, flags, checker):
+    """The checker's span gate, deriving and caching it
+    on first need.  None when the pattern has none."""
+    span = checker[2]
+    if span is not _SPAN_PENDING:
+        return span
+    try:
+        span = derive_span_gate(pattern, flags)
+    except Exception:  # noqa: BLE001 - plain regex
+        span = None
+    key = (pattern, flags)
+    if _CACHE.get(key) is checker:
+        _CACHE[key] = (checker[0], checker[1], span)
+    return span
 
 
 def derive_literal_gate(pattern, flags=0):
@@ -1080,14 +1107,9 @@ def _checker(pattern, flags):
     return checker
 
 
-def _gate_open(pattern, string, flags) -> bool:
-    """False only when the search provably cannot match."""
-    if len(string) <= _LONG or type(string) is not str \
-            or type(pattern) is not str:
-        return True
-    checker = _checker(pattern, flags)
-    if checker is None:
-        return True
+def _gate_open_checker(checker, string) -> bool:
+    """False only when the literal gate proves the text
+    cannot match."""
     gate, icase, _span = checker
     if gate is None:
         return True
@@ -1105,6 +1127,17 @@ def _gate_open(pattern, string, flags) -> bool:
         all(any(lit in hay for lit in literals)
             for literals in branch)
         for branch in gate)
+
+
+def _gate_open(pattern, string, flags) -> bool:
+    """False only when the search provably cannot match."""
+    if len(string) <= _LONG or type(string) is not str \
+            or type(pattern) is not str:
+        return True
+    checker = _checker(pattern, flags)
+    if checker is None:
+        return True
+    return _gate_open_checker(checker, string)
 
 
 class GatedRe:
@@ -1128,10 +1161,9 @@ class GatedRe:
                 and type(pattern) is str:
             checker = _checker(pattern, flags)
             if checker is not None:
-                gate, icase, span = checker
-                if gate is not None and not _gate_open(
-                        pattern, string, flags):
+                if not _gate_open_checker(checker, string):
                     return None
+                span = _span_gate(pattern, flags, checker)
                 if span is not None:
                     # Negative filter only: a proved
                     # no-match skips the quadratic scan;
