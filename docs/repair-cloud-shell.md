@@ -23,8 +23,8 @@ for repair patch"). The model lane
 secret/personal-scanned context (diagnosis, scrubbed error,
 current content of at most 5 shown code files; tests and the
 repair gate itself are never model targets) to the coder role
-through the paste-key router (OpenRouter `:free` only, no
-Groq, NVIDIA public-only). It accepts only a strict JSON
+through the paste-key router (OpenRouter `:free` only;
+no Groq; NVIDIA public-only). It accepts only a strict JSON
 `{rationale, diff}` reply, applies the bounded unified diff
 in memory with exact context match, and hands the resulting
 proposal to the same pipeline: generation alone never writes

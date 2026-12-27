@@ -75,6 +75,30 @@ _MAX_CACHE = 16384
 # case-insensitive patterns.
 _CACHE: dict = {}
 
+# Identity-keyed haystack cache for long text: one parse
+# runs >1000 gate checks against a handful of long string
+# objects, and each check used to re-lower the whole paste
+# and rescan it per literal.  Entries hold a reference to
+# the string, so identity can never alias a different
+# string; bounded to a few recent pastes.  Each entry is
+# [string, lowered, lowered_charset, original_charset].
+# A literal can only occur if every character of it occurs
+# in the haystack, so a charset miss proves absence
+# without a scan; survivors still get the exact substring
+# check, so gate verdicts are unchanged (run14 speed).
+_HAY_CACHE: list = []
+_HAY_CACHE_MAX = 8
+
+
+def _hay_entry(string):
+    for entry in _HAY_CACHE:
+        if entry[0] is string:
+            return entry
+    entry = [string, None, None, None]
+    _HAY_CACHE.append(entry)
+    del _HAY_CACHE[:-_HAY_CACHE_MAX]
+    return entry
+
 # (pattern, flags) -> compiled pattern.  The stdlib re cache
 # holds 512 entries; the parser/planner lanes run well over
 # a thousand distinct patterns per command, so re.search(...)
@@ -1132,6 +1156,18 @@ def _gate_open_checker(checker, string) -> bool:
     gate, icase, _span = checker
     if gate is None:
         return True
+    if len(string) <= _LONG:
+        if icase:
+            if any(c in string for c in _FOLD_SPECIALS):
+                return True
+            hay = string.lower()
+        else:
+            hay = string
+        return any(
+            all(any(lit in hay for lit in literals)
+                for literals in branch)
+            for branch in gate)
+    entry = _hay_entry(string)
     if icase:
         # Case-insensitive: a match contains a fold
         # variant of some literal from every mandatory
@@ -1139,11 +1175,18 @@ def _gate_open_checker(checker, string) -> bool:
         # literal except İ/ı/ſ (see _FOLD_SPECIALS).
         if any(c in string for c in _FOLD_SPECIALS):
             return True
-        hay = string.lower()
+        if entry[1] is None:
+            entry[1] = string.lower()
+            entry[2] = set(entry[1])
+        hay, charset = entry[1], entry[2]
     else:
         hay = string
+        if entry[3] is None:
+            entry[3] = set(hay)
+        charset = entry[3]
     return any(
-        all(any(lit in hay for lit in literals)
+        all(any(set(lit) <= charset and lit in hay
+                for lit in literals)
             for literals in branch)
         for branch in gate)
 

@@ -29,7 +29,8 @@ def make_tree(tmp_path, calc=CALC):
     src = tmp_path / "src"
     (src / "friday").mkdir(parents=True)
     (src / "tests").mkdir()
-    (src / "friday" / "calc.py").write_text(calc, encoding="utf-8")
+    (src / "friday" / "calc.py").write_text(
+        calc, encoding="utf-8", newline="")
     (src / "tests" / "test_golden.py").write_text(
         "def test_ok():\n    assert True\n", encoding="utf-8")
     return src
@@ -330,3 +331,14 @@ def test_panel_model_route_wiring(tmp_path, monkeypatch):
         assert r.status_code == 409
         status = client.get("/api/panel/repair").json()
         assert status["model_lane_enabled"] is False
+
+
+def test_crlf_source_newlines_preserved(tmp_path):
+    # A CRLF source file keeps CRLF in the proposal; the
+    # lane never silently rewrites line endings (run14).
+    src = make_tree(tmp_path, calc=CALC.replace("\n", "\r\n"))
+    out = propose_model_patch(TB, source_root=src,
+                              model_complete=model_reply())
+    assert out.status == "proposed", out.detail
+    assert out.proposal.files == {
+        "friday/calc.py": FIXED.replace("\n", "\r\n")}

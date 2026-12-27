@@ -30,11 +30,13 @@ import shutil
 import subprocess
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from friday.exc_note import exc_note
 from friday.human.executor_core import (
     classify_substrate_envelope, validate_snapshot_refs)
+from friday.human.perception import Element, Observation
 
 PINNED_VERSION = "1.4.1"
 _REF_RE = re.compile(r"^@[A-Za-z0-9_-]+:e\d+$")
@@ -407,7 +409,6 @@ class AgentDesktopSurface:
                     "NOT_INSTALLED", "required substrate missing")
             return self._fallback.observe()
         try:
-            from friday.human.perception import Element, Observation
             cached = self._window_cache
             from_cache = poll is True and cached is not None \
                 and self._clock() < cached[0]
@@ -481,7 +482,6 @@ class AgentDesktopSurface:
                     return None, exc
 
             if len(accessible) > 1:
-                from concurrent.futures import ThreadPoolExecutor
                 with ThreadPoolExecutor(
                         max_workers=min(4, len(accessible)),
                         thread_name_prefix="ad-snapshot") as pool:

@@ -3435,11 +3435,34 @@ _FINAL_INFINITIVES = {"kholna": "kholo", "chalana": "chalao",
                     "ghatana": "ghatao"}
 
 
+# ASCII words that can trigger a canonicalise rule below
+# (context rules are all keyed on the word itself), plus
+# the non-elongated spellings the elongated patterns also
+# match.  Any other plain ASCII word with no doubled
+# letter passes through unchanged, so a long paste does
+# not pay the whole rule chain per token (run14 speed).
+_CANON_TRIGGERS = frozenset({
+    "saade", "pavne", "savva", "bandh", "tak", "taka",
+    "kami", "ughad", "wadhaw", "wadhav", "wadha", "gana",
+    "jast", "tej", "do", "dijiye", "dijie", "motha",
+    "lahan", "gaana", "gaane", "chalao", "bajao",
+    "lagao", "sunao", "dikhao", "badhao", "ghatao",
+    "kholo", "roko", "chalu", "awaaz", "volume",
+    "pudcha", "pudhcha", "magcha", "lav"} | {
+    k for k in _DEV_COMMAND_WORDS if k.isascii()})
+_DOUBLED_LETTER = re.compile(r"(.)\1")
+
+
 def canonicalise_command_tokens(text: str) -> str:
     words = str(text or "").split(" ")
     out = []
     for i, w in enumerate(words):
         low = w.lower()
+        if low.isascii() and low.isalpha() \
+                and low not in _CANON_TRIGGERS \
+                and not _DOUBLED_LETTER.search(low):
+            out.append(w)
+            continue
         # Scoped Devanagari nouns (crazy179): viman is a
         # flight and veej is electricity, jhop is sleepiness
         # -- only the mode/settings frame makes them the
@@ -3900,23 +3923,32 @@ def normalise(text: str) -> str:
     # NFKC folds fullwidth command words ("ｄｏ ｎｏｔ") to the
     # ASCII forms every deterministic lane matches; a hyphenated
     # "do-not" is the same negation as "do not".
-    text = unicodedata.normalize("NFKC", text or "")
-    text = text.replace("\u2019", "'").translate(
-        _DEV_DIGITS).strip()
-    text = re.sub(r"\bdo-not\b", "do not", text,
-                  flags=re.IGNORECASE)
-    text = re.sub(r"\bdo\s+n'?t\b", "don't", text,
-                  flags=re.IGNORECASE)
+    text = text or ""
+    if not text.isascii():
+        # NFKC, curly quote and Devanagari digits are all
+        # identity on ASCII; a long ASCII paste skips the
+        # full-text scans (run14 speed).
+        text = unicodedata.normalize("NFKC", text)
+        text = text.replace("\u2019", "'").translate(
+            _DEV_DIGITS)
+    text = text.strip()
+    if "-" in text:
+        text = re.sub(r"\bdo-not\b", "do not", text,
+                      flags=re.IGNORECASE)
+    if "do" in text.lower():
+        text = re.sub(r"\bdo\s+n'?t\b", "don't", text,
+                      flags=re.IGNORECASE)
     # Zero-width joiners/spaces from copy-paste or dictation are
     # word separators, never part of a word ("chrome\u200bkholo"
     # is two words).  Emoji/symbol decoration around a command
     # is not content either; strip it wherever it sits so
     # "😀 chrome kholo" parses as the command it is.  Currency
     # and math symbols inside a sentence are left alone.
-    text = re.sub(r"[\u200b\ufeff\u00ad]", " ", text)
-    text = re.sub(
-        r"[\U0001F000-\U0001FAFF\u2600-\u27BF\uFE0F\u20E3]", " ",
-        text)
+    if not text.isascii():
+        text = re.sub(r"[\u200b\ufeff\u00ad]", " ", text)
+        text = re.sub(
+            r"[\U0001F000-\U0001FAFF\u2600-\u27BF\uFE0F\u20E3]",
+            " ", text)
     # Punctuation chaos between command words is a word
     # separator ("open...chrome", "chrome???kholo"); inside
     # a filename ("notes.txt") or decimal it is not, so both

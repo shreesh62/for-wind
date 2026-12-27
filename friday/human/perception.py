@@ -342,7 +342,10 @@ _SECRET_SUSPECT = re.compile(
     r"password|passwd|passphrase|secret|token|otp|cvv|"
     r"aadhaar|aadhar|\bpan\b|iban|ssn|account|card|upi|"
     r"ifsc|credential|auth|bearer|session|cookie|api[_-]?key|"
-    r"private|\bpin\b|@|://|-----|"
+    # word@word only (UPI/email shape): a bare leading @ is
+    # a snapshot ref/handle, never redacted, and must not
+    # drag the parser import into every first observe.
+    r"private|\bpin\b|[A-Za-z0-9._-]{2,}@[A-Za-z]{2,}|://|-----|"
     r"(?:\d[ -]?){9,}\d|[A-Za-z0-9_-]{20,}|"
     r"[A-Za-z]{5}\d{4}[A-Za-z]|"
     r"['\"][^'\"]*['\"]\s*[:=]",

@@ -733,6 +733,23 @@ _NUMERIC_CODE_LABELS = {"pin", "mpin", "otp", "cvv", "cvc", "passcode",
 _BARE_NOUN_LABELS = ("token", "session", "cookie", "credential")
 
 
+def _is_hostname_label(text: str, label_start: int,
+                       val: str) -> bool:
+    """Label is a DNS label: "https://pin.example.com/",
+    "otp.example.org" -- what follows is the rest of the
+    host, not a stated credential.  Host context before
+    the label (//, @, a prior DNS label, or text start)
+    is required, so a stated value ("pin: example.com",
+    "password is hunter.example.com") still masks."""
+    if not re.match(
+            r"\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?"
+            r"\.[A-Za-z]{2,}(?:[/?#:]|$)", val):
+        return False
+    before = text[:label_start]
+    return before.endswith(("//", "@", ".")) \
+        or not before.strip()
+
+
 def _match_is_benign(m: re.Match) -> bool:
     """Label+word that names a concept, not a secret value.
     Shared by contains_secret and redact so they never drift."""
@@ -747,6 +764,9 @@ def _match_is_benign(m: re.Match) -> bool:
     # "password length: 12": the value token carries the
     # colon that belongs to the metadata noun after it.
     clean = val.lower().strip(",.;:)]}>`#@")
+    if m.start("val") == m.end("label") and \
+            _is_hostname_label(m.string, m.start("label"), val):
+        return True
     if sep in ("_", "-"):
         # Identifier continuation naming metadata about the
         # label (token_count=5, password_policy=strict,
@@ -1843,6 +1863,9 @@ def _exfil_spans(text: str, depth: int = 0):
         spans += [(m.start("val"), m.end("val"))
                   for m in _SPACED_LABEL_REAL.finditer(text)]
         for m in _SPLIT_LABEL_BARE.finditer(text):
+            if _is_hostname_label(text, m.start(),
+                                  m.group("val")):
+                continue
             val = m.group("val").strip(",.;:)]}>([{<")
             if val.lower() in _BENIGN_VALUES or val.lower() in (
                     "wala", "wali", "game", "code", "page",

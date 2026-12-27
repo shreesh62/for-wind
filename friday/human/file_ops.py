@@ -1364,17 +1364,22 @@ def disk_space(path="home", *, home=None,
     # clamping the derived used figure so the reported
     # identity used+free+reserved == total stays exact;
     # gross inconsistency is still refused, never fudged.
-    # An injected backend reports exact figures: any excess
-    # is inconsistency, never rounding. Only the real OS
-    # backend gets the small-excess tolerance above.
-    _excess_limit = 0 if usage is not None else max(
-        1 << 20, total // 200)
+    # Tolerance applies to any backend reporting real OS
+    # figures (an injected lambda may wrap shutil.disk_usage
+    # verbatim); gross excess is still refused below.
+    _excess_limit = max(1 << 20, total // 200)
     if total == 0 or used > total or free > total \
             or used + free - total > _excess_limit:
         raise FileOpsError(
             "disk space figures are inconsistent "
             f"(total={total}, used={used}, free={free}); "
             "refusing to report them")
+    if used + free > total:
+        # Clamp the derived used figure (see above) so
+        # used+free+reserved == total exactly and reserved
+        # is never negative; free (what the user can still
+        # allocate) is reported verbatim.
+        used = total - free
     reserved = total - used - free
     return {
         "path": _display(folder, home),
