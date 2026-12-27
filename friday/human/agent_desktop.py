@@ -387,8 +387,18 @@ class AgentDesktopSurface:
             if not accessible:
                 raise AgentDesktopError(
                     "WINDOW_NOT_FOUND", "no accessible window")
-            # Focused window first (it names the observation);
-            # every other accessible window still scanned.
+            # Focused window first; every other accessible
+            # window still scanned.  The observation is named
+            # only by a uniquely focused window (or the sole
+            # window): ambiguous/absent focus among many
+            # windows must never guess the first as foreground
+            # (crazy359), even though every window's elements
+            # stay observable and clickable by exact ref.
+            focused = [w for w in accessible
+                       if w.get("is_focused") is True]
+            named = (focused[0] if len(focused) == 1
+                     else accessible[0]
+                     if len(accessible) == 1 else None)
             accessible.sort(
                 key=lambda w: w.get("is_focused") is not True)
             truncated = len(accessible) > 12
@@ -438,7 +448,8 @@ class AgentDesktopSurface:
                     continue
                 truncated = truncated or win_truncated
                 total_seen += len(rows)
-                if primary is None:
+                if primary is None and named is not None \
+                        and str(named.get("id")) == wid:
                     primary = win
                     self._window_id = wid
                 for row in rows:
@@ -503,15 +514,19 @@ class AgentDesktopSurface:
             self.substrate = "agent-desktop"
             self.last_substrate_error = ""
             self._live_refs = frozenset(e.ref for e in elements)
-            win = primary or accessible[0]
+            win = primary
+            if win is None:
+                self._window_id = ""
             return Observation(
                 surface="desktop",
-                title=_text(win.get("title"), 1024),
+                title=_text(win.get("title"), 1024)
+                if win else "",
                 url=_text(win.get("app_name") or win.get("app"),
-                          4096),
+                          4096) if win else "",
                 elements=tuple(elements), source="uia",
                 truncated=truncated, total_seen=total_seen,
-                process=_text(win.get("app_name"), 256))
+                process=_text(win.get("app_name"), 256)
+                if win else "")
         except Exception as exc:  # noqa: BLE001 - fallback lane
             self.last_substrate_error = exc_note(
                 exc, limit=400)

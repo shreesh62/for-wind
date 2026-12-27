@@ -136,6 +136,9 @@ _API_ONLY = {
     ("PUT", "/api/panel/jobs/{job_id}"),  # edit via chat/API
     ("PATCH", "/api/panel/jobs/{job_id}"),
     ("POST", "/api/panel/jobs/run-due"),
+    # people merge/exclude via conversation/API lane
+    ("POST", "/api/panel/people/merge/{suggestion_id}/confirm"),
+    ("POST", "/api/panel/people/exclude-chat"),
     # progress streaming for header-capable native clients;
     # the panel polls /progress (EventSource cannot send key)
     ("GET", "/api/panel/progress/events"),

@@ -138,12 +138,18 @@ def test_snapshot_for_other_window_refused():
 
 
 def test_multiple_focused_windows_ambiguous_fallback():
+    # Anywhere semantics (suite6 adjudication): every window
+    # stays observable by exact ref, but ambiguous focus
+    # never guesses a foreground title/process.
     wins = [dict(WINDOWS[0]),
             {"id": "w-2", "title": "Popup", "app_name": "x.exe",
              "is_focused": True, "accessible": True}]
     surf, _ = surface({"list-windows": wins, "snapshot": snap([
         {"ref_id": "@s:e1", "role": "button", "name": "Send"}])})
-    assert surf.observe().title == "fallback"
+    obs = surf.observe()
+    assert obs.title == "" and obs.process == ""
+    assert obs.elements
+    assert surf.substrate == "agent-desktop"
 
 
 def test_no_focused_window_does_not_guess_first():
@@ -153,7 +159,10 @@ def test_no_focused_window_does_not_guess_first():
              "accessible": True}]
     surf, _ = surface({"list-windows": wins, "snapshot": snap([
         {"ref_id": "@s:e1", "role": "button", "name": "Send"}])})
-    assert surf.observe().title == "fallback"
+    obs = surf.observe()
+    assert obs.title == "" and obs.process == ""
+    assert obs.elements
+    assert surf.substrate == "agent-desktop"
 
 
 def test_unsafe_retry_disposition_beats_stale_code():

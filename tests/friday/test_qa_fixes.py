@@ -136,8 +136,8 @@ def test_speak_vs_act(client):
     assert [c["id"] for c in caps["capabilities"]] == [
         "browser", "signin", "desktop", "memory",
         "schedule", "voice", "models", "escalation",
-        "self_repair", "background", "cloud_queue"]
-    assert len(caps["limits"]) == 6
+        "self_repair", "background", "realtime", "cloud_queue"]
+    assert len(caps["limits"]) == 7  # +realtime foreground/perception limit
 
 
 # onboarding completes only at end / empty name refused

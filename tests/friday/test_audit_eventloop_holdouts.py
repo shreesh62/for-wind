@@ -56,7 +56,8 @@ def test_no_blocking_async_panel_handlers(panel):
         "progress_stream", "root", "panel_page", "health",
         # explicit run_in_threadpool offloaders:
         "get_doctor", "submit_command", "run_due_jobs",
-        "queue_sync", "onboarding_models", "repair_propose",
+        "queue_sync", "queue_create", "onboarding_models",
+        "repair_propose",
         "repair_rollback", "router_local", "conversation",
         "execute_command", "search_memory", "recent_memory",
         "router_local_probe",  # run_in_threadpool offloader
