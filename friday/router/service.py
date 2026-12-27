@@ -347,9 +347,13 @@ class RouterService:
                    *, ram_gb: float = 16.0,
                    vram_mb: int = 0) -> dict:
         if presence is None:
-            presence = Presence()
+            # No sample supplied: unknown, never fabricated
+            # idle. The panel route passes a real sample.
+            presence = Presence.unknown()
         return {
             "budgets": self.budgets.to_dict(),
+            "presence": presence.to_dict()
+            if isinstance(presence, Presence) else None,
             "background": background_decision(
                 presence, self.budgets).to_dict(),
             "local_caps": local_model_caps(

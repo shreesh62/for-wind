@@ -591,14 +591,18 @@ def _normalise_goal(goal: str) -> str:
     return text.strip(" .,;:!?").strip()
 
 
+def _daily_identity(daily_time) -> str:
+    if not daily_time:
+        return ""
+    try:
+        _h, _m = str(daily_time).split(":")
+        return f"{int(_h):02d}:{int(_m):02d}"
+    except (ValueError, TypeError):
+        return str(daily_time)
+
+
 def _job_identity(job: "Job") -> tuple:
-    daily = ""
-    if job.daily_time:
-        try:
-            _h, _m = str(job.daily_time).split(":")
-            daily = f"{int(_h):02d}:{int(_m):02d}"
-        except (ValueError, TypeError):
-            daily = str(job.daily_time)
+    daily = _daily_identity(job.daily_time)
     # Interval/watcher phase is not identity: the same goal on
     # the same cadence created a minute later is one reminder.
     return (_normalise_goal(job.goal), job.kind, job.toggle,
@@ -701,6 +705,13 @@ class Scheduler:
                 if col not in cols:
                     conn.execute(
                         f"ALTER TABLE jobs ADD COLUMN {col} {decl}")
+            # Dedupe prefilter equality columns (status/kind/
+            # weekday/month_day/interval): without this every
+            # create scanned the jobs table as it grew.
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_jobs_dedupe "
+                "ON jobs(status, kind, weekday, month_day, "
+                "interval_seconds)")
             conn.commit()
         self._conn, _q, _p = open_resilient(self.path, _init)
         self.quarantined = getattr(self, 'quarantined', None) or _q
@@ -803,20 +814,55 @@ class Scheduler:
         candidate = _job_identity(job)
         # SQL prefilter on identity fields that compare exactly
         # in SQL (daily_time normalises "9:5"->"09:05", so it
-        # stays a Python check); _job_identity remains exact.
-        existing_jobs = self._jobs(
-            "status IN ('active','paused') AND kind=? "
+        # stays a Python check); identity remains exact.
+        # Only identity columns are read and no Job is built
+        # per candidate: at ~900 same-kind jobs _row_job
+        # construction dominated create.  Coercions mirror
+        # _row_job exactly (caps, ends_at epoch), goal is
+        # compared first, and the full Job is materialised
+        # only for the one duplicate actually returned.
+        rows = self._conn.execute(
+            "SELECT id,goal,toggle,kind,missed_policy,next_run,"
+            "daily_time,weekday,month_day,month,"
+            "interval_seconds,watch_path,tz_name,ends_at,"
+            "max_runs FROM jobs "
+            "WHERE status IN ('active','paused') AND kind=? "
             "AND weekday IS ?"
             " AND month_day IS ? AND interval_seconds IS ?"
             " AND COALESCE(watch_path,'')=?"
             " AND (?!='once' OR next_run IS ?)",
             (job.kind, job.weekday, job.month_day,
              job.interval_seconds, job.watch_path or "",
-             job.kind, job.next_run))
-        for existing in existing_jobs:
-            if existing.id != exclude_id \
-                    and _job_identity(existing) == candidate:
-                return existing
+             job.kind, job.next_run)).fetchall()
+        for row in rows:
+            (job_id, goal, toggle, kind, missed, next_run,
+             daily, weekday, month_day, month, interval,
+             watch, tz_name, ends_at, max_runs) = row
+            if self._row_text(job_id, 128) == exclude_id:
+                continue
+            if _normalise_goal(
+                    self._row_text(goal, 4000)) != candidate[0]:
+                continue
+            kind_text = self._row_text(kind, 64)
+            identity = (
+                candidate[0], kind_text,
+                self._row_text(toggle, 64),
+                self._row_text(missed, 64),
+                next_run if kind_text == "once" else None,
+                _daily_identity(self._row_text(daily, 64)),
+                weekday, month_day, month, interval,
+                self._row_text(watch, 8192) or "",
+                self._row_text(tz_name, 128) or "",
+                self._row_epoch(ends_at), max_runs)
+            if identity == candidate:
+                # Fetch by the raw stored id: the coerced id
+                # _row_job reports may be truncated, and a
+                # lookup by it could miss the very row that
+                # matched.
+                full = self._conn.execute(
+                    f"SELECT {self._JOB_COLS} FROM jobs "
+                    "WHERE id=?", (job_id,)).fetchone()
+                return self._row_job(full) if full else None
         return None
 
     def _create_locked(self, job: Job) -> Job:

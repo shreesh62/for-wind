@@ -46,32 +46,13 @@ class VoiceLoop:
         self.attach_speaker()
 
     def _kill_tripped(self) -> bool:
-        """Only a real False is clear; corrupt/unknown and
-        contradictory (tripped=False beside killed=True)
-        kill state fail closed."""
-        if self.kill is None:
-            return False
-        try:
-            if isinstance(self.kill, bool):
-                return self.kill is not False
-            if callable(self.kill):
-                return self.kill() is not False
-            seen = False
-            for attr in ("tripped", "killed", "is_set",
-                         "paused", "kill_unknown",
-                         "paused_unknown", "unknown",
-                         "stopped", "halted", "cancelled",
-                         "canceled"):
-                if hasattr(self.kill, attr):
-                    seen = True
-                    value = getattr(self.kill, attr)
-                    if callable(value):
-                        value = value()
-                    if value is not False:
-                        return True
-            return not seen
-        except Exception:
-            return True
+        """Canonical strict reading (friday.kill_control):
+        only a real False is clear; corrupt/unknown and
+        contradictory kill state fail closed.  kill=None is
+        unwired standalone construction and stays clear;
+        production always wires the panel switch."""
+        from friday.kill_control import kill_value_blocked
+        return kill_value_blocked(self.kill)
 
     def _enabled(self) -> bool:
         try:

@@ -2395,7 +2395,8 @@ class MemoryBrain:
         """Sleep cycle: idle-only, buddy-budgeted, resumable.
         Defers instantly on battery/thermal/user load/kill;
         partial progress is safe and checkpointed."""
-        if kill is not None and getattr(kill, "tripped", False):
+        from friday.kill_control import kill_value_blocked
+        if kill_value_blocked(kill):
             return {"status": "deferred", "reason": "kill switch"}
         for flag, reason in ((on_battery, "on battery"),
                              (thermal, "thermal pressure"),

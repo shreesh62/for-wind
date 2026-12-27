@@ -141,11 +141,15 @@ def test_panel_injected_false_string_is_not_production(tmp_path):
 
 
 def test_legacy_refusal_false_string_kill_does_not_refuse():
+    # Canonical kill (gaps-voicekill): tripped="false" is
+    # unknown state and fails closed, never clear.
     from friday.api.singular import legacy_command_refusal
     ctx = SimpleNamespace(panel=SimpleNamespace(
         kill=SimpleNamespace(tripped="false"), paused="false",
         daemon=SimpleNamespace(paused=1)))
-    assert legacy_command_refusal(ctx, "open the notes") is None
+    assert legacy_command_refusal(ctx, "open the notes") == (
+        "kill switch state is unknown; legacy "
+        "command lane refused")
 
 
 # ------------------------------------------------ digit-cap crashes

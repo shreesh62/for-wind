@@ -403,11 +403,20 @@ def legacy_command_refusal(ctx, text: str):
     governance (control intents like reset-kill stay usable),
     so this is only for bridge-only wiring."""
     panel = getattr(ctx, "panel", None)
-    kill = getattr(panel, "kill", None)
-    if kill is not None and \
-            getattr(kill, "tripped", False) is True:
-        return ("kill switch is tripped; legacy command lane "
-                "refused (reset it in the panel/conversation)")
+    if panel is not None:
+        # Canonical (friday.kill_control): tripped blocks and
+        # corrupt/unknown kill state blocks exactly like
+        # tripped.  This lane executes via the bridge, so
+        # unknown state must fail closed here too, not only
+        # at downstream gates it bypasses.
+        from friday.kill_control import kill_state
+        _kill = kill_state(panel)
+        if _kill is True:
+            return ("kill switch is tripped; legacy command lane "
+                    "refused (reset it in the panel/conversation)")
+        if _kill is None:
+            return ("kill switch state is unknown; legacy "
+                    "command lane refused")
     daemon = getattr(panel, "daemon", None)
     if getattr(panel, "paused", False) is True or (
             daemon is not None

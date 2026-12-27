@@ -1299,15 +1299,11 @@ class HardeningController:
     def status_view(self) -> dict:
         import copy
         audit_path = self.profile_dir / "repair" / "repair-audit.jsonl"
-        try:
-            _tripped = getattr(self.kill, "tripped", None)
-            # Unknown kill state fails closed, matching the
-            # repair gate: "false"/1/a raising property is
-            # not "not killed".
-            _killed = _tripped is not False \
-                and _tripped is not None
-        except Exception:  # noqa: BLE001
-            _killed = True
+        # Canonical strict reading: unknown kill state
+        # (None/"false"/1/raising) fails closed as killed,
+        # never "not killed".
+        from friday.kill_control import kill_switch_blocked
+        _killed = kill_switch_blocked(self.kill)
         return {
             "killed": _killed,
             # Copies: vars()/last_drill aliased live state, so

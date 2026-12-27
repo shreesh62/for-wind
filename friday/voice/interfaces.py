@@ -31,6 +31,7 @@ import shutil
 import struct
 import subprocess
 import tempfile
+import threading
 import unicodedata
 import wave
 from pathlib import Path
@@ -1170,9 +1171,16 @@ class KokoroTTS:
         self.speed = _finite_clamp(
             speed if _strict_number(speed) else 0.95, 0.5, 2.0, 0.95)
         self.volume = _finite_clamp(volume, 0.0, 1.0, 0.0)
+        # One engine, one synthesis at a time: preview and
+        # pipeline speech share this object, and concurrent
+        # engine.create calls (plus preview settings) must
+        # never interleave.
+        self._synth_lock = threading.RLock()
 
-    def resolved(self, text: str = "") -> dict:
-        return resolve_voice(self.language, self.voice, text)
+    def resolved(self, text: str = "", voice=None) -> dict:
+        return resolve_voice(
+            self.language,
+            self.voice if voice is None else voice, text)
 
     def settings_view(self) -> dict:
         r = self.resolved()
@@ -1199,10 +1207,34 @@ class KokoroTTS:
         return self._engine
 
     def synthesize(self, text: str) -> bytes:
+        with self._synth_lock:
+            return self._synthesize_locked(text)
+
+    def synthesize_preview(self, text: str, *, voice: str = "",
+                           speed: float = 0.95,
+                           volume: float = 1.0):
+        """Preview synthesis without mutating live settings.
+
+        The panel preview used to assign voice/speed/volume on
+        this shared object, synthesize, then restore: a
+        concurrent preview (or pipeline sentence) could read
+        the preview's settings, and the restore could clobber
+        the other preview's.  Here the requested settings are
+        parameters under the same synth lock, so live
+        voice/speed/volume are never touched.  Returns
+        (audio, resolved)."""
+        with self._synth_lock:
+            resolved = self.resolved(text, voice=voice)
+            audio = self._synthesize_locked(
+                text, voice=voice, speed=speed, volume=volume)
+            return audio, resolved
+
+    def _synthesize_locked(self, text: str, *, voice=None,
+                           speed=None, volume=None) -> bytes:
         spoken = clean_spoken_text(text)
         if not spoken:
             return b""
-        r = self.resolved(spoken)
+        r = self.resolved(spoken, voice=voice)
         engine = self._load()
         # Only omit speed when the engine truly lacks it; catching
         # TypeError from create() masked phonemizer bugs and
@@ -1221,7 +1253,9 @@ class KokoroTTS:
             # engine raw.
             samples, rate = engine.create(
                 spoken, voice=r["id"],
-                speed=_finite_clamp(self.speed, 0.5, 2.0, 0.95),
+                speed=_finite_clamp(
+                    self.speed if speed is None else speed,
+                    0.5, 2.0, 0.95),
                 lang=r["lang"])
         else:
             samples, rate = engine.create(
@@ -1234,7 +1268,9 @@ class KokoroTTS:
             return b""
         rate = int(rate_num)
         pcm = normalize_pcm(
-            samples, _finite_clamp(self.volume, 0.0, 1.0, 0.0))
+            samples, _finite_clamp(
+                self.volume if volume is None else volume,
+                0.0, 1.0, 0.0))
         if not pcm:
             return b""
         return resample_pcm16(pcm, rate, self.OUTPUT_RATE)

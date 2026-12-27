@@ -143,6 +143,14 @@ cache failure is optional, repair audit-verify failure is
 audit broken at all three gates, hex/base32 decode failure
 skips that spelling only, evidence redactor failure
 withholds every differing fragment.
+Gaps audit (2026-12-27) of the presence/toast/voicekill/
+realtime/speed drift, each read in context: new handlers are
+fail-closed unknown/blocked/disabled/failed (presence probe,
+toast governance, canonical kill reader), cache-only fallbacks
+that recompute uncached (memory search, progress snapshot),
+or best-effort interrupt/cleanup with the generation fence or
+recorded error carrying the verdict (voice preview, panel).
+Retired copies shrink panel/daemon/hardening/voice counts.
 """
 from __future__ import annotations
 
@@ -183,7 +191,7 @@ _LEGIT_REMAINDER = {
     ('friday/actions/url_resolve.py', 'ValueError', False, True): 2,
     ('friday/api/app.py', 'Exception', True, False): 1,
     ('friday/api/dependencies.py', 'Exception', True, False): 2,
-    ('friday/api/routes/panel.py', 'Exception', True, False): 20,
+    ('friday/api/routes/panel.py', 'Exception', True, False): 18,
     ('friday/api/routes/status.py', 'Exception', True, False): 1,
     ('friday/api/routes/perception.py', 'Exception', True, False): 1,
     ('friday/api/routes/websocket.py', 'WebSocketDisconnect', False, True): 1,
@@ -202,7 +210,7 @@ _LEGIT_REMAINDER = {
     ('friday/brain/agents.py', '(OSError, UnicodeDecodeError)', False, True): 1,
     ('friday/brain/agents.py', 'Exception', True, True): 2,
     ('friday/brain/agents.py', 'OSError', False, True): 1,
-    ('friday/brain/memory.py', 'Exception', True, False): 1,
+    ('friday/brain/memory.py', 'Exception', True, False): 3,
     ('friday/brain/memory.py', 'Exception', True, True): 2,
     ('friday/brain/memory.py', 'OSError', False, True): 1,
     ('friday/brain/memory.py', 'sqlite3.IntegrityError', False, True): 1,
@@ -232,7 +240,7 @@ _LEGIT_REMAINDER = {
     ('friday/daemon/autostart.py', 'Exception', True, False): 1,
     ('friday/daemon/autostart.py', 'OSError', False, True): 1,
     ('friday/daemon/core.py', '(ValueError, OSError)', False, True): 1,
-    ('friday/daemon/core.py', 'Exception', True, False): 11,
+    ('friday/daemon/core.py', 'Exception', True, False): 10,
     ('friday/daemon/core.py', 'Exception', True, True): 2,
     ('friday/daemon/core.py', 'KeyboardInterrupt', False, True): 1,
     ('friday/daemon/core.py', 'OSError', False, True): 2,
@@ -256,7 +264,7 @@ _LEGIT_REMAINDER = {
     ('friday/events/store.py', 'OSError', False, True): 2,
     ('friday/exc_note.py', 'Exception', True, False): 3,
     ('friday/executor.py', 'Exception', True, False): 6,
-    ('friday/hardening/core.py', 'Exception', True, False): 3,
+    ('friday/hardening/core.py', 'Exception', True, False): 2,
     ('friday/hardening/core.py', 'OSError', False, True): 3,
     ('friday/hardening/import_health.py', 'Exception', True, False): 1,
     ('friday/human/desktop_awareness.py', 'Exception', True, False): 4,
@@ -277,6 +285,8 @@ _LEGIT_REMAINDER = {
     ('friday/learning/models.py', 'Exception', True, False): 2,
     ('friday/learning/skill_pipeline.py', 'Exception', True, False): 1,
     ('friday/mechanisms.py', 'Exception', True, False): 5,
+    ('friday/kill_control.py', 'Exception', True, False): 5,
+    ('friday/kill_control.py', 'Exception', True, True): 1,
     ('friday/memory/interfaces.py', 'Exception', True, False): 2,
     ('friday/memory/interfaces.py', 'Exception', True, True): 1,
     ('friday/memory/preference_memory.py', 'Exception', True, False): 2,
@@ -313,7 +323,7 @@ _LEGIT_REMAINDER = {
     ('friday/overlay/harness.py', 'Exception', True, True): 1,
     ('friday/overlay/harness.py', 'TypeError', False, True): 1,
     ('friday/overlay/privacy.py', 'Exception', True, False): 1,
-    ('friday/overlay/progress.py', 'Exception', True, False): 1,
+    ('friday/overlay/progress.py', 'Exception', True, False): 2,
     ('friday/overlay/render.py', 'Exception', True, False): 2,
     ('friday/overlay/win32_overlay.py', 'Exception', True, True): 2,
     ('friday/overlay/win32_overlay.py', 'queue.Empty', False, True): 1,
@@ -335,6 +345,8 @@ _LEGIT_REMAINDER = {
     ('friday/planner/repair.py', 'Exception', True, False): 1,
     ('friday/planner/repair.py', 'ValueError', False, True): 1,
     ('friday/polling.py', 'Exception', True, False): 2,
+    ('friday/presence.py', 'Exception', True, False): 3,
+    ('friday/presence.py', 'OSError', False, True): 2,
     ('friday/profile/autonomy.py', 'Exception', True, False): 1,
     ('friday/profile/fastpath.py', 'Exception', True, False): 2,
     ('friday/profile/store.py', 'Exception', True, False): 4,
@@ -359,6 +371,7 @@ _LEGIT_REMAINDER = {
     ('friday/self_awareness.py', 'Exception', True, False): 5,
     ('friday/self_awareness.py', 'Exception', True, True): 1,
     ('friday/shell/validate.py', 'Exception', True, False): 4,
+    ('friday/toast.py', 'Exception', True, False): 4,
     ('friday/terminal/runner.py', 'Exception', True, False): 1,
     ('friday/terminal/runner.py', 'Exception', True, True): 1,
     ('friday/verdict.py', 'Exception', True, False): 2,
@@ -370,8 +383,9 @@ _LEGIT_REMAINDER = {
     ('friday/voice/interfaces.py', '(ValueError, OSError)', False, True): 1,
     ('friday/voice/interfaces.py', 'Exception', True, False): 2,
     ('friday/voice/interfaces.py', 'Exception', True, True): 1,
-    ('friday/voice/loop.py', 'Exception', True, False): 2,
-    ('friday/voice/pipeline.py', 'Exception', True, False): 1,
+    ('friday/voice/loop.py', 'Exception', True, False): 1,
+    ('friday/voice/preview.py', 'Exception', True, False): 1,
+    ('friday/voice/preview.py', 'Exception', True, True): 3,
     ('friday/voice/smart_turn.py', 'Exception', True, False): 1,
     ('friday/voice/streaming.py', 'Exception', True, False): 4,
     ('friday/windows/chrome.py', 'Exception', True, False): 1,
@@ -418,7 +432,7 @@ _LEGIT_REMAINDER = {
     # exactly as before -- conservative fallback to plain
     # scanning, never a fabricated no-match.
     ('friday/actions/browser_controller.py', 'ValueError', False, True): 1,
-    ('friday/api/routes/panel.py', 'Exception', True, True): 4,
+    ('friday/api/routes/panel.py', 'Exception', True, True): 7,
     ('friday/human/fast_dm.py', 'Exception', True, False): 1,
     ('friday/human/forms.py', 're.error', False, True): 2,
     ('friday/human/os_actions.py', 'Exception', True, False): 1,

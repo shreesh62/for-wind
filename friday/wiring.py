@@ -564,11 +564,31 @@ class CompositeSurface:
             return not _explicit_failure(value)
         return True
 
-    def observe(self):
+    @staticmethod
+    def _observe_hand(hand, poll):
+        # poll=True is the executor verify-burst hint: a hand
+        # that understands it (agent-desktop sole-window list
+        # cache) may reuse repeated work; hands that do not
+        # are observed exactly as before.
+        if poll is True:
+            import inspect
+            try:
+                params = inspect.signature(
+                    hand.observe).parameters
+            except (TypeError, ValueError):
+                params = {}
+            if "poll" in params or any(
+                    p.kind is inspect.Parameter.VAR_KEYWORD
+                    for p in params.values()):
+                return hand.observe(poll=True)
+        return hand.observe()
+
+    def observe(self, *, poll=False):
         if self._active is None:
             raise RuntimeError("no surface attached: " + self.status())
         try:
-            observation = self._active.observe()
+            observation = self._observe_hand(
+                self._active, poll)
             if not self._observation_like(observation):
                 raise RuntimeError(
                     "observe returned no observation")
@@ -590,7 +610,8 @@ class CompositeSurface:
                 else self.browser
             if other is not None:
                 try:
-                    observation = other.observe()
+                    observation = self._observe_hand(
+                        other, poll)
                     if not self._observation_like(observation):
                         raise RuntimeError(
                             "observe returned no observation")
@@ -4242,13 +4263,11 @@ class LifecyclePoller:
             self._poll_lock.release()
 
     def _poll_once_locked(self, now: Optional[float] = None) -> dict:
-        try:
-            killed = self.kill is not None and getattr(
-                self.kill, "tripped", False)
-        except Exception as exc:
-            return {"status": "error", "polled": [],
-                    "detail": "kill check failed: "
-                              + _exc_note(exc)}
+        # Canonical strict reading: corrupt tripped (0/"false")
+        # is unknown and blocks catalogue egress, never clear
+        # by truthiness.
+        from friday.kill_control import kill_value_blocked
+        killed = kill_value_blocked(self.kill)
         if killed:
             return {"status": "killed", "polled": []}
         try:

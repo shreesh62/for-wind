@@ -221,15 +221,11 @@ def _task_transition_lock(panel):
 
 
 def _kill_tripped(panel) -> bool:
-    # Strict: only a real True is a tripped kill ("false"/1
-    # from a corrupt double must not kill or un-kill work).
-    # A raising property is unreadable, not tripped: display
-    # stays strict, execution gates see unknown below.
-    try:
-        return getattr(getattr(panel, "kill", None),
-                       "tripped", False) is True
-    except Exception:
-        return False
+    # Canonical strict reading (friday.kill_control): only a
+    # real True is tripped; unknown blocks execution gates
+    # via _kill_blocked without reading as tripped.
+    from friday.kill_control import kill_tripped
+    return kill_tripped(panel)
 
 
 def _paused(panel) -> bool:
@@ -240,18 +236,8 @@ def _paused(panel) -> bool:
 
 
 def _kill_unknown(panel) -> bool:
-    """Kill state unreadable (missing/corrupt): not clear.
-
-    Execution gates fail closed on unknown exactly as voice
-    start already did; display fields keep _kill_tripped's
-    strict reading so unknown never reads as tripped either.
-    """
-    try:
-        return getattr(panel, "kill", None) is None or \
-            type(getattr(getattr(panel, "kill", None),
-                         "tripped", None)) is not bool
-    except Exception:
-        return True
+    from friday.kill_control import kill_unknown
+    return kill_unknown(panel)
 
 
 def _paused_unknown(panel) -> bool:
@@ -262,24 +248,18 @@ def _paused_unknown(panel) -> bool:
 
 
 def _kill_blocked(panel) -> bool:
-    return _kill_tripped(panel) or _kill_unknown(panel)
+    from friday.kill_control import kill_blocked
+    return kill_blocked(panel)
 
 
 def _execution_block_reason(panel) -> str:
     """Why an execution-bearing route must not run, or "".
 
-    Tripped kill blocks; unreadable kill/paused state blocks
-    exactly like tripped (unknown is not clear). A known
-    paused=True keeps each route's existing semantics (user
-    explicit actions vs scheduled work), and deny/display
-    routes never consult this."""
-    if _kill_tripped(panel):
-        return "kill switch is tripped"
-    if _kill_unknown(panel):
-        return "kill switch state is unknown; not executing"
-    if _paused_unknown(panel):
-        return "pause state is unknown; not executing"
-    return ""
+    Canonical (friday.kill_control): tripped kill blocks;
+    unreadable kill/paused state blocks exactly like tripped
+    (unknown is not clear)."""
+    from friday.kill_control import execution_block_reason
+    return execution_block_reason(panel)
 
 
 _ORB_STATES = frozenset((
@@ -750,8 +730,16 @@ def _conditional_json(request: Request, payload: dict):
     ``Vary: X-API-Key`` keeps a different key's cache entry
     from answering.  Not used for credential metadata, which
     should not land in a browser disk cache."""
-    from fastapi.encoders import jsonable_encoder
-    response = JSONResponse(jsonable_encoder(payload))
+    try:
+        # Polled payloads are already JSON-native dicts;
+        # jsonable_encoder's recursive walk cost ~25ms on a
+        # 100-task progress snapshot vs ~2ms to serialise.
+        # Anything non-native (set/Decimal/dataclass/...)
+        # raises here and takes the exact encoder path.
+        response = JSONResponse(payload)
+    except (TypeError, ValueError):
+        from fastapi.encoders import jsonable_encoder
+        response = JSONResponse(jsonable_encoder(payload))
     etag = '"' + hashlib.sha256(response.body).hexdigest()[:32] + '"'
     headers = {"ETag": etag,
                "Cache-Control": "private, no-cache",
@@ -1695,6 +1683,24 @@ class PanelState:
         production = production is True
         self.production = production
         self.surface_status = surface_status
+        # First-action warmup (speed round; gaps-speed moved
+        # the spawn here): deterministic-lane regex/module
+        # compilation runs on a one-shot daemon thread while
+        # the rest of construction (stores, surfaces) proceeds
+        # in parallel, instead of only starting after it --
+        # so the first real command after panel start is
+        # warm.  Production or explicit opt-in only, like
+        # desktop awareness, so tests never spawn it
+        # implicitly.  Readiness stays honest via
+        # friday.warmup.warmup_status(); nothing here claims
+        # warm before the thread reports done.
+        self.warmup_started = False
+        if production or os.getenv("JARVIS_WARMUP") == "1":
+            try:
+                from friday.warmup import start_warmup_once
+                self.warmup_started = start_warmup_once()
+            except Exception as exc:  # noqa: BLE001
+                _log_swallowed("warmup spawn", exc)
         # An explicit JARVIS_PROFILE_DIR pin (daemon
         # --profile-dir / autostart) beats a stale profiles
         # root: pass root=None so ProfileStore resolves the
@@ -1805,6 +1811,12 @@ class PanelState:
         # (plain-def endpoints) alongside task executor threads:
         # guard inbox dict size changes + snapshots + persist.
         self._inbox_lock = threading.RLock()
+        # Voice preview single-flight/cancel-prior fence
+        # (friday.voice.preview).  Preview is explicit-action
+        # only; this never enables listening/autostart.
+        from friday.voice.preview import VoicePreviewCoordinator
+        self._voice_preview_coordinator = \
+            VoicePreviewCoordinator()
         # Approval decide is single-flight: check-pending ->
         # persist -> execute must not interleave with a second
         # decide of the same (or another) approval.
@@ -1985,10 +1997,26 @@ class PanelState:
                 _lii.cbSize = _ct.sizeof(_Lii)
                 if _ct.windll.user32.GetLastInputInfo(
                         _ct.byref(_lii)):
-                    _tick = _ct.windll.kernel32.GetTickCount64()
-                    _age_ms = max(0, int(_tick) - int(_lii.dwTime))
-                    if _age_ms <= 86_400_000:
-                        user_input_ts = _time.time() - _age_ms / 1000
+                    # dwTime is a 32-bit tick wrapping every
+                    # ~49.7 days; subtracting it from
+                    # GetTickCount64 exploded the age after
+                    # wrap/long uptime and input read as
+                    # unknown forever. Wrap-safe 32-bit age;
+                    # implausible age stays unknown (0.0).
+                    from friday.presence import tick_age_ms
+                    _age_ms = tick_age_ms(
+                        int(_ct.windll.kernel32.GetTickCount()),
+                        int(_lii.dwTime))
+                    if _age_ms is not None:
+                        user_input_ts = _time.time() \
+                            - _age_ms / 1000
+                    else:
+                        self.focus_snapshot_error = (
+                            "last_input_tick_implausible")
+                else:
+                    self.focus_snapshot_error = (
+                        "last_input_unreadable:"
+                        "GetLastInputInfoFailed")
             except Exception as exc:
                 # Unknown input time, guard fails closed; the
                 # typed reason stays distinguishable.
@@ -2132,10 +2160,25 @@ class PanelState:
             privacy_router=self.privacy_router,
             preferred_apps=_pref_apps(
                 self.profile.settings or {}))
+        # Presence probe + OS toast lane: notification
+        # creation (scheduler inbox) also submits a governed
+        # Windows toast; quiet presence/kill/toggle suppress
+        # or block it and the inbox always keeps the notice.
+        self._presence_sample_cache = None
+        self._presence_sample_lock = threading.Lock()
+        from friday.toast import ToastLane
+        self.toast_lane = ToastLane(
+            enabled_fn=lambda: _setting_bool(
+                self.profile.settings or {},
+                "notifications.os_toast_enabled", default=True),
+            kill_fn=lambda: True if _kill_blocked(self)
+            else False,
+            presence_fn=lambda: self._presence_sample()[1],
+            app_id_fn=lambda: (self.profile.settings or {}).get(
+                "notifications.toast_app_id"))
         self.scheduler = Scheduler(
             profile_dir, self.gate, runner=self._run_job,
-            notify=lambda title, body: setattr(
-                self, "orb_state", OrbState.WAITING))
+            notify=self._on_notification)
         # Slice 7: laptop-off queue (local half), self-repair audit,
         # voice-model onboarding manifest. Cloud sync transport is
         # attached by the runtime only when the user enabled the
@@ -2386,18 +2429,9 @@ class PanelState:
             private_terms_provider=lambda: (
                 getattr(self.profile, "user_name", ""),))
         self.conversation.live_lookup = self.live_lookup
-        # First-action warmup (speed round): deterministic-lane
-        # regex/module compilation happens on a one-shot daemon
-        # thread while idle, not inside the first command.
-        # Production or explicit opt-in only, like desktop
-        # awareness, so tests never spawn it implicitly.
-        self.warmup_started = False
-        if production or os.getenv("JARVIS_WARMUP") == "1":
-            try:
-                from friday.warmup import start_warmup_once
-                self.warmup_started = start_warmup_once()
-            except Exception as exc:  # noqa: BLE001
-                _log_swallowed("warmup spawn", exc)
+        # Warmup thread was spawned at the top of __init__
+        # (gaps-speed) so it compiles in parallel with
+        # construction; self.warmup_started is set there.
         # Every store is constructed by now: any DB a store
         # quarantined on open becomes a visible degraded
         # notice, never a silently-empty store.
@@ -3401,6 +3435,13 @@ class PanelState:
         self._asyncio = _asyncio
 
     def _wire_voice(self) -> None:
+        # Rewire replaces tts/pipeline/speaker: a preview
+        # synthesizing against the old wiring must not play
+        # through it afterwards.
+        from friday.voice.preview import (
+            cancel_preview, speaker_interrupt)
+        cancel_preview(self,
+                       interrupt=speaker_interrupt(self))
         from friday.voice import VoiceLoop, build_voice_components
         built = build_voice_components(
             self.profile, self.profile_dir / "models")
@@ -3451,9 +3492,7 @@ class PanelState:
         if _kill_tripped(self):
             log.info("voice autostart skipped kill_tripped")
             return {"status": "kill_tripped"}
-        if getattr(self, "kill", None) is None or type(
-                getattr(getattr(self, "kill", None),
-                        "tripped", None)) is not bool:
+        if _kill_unknown(self):
             log.info("voice autostart skipped kill_unknown")
             return {"status": "kill_unknown"}
         result = self.voice_loop.start()
@@ -3476,9 +3515,7 @@ class PanelState:
             return "toggle_off"
         if _kill_tripped(self):
             return "kill_tripped"
-        if getattr(self, "kill", None) is None or type(
-                getattr(getattr(self, "kill", None),
-                        "tripped", None)) is not bool:
+        if _kill_unknown(self):
             return "kill_unknown"
         return ""
 
@@ -3489,6 +3526,10 @@ class PanelState:
         models ready and kill clear; otherwise honest status,
         never a mic opened in tests/dry-run."""
         if not self.voice.enabled:
+            from friday.voice.preview import (
+                cancel_preview, speaker_interrupt)
+            cancel_preview(self,
+                           interrupt=speaker_interrupt(self))
             result = self.voice_loop.stop()
             self.voice_autostart = {**result,
                                     "status": "toggle_off"}
@@ -5361,6 +5402,75 @@ class PanelState:
                 return "<redacted>"
             return value
         return _redact(applied)
+
+    def _presence_sample(self):
+        """Cached (buddy Presence, PresenceSnapshot), 5s TTL.
+
+        Real probe (last input/fullscreen/meeting) + battery/
+        CPU; unknowns stay unknown. The cache keeps polled
+        orb/lifecycle endpoints from re-enumerating the
+        Windows consent store on every poll.
+        """
+        now = self._cache_clock()
+        with self._presence_sample_lock:
+            cached = self._presence_sample_cache
+            if cached is not None and now - cached[0] < 5.0:
+                return cached[1], cached[2]
+            from friday.presence import sample_presence
+            presence, snapshot = sample_presence()
+            self._presence_sample_cache = (now, presence,
+                                           snapshot)
+            return presence, snapshot
+
+    def presence_view(self) -> dict:
+        try:
+            _presence, snapshot = self._presence_sample()
+            view = snapshot.to_dict()
+        except Exception as exc:
+            view = {"activity": "unknown",
+                    "fullscreen": None, "meeting_or_mic": None,
+                    "quiet": None,
+                    "degraded": ["presence sample failed: "
+                                 + type(exc).__name__]}
+        lane = getattr(self, "toast_lane", None)
+        last = getattr(lane, "last_result", None)
+        if getattr(self, "_toast_pending", False) is True:
+            view["toast"] = {
+                "status": "pending",
+                "detail": "toast submission in progress; "
+                          "outcome not yet known"}
+        else:
+            view["toast"] = last.to_dict() \
+                if last is not None else {
+                    "status": "none",
+                    "detail": "no toast attempted yet"}
+        return view
+
+    def _on_notification(self, title, body) -> None:
+        """Inbox notice -> orb waiting + governed OS toast.
+
+        Toast outcome is recorded on the lane (served in
+        presence_view); a toast failure never loses the
+        inbox notice or raises into the scheduler.
+        """
+        self.orb_state = OrbState.WAITING
+        # Async: PowerShell startup must not stall the
+        # scheduler tick that created the notice. Outcome
+        # lands on the lane and is served via presence_view
+        # (pending until known, never pre-claimed).
+        self._toast_pending = True
+
+        def _send():
+            try:
+                self.toast_lane.send(title, body)
+            except Exception as exc:
+                _log_swallowed("os toast", exc)
+            finally:
+                self._toast_pending = False
+
+        self._toast_thread = threading.Thread(
+            target=_send, name="jarvis-toast", daemon=True)
+        self._toast_thread.start()
 
     def profile_view(self) -> dict:
         p = self.profile
@@ -7519,86 +7629,25 @@ def build_router(ctx, auth) -> APIRouter:
 
     @router.post("/kill", dependencies=[Depends(auth)])
     async def kill_switch() -> dict:
-        # Trip synchronously on the event loop first: the kill
-        # is effective even if cleanup (ledger IO, cursor,
-        # voice stop) is slow or the threadpool is saturated
-        # with blocked routes. Cleanup itself is blocking sync
+        # Canonical kill (friday.kill_control), shared with
+        # daemon/conversation/control-file routes.  Trip
+        # synchronously on the event loop first: the kill is
+        # effective even if cleanup (ledger IO, cursor, voice
+        # stop) is slow or the threadpool is saturated with
+        # blocked routes.  Cleanup itself is blocking sync
         # work, so it runs in the threadpool under a timeout;
         # health/kill-reset stay responsive throughout.
-        _trip_result = panel.kill.trip()
-        from friday.api.dependencies import explicit_failure_value
-        # trip() returns False when the durable marker could
-        # not be written, but the in-memory trip stands: that
-        # is killed-now/not-durable, not "did not trip".
-        # Refused only when the switch is not actually tripped.
-        _trip_refused = not _kill_tripped(panel)
-        _trip_durable = not explicit_failure_value(_trip_result)
-        _trip_detail = "" if _trip_durable else (
-            "kill switch tripped in memory only; saving it "
-            "failed (" + str(getattr(
-                panel.kill, "last_persist_error", "") or
-                "unknown error") + "), so a restart would "
-            "clear it")
-        panel.orb_state = OrbState.ERROR
-
-        def _cleanup() -> list:
-            # Each step isolated: one failing ledger/progress
-            # write must not skip stopping the voice loop or
-            # leave later tasks looking alive.  The kill
-            # itself already tripped synchronously above.
-            errors = []
-            for task in panel._tasks_snapshot():
-                # Atomic claim: a task that reached a terminal
-                # state first keeps it; an active task becomes
-                # killed and no finishing executor overwrites it.
-                if task.status in ("queued", "running",
-                                   "waiting_approval",
-                                   "paused", "blocked",
-                                   "cancelling") and \
-                        _claim_task_outcome(
-                            panel, task, "killed",
-                            "kill switch tripped"):
-                    try:
-                        panel.task_ledger.record(task.id, "killed")
-                    except Exception as exc:
-                        errors.append(_log_swallowed(
-                            "kill task ledger", exc))
-                    try:
-                        panel.progress.task_error(
-                            task.id, error="kill switch tripped",
-                            state="killed")
-                    except Exception as exc:
-                        errors.append(_log_swallowed(
-                            "kill progress state", exc))
-            try:
-                # Progress-only cards (no panel task row)
-                # are active work too: left running, they
-                # resurrect as acting after a kill reset.
-                panel.progress.kill_all_active()
-            except Exception as exc:
-                errors.append(_log_swallowed(
-                    "kill progress cards", exc))
-            if not panel.persist_inbox():
-                errors.append(
-                    "inbox persist: " + getattr(
-                        panel, "_inbox_persist_error", ""))
-            try:
-                panel.cursor.hide(phase="error")
-            except Exception as exc:
-                errors.append(_log_swallowed(
-                    "kill cursor hide", exc))
-            try:
-                panel.voice_loop.stop()
-            except Exception as exc:
-                errors.append(_log_swallowed(
-                    "kill voice stop", exc))
-            return errors
+        from friday.kill_control import begin_kill, finish_kill
+        verdict = begin_kill(panel)
+        _trip_refused = not verdict["tripped"]
+        _trip_detail = verdict["detail"]
 
         import asyncio as _asyncio
         from starlette.concurrency import run_in_threadpool
         try:
-            errors = await _asyncio.wait_for(
-                run_in_threadpool(_cleanup), timeout=5.0)
+            verdict = await _asyncio.wait_for(
+                run_in_threadpool(finish_kill, panel, verdict),
+                timeout=5.0)
         except _asyncio.TimeoutError:
             if _trip_refused:
                 raise HTTPException(
@@ -7619,23 +7668,21 @@ def build_router(ctx, auth) -> APIRouter:
         if _trip_detail:
             result["durable"] = False
             result["detail"] = _trip_detail
-            errors = [*errors, _trip_detail]
+        errors = verdict.get("cleanup_errors") or []
         if errors:
             result["cleanup_errors"] = errors
         return result
 
     @router.post("/kill/reset", dependencies=[Depends(auth)])
     async def kill_reset() -> dict:
-        _reset_result = panel.kill.reset()
-        from friday.api.dependencies import explicit_failure_value
-        if explicit_failure_value(_reset_result) \
-                or _kill_tripped(panel) or _kill_unknown(panel):
-            # A reset that did not land is not a reset: no
-            # idle orb, no killed=false claim.
+        # Canonical reset: explicit-failure return or a switch
+        # still tripped/unknown afterwards is not a reset (no
+        # idle orb, no killed=false claim).  Auth unchanged.
+        from friday.kill_control import reset_kill
+        if not reset_kill(panel)["reset"]:
             raise HTTPException(
                 409, "kill switch did not reset; still "
                      "tripped or state unknown")
-        panel.orb_state = OrbState.IDLE
         return {"killed": False}
 
     @router.get("/orb", dependencies=[Depends(auth)])
@@ -7660,6 +7707,7 @@ def build_router(ctx, auth) -> APIRouter:
                     panel.profile.settings or {},
                     "shell.update_check", default=False)},
             "voice": panel.voice.status(),
+            "presence": panel.presence_view(),
             "daemon": panel.daemon.orb_status()})
 
     @router.post("/orb", dependencies=[Depends(auth)])
@@ -8026,8 +8074,11 @@ def build_router(ctx, auth) -> APIRouter:
 
     @router.get("/router/lifecycle", dependencies=[Depends(auth)])
     def router_lifecycle() -> dict:
+        _presence, _snapshot = panel._presence_sample()
         return {"lifecycle": panel.router_service.lifecycle_view(),
-                "buddy": panel.router_service.buddy_view()}
+                "buddy": panel.router_service.buddy_view(
+                    presence=_presence),
+                "presence": panel.presence_view()}
 
     @router.get("/jobs", dependencies=[Depends(auth)])
     def list_jobs(terminal_limit: int = 50) -> dict:
@@ -9197,6 +9248,12 @@ def build_router(ctx, auth) -> APIRouter:
 
     @router.post("/voice/stop", dependencies=[Depends(auth)])
     def voice_stop() -> dict:
+        # Stop fences an in-flight/playing preview too: it
+        # must not enqueue after the loop stopped.
+        from friday.voice.preview import (
+            cancel_preview, speaker_interrupt)
+        cancel_preview(panel,
+                       interrupt=speaker_interrupt(panel))
         result = panel.voice_loop.stop()
         panel.voice_autostart = {
             **result, "status": "not_running"}
@@ -9230,8 +9287,23 @@ def build_router(ctx, auth) -> APIRouter:
         return {"status": "saved", "restart": restart,
                 "tts": panel.voice_components.get("tts_settings") or {}}
 
+    @router.post("/voice/preview/cancel",
+                 dependencies=[Depends(auth)])
+    def voice_preview_cancel() -> dict:
+        # Explicit cancel: fence the generation and cut its
+        # audio.  Honest about whether anything was active;
+        # never enables listening.
+        from friday.voice.preview import (
+            cancel_preview, speaker_interrupt)
+        cancelled = cancel_preview(
+            panel, interrupt=speaker_interrupt(panel))
+        return {"status": "cancelled" if cancelled
+                else "not_playing", "cancelled": cancelled}
+
     @router.post("/voice/preview", dependencies=[Depends(auth)])
     def voice_preview(req: VoicePreview) -> dict:
+        # Explicit panel action only; voice listening stays
+        # off exactly as before (no toggle/autostart change).
         # Kill wins before synthesis and again before playback:
         # never claim "playing" for audio the speaker refused.
         _blocked = _execution_block_reason(panel)
@@ -9243,44 +9315,133 @@ def build_router(ctx, auth) -> APIRouter:
         tts = (panel.voice_components.get("components") or {}).get("tts")
         if tts is None:
             raise HTTPException(409, "voice models not downloaded yet")
-        old = (tts.voice, tts.speed, tts.volume)
+        # Cancel-prior single-flight: begin() fences every
+        # earlier preview and cuts its audio *before* this
+        # request waits for the synth/play lock, so rapid
+        # A-then-B can only ever play/report B.  A superseded
+        # or cancelled preview reports 409, never "playing".
+        from friday.voice.preview import (
+            preview_coordinator, speaker_interrupt)
+        coordinator = preview_coordinator(panel)
+        interrupt = speaker_interrupt(panel)
+        token = coordinator.begin(interrupt=interrupt)
+
+        def _superseded() -> HTTPException:
+            _blocked_now = _execution_block_reason(panel)
+            if _blocked_now:
+                return HTTPException(409, _blocked_now)
+            return HTTPException(
+                409, "voice preview superseded or cancelled; "
+                     "nothing is playing")
+
         try:
-            tts.voice, tts.speed, tts.volume = req.voice, req.speed, req.volume
-            audio = tts.synthesize(req.text)
-            resolved = tts.resolved(req.text)
+            with coordinator.run_lock:
+                if not coordinator.is_current(token):
+                    raise _superseded()
+                _blocked = _execution_block_reason(panel)
+                if _blocked:
+                    raise HTTPException(409, _blocked)
+                try:
+                    preview_synth = getattr(
+                        tts, "synthesize_preview", None)
+                    if callable(preview_synth):
+                        # Real engine: settings are parameters,
+                        # live voice/speed/volume never mutate.
+                        audio, resolved = preview_synth(
+                            req.text, voice=req.voice,
+                            speed=req.speed, volume=req.volume)
+                    else:
+                        # Generic engine: mutate under the
+                        # coordinator lock (previews cannot
+                        # interleave) and always restore, even
+                        # on synthesis failure.
+                        old = (tts.voice, tts.speed, tts.volume)
+                        try:
+                            tts.voice, tts.speed, tts.volume = \
+                                req.voice, req.speed, req.volume
+                            audio = tts.synthesize(req.text)
+                            resolved = tts.resolved(req.text)
+                        finally:
+                            tts.voice, tts.speed, tts.volume = old
+                except HTTPException:
+                    raise
+                except Exception as exc:
+                    raise HTTPException(
+                        409, "voice preview failed ("
+                        + _log_swallowed("voice preview synth", exc)
+                        + "); nothing is playing")
+                if not coordinator.is_current(token):
+                    raise _superseded()
+                if not isinstance(audio, (bytes, bytearray)) \
+                        or not audio:
+                    raise HTTPException(422, "nothing to preview")
+                if len(audio) > 2_000_000:
+                    raise HTTPException(
+                        409, "voice preview audio too large; "
+                             "nothing is playing")
+                if not isinstance(resolved, dict) or not isinstance(
+                        resolved.get("id"), str) or not isinstance(
+                        resolved.get("lang"), str):
+                    raise HTTPException(
+                        409, "voice resolution unknown; not playing")
+                _blocked = _execution_block_reason(panel)
+                if _blocked:
+                    raise HTTPException(409, _blocked)
+                # Interruptible speaker queue: only a real True
+                # (accepted) may read as playing. None/False/0/
+                # "false"/unknown is not evidence audio is
+                # playing, and an unwired speaker is a refusal,
+                # not a 500.
+                _play = getattr(panel.voice, "play", None)
+                if not callable(_play):
+                    raise HTTPException(
+                        409, "speaker is not wired; nothing is playing")
+                try:
+                    _played = _play(audio)
+                except Exception as exc:
+                    # Partial enqueue must not keep sounding
+                    # behind a failure report.
+                    if callable(interrupt):
+                        try:
+                            interrupt()
+                        except Exception:
+                            pass
+                    raise HTTPException(
+                        409, "voice preview playback failed ("
+                        + _log_swallowed("voice preview play", exc)
+                        + "); preview stopped")
+                if _played is not True:
+                    raise HTTPException(
+                        409, "kill switch is tripped"
+                        if _kill_tripped(panel) else
+                        "speaker refused the preview audio; "
+                        "nothing is playing")
+                if not coordinator.is_current(token):
+                    # Superseded/cancelled/killed while play
+                    # was enqueueing: cut what just queued and
+                    # report honestly instead of "playing".
+                    if callable(interrupt):
+                        try:
+                            interrupt()
+                        except Exception:
+                            pass
+                    raise _superseded()
+                _blocked = _execution_block_reason(panel)
+                if _blocked:
+                    if callable(interrupt):
+                        try:
+                            interrupt()
+                        except Exception:
+                            pass
+                    raise HTTPException(409, _blocked)
+                coordinator.finish(token, playing=True)
+                return {"status": "playing", "voice": resolved["id"],
+                        "lang": resolved["lang"], "bytes": len(audio),
+                        "seconds": round(len(audio) / 32000.0, 2)}
         finally:
-            tts.voice, tts.speed, tts.volume = old
-        if not isinstance(audio, (bytes, bytearray)) or not audio:
-            raise HTTPException(422, "nothing to preview")
-        if not isinstance(resolved, dict) or not isinstance(
-                resolved.get("id"), str) or not isinstance(
-                resolved.get("lang"), str):
-            raise HTTPException(
-                409, "voice resolution unknown; not playing")
-        _blocked = _execution_block_reason(panel)
-        if _blocked:
-            raise HTTPException(409, _blocked)
-        # Interruptible speaker queue: only a real True
-        # (accepted) may read as playing. None/False/0/
-        # "false"/unknown is not evidence audio is playing,
-        # and an unwired speaker is a refusal, not a 500.
-        _play = getattr(panel.voice, "play", None)
-        if not callable(_play):
-            raise HTTPException(
-                409, "speaker is not wired; nothing is playing")
-        _played = _play(audio)
-        if _played is not True:
-            raise HTTPException(
-                409, "kill switch is tripped"
-                if _kill_tripped(panel) else
-                "speaker refused the preview audio; "
-                "nothing is playing")
-        _blocked = _execution_block_reason(panel)
-        if _blocked:
-            raise HTTPException(409, _blocked)
-        return {"status": "playing", "voice": resolved["id"],
-                "lang": resolved["lang"], "bytes": len(audio),
-                "seconds": round(len(audio) / 32000.0, 2)}
+            # No-op for a superseded token (must not clear the
+            # newer preview) and for the playing token above.
+            coordinator.finish(token)
 
     # -- escalation run / repair / cloud settings ----------------------
     @router.post("/escalation/run", dependencies=[Depends(auth)])

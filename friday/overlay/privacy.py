@@ -136,6 +136,12 @@ def safe_text(text: object, *, limit: int = MAX_DETAIL) -> str:
     limit = max(0, min(1000, limit))
     if limit == 0:
         return ""
+    if text == "":
+        # _safe_text_compute("") is "" by construction
+        # (every substitution is a no-op on empty); skip the
+        # digest/cache/battery -- most step fields are empty
+        # and snapshot polls call this per field per step.
+        return ""
     cache_key = None
     if isinstance(text, str) and len(text) <= 2000:
         cache_key = (hashlib.sha256(
@@ -458,6 +464,8 @@ def evidence_label(evidence: object) -> str:
     quote expected page text, which can be private, so quotes are
     shortened aggressively."""
     raw = evidence[:20000] if isinstance(evidence, str) else ""
+    if not raw:
+        return ""
     if _SECRET_FIELD.search(raw) or contains_secret(raw):
         return "evidence recorded (details hidden)"
     s = safe_text(raw, limit=MAX_DETAIL)

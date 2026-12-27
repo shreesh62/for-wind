@@ -29,6 +29,7 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 from friday.exc_note import exc_note
@@ -298,7 +299,26 @@ class AgentDesktopSurface:
 
     name = "desktop"
 
-    def __init__(self, fallback, client=None, *, env=None):
+    # Verify polls re-observe every ~50ms; each observe paid a
+    # list-windows spawn plus one snapshot spawn per window.
+    # Within an explicit verify burst (observe(poll=True),
+    # only the executor's repeat polls) the window list is
+    # reused for this long ONLY when the last list showed
+    # exactly one accessible window: with a sole window
+    # there is no focused-window ambiguity to guard and no
+    # other window to miss, and any mutation through this
+    # surface (or a snapshot failure) drops the cache, so
+    # the first observe after our own action always lists
+    # fresh.  A second window opening externally can be
+    # seen at most this late within that burst; snapshot
+    # elements/refs are always fresh spawns.  Default
+    # observe() and multi-window lists are never cached:
+    # focus/ambiguity/substrate failure is re-read every
+    # ordinary observe (crazy359).
+    _WINDOW_CACHE_TTL_S = 0.15
+
+    def __init__(self, fallback, client=None, *, env=None,
+                 clock=time.monotonic):
         self._fallback = fallback
         self.desktop = fallback
         env = os.environ if env is None else env
@@ -318,6 +338,10 @@ class AgentDesktopSurface:
         # Refs from the latest successful agent-desktop observe
         # only; a fallback/unexpected screen invalidates them.
         self._live_refs = frozenset()
+        self._clock = clock
+        # (expires_at, raw window rows) for the sole-window
+        # list cache above; None = list fresh next observe.
+        self._window_cache = None
 
     # Delegated fallback methods that can change the screen:
     # snapshot refs from before them describe a screen that may
@@ -334,6 +358,13 @@ class AgentDesktopSurface:
 
     def _invalidate_refs(self):
         self._live_refs = frozenset()
+        # Anything that invalidates refs may have changed the
+        # window set too; the sole-window list cache dies with
+        # them (mutation/fallback/unexpected screen).
+        self._window_cache = None
+
+    def _drop_window_cache(self):
+        self._window_cache = None
 
     def __getattr__(self, item):
         method = getattr(self.__dict__["_fallback"], item)
@@ -355,7 +386,7 @@ class AgentDesktopSurface:
     def _enabled(self):
         return self._mode != "pywinauto" and self._client.available
 
-    def observe(self):
+    def observe(self, *, poll=False):
         """Observe every accessible window, focused first.
 
         Any screen means any window: a target in a background
@@ -377,7 +408,14 @@ class AgentDesktopSurface:
             return self._fallback.observe()
         try:
             from friday.human.perception import Element, Observation
-            windows = self._client.list_windows()
+            cached = self._window_cache
+            from_cache = poll is True and cached is not None \
+                and self._clock() < cached[0]
+            if from_cache:
+                windows = list(cached[1])
+            else:
+                windows = self._client.list_windows()
+                self._window_cache = None
             accessible = [w for w in windows
                           if w.get("accessible") is not False
                           and isinstance(w.get("id"),
@@ -387,6 +425,18 @@ class AgentDesktopSurface:
             if not accessible:
                 raise AgentDesktopError(
                     "WINDOW_NOT_FOUND", "no accessible window")
+            if len(accessible) == 1:
+                # Sole window: arm the micro-cache from a
+                # fresh list (see class note).  A cache hit
+                # must not slide the TTL, or a verify poll
+                # loop would never list again.
+                if not from_cache:
+                    self._window_cache = (
+                        self._clock()
+                        + self._WINDOW_CACHE_TTL_S,
+                        list(windows))
+            else:
+                self._window_cache = None
             # Focused window first; every other accessible
             # window still scanned.  The observation is named
             # only by a uniquely focused window (or the sole
@@ -416,10 +466,33 @@ class AgentDesktopSurface:
             total_seen = 0
             primary = None
             seen_refs = set()
-            for win in accessible:
+            # Snapshot spawns are independent per window:
+            # run them concurrently (bounded) instead of
+            # paying spawn latency serially per window.
+            # Results/errors are collected by index and
+            # processed below in the original window order,
+            # so ordering, truncation and error reporting
+            # are identical to the serial scan.
+            def _snap(win):
+                try:
+                    return self._client.snapshot(
+                        window_id=str(win["id"])[:128]), None
+                except Exception as exc:  # noqa: BLE001
+                    return None, exc
+
+            if len(accessible) > 1:
+                from concurrent.futures import ThreadPoolExecutor
+                with ThreadPoolExecutor(
+                        max_workers=min(4, len(accessible)),
+                        thread_name_prefix="ad-snapshot") as pool:
+                    snaps = list(pool.map(_snap, accessible))
+            else:
+                snaps = [_snap(accessible[0])]
+            for win, (data, snap_exc) in zip(accessible, snaps):
                 wid = str(win["id"])[:128]
                 try:
-                    data = self._client.snapshot(window_id=wid)
+                    if snap_exc is not None:
+                        raise snap_exc
                     if isinstance(data, dict):
                         got = data.get(
                             "window_id", data.get("windowId"))
@@ -440,7 +513,10 @@ class AgentDesktopSurface:
                             "snapshot")
                 except Exception as exc:
                     # One dead/changed window truncates the
-                    # scan; it does not blind the others.
+                    # scan; it does not blind the others.  The
+                    # window set just proved different from
+                    # the list, so any cached list dies here.
+                    self._drop_window_cache()
                     truncated = True
                     self.last_substrate_error = (
                         f"window {wid} scan failed: "
@@ -532,6 +608,7 @@ class AgentDesktopSurface:
                 exc, limit=400)
             self.substrate = "pywinauto"
             self._live_refs = frozenset()
+            self._drop_window_cache()
             if self._mode == "agent-desktop":
                 raise
             return self._fallback.observe()
@@ -565,6 +642,10 @@ class AgentDesktopSurface:
             # replans; never blind-fallback-click a twin.
             try:
                 self._client.click(ref)
+                # A delivered click may open/close/focus a
+                # window: next observe lists fresh (refs
+                # themselves keep their existing lifetime).
+                self._drop_window_cache()
             except Exception:
                 # Possibly-delivered failure: screen state is
                 # unknown, refs do not survive it.
@@ -585,6 +666,7 @@ class AgentDesktopSurface:
         if ref and self._enabled():
             try:
                 self._client.type_text(ref, str(text or ""))
+                self._drop_window_cache()
             except Exception:
                 self._invalidate_refs()
                 raise
@@ -600,6 +682,7 @@ class AgentDesktopSurface:
         if self.substrate == "agent-desktop" and self._enabled():
             try:
                 self._client.press(key)
+                self._drop_window_cache()
                 return
             except AgentDesktopError as exc:
                 if not exc.not_delivered:
