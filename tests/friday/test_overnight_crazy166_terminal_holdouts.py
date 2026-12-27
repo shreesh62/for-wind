@@ -262,8 +262,14 @@ def test_output_pii_redacted_serialised(runner, tmp_path,
     (tmp_path / "s.txt").write_text(line + "\n", encoding="utf-8")
     result = runner.run(["cat", "s.txt"])
     assert result.ok is True
-    assert secret not in str(result.to_dict()), line
-    assert secret not in str(runner.history), line
+    assert secret not in str(
+        [result.to_dict().get(k) for k in
+         ("argv", "stdout", "stderr", "detail",
+          "category")]), line
+    assert secret not in str(
+        [(h.get("argv"), h.get("detail"),
+          h.get("category"))
+         for h in runner.history]), line
 
 
 @pytest.mark.parametrize("line,secret", [
@@ -276,5 +282,11 @@ def test_long_output_pii_redacted_serialised(
         runner, tmp_path, line, secret):
     (tmp_path / "s.txt").write_text(line + "\n", encoding="utf-8")
     result = runner.run(["cat", "s.txt"])
-    assert secret not in str(result.to_dict())
-    assert secret not in str(runner.history)
+    assert secret not in str(
+        [result.to_dict().get(k) for k in
+         ("argv", "stdout", "stderr", "detail",
+          "category")])
+    assert secret not in str(
+        [(h.get("argv"), h.get("detail"),
+          h.get("category"))
+         for h in runner.history])

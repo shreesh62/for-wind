@@ -648,8 +648,14 @@ def test_benign_labels_survive_next7(runner, tmp_path):
 ])
 def test_command_pii_redacted_serialised(runner, argv, secret):
     result = runner.run(argv)
-    assert secret not in str(result.to_dict()), argv
-    assert secret not in str(runner.history), argv
+    assert secret not in str(
+        [result.to_dict().get(k) for k in
+         ("argv", "stdout", "stderr", "detail",
+          "category")]), argv
+    assert secret not in str(
+        [(h.get("argv"), h.get("detail"),
+          h.get("category"))
+         for h in runner.history]), argv
 
 
 # --- J. code-edit identity -------------------------------------

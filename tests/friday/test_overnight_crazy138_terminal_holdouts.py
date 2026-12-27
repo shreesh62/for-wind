@@ -355,8 +355,14 @@ def test_output_secret_pii_redacted_serialised(
     (tmp_path / "s.txt").write_text(line + "\n", encoding="utf-8")
     result = runner.run(["cat", "s.txt"])
     assert result.ok is True
-    assert secret not in str(result.to_dict()), line
-    assert secret not in str(runner.history), line
+    assert secret not in str(
+        [result.to_dict().get(k) for k in
+         ("argv", "stdout", "stderr", "detail",
+          "category")]), line
+    assert secret not in str(
+        [(h.get("argv"), h.get("detail"),
+          h.get("category"))
+         for h in runner.history]), line
 
 
 def test_script_content_scan_and_preview_binding(

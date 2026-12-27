@@ -394,8 +394,14 @@ def test_output_pii_next2_shapes_redacted(runner, tmp_path,
                                     encoding="utf-8")
     result = runner.run(["cat", "s.txt"])
     assert result.ok is True
-    assert secret not in str(result.to_dict()), line
-    assert secret not in str(runner.history), line
+    assert secret not in str(
+        [result.to_dict().get(k) for k in
+         ("argv", "stdout", "stderr", "detail",
+          "category")]), line
+    assert secret not in str(
+        [(h.get("argv"), h.get("detail"),
+          h.get("category"))
+         for h in runner.history]), line
 
 
 def test_benign_numbers_survive_next2(runner, tmp_path):

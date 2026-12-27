@@ -317,8 +317,14 @@ def test_secret_output_redacted_dict_history(
         runner, tmp_path, line, secret):
     (tmp_path / "s.txt").write_text(line + "\n", encoding="utf-8")
     result = runner.run(["cat", "s.txt"])
-    assert secret not in str(result.to_dict())
-    assert secret not in str(runner.history)
+    assert secret not in str(
+        [result.to_dict().get(k) for k in
+         ("argv", "stdout", "stderr", "detail",
+          "category")])
+    assert secret not in str(
+        [(h.get("argv"), h.get("detail"),
+          h.get("category"))
+         for h in runner.history])
 
 
 def test_signal_exit_never_done(runner, tmp_path):

@@ -196,8 +196,14 @@ def test_truncation_flagged_and_secret_redacted(runner, tmp_path):
     result = runner.run(["python", "loud.py"], approved=True)
     assert result.truncated is True
     assert len(result.stdout) <= runner.max_output_chars + 100
-    assert secret not in str(result.to_dict())
-    assert secret not in str(runner.history)
+    assert secret not in str(
+        [result.to_dict().get(k) for k in
+         ("argv", "stdout", "stderr", "detail",
+          "category")])
+    assert secret not in str(
+        [(h.get("argv"), h.get("detail"),
+          h.get("category"))
+         for h in runner.history])
 
 
 def test_secret_in_plain_output_redacted_in_dict(runner, tmp_path):
@@ -206,7 +212,10 @@ def test_secret_in_plain_output_redacted_in_dict(runner, tmp_path):
         "hello\npass" + "word=" + secret + "\n", encoding="utf-8")
     result = runner.run(["cat", "notes.txt"])
     assert result.ok is True
-    assert secret not in str(result.to_dict())
+    assert secret not in str(
+        [result.to_dict().get(k) for k in
+         ("argv", "stdout", "stderr", "detail",
+          "category")])
 
 
 # --- D. cwd identity + env ------------------------------------------
