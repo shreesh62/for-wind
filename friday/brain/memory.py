@@ -172,6 +172,23 @@ def _safe_row_text(value, cap: int = 5000) -> str:
         return "[redacted]"
 
 
+def _safe_row_id(value, cap: int = 256) -> str:
+    """Internal identifier on the way out: verbatim, bounded.
+
+    An id is a round-trip handle (list -> get/update/delete),
+    not user text: running it through the secret redactor
+    masked an all-digit uuid fact id as a card number, so
+    delete-by-listed-id silently matched no row while the
+    caller reported the fact retracted (suite7 flake).
+    Text/source/value keep full secret redaction; only the
+    handle is verbatim.  Non-strings and over-cap corrupt
+    ids cannot round-trip through get/delete (same cap),
+    so they surface as "" and fail honestly there."""
+    if not isinstance(value, str) or len(value) > cap:
+        return ""
+    return value
+
+
 def _row_plausible(ts, confidence=None) -> bool:
     """False for a corrupt row's implausible metadata.
 
@@ -1111,7 +1128,7 @@ class ProfileMemory:
         # exactly as every candidate was before deferral.
         return [{
             "kind": item["kind"],
-            "id": _safe_row_text(item["id"], 256),
+            "id": _safe_row_id(item["id"], 256),
             "text": _safe_row_text(item["text"]),
             "ts": item["ts"],
             "source": _safe_row_text(item["source"], 256),
@@ -1228,7 +1245,7 @@ class ProfileMemory:
                     " ORDER BY CAST(ts AS REAL) DESC LIMIT ?",
                     (limit,)).fetchall()
                 return [{"kind": kind,
-                         "id": _safe_row_text(r["key"], 256),
+                         "id": _safe_row_id(r["key"], 256),
                          "text": _safe_row_text(
                              f"{_row_text(r['key'])}: "
                              f"{_row_text(r['value'])}",
@@ -1250,7 +1267,7 @@ class ProfileMemory:
             # rows leave bounded at the fact cap, never as
             # a multi-KB blob in recall.
             items = [{"kind": kind,
-                     "id": _safe_row_text(r["id"], 256),
+                     "id": _safe_row_id(r["id"], 256),
                      "text": _safe_row_text(
                          r["text"], MAX_FACT_CHARS),
                      "ts": _safe_ts(r["ts"]),
@@ -1297,7 +1314,7 @@ class ProfileMemory:
                 if row is None or not _row_plausible(row["ts"]):
                     return None
                 return {"kind": kind,
-                        "id": _safe_row_text(row["key"], 256),
+                        "id": _safe_row_id(row["key"], 256),
                         "text": _safe_row_text(
                             f"{_row_text(row['key'])}: "
                             f"{_row_text(row['value'])}",
@@ -1323,7 +1340,7 @@ class ProfileMemory:
                         if kind == "fact" else None):
                 return None
             return {"kind": kind,
-                    "id": _safe_row_text(row["id"], 256),
+                    "id": _safe_row_id(row["id"], 256),
                     "text": _safe_row_text(
                         row["text"], MAX_FACT_CHARS),
                     "ts": _safe_ts(row["ts"]),

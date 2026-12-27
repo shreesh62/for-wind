@@ -262,6 +262,59 @@ def _execution_block_reason(panel) -> str:
     return execution_block_reason(panel)
 
 
+def _prune_repair_pending(panel) -> None:
+    """Expired repair approvals must not hold patch contents
+    in memory forever (manual and model lanes share this)."""
+    _now = time.time()
+    for _aid in list(panel._repair_pending):
+        _ap = panel.approvals.get(_aid)
+        _exp = _finite_number(
+            getattr(_ap, "expires_at", None), default=None) \
+            if _ap is not None else None
+        if _ap is None or _ap.status != "pending" or (
+                _exp is None or _exp < _now):
+            panel._repair_pending.pop(_aid, None)
+
+
+def _repair_outcome_result(panel, error_text, proposal,
+                           outcome_status, outcome_dict,
+                           diagnosis_dict) -> dict:
+    """Shared manual/model repair result: a consequential
+    patch gets the exact, once-only inbox approval bound to
+    its patch hash; the patch was NOT executed yet
+    (approve-to-test). Deciding it re-runs the pipeline,
+    which then tests and promotes."""
+    result = {"diagnosis": diagnosis_dict,
+              "outcome": outcome_dict}
+    if outcome_status == "needs_approval":
+        from friday.mechanisms import exact_approval_binding
+        action = f"repair:{proposal.patch_hash}"
+        detail = (f"test and promote self-repair patch "
+                  f"{proposal.patch_hash[:12]} touching "
+                  f"{sorted(proposal.files)}")
+        approval = Approval(
+            id=uuid.uuid4().hex[:12], toggle="coding",
+            action=action, detail=detail,
+            binding=exact_approval_binding(
+                action, None, detail, toggle="coding"))
+        approval = panel._add_approval(approval)
+        panel._repair_pending[approval.id] = {
+            "error_text": error_text, "proposal": proposal}
+        result["persisted"] = panel.persist_inbox()
+        result["approval_id"] = approval.id
+        result["detail"] = (
+            "consequential patch needs your exact approval "
+            "in the inbox before its tests run or it "
+            "promotes; nothing was executed")
+        if not result["persisted"]:
+            result["ok"] = False
+            result["detail"] += (
+                "; warning: the approval could not be saved ("
+                + getattr(panel, "_inbox_persist_error", "")
+                + ") and is held in memory only")
+    return result
+
+
 _ORB_STATES = frozenset((
     "idle", "listening", "thinking", "acting", "waiting",
     "error", "offline", "background_busy", "paused"))
@@ -6207,6 +6260,17 @@ class RepairPropose(BaseModel):
     rationale: str = Field(default="", max_length=2000)
 
 
+class RepairModelPropose(BaseModel):
+    model_config = ConfigDict(extra="forbid", validate_assignment=True)
+    error_text: str = Field(min_length=1, max_length=8000)
+    # Optional explicit code files the model may see/patch;
+    # without them the diagnosis files are used. Bounded by
+    # the lane itself as well (tests/gate/data refused).
+    target_paths: Optional[List[
+        Annotated[str, Field(max_length=300)]]] = Field(
+        default=None, max_length=5)
+
+
 class CloudSettings(BaseModel):
     model_config = ConfigDict(extra="forbid", validate_assignment=True)
     enabled: StrictBool = False
@@ -8433,7 +8497,13 @@ def build_router(ctx, auth) -> APIRouter:
     @router.get("/repair", dependencies=[Depends(auth)])
     def repair_status() -> dict:
         entries = panel.repair_audit.entries()
+        settings = panel.profile.settings or {}
         return {"audit_ok": panel.repair_audit.verify(),
+                "enabled": _setting_bool(
+                    settings, "repair.enabled", default=True),
+                "model_lane_enabled": _setting_bool(
+                    settings, "repair.model_lane_enabled",
+                    default=True),
                 "entries": entries[-50:]}
 
     @router.get("/background", dependencies=[Depends(auth)])
@@ -9497,17 +9567,7 @@ def build_router(ctx, auth) -> APIRouter:
             if total_chars > 500000:
                 raise HTTPException(
                     422, "repair patch is too large")
-        # Expired repair approvals must not hold patch
-        # contents in memory forever.
-        _now = time.time()
-        for _aid in list(panel._repair_pending):
-            _ap = panel.approvals.get(_aid)
-            _exp = _finite_number(
-                getattr(_ap, "expires_at", None), default=None) \
-                if _ap is not None else None
-            if _ap is None or _ap.status != "pending" or (
-                    _exp is None or _exp < _now):
-                panel._repair_pending.pop(_aid, None)
+        _prune_repair_pending(panel)
 
         def _propose_sync() -> dict:
             # Diagnosis + proof-gated pipeline runs pytest in
@@ -9528,45 +9588,79 @@ def build_router(ctx, auth) -> APIRouter:
                 files=dict(req.files), rationale=req.rationale,
                 author="panel")
             outcome = panel.repair.repair(req.error_text, proposal)
-            result = {"diagnosis": diagnosis.to_dict(),
-                      "outcome": outcome.to_dict()}
-            if outcome.status == "needs_approval":
-                # Exact, once-only inbox approval bound to this
-                # patch hash; the patch was NOT executed yet
-                # (approve-to-test). Deciding it re-runs the
-                # pipeline, which then tests and promotes.
-                from friday.mechanisms import exact_approval_binding
-                action = f"repair:{proposal.patch_hash}"
-                detail = (f"test and promote self-repair patch "
-                          f"{proposal.patch_hash[:12]} touching "
-                          f"{sorted(proposal.files)}")
-                approval = Approval(
-                    id=uuid.uuid4().hex[:12], toggle="coding",
-                    action=action, detail=detail,
-                    binding=exact_approval_binding(
-                        action, None, detail,
-                        toggle="coding"))
-                approval = panel._add_approval(approval)
-                panel._repair_pending[approval.id] = {
-                    "error_text": req.error_text,
-                    "proposal": proposal}
-                result["persisted"] = panel.persist_inbox()
-                result["approval_id"] = approval.id
-                result["detail"] = (
-                    "consequential patch needs your exact "
-                    "approval in the inbox before its tests "
-                    "run or it promotes; nothing was executed")
-                if not result["persisted"]:
-                    result["ok"] = False
-                    result["detail"] += (
-                        "; warning: the approval could not "
-                        "be saved (" + getattr(
-                            panel, "_inbox_persist_error", "")
-                        + ") and is held in memory only")
-            return result
+            return _repair_outcome_result(
+                panel, req.error_text, proposal, outcome.status,
+                outcome.to_dict(), diagnosis.to_dict())
 
         from starlette.concurrency import run_in_threadpool
         return await run_in_threadpool(_propose_sync)
+
+    @router.post("/repair/model-propose",
+                 dependencies=[Depends(auth)])
+    async def repair_model_propose(
+            req: RepairModelPropose) -> dict:
+        # Model author, same proof gate: the lane proposes a
+        # bounded diff from redacted context, the existing
+        # pipeline tests/promotes or holds for exact approval.
+        # Generation alone never writes the source tree.
+        if _kill_blocked(panel):
+            raise HTTPException(409, "kill switch is tripped")
+        settings = panel.profile.settings or {}
+        if not _setting_bool(settings, "repair.enabled",
+                             default=True):
+            raise HTTPException(
+                409, "self-repair is off (repair.enabled)")
+        if not _setting_bool(settings,
+                             "repair.model_lane_enabled",
+                             default=True):
+            raise HTTPException(
+                409, "model repair lane is off "
+                     "(repair.model_lane_enabled)")
+        _prune_repair_pending(panel)
+
+        def _model_sync() -> dict:
+            from friday.repair import run_model_repair
+            adapter = getattr(panel, "router_adapter", None)
+            complete = None
+            if adapter is not None and hasattr(
+                    adapter, "complete_text"):
+                def complete(messages):
+                    # Coder role through the paste-key router:
+                    # OpenRouter :free only, no Groq, NVIDIA
+                    # public-only, sensitivity re-scanned.
+                    # Context is already redacted and
+                    # secret/personal-scanned by the lane.
+                    return adapter.complete_text(
+                        role="coder", sensitivity="public",
+                        messages=messages)
+            outcome = run_model_repair(
+                req.error_text, pipeline=panel.repair,
+                model_complete=complete,
+                target_paths=req.target_paths,
+                kill_checker=lambda: _kill_blocked(panel),
+                pause_checker=lambda: _paused(panel)
+                or _paused_unknown(panel))
+            lane = {"status": outcome.status,
+                    "provider": outcome.provider,
+                    "model": outcome.model,
+                    "files": outcome.files,
+                    "patch_hash": (outcome.proposal.patch_hash
+                                   if outcome.proposal else "")}
+            if outcome.proposal is not None \
+                    and outcome.repair is not None:
+                result = _repair_outcome_result(
+                    panel, req.error_text, outcome.proposal,
+                    outcome.status, outcome.repair,
+                    outcome.diagnosis)
+                result["model_lane"] = lane
+                result.setdefault("detail", outcome.detail)
+                return result
+            return {"diagnosis": outcome.diagnosis,
+                    "model_lane": lane,
+                    "detail": outcome.detail}
+
+        from starlette.concurrency import run_in_threadpool
+        return await run_in_threadpool(_model_sync)
 
     @router.post("/repair/rollback/{snapshot_id}",
                  dependencies=[Depends(auth)])

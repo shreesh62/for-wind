@@ -499,6 +499,22 @@ class KeyVault:
         spec = self.registry.get(provider_id)
         if self._config_error(provider_id) is not None:
             return False
+        return self._has_key_ready(spec, provider_id)
+
+    def has_key_checked(self, provider_id: str,
+                        config_error) -> bool:
+        """has_key with the caller's per-decision config
+        verdict (registry.gate) instead of re-resolving the
+        endpoint URL a third time in one routing decision.
+        A non-None config_error is not ready, exactly as
+        has_key's own check; the key/presence verdicts are
+        the same code path."""
+        spec = self.registry.get(provider_id)
+        if config_error is not None:
+            return False
+        return self._has_key_ready(spec, provider_id)
+
+    def _has_key_ready(self, spec, provider_id: str) -> bool:
         if spec.needs_key is False:
             presence = self.local_present.get(provider_id)
             return presence is None or presence is True

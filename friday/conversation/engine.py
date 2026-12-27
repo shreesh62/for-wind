@@ -10405,6 +10405,33 @@ class ConversationEngine:
         # positive ("my sister is not married") is itself
         # the fact and falls through unchanged.
         _corrected = False
+        # Honest delete outcomes (suite7): a supersede/
+        # retraction lane whose delete() misses must never
+        # report the old fact gone.  Failures are counted
+        # here and surface as partial/error at the return;
+        # the brain copy is forgotten only when the profile
+        # row actually deleted, so both stores stay
+        # consistent and a retry can still find the fact.
+        _delete_failures = 0
+
+        def _delete_old(_kind, _item):
+            nonlocal _delete_failures
+            if self.panel.memory.delete(
+                    _kind, _item["id"]) is not True:
+                _delete_failures += 1
+                self.last_memory_error = (
+                    "memory delete missed listed id "
+                    f"for {_kind}")
+                return False
+            try:
+                self.panel.memory_brain.forget(
+                    contains=_item["text"])
+            except Exception as _exc:  # noqa: BLE001
+                self.last_memory_error = (
+                    f"memory_brain forget: "
+                    f"{type(_exc).__name__}")
+            return True
+
         _neg_new = _neg_old = _neg_subj = None
         _m = re.match(
             r"(.+?)\s+is\s+not\s+(.+?)(?:,?\s*(?:it is|but|"
@@ -10463,34 +10490,33 @@ class ConversationEngine:
                             _toks & {"not", "nahi", "nahin"}):
                         _matched.append((_kind, _item))
             if _neg_new is None and _matched:
-                for _kind, _item in _matched:
-                    self.panel.memory.delete(_kind, _item["id"])
-                    try:
-                        self.panel.memory_brain.forget(
-                            contains=_item["text"])
-                    except Exception as _exc:  # noqa: BLE001
-                        self.last_memory_error = (
-                            f"memory_brain forget: "
-                            f"{type(_exc).__name__}")
+                _retracted = sum(
+                    1 for _kind, _item in _matched
+                    if _delete_old(_kind, _item))
+                if _delete_failures:
+                    return self._out(
+                        "memory_remember",
+                        f"Purana hatana pura nahi hua: "
+                        f"{_delete_failures} item abhi bhi "
+                        f"memory mein hai "
+                        f"({_matched[0][1]['text']}); dobara "
+                        f"try karo.",
+                        status="partial" if _retracted
+                        else "error",
+                        retracted=_retracted,
+                        delete_failed=_delete_failures)
                 return self._out(
                     "memory_remember",
                     f"Samajh gaya, purana hata diya: "
                     f"{_matched[0][1]['text']}. Naya value "
                     f"batao to yaad rakh lunga.",
-                    retracted=len(_matched))
+                    retracted=_retracted)
             if _neg_new is not None:
                 for _kind, _item in _matched:
                     if _item["text"].lower() == \
                             _neg_new.lower():
                         continue
-                    self.panel.memory.delete(_kind, _item["id"])
-                    try:
-                        self.panel.memory_brain.forget(
-                            contains=_item["text"])
-                    except Exception as _exc:  # noqa: BLE001
-                        self.last_memory_error = (
-                            f"memory_brain forget: "
-                            f"{type(_exc).__name__}")
+                    _delete_old(_kind, _item)
                 text = _neg_new
                 _corrected = True
         # Relation-identity supersede (crazy194): "Rahul
@@ -10522,15 +10548,7 @@ class ConversationEngine:
                         r"brother)$", _item["text"].lower())
                     if _old194 and _old194.group(1) == \
                             _rel194.group(1):
-                        self.panel.memory.delete(
-                            _kind, _item["id"])
-                        try:
-                            self.panel.memory_brain.forget(
-                                contains=_item["text"])
-                        except Exception as _exc:
-                            self.last_memory_error = (
-                                f"memory_brain forget: "
-                                f"{type(_exc).__name__}")
+                        _delete_old(_kind, _item)
         # Single-valued fact supersede (round22): remembering
         # "mera exam 20 march ko hai" after "15 march" must
         # replace, not accumulate both dates in recall. Only
@@ -10558,15 +10576,7 @@ class ConversationEngine:
                     _union = _new_toks | _old_toks
                     if _union and len(_new_toks & _old_toks) \
                             / len(_union) >= 0.55:
-                        self.panel.memory.delete(
-                            _kind, _item["id"])
-                        try:
-                            self.panel.memory_brain.forget(
-                                contains=_item["text"])
-                        except Exception as _exc:
-                            self.last_memory_error = (
-                                f"memory_brain forget: "
-                                f"{type(_exc).__name__}")
+                        _delete_old(_kind, _item)
         # Change of mind / strength update (crazy46): a new
         # preference about the same object replaces the old
         # polarity/strength, never accumulates both.
@@ -10647,15 +10657,7 @@ class ConversationEngine:
                                 r"\(mahina: ", _item["text"]):
                             _drop = True
                     if _drop:
-                        self.panel.memory.delete(
-                            _kind, _item["id"])
-                        try:
-                            self.panel.memory_brain.forget(
-                                contains=_item["text"])
-                        except Exception as _exc:
-                            self.last_memory_error = (
-                                f"memory_brain forget: "
-                                f"{type(_exc).__name__}")
+                        _delete_old(_kind, _item)
         correction_of = parsed.slots.get("correction_of")
         if correction_of:
             # The corrected subject may be stored under its
@@ -10800,7 +10802,12 @@ class ConversationEngine:
                                     != text.lower())))) and \
                             item["text"].lower() != \
                             text.lower():
-                        self.panel.memory.delete(kind, item["id"])
+                        if self.panel.memory.delete(
+                                kind, item["id"]) is not True:
+                            _delete_failures += 1
+                            self.last_memory_error = (
+                                "memory delete missed "
+                                f"listed id for {kind}")
             correction_forget_error = ""
             try:
                 self.panel.memory_brain.forget(contains=correction_of)
@@ -10822,6 +10829,19 @@ class ConversationEngine:
             text, tier="semantic", domain="personal", source="user",
             provenance="conversation", subject=_subj,
             predicate=_pred, explicit=True)
+        if _delete_failures:
+            # New fact stored (or already present) but an old
+            # row the lane meant to replace is still there:
+            # never claim the correction/retraction landed.
+            return self._out(
+                "memory_remember",
+                f"Naya yaad rakh liya, lekin purana hatana "
+                f"fail hua ({_delete_failures} item abhi bhi "
+                f"memory mein hai); dono reh sakte hain: "
+                f"{text}",
+                status="partial", id=ref,
+                duplicate=ref is None, brain=brain,
+                delete_failed=_delete_failures)
         if correction_of and correction_forget_error:
             # New fact stored, old brain copy may remain: never
             # claim the correction fully replaced the old one.
@@ -12364,14 +12384,25 @@ class ConversationEngine:
 
             def _owner_action(hits=_owner_hits):
                 _deleted = 0
+                _failed = 0
                 for _hit in hits:
                     if self.panel.memory.delete(
                             _hit["kind"], _hit["id"]):
                         _deleted += 1
+                    else:
+                        _failed += 1
                 for _hit in hits:
                     _brain = self.panel.memory_brain.forget(
                         contains=_hit["text"])
                     _deleted += _brain.get("deleted", 0)
+                if _failed:
+                    return self._out(
+                        "memory_forget",
+                        f"Forget pura nahi hua: {_failed} "
+                        f"item abhi bhi memory mein hai; "
+                        f"{_deleted} item(s) deleted.",
+                        status="partial", deleted=_deleted,
+                        delete_failed=_failed)
                 return self._out(
                     "memory_forget",
                     f"Forgotten. {_deleted} item(s) deleted "
@@ -12452,14 +12483,25 @@ class ConversationEngine:
 
             def _except_action(hits=_ehits248):
                 _deleted = 0
+                _failed = 0
                 for _hit in hits:
                     if self.panel.memory.delete(
                             _hit["kind"], _hit["id"]):
                         _deleted += 1
+                    else:
+                        _failed += 1
                 for _hit in hits:
                     _brain = self.panel.memory_brain.forget(
                         contains=_hit["text"])
                     _deleted += _brain.get("deleted", 0)
+                if _failed:
+                    return self._out(
+                        "memory_forget",
+                        f"Forget pura nahi hua: {_failed} "
+                        f"item abhi bhi memory mein hai; "
+                        f"{_deleted} item(s) deleted.",
+                        status="partial", deleted=_deleted,
+                        delete_failed=_failed)
                 return self._out(
                     "memory_forget",
                     f"Forgotten. {_deleted} item(s) deleted "
@@ -12497,7 +12539,17 @@ class ConversationEngine:
                         continue
                     _left = [i for i in _items
                              if i.lower() != _item]
-                    self.panel.memory.delete(_kind, _entry["id"])
+                    if self.panel.memory.delete(
+                            _kind, _entry["id"]) is not True:
+                        # Old list row still there: adding the
+                        # shortened list beside it would keep
+                        # the removed item recallable.
+                        return self._out(
+                            "memory_forget",
+                            f"Shopping list se {_item} hatana "
+                            f"fail hua; purani list abhi bhi "
+                            f"memory mein hai, dobara try karo.",
+                            status="error", delete_failed=1)
                     try:
                         self.panel.memory_brain.forget(
                             contains=_entry["text"])
@@ -12754,14 +12806,25 @@ class ConversationEngine:
                         "memory mein hain; dobara try karo.",
                         status="error", deleted=deleted)
             else:
+                _failed = 0
                 for hit in hits:
                     if self.panel.memory.delete(hit["kind"],
                                                 hit["id"]):
                         deleted += 1
+                    else:
+                        _failed += 1
                 for hit in hits:
                     brain = self.panel.memory_brain.forget(
                         contains=hit["text"])
                     deleted += brain.get("deleted", 0)
+                if _failed:
+                    return self._out(
+                        "memory_forget",
+                        f"Forget pura nahi hua: {_failed} "
+                        f"item abhi bhi memory mein hai; "
+                        f"{deleted} item(s) deleted.",
+                        status="partial", deleted=deleted,
+                        delete_failed=_failed)
             _answer = (f"Forgotten. {deleted} item(s) "
                        "deleted and tombstoned.")
             _replacement = parsed.slots.get("replacement")
@@ -13086,6 +13149,20 @@ class ConversationEngine:
             # resume, which cannot revive work under a
             # tripped kill switch. Name the held goal and
             # the real way back.
+            from friday.kill_control import kill_state
+            if kill_state(self.panel) is not True:
+                # Blocked because the kill state is unreadable
+                # (missing/corrupt switch), not verifiably
+                # tripped: fail closed and queue nothing, but
+                # report the outcome as unknown -- never
+                # fabricate "killed" (or any success) from a
+                # state we cannot read.
+                return self._out(
+                    "operator_task",
+                    "Kill switch state unknown hai, isliye ye "
+                    f"task queue nahi kiya: {str(goal)[:160]}. "
+                    "Outcome confirm nahi hua.",
+                    status="unknown", killed=None)
             return self._out(
                 "operator_task",
                 "Kill switch tripped hai, isliye ye task "
@@ -13151,7 +13228,9 @@ class ConversationEngine:
                     "operator_task",
                     "Task outcome unknown hai; confirm nahi hua.",
                     status="unknown", task=None)
-            status = task.get("status", "queued")
+            # No status at all is unknown too -- never
+            # default a missing outcome to "queued".
+            status = task.get("status")
             if status in ("done", "completed", "queued",
                           "running") and (
                     self._contradictory_row(task)):

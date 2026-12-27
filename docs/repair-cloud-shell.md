@@ -15,6 +15,24 @@ and promotion rolls back if it fails mid-write. Settings:
 `repair.enabled`, `repair.require_approval_consequential`,
 `repair.max_attempts_per_error`. Panel: `GET /api/panel/repair`.
 
+Patch authors: manual (`POST /api/panel/repair/propose` with
+`files`) and model (`POST /api/panel/repair/model-propose`,
+setting `repair.model_lane_enabled`, panel button "Ask model
+for repair patch"). The model lane
+(`friday/repair/model_lane.py`) sends only redacted,
+secret/personal-scanned context (diagnosis, scrubbed error,
+current content of at most 5 shown code files; tests and the
+repair gate itself are never model targets) to the coder role
+through the paste-key router (OpenRouter `:free` only, no
+Groq, NVIDIA public-only). It accepts only a strict JSON
+`{rationale, diff}` reply, applies the bounded unified diff
+in memory with exact context match, and hands the resulting
+proposal to the same pipeline: generation alone never writes
+the tree, failing tests block promotion, consequential
+patches still need exact inbox approval, and bypass claims
+("tests passed", "approved", extra JSON fields) are refused.
+No model / failed model call is an honest `unavailable`.
+
 ## Laptop-off queue (`friday/cloudqueue/` + `cloudflare-queue/`)
 
 Optional, off by default (`cloud.queue_enabled`,

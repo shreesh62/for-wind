@@ -465,6 +465,11 @@ def core_registry() -> SettingsRegistry:
                     "Extra folders JARVIS file tasks may use, "
                     "separated by ; (absolute paths outside "
                     "these and the output folder are refused)"),
+        SettingSpec("repair.model_lane_enabled", "bool", True,
+                    "Let a model propose a bounded repair diff "
+                    "for shown code files (redacted context; "
+                    "the patch still needs the test gate and, "
+                    "when consequential, your approval)"),
         SettingSpec("repair.max_attempts_per_error", "int", 3,
                     "Self-repair attempts per error before asking "
                     "you", minimum=1, maximum=10),

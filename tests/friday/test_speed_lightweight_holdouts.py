@@ -225,7 +225,12 @@ def test_warmup_is_pure_and_one_shot():
         summary = warmup.warm_deterministic_lanes(
             sleep=lambda _s: None)
         assert summary["failed"] == []
-        assert summary["warmed"] == 36  # +3 parse, +3 planner messaging/settings shapes (speed audit)
+        # 27 parse + 4 fastpath + 11 planner + 4 desktop-match
+        # + 3 executor-gate + 3 memory-keys + 3 secret-scan.
+        # Was 36 before gaps-speed added file/email/timer/media
+        # parse+planner shapes and the gate/key/scan lanes;
+        # exact pin kept so a silently dropped lane fails here.
+        assert summary["warmed"] == 55
         assert warmup.start_warmup_once() is True
         assert warmup.start_warmup_once() is False
         deadline = time.time() + 30

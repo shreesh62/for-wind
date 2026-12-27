@@ -4308,15 +4308,29 @@ class TerminalRunner:
     def _kill_tripped(self) -> bool:
         """Unknown kill-switch state reads tripped: a command
         must never run because the stop check crashed."""
+        # Clear first: a stale error must not annotate a later
+        # genuine trip, and a fresh failure must replace it.
+        self.last_kill_error = ""
+        errors: list = []
         try:
             # Canonical: only an exact False is "not tripped".
+            # The canonical reader swallows a raising check into
+            # "blocked"; errors carries the typed reason back so
+            # the refusal detail names it instead of claiming a
+            # plain trip.
             from friday.kill_control import kill_value_blocked
-            return kill_value_blocked(self.kill_check)
+            blocked = kill_value_blocked(
+                self.kill_check, errors=errors)
         except Exception as exc:
             self.last_kill_error = (
                 "kill check failed: " + _exc_note(exc))
             log.warning("%s", self.last_kill_error)
             return True
+        if errors:
+            self.last_kill_error = (
+                "kill check failed: " + errors[0])
+            log.warning("%s", self.last_kill_error)
+        return blocked
 
     def _scrubbed_env(self) -> Dict[str, str]:
         # Allowlist, not denylist: loader/pager/node/database vars

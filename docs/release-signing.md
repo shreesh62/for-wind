@@ -1,8 +1,10 @@
 # Release signing and installer readiness
 
-Status on 2026-12-20, rechecked 2026-12-24 at 53b012b2:
+Status on 2026-12-20, rechecked 2026-12-24 at 53b012b2 and
+2026-12-27 on the repair-updater audit branch:
 **unsigned** (Cargo.lock still missing, updater pubkey
-still the placeholder).
+still the placeholder, Windows Python lock missing the
+direct `tzdata==2025.2` pin).
 Nothing here is faked: there is no code-signing certificate, no
 Tauri updater keypair, and no signed artifact yet. This file is
 the exact sequence to change that, in order.
@@ -19,7 +21,13 @@ the exact sequence to change that, in order.
   `requirements-lock-windows.txt` (pinned + sha256 hashes for
   the target platform; install with `--require-hashes`,
   regenerate on Windows before release) and
-  `shell/package-lock.json`. (`desktop_tauri/`, `mobile_dashboard/`
+  `shell/package-lock.json`. The Windows lock currently
+  lacks the direct `tzdata==2025.2` Windows pin (present in
+  `requirements.txt` / `requirements-windows.txt` /
+  `constraints.txt`), so regenerating it with hashes on
+  Windows is a release step, not optional; confirm the
+  tzdata licence from the wheel metadata then and update
+  `NOTICE.md`. Never hand-write the hash. (`desktop_tauri/`, `mobile_dashboard/`
   and the root `package.json` were deleted as legacy duplicates in
   stream B; `shell/` is the only Tauri frontend.)
   Still missing: `shell/src-tauri/Cargo.lock` (no cargo in the

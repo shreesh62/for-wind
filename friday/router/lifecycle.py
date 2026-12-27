@@ -111,9 +111,18 @@ def _clean_text(value: Any, limit: int = _MAX_NOTIFICATION_LEN) -> str:
     return " ".join(text.split())[:limit]
 
 
+_ID_ASCII_RE = re.compile(r"[!-~]+")
+
+
 def _clean_id(value: Any) -> Optional[str]:
     if not isinstance(value, str):
         return None
+    if len(value) <= _MAX_ID_LEN \
+            and _ID_ASCII_RE.fullmatch(value):
+        # Printable ASCII: NFKC is the identity, no format
+        # characters, nothing to strip (the routing hot
+        # path's provider/model ids).
+        return value
     import unicodedata as _ud
     text = "".join(
         ch for ch in _ud.normalize("NFKC", value.strip())
@@ -916,6 +925,36 @@ class Lifecycle:
                     return reason
         return ""
 
+    def blocked_map(self, role: Role,
+                    now: Optional[float] = None
+                    ) -> Dict[Tuple[str, str], str]:
+        """{(provider, model): reason} for one role chain,
+        in one pass, for a routing decision.
+
+        blocked_reason() per candidate rescanned the whole
+        chain (13 candidates x 18 entries, suite7 routing
+        flake).  Semantics match blocked_reason exactly for
+        printable-ASCII ids (where _clean_id is the
+        identity): catalogue-unavailable reasons win over
+        chain reasons, and a blocked duplicate entry wins
+        over a healthy one (first blocked duplicate's
+        reason).  Callers fall back to blocked_reason for
+        ids _clean_id would transform."""
+        reasons: Dict[Tuple[str, str], str] = {}
+        for entry in self.chains.get(role, []):
+            if not isinstance(entry, ChainEntry):
+                continue
+            key = entry.key()
+            if key in reasons:
+                continue
+            reason = self._blocked_reason(entry, now)
+            if reason:
+                reasons[key] = reason
+        for key, reason in self._unavailable.items():
+            if reason:
+                reasons[key] = reason
+        return reasons
+
     def _activate(self, role: Role, entry: ChainEntry) -> None:
         """Sole active for the role, first in chain order."""
         for other in self.chains.get(role, []):
@@ -1543,7 +1582,8 @@ class Lifecycle:
     # exception (its runner callback must not hold the lock);
     # it locks its pre/post sections itself.
     for _locked_name in (
-            "blocked_reason", "set_chain", "active", "pin",
+            "blocked_reason", "blocked_map", "set_chain",
+            "active", "pin",
             "notify", "on_catalogue", "on_sunset", "on_retired",
             "record_shadow", "shadow_agreement", "promote",
             "rollback_role", "status"):

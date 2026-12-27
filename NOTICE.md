@@ -69,6 +69,7 @@ dependencies themselves, does not bundle them.
 | onnxruntime | MIT | `onnxruntime==1.32.0` |
 | kokoro-onnx | MIT (licence file in the 0.6.1 wheel; Kokoro-82M model weights are Apache-2.0, see Models) | `kokoro-onnx==0.6.1` |
 | comtypes | MIT | `comtypes==1.5` (platform_system == "Windows") |
+| tzdata | licence to confirm from the pinned wheel metadata when the Windows lock is regenerated (see lock note below); IANA tz database data for `zoneinfo` on Windows | `tzdata==2025.2` (platform_system == "Windows") |
 
 Direct runtime pins are constrained by `constraints.txt`; the
 resolved sets are `requirements-lock-linux.txt` and
@@ -91,6 +92,7 @@ profile, or the explicitly labelled dedicated fallback); no
 | winsdk | MIT (beta pin, flagged) | `winsdk==1.0.0b10` (platform_system == "Windows") |
 | dxcam | MIT, verified 2026-12-20 from the `dxcam==0.0.5` wheel `METADATA` (`License: MIT`) and its bundled `LICENSE` (Copyright (c) 2022 Rain); upstream github.com/ra1nty/DXcam is MIT | `dxcam==0.0.5` (platform_system == "Windows") |
 | windows-capture | MIT, verified 2026-12-20 from the `windows-capture==1.5.0` wheel `METADATA` (`License: MIT`) and its bundled `LICENCE` (Copyright (c) 2023 NiiightmareXD); PyPI 1.5.0 page and github.com/NiiightmareXD/windows-capture state MIT | `windows-capture==1.5.0` (platform_system == "Windows") |
+| tzdata | licence to confirm from the pinned wheel metadata when the Windows lock is regenerated (see lock note below) | `tzdata==2025.2` (platform_system == "Windows") |
 
 Both `dxcam==0.0.5` and `windows-capture==1.5.0` require
 `opencv-python` (unpinned upstream), so OpenCV is a real
@@ -105,6 +107,16 @@ From `requirements-lock-windows.txt` (72 packages) and
 `requirements-lock-linux.txt` (77 packages), licences confirmed
 from package metadata at the locked versions on 2026-12-20.
 Permissive unless flagged:
+
+Lock gap found 2026-12-27: `tzdata==2025.2` is a direct
+Windows pin in `requirements.txt`, `requirements-windows.txt`
+and `constraints.txt`, but it is absent from both resolved
+locks, so a `--require-hashes` install from the Windows lock
+does not install it. Regenerate the Windows lock (with
+hashes) on Windows before release and confirm the tzdata
+licence from that wheel's metadata at the same time; do not
+hand-write a hash. The installer dry run does not currently
+check lock coverage of direct pins.
 
 - MIT: annotated-doc, annotated-types, anyio, attrs,
   blinker (dev), pluggy (dev),
@@ -204,7 +216,7 @@ the manifest is the exact size/hash record.
 
 | Component | Licence | Notes |
 |---|---|---|
-| Tauri 2 + official plugins | MIT OR Apache-2.0 | orb/panel shell; `shell/package-lock.json` committed 2026-12-20 (@tauri-apps/api 2.13.0, cli 2.13.1, plugin-autostart 2.7.0, plugin-process 2.4.0, plugin-updater 2.14.1, all MIT/Apache-2.0 per lockfile). `shell/src-tauri/Cargo.lock` still to generate on a machine with Cargo (see `docs/release-signing.md`) |
+| Tauri 2 + official plugins | MIT OR Apache-2.0 | orb/panel shell; `shell/package-lock.json` (@tauri-apps/api 2.13.0, cli 2.13.1, plugin-autostart 2.7.0, plugin-updater 2.14.1, all MIT/Apache-2.0 per lockfile; there is no plugin-process dependency). Rust crates in `shell/src-tauri/Cargo.toml` (tauri, tauri-build, tauri-plugin-autostart, tauri-plugin-updater, serde) have no `Cargo.lock` yet, so no Rust licence inventory is claimed: generate the lock on a machine with Cargo and verify each crate licence from its metadata before release (see `docs/release-signing.md`) |
 | PyInstaller | GPL-2.0-or-later with bootloader exception | build-time only; frozen-app distribution permitted |
 | NSIS | zlib/libpng-style | build-time only, via Tauri bundler |
 | SQLite FTS5 (Python stdlib) | public domain | memory search/recall |

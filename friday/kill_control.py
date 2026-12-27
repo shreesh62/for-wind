@@ -44,9 +44,17 @@ from __future__ import annotations
 import contextlib
 import logging
 import threading
-from typing import Any, Optional
+from typing import Optional
 
 log = logging.getLogger("jarvis.kill")
+
+# Trip/reset return verdict is the shared verdict leaf, not a
+# local copy: False/0/failure spellings and failure containers
+# are failure, None (legacy doubles) and True are not.  The
+# leaf is wider than the narrow copy this replaced (dicts,
+# "blocked"/"timeout", unreadable values now count), which
+# only makes durability/reset claims more conservative.
+from friday.verdict import explicit_failure as _explicit_failure
 
 ACTIVE_TASK_STATUSES = (
     "queued", "running", "waiting_approval", "paused",
@@ -99,7 +107,8 @@ def kill_state(panel) -> Optional[bool]:
     return False
 
 
-def kill_value_blocked(value, *, unwired_clear: bool = True) -> bool:
+def kill_value_blocked(value, *, unwired_clear: bool = True,
+                       errors: Optional[list] = None) -> bool:
     """Strict reading of a standalone kill value (voice loop /
     pipeline checker / operator switch).
 
@@ -108,6 +117,11 @@ def kill_value_blocked(value, *, unwired_clear: bool = True) -> bool:
     kill in tests) and stays clear only when
     ``unwired_clear``; a wired-but-unreadable or contradictory
     value (``tripped=False`` beside ``killed=True``) blocks.
+
+    A raising reader still blocks; when ``errors`` is given
+    the typed diagnostic is appended there so callers can say
+    *why* the state is unknown instead of reporting a plain
+    trip (the terminal runner's kill detail).
     """
     if value is None:
         return not unwired_clear
@@ -129,15 +143,23 @@ def kill_value_blocked(value, *, unwired_clear: bool = True) -> bool:
                 if field is not False:
                     return True
         return not seen
-    except Exception:
+    except Exception as exc:  # noqa: BLE001 - unknown blocks
+        if errors is not None:
+            try:
+                from friday.exc_note import exc_note
+                errors.append(exc_note(exc))
+            except Exception:
+                errors.append(type(exc).__name__)
         return True
 
 
-def kill_switch_blocked(switch) -> bool:
+def kill_switch_blocked(switch,
+                        errors: Optional[list] = None) -> bool:
     """A wired switch object: anything but exact False blocks,
     including a missing switch (operator lanes are always
     wired in production; ``None`` there is corrupt)."""
-    return kill_value_blocked(switch, unwired_clear=False)
+    return kill_value_blocked(switch, unwired_clear=False,
+                              errors=errors)
 
 
 def execution_block_reason(panel) -> str:
@@ -154,23 +176,6 @@ def execution_block_reason(panel) -> str:
     if paused_unknown:
         return "pause state is unknown; not executing"
     return ""
-
-
-def _explicit_failure(value: Any) -> bool:
-    """Trip/reset return verdict: False in any explicit
-    spelling is failure; None (legacy doubles) is not."""
-    if value is False:
-        return True
-    if isinstance(value, (int, float)) \
-            and not isinstance(value, bool):
-        return value == 0 or value != value or value in (
-            float("inf"), float("-inf"))
-    return isinstance(value, str) and \
-        value.strip().lower() in (
-            "false", "failed", "failure", "error", "refused",
-            "denied", "cancelled", "canceled", "killed",
-            "not_done", "not-done", "incomplete", "no", "off",
-            "0", "pending", "queued", "partial", "unknown")
 
 
 def _typed_error(exc: BaseException) -> str:

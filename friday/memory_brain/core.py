@@ -208,6 +208,48 @@ def tokenize(text: str) -> List[str]:
     return _TOKEN_RE.findall(normalized)
 
 
+def _embed_tokens(tokens, cache=None) -> List[float]:
+    """Hashing embedding of already-tokenised text.
+
+    ``cache`` is an optional per-call feature -> (index, sign)
+    memo: recall rescores hundreds of candidates whose word/
+    trigram features repeat heavily, and re-hashing each one
+    was the dominant recall cost at 3000 items (suite7
+    huge-memory latency).  The memo is caller-owned and
+    bounded, never a module-global store of user features,
+    and the vector is bit-identical to the uncached path
+    (feature contributions are exact +-1 sums)."""
+    vec = [0.0] * VECTOR_DIM
+    # Bounded work: a 10MB paste must not mint millions of
+    # trigram hashes on the recall hot path.
+    for token in list(tokens)[:4096]:
+        # Per-token sparse contribution (the token plus its
+        # trigrams), memoised whole when a cache is given:
+        # repeated words across candidates then cost one
+        # dict hit instead of rebuilding/hashing features.
+        hit = cache.get(token) if cache is not None else None
+        if hit is None:
+            contrib: Dict[int, float] = {}
+            padded = f"#{token[:64]}#"
+            features = [token] + [
+                padded[i:i + 3]
+                for i in range(len(padded) - 2)]
+            for feature in features:
+                digest = hashlib.sha256(
+                    feature.encode()).digest()
+                index = int.from_bytes(
+                    digest[:2], "little") % VECTOR_DIM
+                contrib[index] = contrib.get(index, 0.0) + (
+                    1.0 if digest[2] % 2 == 0 else -1.0)
+            hit = tuple(contrib.items())
+            if cache is not None and len(cache) < 20000:
+                cache[token] = hit
+        for index, delta in hit:
+            vec[index] += delta
+    norm = math.sqrt(sum(v * v for v in vec)) or 1.0
+    return [round(v / norm, 5) for v in vec]
+
+
 def embed(text: str) -> List[float]:
     """Deterministic local vector abstraction (hashing embedding).
 
@@ -216,22 +258,7 @@ def embed(text: str) -> List[float]:
     embedding model can replace this behind the same interface;
     stored vectors carry the embedder version.
     """
-    vec = [0.0] * VECTOR_DIM
-    # Bounded work: a 10MB paste must not mint millions of
-    # trigram hashes on the recall hot path.
-    tokens = tokenize(text)[:4096]
-    features = list(tokens)
-    for token in tokens:
-        padded = f"#{token[:64]}#"
-        features.extend(padded[i:i + 3]
-                        for i in range(len(padded) - 2))
-    for feature in features:
-        digest = hashlib.sha256(feature.encode()).digest()
-        index = int.from_bytes(digest[:2], "little") % VECTOR_DIM
-        sign = 1.0 if digest[2] % 2 == 0 else -1.0
-        vec[index] += sign
-    norm = math.sqrt(sum(v * v for v in vec)) or 1.0
-    return [round(v / norm, 5) for v in vec]
+    return _embed_tokens(tokenize(text))
 
 
 def _finite01(value, fallback: float = 0.0) -> float:
@@ -272,8 +299,10 @@ def cosine(a: Sequence[float], b: Sequence[float]) -> float:
             not set(map(type, b)) <= {int, float}:
         return 0.0
     try:
-        left = list(map(float, a))
-        right = list(map(float, b))
+        left = a if set(map(type, a)) == {float} \
+            else list(map(float, a))
+        right = b if set(map(type, b)) == {float} \
+            else list(map(float, b))
     except OverflowError:
         return 0.0  # huge int component: not finite
     if not all(map(math.isfinite, left)) or \
@@ -283,8 +312,13 @@ def cosine(a: Sequence[float], b: Sequence[float]) -> float:
     scale_b = max(map(abs, right))
     if scale_a == 0.0 or scale_b == 0.0:
         return 0.0
-    left = [v / scale_a for v in left]
-    right = [v / scale_b for v in right]
+    if not (1e-100 <= scale_a <= 1e100
+            and 1e-100 <= scale_b <= 1e100):
+        # Extreme magnitudes scale first so squaring can
+        # neither overflow nor underflow to a fake zero;
+        # ordinary vectors (embeddings) skip the copies.
+        left = [v / scale_a for v in left]
+        right = [v / scale_b for v in right]
     from operator import mul as _mul
     denom = math.sqrt(sum(map(_mul, left, left))) * \
         math.sqrt(sum(map(_mul, right, right)))
@@ -712,6 +746,24 @@ class MemoryBrain:
                 "CREATE INDEX IF NOT EXISTS idx_brain_subject "
                 "ON brain_items(lower(subject), "
                 "lower(predicate))")
+            # Recall candidate union orders by importance/ts
+            # within status+domain; without this index every
+            # recall scanned+sorted the whole store (3ms at
+            # 3000 rows, suite7 huge-memory latency).  The
+            # CAST expressions match the query verbatim so
+            # corrupt non-numeric importance/ts still order
+            # exactly as before.
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_brain_recall "
+                "ON brain_items(status, domain, "
+                "CAST(importance AS REAL) DESC, "
+                "CAST(ts AS REAL) DESC)")
+            # PPR seed expansion ORs lower(subject) with
+            # person_id; the person side needs its own index
+            # for the multi-index OR instead of a full scan.
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_brain_person "
+                "ON brain_items(person_id)")
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS graph_edges_src "
                 "ON graph_edges(source_entity, relation)")
@@ -1535,6 +1587,12 @@ class MemoryBrain:
         # Content tokens are query-only: compute once, not
         # per candidate row.
         content_tokens = query_tokens - _STOPWORDS
+        # Hashing-fallback rescore state, built lazily on the
+        # first no-overlap candidate: the query content vector
+        # is identical for every candidate (it was re-embedded
+        # per row), and candidate features repeat across rows.
+        _feature_cache: Dict[str, tuple] = {}
+        _content_vec = None
         for row in rows:
             (item_id, tier, domain, subject, predicate, text, ts,
              importance, confidence, source, provenance, pid, thr,
@@ -1585,22 +1643,6 @@ class MemoryBrain:
             lexical = (len(content_tokens & item_tokens)
                        / max(1, len(content_tokens))) \
                 if content_tokens else 0.0
-            vec = []
-            if isinstance(vector, str) and \
-                    len(vector) <= 400000:
-                try:
-                    parsed_vec = json.loads(vector)
-                except ValueError:
-                    parsed_vec = []
-                if isinstance(parsed_vec, list) and \
-                        len(parsed_vec) <= MAX_EMBEDDING_DIM:
-                    vec = parsed_vec
-            # Vectors from a different embedder live in a
-            # different space: comparing them is noise. Lexical
-            # + graph channels still rank those items until
-            # reembed_batch migrates them.
-            semantic = (max(0.0, cosine(query_vec, vec))
-                        if _emb == query_embedder else 0.0)
             graph = max(ppr.get(subject.lower(), 0.0),
                         ppr.get(pid, 0.0)) if ppr else 0.0
             if person_id and pid == person_id:
@@ -1630,11 +1672,37 @@ class MemoryBrain:
                 # past the floor (0.35-0.53 observed).  Judge
                 # the floor on content tokens only.  A real
                 # embedder keeps its stored-vector score, so
-                # true paraphrase recall is unaffected.
+                # true paraphrase recall is unaffected.  This
+                # rescore replaces the stored-vector score
+                # outright, so parsing that vector and cosining
+                # it first (the old order) was pure waste on
+                # every no-overlap candidate.
+                if _content_vec is None:
+                    _content_vec = _embed_tokens(
+                        sorted(content_tokens),
+                        _feature_cache)
                 semantic = max(0.0, cosine(
-                    embed(" ".join(sorted(content_tokens))),
-                    embed(" ".join(sorted(
-                        item_tokens - _STOPWORDS)))))
+                    _content_vec,
+                    _embed_tokens(
+                        sorted(item_tokens - _STOPWORDS),
+                        _feature_cache)))
+            else:
+                vec = []
+                if isinstance(vector, str) and \
+                        len(vector) <= 400000:
+                    try:
+                        parsed_vec = json.loads(vector)
+                    except ValueError:
+                        parsed_vec = []
+                    if isinstance(parsed_vec, list) and \
+                            len(parsed_vec) <= MAX_EMBEDDING_DIM:
+                        vec = parsed_vec
+                # Vectors from a different embedder live in a
+                # different space: comparing them is noise.
+                # Lexical + graph channels still rank those
+                # items until reembed_batch migrates them.
+                semantic = (max(0.0, cosine(query_vec, vec))
+                            if _emb == query_embedder else 0.0)
             # Hash noise on short texts reaches ~0.37 with
             # zero shared content, so the hashing fallback
             # admits semantic-only items only at near-duplicate

@@ -5678,10 +5678,21 @@ class HumanOperator:
             self.surface.scroll(direction)
         elif action == "wait":
             self._cursor_status("wait", "Waiting", obs)
+            # A corrupt pace (NaN/inf/negative/non-numeric on a
+            # partially constructed operator) falls back to
+            # the constructor's default pace, so the default
+            # wait below can never become NaN and clamp to
+            # the 30s maximum.
+            from friday.polling import bounded_seconds
+            _pace = bounded_seconds(
+                getattr(self, "pace", 0.15),
+                default=0.15, maximum=2.0)
             try:
+                if isinstance(step.target, bool):
+                    raise ValueError("bool is not a duration")
                 seconds = float(step.target)
-            except (TypeError, ValueError):
-                seconds = self.pace * 2
+            except (TypeError, ValueError, OverflowError):
+                seconds = _pace * 2
                 log.warning("wait target unparseable; "
                             "default pace used")
             if not math.isfinite(seconds) or seconds < 0:
@@ -5689,13 +5700,18 @@ class HumanOperator:
                 # never the maximum wait (resid9 semantics).
                 log.warning("wait target invalid; "
                             "default pace used")
-                seconds = self.pace * 2
+                seconds = _pace * 2
             # Chunked so kill/cancel lands during a long wait,
             # not only after it.
             remaining = max(0.0, min(30.0, seconds))
             while remaining > 0:
-                _kill = getattr(self, "kill", None)
-                if kill_switch_blocked(_kill) or \
+                # No kill attribute at all = unwired standalone
+                # operator (kill_control: unwired None is
+                # clear); a wired switch that is None/corrupt/
+                # tripped still cancels the wait.
+                _kill_blocked = hasattr(self, "kill") and \
+                    kill_switch_blocked(self.kill)
+                if _kill_blocked or \
                         (hasattr(self, "_ctx")
                          and self._control_check() == "cancel"):
                     exc = RuntimeError("cancelled by user")

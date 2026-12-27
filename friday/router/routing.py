@@ -26,6 +26,7 @@ no service connectors here.
 from __future__ import annotations
 
 import math
+import re
 import threading
 import time
 from dataclasses import dataclass, field, replace
@@ -49,6 +50,12 @@ from friday.verdict import claim_ok as _claim_ok  # noqa: F401  re-exported
 from friday.verdict import flag_set as _flag_set  # noqa: F401  re-exported
 from friday.verdict import record_failure as _record_failure  # noqa: F401  re-exported
 from friday.verdict import is_finite_number as _is_finite_number
+
+
+# Printable-ASCII ids are _clean_id fixed points, so a
+# lifecycle blocked_map keyed by raw chain ids answers for
+# them exactly; anything else falls back to blocked_reason.
+_ID_ASCII_RE = re.compile(r"[!-~]{1,256}")
 
 
 def _redacted(value: Any, cap: int) -> str:
@@ -849,7 +856,41 @@ class ModelRouter:
                     (time.perf_counter() - started) * 1000
                 return decision
 
-        pins = self._pins(request.role)
+        # One lifecycle pass per decision (blocked_map)
+        # instead of a chain scan per candidate.  A broken
+        # lifecycle signal fails closed for every candidate,
+        # exactly as _lifecycle_blocked does per model.
+        _blocked_map = None
+        _blocked_failed = False
+        _blocked_map_fn = getattr(
+            self.lifecycle, "blocked_map", None)
+        if callable(_blocked_map_fn) and \
+                "blocked_reason" not in getattr(
+                    self.lifecycle, "__dict__", {}):
+            try:
+                _blocked_map = _blocked_map_fn(
+                    request.role, now)
+            except Exception:
+                _blocked_failed = True
+            if not isinstance(_blocked_map, dict):
+                _blocked_map = None
+                _blocked_failed = True
+
+        def _blocked(provider, model):
+            if _blocked_failed:
+                return "lifecycle signal unavailable"
+            if _blocked_map is not None and \
+                    _ID_ASCII_RE.fullmatch(provider or "") \
+                    and _ID_ASCII_RE.fullmatch(model or ""):
+                reason = _blocked_map.get((provider, model),
+                                          "")
+                return reason[:200] \
+                    if isinstance(reason, str) else \
+                    "lifecycle signal unavailable"
+            return self._lifecycle_blocked(
+                request.role, provider, model, now)
+
+        pins = self._pins(request.role, blocked=_blocked)
         pin_provider = (request.pinned_provider or "").strip().lower()
         pin_model = (request.pinned_model or "").strip()
 
@@ -868,9 +909,13 @@ class ModelRouter:
             decision.decision_ms = \
                 (time.perf_counter() - started) * 1000
             return decision
+        # One registry snapshot per decision: pin checks,
+        # the candidate loop and the quota snapshot all see
+        # the same provider set.
+        _specs = self.registry.all()
         if pin_provider and not any(
                 _provider_matches(spec.id)
-                for spec in self.registry.all()):
+                for spec in _specs):
             decision.rejected.append({
                 "provider": pin_provider, "model": pin_model or "*",
                 "reason": f"pinned provider {pin_provider!r} is "
@@ -883,9 +928,24 @@ class ModelRouter:
         candidates: List[Candidate] = []
         pin_model_found = bool(pin_model) and any(
             spec.model(pin_model) is not None
-            for spec in self.registry.all()
+            for spec in _specs
             if _provider_matches(spec.id))
-        for spec in self.registry.all():
+        # Per-decision quota snapshot, built lazily on the
+        # first candidate that reaches the quota gate: one
+        # set of aggregate reads for every model, instead
+        # of per-model SQL + prune commits.  Enforcement
+        # stays in reserve()'s atomic live re-check.
+        _quota_snapshot = None
+        # An overridden headroom/scarcity is the contract;
+        # the snapshot must not bypass it.
+        _snapshot_fn = getattr(self.ledger, "snapshot", None) \
+            if not any(name in getattr(
+                self.ledger, "__dict__", {})
+                for name in ("headroom", "scarcity")) else None
+        _presence_map = getattr(
+            self.vault, "local_present", {})
+        _candidate_latency = {}
+        for spec in _specs:
             if not _provider_matches(spec.id):
                 continue
             # 1b. endpoint config gate: an unresolved URL
@@ -894,11 +954,20 @@ class ModelRouter:
             # saved-but-not-ready, never a candidate -- and
             # the rejection names the typed reason instead of
             # masquerading as a privacy/no-key refusal.
-            _config_check = getattr(
-                self.registry, "config_error", None)
-            if callable(_config_check):
+            # One gate resolution per provider: config +
+            # privacy verdicts over a single resolved URL
+            # (registry.gate), falling back to the separate
+            # calls for a registry without it.  Same gates,
+            # same order, same rejection reasons.
+            _config_error = None
+            _config_known = False
+            _privacy_ok = None
+            _gate = getattr(self.registry, "gate", None)
+            if callable(_gate):
                 try:
-                    _config_error = _config_check(spec.id)
+                    _config_error, _privacy_ok = _gate(
+                        spec.id, request.sensitivity)
+                    _config_known = True
                 except Exception as exc:
                     # Unknown config is not ready config.
                     decision.rejected.append({
@@ -907,26 +976,42 @@ class ModelRouter:
                                   "configuration could not be "
                                   f"verified ({type(exc).__name__})"})
                     continue
-                if _config_error is not None:
-                    decision.rejected.append({
-                        "provider": spec.id, "model": "*",
-                        "reason": "config: "
-                                  f"{_config_error.code}: "
-                                  f"{_config_error}"})
-                    continue
+            else:
+                _config_check = getattr(
+                    self.registry, "config_error", None)
+                if callable(_config_check):
+                    try:
+                        _config_error = _config_check(spec.id)
+                        _config_known = True
+                    except Exception as exc:
+                        decision.rejected.append({
+                            "provider": spec.id, "model": "*",
+                            "reason": "config: "
+                                      "config_check_failed: "
+                                      "configuration could not "
+                                      "be verified "
+                                      f"({type(exc).__name__})"})
+                        continue
+            if _config_error is not None:
+                decision.rejected.append({
+                    "provider": spec.id, "model": "*",
+                    "reason": "config: "
+                              f"{_config_error.code}: "
+                              f"{_config_error}"})
+                continue
             # 2. privacy gate
-            if not self.registry.privacy_allows(
-                    spec.id, request.sensitivity):
+            if _privacy_ok is None:
+                _privacy_ok = self.registry.privacy_allows(
+                    spec.id, request.sensitivity)
+            if not _privacy_ok:
                 decision.rejected.append({
                     "provider": spec.id, "model": "*",
                     "reason": f"privacy: {request.sensitivity.value} "
                               f"data not allowed on "
                               f"{spec.privacy.value} provider"})
                 continue
-            presence_map = getattr(
-                self.vault, "local_present", {})
-            presence = presence_map.get(spec.id) \
-                if isinstance(presence_map, dict) else None
+            presence = _presence_map.get(spec.id) \
+                if isinstance(_presence_map, dict) else None
             if (spec.id.startswith("local-")
                     or spec.needs_key is False) \
                     and presence is not None \
@@ -937,8 +1022,16 @@ class ModelRouter:
                               "(presence check); start llama.cpp/"
                               "Ollama or use a cloud provider"})
                 continue
-            if spec.needs_key is not False \
-                    and self.vault.has_key(spec.id) is not True:
+            _has_key_checked = getattr(
+                self.vault, "has_key_checked", None) \
+                if "has_key" not in getattr(
+                    self.vault, "__dict__", {}) else None
+            if spec.needs_key is not False and (
+                    _has_key_checked(spec.id, _config_error)
+                    if _config_known
+                    and callable(_has_key_checked)
+                    else self.vault.has_key(spec.id)
+            ) is not True:
                 decision.rejected.append({
                     "provider": spec.id, "model": "*",
                     "reason": "no key saved"})
@@ -975,6 +1068,9 @@ class ModelRouter:
                 model_list = [pinned]
             else:
                 model_list = spec.models_for(request.role)
+            _or_identity = provider_identity_has(
+                "openrouter", spec.id, spec.name,
+                spec.base_url)
             for model in model_list:
                 if spec.id.startswith("local-") \
                         and presence is not True \
@@ -1011,9 +1107,6 @@ class ModelRouter:
                         "provider": spec.id, "model": model.id,
                         "reason": "groq model refused"})
                     continue
-                _or_identity = provider_identity_has(
-                    "openrouter", spec.id, spec.name,
-                    spec.base_url)
                 if ("free_suffix_models" in spec.quirks
                         or _or_identity) and not \
                         is_free_model_id(model.id):
@@ -1045,24 +1138,41 @@ class ModelRouter:
                         "provider": spec.id, "model": model.id,
                         "reason": f"breaker: {why}"})
                     continue
-                blocked = self._lifecycle_blocked(
-                    request.role, spec.id, model.id, now)
+                blocked = _blocked(spec.id, model.id)
                 if blocked:
                     decision.rejected.append({
                         "provider": spec.id, "model": model.id,
                         "reason": f"lifecycle: {blocked}"})
                     continue
-                headroom, why = self.ledger.headroom(
-                    spec, request.role,
-                    est_tokens=request.est_context_tokens,
-                    model_id=model.id, now=now)
+                if _quota_snapshot is None \
+                        and callable(_snapshot_fn):
+                    _quota_snapshot = _snapshot_fn(
+                        [sp for sp in _specs
+                         if _provider_matches(sp.id)],
+                        now=now)
+                if _quota_snapshot is not None:
+                    headroom, why = _quota_snapshot.headroom(
+                        spec, request.role,
+                        est_tokens=request.est_context_tokens,
+                        model_id=model.id)
+                else:
+                    headroom, why = self.ledger.headroom(
+                        spec, request.role,
+                        est_tokens=request.est_context_tokens,
+                        model_id=model.id, now=now)
                 if headroom is not True:
                     decision.rejected.append({
                         "provider": spec.id, "model": model.id,
                         "reason": f"quota: {why}"})
                     continue
+                _health = self.health.health(
+                    spec.id, model.id)
+                _candidate_latency[(spec.id, model.id)] = \
+                    _health_latency(_health)
                 candidates.append(self._score(
-                    spec, model, request, pins, now))
+                    spec, model, request, pins, now,
+                    quota_snapshot=_quota_snapshot,
+                    health=_health))
 
         if pin_model and not pin_model_found and not pin_provider:
             decision.rejected.append({
@@ -1090,8 +1200,10 @@ class ModelRouter:
         candidates = deduped
         candidates.sort(key=lambda c: (
             -c.score,
-            _health_latency(
-                self.health.health(c.provider, c.model)),
+            _candidate_latency.get(
+                (c.provider, c.model),
+                _health_latency(self.health.health(
+                    c.provider, c.model))),
             c.provider, c.model))
         if candidates:
             decision.primary = candidates[0]
@@ -1142,11 +1254,14 @@ class ModelRouter:
             return list(snapshot(role))
         return list(self.lifecycle.chains.get(role, []))
 
-    def _pins(self, role: Role) -> set:
+    def _pins(self, role: Role, blocked=None) -> set:
+        if blocked is None:
+            def blocked(provider, model):
+                return self._lifecycle_blocked(
+                    role, provider, model)
         return {e.key() for e in self._chain_snapshot(role)
                 if e.pinned is True
-                and not self._lifecycle_blocked(
-                    role, e.provider, e.model)}
+                and not blocked(e.provider, e.model)}
 
     def _lifecycle_blocked(self, role: Role, provider: str,
                            model: str,
@@ -1223,8 +1338,10 @@ class ModelRouter:
 
     def _score(self, spec: ProviderSpec, model: ModelSpec,
                request: RouteRequest, pins: set,
-               now: float) -> Candidate:
-        health = self.health.health(spec.id, model.id)
+               now: float, quota_snapshot=None,
+               health=None) -> Candidate:
+        if health is None:
+            health = self.health.health(spec.id, model.id)
         budget = ROLE_BUDGETS[request.role]
         # Poisoned health/scarcity values demote a candidate;
         # they must never NaN the score or promote it.
@@ -1239,7 +1356,10 @@ class ModelRouter:
             0.5, latency
             / max(1.0, float(budget["deadline_s"])) * 0.5)
         scarcity = min(1.0, max(0.0, _finite(
-            self.ledger.scarcity(spec, now, model_id=model.id),
+            quota_snapshot.scarcity(spec, model_id=model.id)
+            if quota_snapshot is not None
+            else self.ledger.scarcity(
+                spec, now, model_id=model.id),
             1.0))) * 0.2
         failure = (1.0 - success) * 0.5
         tool_penalty = (1.0 - tool_valid) * 0.2 \

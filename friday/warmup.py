@@ -17,6 +17,7 @@ and reported in the result, never raised into boot.
 """
 from __future__ import annotations
 
+import gc
 import threading
 import time
 from typing import Callable, Dict, List, Tuple
@@ -87,7 +88,27 @@ _result: Dict[str, object] = {"state": "not_started"}
 
 def warm_deterministic_lanes(
         sleep: Callable[[float], None] = time.sleep) -> dict:
-    """Run the pure matchers once. Returns a typed summary."""
+    """Run the pure matchers once. Returns a typed summary.
+
+    GC is suspended for the warmup window (run13 shard6):
+    the warmup thread's regex-compile allocations triggered
+    a collection that access-violated on a native object
+    while the main thread was importing pywinauto/comtypes.
+    Deferring collection until warmup ends removes that
+    trigger; the prior GC state is restored exactly.
+    """
+    was_enabled = gc.isenabled()
+    if was_enabled:
+        gc.disable()
+    try:
+        return _warm_deterministic_lanes(sleep)
+    finally:
+        if was_enabled:
+            gc.enable()
+
+
+def _warm_deterministic_lanes(
+        sleep: Callable[[float], None] = time.sleep) -> dict:
     started = time.perf_counter()
     done: List[str] = []
     failed: List[str] = []

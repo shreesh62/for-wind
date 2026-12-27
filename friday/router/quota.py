@@ -104,6 +104,214 @@ def next_reset(reset_tz: str, now: float) -> float:
     return nxt.timestamp()
 
 
+_COUNTED_SUM = ("COALESCE(SUM(CASE WHEN counted=1 "
+                "THEN 1 ELSE 0 END),0)")
+_TOKENS_IN_SUM = (
+    "COALESCE(SUM(CASE WHEN typeof(tokens_in) IN "
+    "('integer','real') AND tokens_in>0 "
+    "THEN tokens_in ELSE 0 END),0)")
+_TOKENS_OUT_SUM = (
+    "COALESCE(SUM(CASE WHEN typeof(tokens_out) IN "
+    "('integer','real') AND tokens_out>0 "
+    "THEN tokens_out ELSE 0 END),0)")
+
+
+class _LiveTotals:
+    """Quota totals read fresh from the ledger per check.
+
+    This is the enforcement path: reserve() re-checks
+    headroom atomically under BEGIN IMMEDIATE through here,
+    so a routing snapshot can never authorise spending the
+    last slot twice."""
+
+    def __init__(self, ledger, now):
+        self._ledger = ledger
+        self._now = now
+
+    def reserved(self, spec, model_id):
+        return self._ledger._reserved_totals(
+            spec, model_id, self._now)
+
+    def used_today(self, spec):
+        return self._ledger.used_today(spec, self._now)
+
+    def used_last_minute(self, spec):
+        return self._ledger.used_last_minute(spec, self._now)
+
+    def tokens_last_minute(self, spec):
+        return self._ledger.tokens_last_minute(
+            spec, self._now)
+
+    def used_today_model(self, spec, model_id):
+        return self._ledger.used_today_model(
+            spec, model_id, self._now)
+
+    def tokens_today_model(self, spec, model_id):
+        return self._ledger.tokens_today_model(
+            spec, model_id, self._now)
+
+    def model_used_last_minute(self, spec, model_id):
+        ledger = self._ledger
+        with ledger._lock:
+            row = ledger._conn.execute(
+                "SELECT " + _COUNTED_SUM + " FROM"
+                " router_usage WHERE provider=? AND model=?"
+                " AND ts>?",
+                (spec.id,
+                 model_id[:256]
+                 if isinstance(model_id, str) else "",
+                 self._now - 60.0)).fetchone()
+        return int(row[0])
+
+    def neurons_used_today(self, spec):
+        return self._ledger.neurons_used_today(
+            spec, self._now)
+
+
+class QuotaSnapshot:
+    """One routing decision's quota totals, read once.
+
+    route() used to run 57 SQL statements + 13 write
+    transactions (a reservation prune DELETE+COMMIT per
+    candidate model) to answer headroom/scarcity for 13
+    models, recomputing identical provider totals per model
+    (suite7 routing flake: 6.72ms avg under shard load vs
+    the 5ms budget).  A snapshot loads the same totals in
+    three aggregate SELECTs and no writes: stale/future/
+    corrupt reservation rows are filtered in Python with
+    exactly the prune's counting semantics (the prune
+    itself still runs on the live reserve/headroom path).
+    Nothing is cached across decisions, so usage recorded
+    between commands is seen by the next route, and
+    reserve() enforcement never reads a snapshot."""
+
+    def __init__(self, ledger, now, day_usage, minute_usage,
+                 reserved_day, reserved_minute):
+        self._ledger = ledger
+        self._now = now
+        self._day_usage = day_usage
+        self._minute_usage = minute_usage
+        self._reserved_day = reserved_day
+        self._reserved_minute = reserved_minute
+        self._day_cache = {}
+
+    # -- decision entry points (same verdicts as ledger) --
+    def headroom(self, spec, role, *, est_tokens=0,
+                 model_id=""):
+        return self._ledger._headroom(
+            spec, role, est_tokens=est_tokens,
+            model_id=model_id, now=self._now, totals=self)
+
+    def scarcity(self, spec, model_id=""):
+        return self._ledger._scarcity(
+            spec, now=self._now, model_id=model_id,
+            totals=self)
+
+    # -- totals accessors --
+    def _provider(self, spec):
+        return spec.id if isinstance(spec.id, str) else ""
+
+    def _day(self, spec):
+        tz = spec.quota.reset_tz
+        day = self._day_cache.get(tz)
+        if day is None:
+            day = day_key(tz, self._now)
+            self._day_cache[tz] = day
+        return day
+
+    def reserved(self, spec, model_id):
+        provider = self._provider(spec)
+        wanted = model_id[:256] \
+            if isinstance(model_id, str) else ""
+        totals = {"provider_day": 0, "provider_minute": 0,
+                  "model_day": 0, "model_minute": 0,
+                  "tokens_minute": 0, "model_tokens_day": 0,
+                  "neurons": 0.0}
+        day_entry = self._reserved_day.get(
+            (provider, self._day(spec)))
+        if day_entry:
+            totals["provider_day"] = day_entry["count"]
+            totals["neurons"] = day_entry["neurons"]
+            model_entry = day_entry["models"].get(wanted)
+            if model_entry:
+                totals["model_day"] = model_entry[0]
+                totals["model_tokens_day"] = model_entry[1]
+        minute_entry = self._reserved_minute.get(provider)
+        if minute_entry:
+            totals["provider_minute"] = minute_entry["count"]
+            totals["tokens_minute"] = minute_entry["tokens"]
+            totals["model_minute"] = minute_entry[
+                "models"].get(wanted, 0)
+        return totals
+
+    def used_today(self, spec):
+        entry = self._day_usage.get(
+            (self._provider(spec), self._day(spec)))
+        return int(entry["counted"]) if entry else 0
+
+    def used_last_minute(self, spec):
+        entry = self._minute_usage.get(self._provider(spec))
+        return int(entry["counted"]) if entry else 0
+
+    def tokens_last_minute(self, spec):
+        entry = self._minute_usage.get(self._provider(spec))
+        return int(entry["tokens"]) if entry else 0
+
+    def _model_day(self, spec, model_id):
+        entry = self._day_usage.get(
+            (self._provider(spec), self._day(spec)))
+        if not entry:
+            return (0, 0, 0)
+        wanted = model_id[:256] \
+            if isinstance(model_id, str) else ""
+        return entry["models"].get(wanted, (0, 0, 0))
+
+    def used_today_model(self, spec, model_id):
+        return int(self._model_day(spec, model_id)[0])
+
+    def tokens_today_model(self, spec, model_id):
+        _counted, tin, tout = self._model_day(spec, model_id)
+        return int(tin + tout)
+
+    def model_used_last_minute(self, spec, model_id):
+        entry = self._minute_usage.get(self._provider(spec))
+        if not entry:
+            return 0
+        wanted = model_id[:256] \
+            if isinstance(model_id, str) else ""
+        return int(entry["models"].get(wanted, 0))
+
+    def neurons_used_today(self, spec):
+        # Same arithmetic as the live path, over the
+        # snapshot's per-model day aggregates: estimate
+        # when token counts missing, corrupt rate -> inf.
+        entry = self._day_usage.get(
+            (self._provider(spec), self._day(spec)))
+        if not entry:
+            return 0.0
+        total = 0.0
+        for model_id, (counted, tin, tout) in \
+                entry["models"].items():
+            model = spec.model(model_id)
+            if model is None:
+                continue
+            tin = tin or counted * 500
+            tout = tout or counted * 300
+            tin = _clean_count(tin, cap=10 ** 12)
+            tout = _clean_count(tout, cap=10 ** 12)
+            for rate in (model.neurons_per_1k_in,
+                         model.neurons_per_1k_out):
+                if isinstance(rate, bool) or not isinstance(
+                        rate, (int, float)) \
+                        or not _is_finite_number(rate) \
+                        or rate < 0:
+                    return float("inf")
+            total += (tin / 1000.0 * model.neurons_per_1k_in
+                      + tout / 1000.0
+                      * model.neurons_per_1k_out)
+        return total
+
+
 class QuotaLedger:
     """Per-provider/model/role attempt ledger. Thread-safe."""
 
@@ -348,6 +556,99 @@ class QuotaLedger:
                     totals["model_minute"] += 1
         return totals
 
+    def snapshot(self, specs, now=None) -> QuotaSnapshot:
+        """Per-decision quota totals for ``specs`` in three
+        aggregate SELECTs, no writes (see QuotaSnapshot)."""
+        now = _finite_now(now)
+        providers = []
+        days = []
+        for spec in specs or ():
+            provider = spec.id if isinstance(
+                getattr(spec, "id", None), str) else ""
+            if provider not in providers:
+                providers.append(provider)
+            day = day_key(spec.quota.reset_tz, now)
+            if day not in days:
+                days.append(day)
+        day_usage = {}
+        minute_usage = {}
+        reserved_day = {}
+        reserved_minute = {}
+        if providers:
+            marks = ",".join("?" * len(providers))
+            with self._lock:
+                reservation_rows = self._conn.execute(
+                    "SELECT provider, model, day, ts, "
+                    "est_tokens, neurons FROM "
+                    "router_reservations WHERE provider IN ("
+                    + marks + ")", providers).fetchall()
+                day_rows = self._conn.execute(
+                    "SELECT provider, model, day, "
+                    + _COUNTED_SUM + ", " + _TOKENS_IN_SUM
+                    + ", " + _TOKENS_OUT_SUM
+                    + " FROM router_usage WHERE provider IN ("
+                    + marks + ") AND day IN ("
+                    + ",".join("?" * len(days))
+                    + ") GROUP BY provider, model, day",
+                    (*providers, *days)).fetchall()
+                minute_rows = self._conn.execute(
+                    "SELECT provider, model, " + _COUNTED_SUM
+                    + ", " + _TOKENS_IN_SUM + " + "
+                    + _TOKENS_OUT_SUM
+                    + " FROM router_usage WHERE provider IN ("
+                    + marks + ") AND ts>? "
+                    "GROUP BY provider, model",
+                    (*providers, now - 60.0)).fetchall()
+            for provider, model, day, ts, est_tokens, \
+                    neurons in reservation_rows:
+                # Exactly the live prune's counting semantics,
+                # without the write: non-numeric, stale
+                # (<=1h old) and future-dated (>1h ahead)
+                # rows never hold quota.
+                if not _is_finite_number(ts) \
+                        or float(ts) <= now - 3600.0 \
+                        or float(ts) > now + 3600.0:
+                    continue
+                est = _clean_count(est_tokens, cap=10 ** 9)
+                neuron_value = float(neurons) \
+                    if _is_finite_number(neurons) \
+                    and neurons > 0 else 0.0
+                day_entry = reserved_day.setdefault(
+                    (provider, day),
+                    {"count": 0, "neurons": 0.0, "models": {}})
+                day_entry["count"] += 1
+                day_entry["neurons"] += neuron_value
+                model_entry = day_entry["models"].setdefault(
+                    model, [0, 0])
+                model_entry[0] += 1
+                model_entry[1] += est
+                if float(ts) > now - 60.0:
+                    minute_entry = reserved_minute.setdefault(
+                        provider, {"count": 0, "tokens": 0,
+                                   "models": {}})
+                    minute_entry["count"] += 1
+                    minute_entry["tokens"] += est
+                    minute_entry["models"][model] = \
+                        minute_entry["models"].get(model, 0) + 1
+            for provider, model, day, counted, tin, tout \
+                    in day_rows:
+                entry = day_usage.setdefault(
+                    (provider, day),
+                    {"counted": 0, "models": {}})
+                entry["counted"] += counted
+                entry["models"][model] = (counted, tin, tout)
+            for provider, model, counted, tokens \
+                    in minute_rows:
+                entry = minute_usage.setdefault(
+                    provider, {"counted": 0, "tokens": 0,
+                               "models": {}})
+                entry["counted"] += counted
+                entry["tokens"] += tokens
+                entry["models"][model] = counted
+        return QuotaSnapshot(self, now, day_usage,
+                             minute_usage, reserved_day,
+                             reserved_minute)
+
     def reserve(self, spec: ProviderSpec, role: Role,
                 *, est_tokens: int = 0, model_id: str = "",
                 now: Optional[float] = None) -> Optional[str]:
@@ -420,7 +721,15 @@ class QuotaLedger:
                  now: Optional[float] = None) -> Tuple[bool, str]:
         """(allowed, reason). Role reserves: non-reserve roles may
         not spend the reserved slice of the daily quota."""
+        return self._headroom(
+            spec, role, est_tokens=est_tokens,
+            model_id=model_id, now=now, totals=None)
+
+    def _headroom(self, spec, role, *, est_tokens=0,
+                  model_id="", now=None, totals=None):
         now = _finite_now(now)
+        if totals is None:
+            totals = _LiveTotals(self, now)
         q = spec.quota
         # Corrupt limits/estimates fail closed, never open:
         # NaN est_tokens made tpm/token comparisons False.
@@ -447,49 +756,45 @@ class QuotaLedger:
                         or not _is_finite_number(rate) or rate < 0:
                     return False, \
                         "invalid neuron rate config; held"
-        reserved = self._reserved_totals(spec, model_id, now)
+        reserved = totals.reserved(spec, model_id)
         if model is not None:
             if model.rpd is not None and \
-                    self.used_today_model(spec, model_id, now) \
+                    totals.used_today_model(spec, model_id) \
                     + reserved["model_day"] >= model.rpd:
                 return False, (f"per-model daily quota "
                                f"{model.rpd} spent for {model_id}")
             if model.tokens_per_day is not None and \
-                    self.tokens_today_model(spec, model_id, now) \
+                    totals.tokens_today_model(spec, model_id) \
                     + reserved["model_tokens_day"] \
                     + max(est_tokens, 1) > model.tokens_per_day:
                 return False, "per-model daily token quota spent"
             if model.rpm is not None:
-                with self._lock:
-                    row = self._conn.execute(
-                        "SELECT COALESCE(SUM(CASE WHEN counted=1 THEN 1 ELSE 0 END),0) FROM"
-                        " router_usage WHERE provider=? AND model=?"
-                        " AND ts>?",
-                        (spec.id, model_id[:256] if isinstance(model_id, str) else "", now - 60.0)).fetchone()
-                if int(row[0]) + reserved["model_minute"] \
+                if totals.model_used_last_minute(
+                        spec, model_id) \
+                        + reserved["model_minute"] \
                         >= model.rpm:
                     return False, f"per-model rpm {model.rpm} reached"
         if q.neurons_per_day is not None and model is not None:
             est_neurons = (max(est_tokens, 500) / 1000.0
                            * model.neurons_per_1k_in
                            + 300 / 1000.0 * model.neurons_per_1k_out)
-            if self.neurons_used_today(spec, now) \
+            if totals.neurons_used_today(spec) \
                     + reserved["neurons"] + est_neurons \
                     > q.neurons_per_day:
                 return False, (f"Cloudflare Neuron budget "
                                f"{q.neurons_per_day}/day would be "
                                "exceeded")
         if q.rpm is not None and \
-                self.used_last_minute(spec, now) \
+                totals.used_last_minute(spec) \
                 + reserved["provider_minute"] >= q.rpm:
             return False, f"rpm limit {q.rpm} reached"
         if q.tpm is not None and \
-                self.tokens_last_minute(spec, now) \
+                totals.tokens_last_minute(spec) \
                 + reserved["tokens_minute"] \
                 + max(est_tokens, 1) > q.tpm:
             return False, f"tpm limit {q.tpm} would be exceeded"
         if q.rpd is not None:
-            used = self.used_today(spec, now) \
+            used = totals.used_today(spec) \
                 + reserved["provider_day"]
             if used >= q.rpd:
                 return False, (
@@ -508,12 +813,19 @@ class QuotaLedger:
                  now: Optional[float] = None,
                  model_id: str = "") -> float:
         """0 (plenty) .. 1 (spent), for routing score."""
+        return self._scarcity(
+            spec, now=now, model_id=model_id, totals=None)
+
+    def _scarcity(self, spec, *, now=None, model_id="",
+                  totals=None):
         now = _finite_now(now)
+        if totals is None:
+            totals = _LiveTotals(self, now)
         model = spec.model(model_id) if model_id else None
         if spec.quota.neurons_per_day is not None:
             if not _valid_quota(spec.quota.neurons_per_day):
                 return 1.0
-            used = self.neurons_used_today(spec, now)
+            used = totals.neurons_used_today(spec)
             if not _is_finite_number(used):
                 return 1.0
             return min(1.0, max(0.0, used
@@ -521,13 +833,13 @@ class QuotaLedger:
         if model is not None and model.rpd is not None:
             if not _valid_quota(model.rpd):
                 return 1.0
-            return min(1.0, max(0.0, self.used_today_model(
-                spec, model_id, now) / model.rpd))
+            return min(1.0, max(0.0, totals.used_today_model(
+                spec, model_id) / model.rpd))
         if spec.quota.rpd is None:
             return 0.0
         if not _valid_quota(spec.quota.rpd):
             return 1.0
-        return min(1.0, max(0.0, self.used_today(spec, now)
+        return min(1.0, max(0.0, totals.used_today(spec)
                             / spec.quota.rpd))
 
     def view(self, spec: ProviderSpec,
@@ -980,9 +1292,17 @@ class HealthStore:
         def _fold(v, cap, lower=False):
             if not isinstance(v, str):
                 return ""
-            text = "".join(
-                ch for ch in _ud.normalize("NFKC", v.strip())
-                if _ud.category(ch) != "Cf")
+            if v.isascii() and v == v.strip():
+                # NFKC is the identity on ASCII and no ASCII
+                # character is a format character: the fold
+                # is exact without per-character category
+                # checks (routing hot path, 39 folds/decision).
+                text = v
+            else:
+                text = "".join(
+                    ch for ch in _ud.normalize(
+                        "NFKC", v.strip())
+                    if _ud.category(ch) != "Cf")
             return (text.lower() if lower else text)[:cap]
         return (_fold(provider, 128, lower=True),
                 _fold(model, 256))

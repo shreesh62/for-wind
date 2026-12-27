@@ -131,11 +131,14 @@ def _windows_backend(title: str, body: str, app_id: str,
             ["powershell.exe", "-NoProfile", "-NonInteractive",
              "-ExecutionPolicy", "Bypass", "-Command", "-"],
             input=script, capture_output=True, text=True,
+            encoding="utf-8", errors="replace",
             timeout=timeout_s)
     except subprocess.TimeoutExpired:
         return False, "toast subprocess timed out"
     except OSError as exc:
-        return False, f"toast subprocess unavailable: {exc}"
+        from friday.exc_note import exc_note
+        return False, ("toast subprocess unavailable: "
+                       + exc_note(exc))
     if proc.returncode != 0:
         detail = (proc.stderr or proc.stdout or "").strip()
         return False, (

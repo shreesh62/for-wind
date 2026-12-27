@@ -1634,26 +1634,61 @@ class ProviderRegistry:
         without the templated setting."""
         try:
             self.base_url(provider_id)
-        except ProviderConfigError as exc:
-            return exc
-        except Exception:
-            # Other base-url refusals (override host/scheme
-            # guards, unknown provider) are config errors too;
-            # do not echo the configured value into status
-            # surfaces.
-            spec = self._providers.get(provider_id)
-            if spec is None:
-                return ProviderConfigError(
-                    "unknown_provider",
-                    "that provider is not configured; no "
-                    "request was sent",
-                    provider_id=str(provider_id))
-            return ProviderConfigError(
-                "invalid_base_url",
-                f"{spec.name} is not ready: its configured "
-                "endpoint URL was refused; no request was sent",
-                provider_id=provider_id)
+        except Exception as exc:
+            return self._config_error_for(provider_id, exc)
         return None
+
+    def _config_error_for(self, provider_id, exc):
+        if isinstance(exc, ProviderConfigError):
+            return exc
+        # Other base-url refusals (override host/scheme
+        # guards, unknown provider) are config errors too;
+        # do not echo the configured value into status
+        # surfaces.
+        spec = self._providers.get(provider_id)
+        if spec is None:
+            return ProviderConfigError(
+                "unknown_provider",
+                "that provider is not configured; no "
+                "request was sent",
+                provider_id=str(provider_id))
+        return ProviderConfigError(
+            "invalid_base_url",
+            f"{spec.name} is not ready: its configured "
+            "endpoint URL was refused; no request was sent",
+            provider_id=provider_id)
+
+    def gate(self, provider_id: str,
+             sensitivity: Sensitivity):
+        """(config_error, privacy_ok) from ONE base-url
+        resolution, for the per-decision routing loop.
+
+        config_error() + privacy_allows() + vault.has_key()
+        each re-resolved the endpoint URL (19 resolutions
+        per decision, suite7 routing flake).  This is the
+        same two verdicts computed over a single resolved
+        URL -- no gate is skipped or weakened, and nothing
+        is cached across decisions, so a settings change
+        still takes effect on the next route."""
+        if any(name in self.__dict__ for name in (
+                "config_error", "privacy_allows", "base_url")):
+            # An overridden check is the contract (a config
+            # check that explodes must fail closed, never be
+            # bypassed by the fused path): delegate to the
+            # separate verdicts, same order as routing.
+            error = self.config_error(provider_id)
+            if error is not None:
+                return error, False
+            return None, self.privacy_allows(
+                provider_id, sensitivity)
+        try:
+            resolved_url = self.base_url(provider_id)
+        except Exception as exc:
+            return self._config_error_for(provider_id, exc), \
+                False
+        return None, self.privacy_allows(
+            provider_id, sensitivity,
+            _resolved_url=resolved_url)
 
     def personal_allowed(self, provider_id: str) -> bool:
         """Explicit profile toggle allowing personal data to a
@@ -1690,7 +1725,9 @@ class ProviderRegistry:
             and _canon(provider_id) in names
 
     def privacy_allows(self, provider_id: str,
-                       sensitivity: Sensitivity) -> bool:
+                       sensitivity: Sensitivity,
+                       _resolved_url: Optional[str] = None
+                       ) -> bool:
         # String sensitivity ("secret" from a panel/API shape)
         # must parse or fail closed: identity checks against
         # the enum let "secret" fall through to personal
@@ -1718,7 +1755,8 @@ class ProviderRegistry:
                             field_name="trains_on_data")
         # Host-bound hard blocks, not id spelling (C-C9).
         try:
-            _resolved_url = self.base_url(provider_id)
+            if _resolved_url is None:
+                _resolved_url = self.base_url(provider_id)
             host = (urlparse(_resolved_url).hostname
                     or "").lower().rstrip(".")
         except Exception:

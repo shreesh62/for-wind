@@ -494,6 +494,7 @@
     <div class="row">
       <input id="repairError" aria-label="Paste an error to diagnose" placeholder="Paste an error to diagnose">
       <button id="repairBtn" class="ghost">Diagnose repair</button>
+      <button id="repairModelBtn" class="ghost">Ask model for repair patch</button>
     </div>
     <div id="opsOut" class="muted"></div>
   </section>
@@ -514,6 +515,7 @@
       <label for="voiceSpeed">Speed <input id="voiceSpeed" type="range" min="0.5" max="1.5" step="0.05" value="0.95"></label>
       <label for="voiceVolume">Volume <input id="voiceVolume" type="range" min="0" max="1" step="0.05" value="1"></label>
       <button id="voicePreview" class="ghost">Preview voice</button>
+      <button id="voicePreviewCancel" class="ghost">Stop preview</button>
       <button id="voiceSave" class="ghost">Save voice</button>
     </div>
   </section>
@@ -3099,6 +3101,12 @@ $("queueSync").onclick = () => runInto($("opsOut"), "Queue sync",
 $("repairBtn").onclick = () => runInto($("opsOut"), "Repair diagnosis",
   () => api("/api/panel/repair/propose", {method:"POST",
     body: JSON.stringify({error_text: $("repairError").value})}));
+/* Model lane: sends the redacted error + shown code files to the
+   configured free coder model; the patch still needs the test
+   gate (and exact approval when consequential) to promote. */
+$("repairModelBtn").onclick = () => runInto($("opsOut"), "Model repair",
+  () => api("/api/panel/repair/model-propose", {method:"POST",
+    body: JSON.stringify({error_text: $("repairError").value})}));
 /* --- voice model download: progress, cancel, resume --- */
 const DOWNLOAD_LABELS = {queued: "Waiting", downloading: "Downloading",
   installed: "Installed", already_present: "Already installed",
@@ -3384,6 +3392,24 @@ const voiceReq = () => ({voice: $("voicePick").value,
 $("voicePreview").onclick = () => runInto($("voiceOut"), "Voice preview",
   () => api("/api/panel/voice/preview",
     {method:"POST", body: JSON.stringify(voiceReq())}));
+// Cancel deliberately bypasses runInto: the preview request
+// stays in flight while audio plays, so runInto's per-region
+// busy guard would refuse the one click that must land. The
+// fenced preview then reports superseded/cancelled honestly.
+// Cancelling never enables listening.
+$("voicePreviewCancel").onclick = once(async () => {
+  try {
+    const r = await api("/api/panel/voice/preview/cancel",
+      {method:"POST"});
+    const msg = r.cancelled === true
+      ? "Voice preview stopped."
+      : "No voice preview was playing.";
+    showOutput($("voiceOut"), msg); announce(msg);
+  } catch (e) {
+    showOutput($("voiceOut"),
+      "Stop preview failed: " + e.message);
+    announce("Stop preview failed: " + e.message, true);
+  } });
 $("voiceSave").onclick = () => runInto($("voiceOut"), "Save voice",
   async () => { const r = await api("/api/panel/voice/settings",
     {method:"POST", body: JSON.stringify(voiceReq())});

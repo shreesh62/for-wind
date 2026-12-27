@@ -80,11 +80,19 @@ _FLAG_CLEAR_WORDS = (
     "no_error", "not_failed", "failure_free")
 
 
+_CANON_FIXED_RE = re.compile(r"[a-z0-9]+(?:_[a-z0-9]+)*")
+
+
 def canon(value) -> str:
     """Canonical verdict/key spelling: fullwidth, zero-width,
     camelCase and separator variants are one identity."""
     if not isinstance(value, str):
         return ""
+    if not value or _CANON_FIXED_RE.fullmatch(value):
+        # Already canonical (breaker states, lifecycle
+        # states, most keys on the routing hot path):
+        # NFKC/camel/separator folding is the identity here.
+        return value
     text = "".join(ch for ch in unicodedata.normalize("NFKC", value)
                    if unicodedata.category(ch) != "Cf")
     text = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", text)
