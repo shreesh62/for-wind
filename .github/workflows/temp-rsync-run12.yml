@@ -1,0 +1,40 @@
+name: temp-rsync-run12
+on:
+  push:
+    branches: [temp-run12-46ba73da]
+permissions:
+  contents: write
+jobs:
+  rsync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Exact rsync candidate zip onto this branch
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -f temp-upload/jarvis-candidate-46ba73da.zip
+          rm -rf /tmp/candidate && mkdir -p /tmp/candidate
+          unzip -q temp-upload/jarvis-candidate-46ba73da.zip -d /tmp/candidate
+          ROOT=/tmp/candidate
+          if [ ! -d "$ROOT/friday" ]; then
+            mapfile -t entries < <(find "$ROOT" -mindepth 1 -maxdepth 1)
+            if [ "${#entries[@]}" -eq 1 ] && [ -d "${entries[0]}" ]; then ROOT="${entries[0]}"; fi
+          fi
+          echo "Candidate root: $ROOT"
+          find "$ROOT" -mindepth 1 -maxdepth 1 -printf '%f\n' | sort
+          test -d "$ROOT/friday"
+          test -d "$ROOT/tests"
+          test -f "$ROOT/.github/workflows/windows-proof.yml"
+          count=$(find "$ROOT" -type f | wc -l)
+          echo "Candidate files: $count"
+          test "$count" -gt 100
+          rsync -a --delete --exclude='.git/' "$ROOT"/ ./
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git status --short
+          git diff --cached --stat
+          if git diff --cached --quiet; then echo "No changes"; exit 1; fi
+          git commit -m "temp exact rsync run12"
+          git push origin HEAD:temp-run12-46ba73da
