@@ -99,12 +99,26 @@ def kill_blocked(panel) -> bool:
 
 
 def kill_state(panel) -> Optional[bool]:
-    """True tripped / False clear / None unknown."""
-    if kill_tripped(panel):
-        return True
-    if kill_unknown(panel):
+    """True tripped / False clear / None unknown.
+
+    One read of the switch (run17): ``tripped`` may stat the
+    durable marker file, and health/execution gates call this
+    on hot paths -- composing kill_tripped()+kill_unknown()
+    read it twice per call, and health then repeated it via
+    daemon.state(), for eight filesystem stats per probe.
+    """
+    try:
+        switch = _switch(panel)
+        if switch is None:
+            return None
+        value = getattr(switch, "tripped", None)
+    except Exception as exc:
+        log.warning("kill state unreadable (%s)",
+                    type(exc).__name__)
         return None
-    return False
+    if type(value) is not bool:
+        return None
+    return value
 
 
 def kill_value_blocked(value, *, unwired_clear: bool = True,
@@ -164,9 +178,10 @@ def kill_switch_blocked(switch,
 
 def execution_block_reason(panel) -> str:
     """Why an execution-bearing route must not run, or ""."""
-    if kill_tripped(panel):
+    state = kill_state(panel)
+    if state is True:
         return "kill switch is tripped"
-    if kill_unknown(panel):
+    if state is None:
         return "kill switch state is unknown; not executing"
     try:
         paused_unknown = type(

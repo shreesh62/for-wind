@@ -8193,16 +8193,23 @@ def build_router(ctx, auth) -> APIRouter:
 
     @router.post("/jobs/run-due", dependencies=[Depends(auth)])
     async def run_due_jobs() -> dict:
-        _blocked = _execution_block_reason(panel)
-        if _paused(panel) or _blocked:
-            return {"results": [], "detail":
-                    _blocked or
-                    "paused/killed: scheduled work held"}
+        def _run_due_sync() -> dict:
+            # Governance reads too (run17): the kill marker
+            # stat on the event loop is synchronous filesystem
+            # work before the offload, and health queued
+            # behind it on a loaded Windows box.  Checking in
+            # the threadpool is also closer to execution.
+            _blocked = _execution_block_reason(panel)
+            if _paused(panel) or _blocked:
+                return {"results": [], "detail":
+                        _blocked or
+                        "paused/killed: scheduled work held"}
+            return {"results": panel.scheduler.run_due()}
+
         # Job runners do real (blocking) work; never on the
         # event loop, or health/panel stall behind one job.
         from starlette.concurrency import run_in_threadpool
-        return {"results": await run_in_threadpool(
-            panel.scheduler.run_due)}
+        return await run_in_threadpool(_run_due_sync)
 
     @router.get("/notifications", dependencies=[Depends(auth)])
     def list_notifications(limit: int = 50) -> dict:
@@ -8448,15 +8455,19 @@ def build_router(ctx, auth) -> APIRouter:
 
     @router.post("/queue/sync", dependencies=[Depends(auth)])
     async def queue_sync() -> dict:
-        _blocked = _execution_block_reason(panel)
-        if _blocked:
-            raise HTTPException(409, _blocked)
-        if panel.cloud_client is None:
-            return {"sync": {"status": "not_configured",
-                             "detail": "enable the cloud queue and "
-                             "set cloud.queue_url + queue secret "
-                             "first; tasks stay safely local"}}
         def _sync_and_claim() -> dict:
+            # Governance/config reads in the threadpool too
+            # (run17): no synchronous filesystem/settings work
+            # on the event loop before the offload.
+            _blocked = _execution_block_reason(panel)
+            if _blocked:
+                raise HTTPException(409, _blocked)
+            if panel.cloud_client is None:
+                return {"sync": {"status": "not_configured",
+                                 "detail": "enable the cloud queue "
+                                 "and set cloud.queue_url + queue "
+                                 "secret first; tasks stay safely "
+                                 "local"}}
             # Network sync (20s transport timeout) + claiming
             # GUI tasks is blocking work: threadpool, never the
             # event loop (health stalled 2.7s behind a 3s sync).
@@ -9548,28 +9559,31 @@ def build_router(ctx, auth) -> APIRouter:
 
     @router.post("/repair/propose", dependencies=[Depends(auth)])
     async def repair_propose(req: RepairPropose) -> dict:
-        if _kill_blocked(panel):
-            raise HTTPException(409, "kill switch is tripped")
-        if not _setting_bool(panel.profile.settings or {},
-                             "repair.enabled", default=True):
-            raise HTTPException(
-                409, "self-repair is off (repair.enabled)")
-        if req.files:
-            total_chars = 0
-            for path, content in req.files.items():
-                if len(path) > 300 or (
-                        content is not None
-                        and not isinstance(content, str)):
-                    raise HTTPException(
-                        422, "repair files must map short "
-                             "relative paths to text")
-                total_chars += len(content or "")
-            if total_chars > 500000:
-                raise HTTPException(
-                    422, "repair patch is too large")
-        _prune_repair_pending(panel)
-
         def _propose_sync() -> dict:
+            # Kill/settings/validation/prune in the threadpool
+            # too (run17): the async handler itself must do no
+            # synchronous work health can queue behind.
+            if _kill_blocked(panel):
+                raise HTTPException(
+                    409, "kill switch is tripped")
+            if not _setting_bool(panel.profile.settings or {},
+                                 "repair.enabled", default=True):
+                raise HTTPException(
+                    409, "self-repair is off (repair.enabled)")
+            if req.files:
+                total_chars = 0
+                for path, content in req.files.items():
+                    if len(path) > 300 or (
+                            content is not None
+                            and not isinstance(content, str)):
+                        raise HTTPException(
+                            422, "repair files must map short "
+                                 "relative paths to text")
+                    total_chars += len(content or "")
+                if total_chars > 500000:
+                    raise HTTPException(
+                        422, "repair patch is too large")
+            _prune_repair_pending(panel)
             # Diagnosis + proof-gated pipeline runs pytest in
             # an isolated copy: blocking subprocess work that
             # must never stall the event loop / health checks.
@@ -9603,22 +9617,22 @@ def build_router(ctx, auth) -> APIRouter:
         # bounded diff from redacted context, the existing
         # pipeline tests/promotes or holds for exact approval.
         # Generation alone never writes the source tree.
-        if _kill_blocked(panel):
-            raise HTTPException(409, "kill switch is tripped")
-        settings = panel.profile.settings or {}
-        if not _setting_bool(settings, "repair.enabled",
-                             default=True):
-            raise HTTPException(
-                409, "self-repair is off (repair.enabled)")
-        if not _setting_bool(settings,
-                             "repair.model_lane_enabled",
-                             default=True):
-            raise HTTPException(
-                409, "model repair lane is off "
-                     "(repair.model_lane_enabled)")
-        _prune_repair_pending(panel)
-
         def _model_sync() -> dict:
+            if _kill_blocked(panel):
+                raise HTTPException(
+                    409, "kill switch is tripped")
+            settings = panel.profile.settings or {}
+            if not _setting_bool(settings, "repair.enabled",
+                                 default=True):
+                raise HTTPException(
+                    409, "self-repair is off (repair.enabled)")
+            if not _setting_bool(settings,
+                                 "repair.model_lane_enabled",
+                                 default=True):
+                raise HTTPException(
+                    409, "model repair lane is off "
+                         "(repair.model_lane_enabled)")
+            _prune_repair_pending(panel)
             from friday.repair import run_model_repair
             adapter = getattr(panel, "router_adapter", None)
             complete = None
@@ -9665,16 +9679,18 @@ def build_router(ctx, auth) -> APIRouter:
     @router.post("/repair/rollback/{snapshot_id}",
                  dependencies=[Depends(auth)])
     async def repair_rollback(snapshot_id: str) -> dict:
-        if not _setting_bool(panel.profile.settings or {},
-                             "repair.enabled", default=True):
-            raise HTTPException(
-                409, "self-repair is off (repair.enabled)")
-        _blocked = _execution_block_reason(panel)
-        if _blocked:
-            raise HTTPException(409, _blocked)
+        def _rollback_sync():
+            if not _setting_bool(panel.profile.settings or {},
+                                 "repair.enabled", default=True):
+                raise HTTPException(
+                    409, "self-repair is off (repair.enabled)")
+            _blocked = _execution_block_reason(panel)
+            if _blocked:
+                raise HTTPException(409, _blocked)
+            return panel.repair.rollback(snapshot_id)
+
         from starlette.concurrency import run_in_threadpool
-        ok = await run_in_threadpool(
-            panel.repair.rollback, snapshot_id)
+        ok = await run_in_threadpool(_rollback_sync)
         if ok is not True:
             raise HTTPException(
                 404, "no such repair snapshot (or rollback "

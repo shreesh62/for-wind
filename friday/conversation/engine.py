@@ -537,6 +537,161 @@ class ConversationEngine:
     def _fmt_ts(self, ts, fmt="%a %d %b, %I:%M %p") -> str:
         return datetime.fromtimestamp(ts, self._tz()).strftime(fmt)
 
+    def _job_occurs_on(self, job, want) -> bool:
+        """Whether a job's schedule includes profile-zone date
+        ``want`` (run17).
+
+        A day-scoped list ("aaj ka schedule") is about the
+        recurrence pattern for that date, not only the next
+        firing: a daily 22:00 job asked about at 22:30 has its
+        next run tomorrow, but it is still today's daily job,
+        and asked about before 22:00 it is also tomorrow's.
+        Matching only ``next_run``'s date made recurring jobs
+        vanish from day lists for half of every cycle.  One-shot
+        and terminal jobs keep exact next/run date semantics;
+        ends_at/max_runs bounds still exclude occurrences the
+        scheduler would never fire.
+        """
+        profile_tz = self._tz()
+        kind = getattr(job, "kind", "")
+        next_run = getattr(job, "next_run", None)
+        if getattr(job, "status", "") in ("cancelled", "done") \
+                or kind in ("once", "watch_file"):
+            stamp = next_run or getattr(job, "run_at", None)
+            return bool(stamp) and datetime.fromtimestamp(
+                stamp, profile_tz).date() == want
+        ends_at = getattr(job, "ends_at", None)
+        max_runs = getattr(job, "max_runs", None)
+        runs_done = getattr(job, "runs_done", 0)
+        if not isinstance(runs_done, int) \
+                or isinstance(runs_done, bool) or runs_done < 0:
+            runs_done = 0
+
+        def _within_bounds(occurrence, steps_after_next):
+            if isinstance(ends_at, (int, float)) \
+                    and not isinstance(ends_at, bool) \
+                    and occurrence > float(ends_at):
+                return False
+            # next_run is firing runs_done+1; an occurrence
+            # ``steps`` firings later is runs_done+steps+1 and
+            # must not exceed the cap.
+            if isinstance(max_runs, int) \
+                    and not isinstance(max_runs, bool) \
+                    and steps_after_next > 0 \
+                    and runs_done + steps_after_next >= max_runs:
+                return False
+            return True
+
+        if kind == "interval":
+            interval = getattr(job, "interval_seconds", None)
+            if not next_run or not isinstance(
+                    interval, (int, float)) \
+                    or isinstance(interval, bool) \
+                    or interval <= 0:
+                return False
+            day_start = datetime(
+                want.year, want.month, want.day,
+                tzinfo=profile_tz).timestamp()
+            day_end = day_start + 86400
+            # First phase occurrence at/after local midnight
+            # (and creation: phase times before the job
+            # existed never fired, but later ones that day
+            # do): occurrences are next_run + k*interval.
+            import math as _math
+            created = getattr(job, "created_at", None)
+            lower = day_start
+            if isinstance(created, (int, float)) \
+                    and not isinstance(created, bool):
+                lower = max(lower, float(created))
+            k = _math.ceil((lower - float(next_run))
+                           / float(interval))
+            occurrence = float(next_run) + k * float(interval)
+            return day_start <= occurrence < day_end \
+                and _within_bounds(occurrence, max(0, k))
+        if kind not in ("daily", "weekly", "monthly", "yearly"):
+            return bool(next_run) and datetime.fromtimestamp(
+                next_run, profile_tz).date() == want
+        match = re.fullmatch(
+            r"([0-9]{1,2}):([0-9]{1,2})",
+            getattr(job, "daily_time", "") or "")
+        if not match:
+            return bool(next_run) and datetime.fromtimestamp(
+                next_run, profile_tz).date() == want
+        hour, minute = int(match.group(1)), int(match.group(2))
+        if hour > 23 or minute > 59:
+            return False
+        try:
+            from friday.brain.scheduler import _tz as _job_tz
+            job_tz = _job_tz(getattr(job, "tz_name", "") or None) \
+                or profile_tz
+        except Exception as exc:
+            # Corrupt zone: never guess a shifted occurrence.
+            logger.warning(
+                "job timezone unreadable (%s); day scope "
+                "falls back to next_run date",
+                type(exc).__name__)
+            return bool(next_run) and datetime.fromtimestamp(
+                next_run, profile_tz).date() == want
+        import calendar as _calendar
+        created = getattr(job, "created_at", None)
+        for shift in range(-2, 3):
+            candidate = want + timedelta(days=shift)
+            if kind == "weekly" and candidate.weekday() != \
+                    getattr(job, "weekday", None):
+                continue
+            if kind == "monthly":
+                month_day = getattr(job, "month_day", None)
+                if not isinstance(month_day, int) \
+                        or candidate.day != min(
+                            month_day,
+                            _calendar.monthrange(
+                                candidate.year,
+                                candidate.month)[1]):
+                    continue
+            if kind == "yearly":
+                month_day = getattr(job, "month_day", None)
+                if candidate.month != getattr(job, "month", None) \
+                        or not isinstance(month_day, int) \
+                        or candidate.day != min(
+                            month_day,
+                            _calendar.monthrange(
+                                candidate.year,
+                                candidate.month)[1]):
+                    continue
+            occurrence_dt = datetime(
+                candidate.year, candidate.month, candidate.day,
+                hour, minute, tzinfo=job_tz)
+            if occurrence_dt.astimezone(profile_tz).date() != want:
+                continue
+            occurrence = occurrence_dt.timestamp()
+            # A pattern created today still belongs to today's
+            # schedule even if today's time already passed;
+            # a date before the job existed does not.
+            if isinstance(created, (int, float)) \
+                    and occurrence < float(created) \
+                    and want < datetime.fromtimestamp(
+                        float(created), profile_tz).date():
+                continue
+            steps = 0
+            if next_run and occurrence > float(next_run):
+                delta = occurrence - float(next_run)
+                period = {"daily": 86400, "weekly": 604800}.get(
+                    kind)
+                if period:
+                    steps = round(delta / period)
+                elif kind == "monthly":
+                    nxt = datetime.fromtimestamp(
+                        float(next_run), job_tz)
+                    steps = (candidate.year - nxt.year) * 12 \
+                        + candidate.month - nxt.month
+                else:
+                    nxt = datetime.fromtimestamp(
+                        float(next_run), job_tz)
+                    steps = candidate.year - nxt.year
+            if _within_bounds(occurrence, max(0, steps)):
+                return True
+        return False
+
     def _parse(self, text):
         return parse(text, now=self.clock(), tz=self._tz_name())
 
@@ -9099,15 +9254,17 @@ class ConversationEngine:
 
             jobs = [j for j in jobs if _in_part321(j)]
         if parsed.slots.get("day_offset") is not None:
-            # Day-scoped list (crazy154): exact next_run
-            # date in the profile zone, never every job.
+            # Day-scoped list (crazy154, run17): jobs whose
+            # schedule includes that profile-zone date.  For
+            # recurring jobs that is the recurrence occurrence
+            # on the date (daily 22:00 is today's job even
+            # after 22:00, when next_run is tomorrow), never
+            # every job.
             _want154 = (datetime.fromtimestamp(
                 self.clock(), self._tz()).date()
                 + timedelta(days=int(parsed.slots["day_offset"])))
-            jobs = [j for j in jobs if j.next_run
-                    and datetime.fromtimestamp(
-                        j.next_run, self._tz()).date()
-                    == _want154]
+            jobs = [j for j in jobs
+                    if self._job_occurs_on(j, _want154)]
             if not jobs:
                 _noun154 = {"alarm": "alarm",
                             "timer": "timer",

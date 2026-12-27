@@ -198,9 +198,23 @@ def _health(ctx):
                     and getattr(daemon, "running", False)
                     is True):
             degraded = True
+        # daemon.state() == "unknown" without re-reading it
+        # (run17): kill unknown already returned above, so
+        # the only remaining unknown is daemon/panel pause
+        # divergence.  state() re-read the kill marker and
+        # pause flags health had just read; on a loaded
+        # Windows box that duplicate filesystem work is
+        # exactly what a liveness probe must not do.
         try:
-            if daemon.state() == "unknown":
-                return "unknown", True
+            # A daemon double without a paused field makes no
+            # pause claim to diverge from; a real daemon
+            # always carries one (corrupt None included).
+            if hasattr(daemon, "paused"):
+                daemon_paused = getattr(daemon, "paused", None)
+                if type(daemon_paused) is not bool \
+                        or daemon_paused is not getattr(
+                            panel, "paused", None):
+                    return "unknown", True
         except Exception:  # noqa: BLE001 - health never 500s
             degraded = True
     if degraded:
