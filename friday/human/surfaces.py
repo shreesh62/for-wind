@@ -22143,13 +22143,22 @@ class DesktopSurface:
         """
         import json as _json
         import time as _time
-        from friday.human.realtime import GoalPolicy, RealtimeLoop
+        from friday.human.realtime import (
+            GoalPolicy, RealtimeLoop, RecordingBackend)
         try:
             cfg = _json.loads(spec or "{}")
-        except ValueError:
-            cfg = {}
+        except ValueError as exc:
+            _record_error(self, "last_realtime_error",
+                          "realtime_task spec", exc)
+            raise SurfaceUnavailable(
+                "realtime spec is not valid JSON") from exc
         if not isinstance(cfg, dict):
-            cfg = {}
+            _record_error(
+                self, "last_realtime_error",
+                "realtime_task spec",
+                ValueError("spec is not an object"))
+            raise SurfaceUnavailable(
+                "realtime spec is not an object")
         deadline = cfg.get("deadline_s", 60)
         deadline = float(deadline) if isinstance(
             deadline, (int, float)) and not isinstance(
@@ -22197,24 +22206,31 @@ class DesktopSurface:
 
         surface = self
 
-        class _Backend:
+        class _Backend(RecordingBackend):
+            # Records every delivered input (held-key state,
+            # event trail) while delivering for real.
             def key_down(self, key):
+                super().key_down(key)
                 surface.key_down(key)
 
             def key_up(self, key):
+                super().key_up(key)
                 surface.key_up(key)
 
             def move(self, x, y):
+                super().move(x, y)
                 from friday.motor.executor import (
                     Win32PointerBackend)
                 Win32PointerBackend().move(x, y)
 
             def button_down(self, button="left"):
+                super().button_down(button)
                 from friday.motor.executor import (
                     Win32PointerBackend)
                 Win32PointerBackend().button_down(button)
 
             def button_up(self, button="left"):
+                super().button_up(button)
                 from friday.motor.executor import (
                     Win32PointerBackend)
                 Win32PointerBackend().button_up(button)

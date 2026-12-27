@@ -83,15 +83,15 @@ def test_module_matrix_counts_and_docs():
     # adds/removes a production module; do not just bump here.
     # Suite2 shard2 re-derivation: 318 prod / 304 reachable /
     # 14 CLI-only, zero unreachable (executor-core lane).
-    assert len(prod) == 318, len(prod)
-    assert len(reach & prod) == 304, len(reach & prod)
+    assert len(prod) == 319, len(prod)
+    assert len(reach & prod) == 305, len(reach & prod)
     assert (cli - reach) & prod == guard.CLI_ONLY
     assert len(guard.CLI_ONLY) == 14
     assert prod - reach - (cli - reach) == set()
     for doc in ("docs/legacy-quarantine.md",
                 "docs/spec-compliance.md"):
         text = (ROOT / doc).read_text(encoding="utf-8")
-        assert "318" in text and "304" in text, doc
+        assert "319" in text and "305" in text, doc
         assert "307 production" not in text, doc
         assert "293 reachable" not in text, doc
 

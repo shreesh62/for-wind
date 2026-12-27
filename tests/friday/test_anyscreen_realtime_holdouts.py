@@ -524,3 +524,15 @@ def test_realtime_task_background_lane_refused():
         [RoutineStep("realtime", "the dynamic screen")],
         lane="background")
     assert not result.ok  # realtime input is foreground, labelled
+
+
+def test_realtime_task_malformed_spec_fails_closed():
+    # Suite6: malformed spec must not silently run on
+    # defaults; typed error recorded, nothing delivered.
+    from friday.human.surfaces import (
+        DesktopSurface, SurfaceUnavailable)
+    surf = DesktopSurface.__new__(DesktopSurface)
+    for bad in ("{not json", "[1,2]", '"text"'):
+        with pytest.raises(SurfaceUnavailable):
+            surf.realtime_task("keep up", bad)
+        assert "realtime_task spec" in surf.last_realtime_error
