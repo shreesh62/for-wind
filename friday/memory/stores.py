@@ -590,9 +590,13 @@ class JSONFileStore(MemoryStore):
         self._path.parent.mkdir(parents=True, exist_ok=True)
         data = [self._row(e) for e in self._entries]
         from friday.atomic_io import write_text_atomic
+        # Compact separators: the whole file is rewritten on
+        # every store (atomicity), and indent=2 inflated both
+        # serialisation and bytes written by ~30% at 5,000
+        # entries.  Same JSON value; _load parses either.
         write_text_atomic(
             self._path,
-            json.dumps(data, indent=2, ensure_ascii=False,
-                       allow_nan=False),
+            json.dumps(data, separators=(",", ":"),
+                       ensure_ascii=False, allow_nan=False),
             mode=0o600)
         self._signature = self._file_signature()

@@ -313,8 +313,13 @@ class GoalPlanner:
                             "past successes")
 
         heuristic = self._heuristic(goal, toggle, privacy)
-        if heuristic is not None:
+        if heuristic is not None and not (
+                not heuristic.steps and heuristic.needs_model):
             return heuristic
+        # An explicit needs_model decline (ambiguous dynamic-
+        # screen goal) goes to the model, never to the desktop
+        # routines below: they would misplan it as an app open.
+        _declined_needs_model = heuristic is not None
 
         # Basic desktop/media/app routines next: commands the
         # clause grammar does not parse (open downloads folder,
@@ -326,15 +331,18 @@ class GoalPlanner:
         # (volume level targets, Spotify ctrl+k search, Notepad
         # write+save); the panel command path runs these desktop
         # routines directly for the basic shapes.
-        from friday.human.desktop_routines import \
-            match_desktop_command
-        desktop = match_desktop_command(
-            goal, preferred_apps=self.preferred_apps)
-        if desktop is not None and getattr(desktop, "steps", None):
-            return Plan(goal, desktop.toggle,
-                        list(desktop.steps),
-                        "fastpath", privacy,
-                        f"deterministic routine: {desktop.routine}")
+        if not _declined_needs_model:
+            from friday.human.desktop_routines import \
+                match_desktop_command
+            desktop = match_desktop_command(
+                goal, preferred_apps=self.preferred_apps)
+            if desktop is not None and getattr(
+                    desktop, "steps", None):
+                return Plan(goal, desktop.toggle,
+                            list(desktop.steps),
+                            "fastpath", privacy,
+                            f"deterministic routine: "
+                            f"{desktop.routine}")
 
         if self.privacy_router is None:
             return Plan(goal, toggle, [], "none", privacy,
@@ -854,6 +862,28 @@ class GoalPlanner:
                       flags=re.IGNORECASE)
         if not text:
             return None
+        # Continuous dynamic-screen goals compile to one
+        # realtime step (foreground, bounded, won-only ok);
+        # ambiguous ones decline to the model instead of
+        # fabricating a step or falling into an app open.
+        # Static/compound goals return None here and the
+        # clause grammar below owns them unchanged.
+        from friday.brain.realtime_grammar import (
+            AmbiguousRealtime, parse_realtime_goal,
+            realtime_step)
+        _rt = parse_realtime_goal(text)
+        if isinstance(_rt, AmbiguousRealtime):
+            return Plan(goal, toggle, [], "none", privacy,
+                        _rt.reason, needs_model=True)
+        if _rt is not None:
+            _step = realtime_step(text, _rt)
+            if _step is None:
+                return Plan(goal, toggle, [], "none", privacy,
+                            "dynamic-screen goal did not "
+                            "compile to a valid realtime spec",
+                            needs_model=True)
+            return Plan(goal, "system_control", [_step],
+                        "heuristic", privacy, _rt.rationale)
         planned = _plan_goal(text, preferred_apps=self.preferred_apps)
         if planned is None:
             # Direct site visit (pre-existing heuristic). A negated
@@ -1196,6 +1226,23 @@ class GoalPlanner:
             "is the folder; confirm_empty_cleanup applies "
             "the previewed cleanup (approval-gated, no "
             "spec); "
+            "realtime is only for a continuous dynamic screen "
+            "(keep a body centred, dodge hazards, catch/intercept "
+            "moving targets, press when a marker is in a zone, "
+            "follow a moving target, keep reacting until a "
+            "condition), never for a static task: one realtime "
+            "step, target is the goal text naming the "
+            "targets/hazards/timing, text is JSON "
+            "{\"deadline_s\": 1-600, \"expect\": observable "
+            "goal-reached text, \"self_label\": body label, "
+            "\"targets\": [labels from the goal], "
+            "\"hazards\": [labels from the goal], "
+            "\"timing\": {\"marker\": label, \"zone\": "
+            "label, \"key\": key}, \"lane\": "
+            "\"foreground\"} with at least one of "
+            "targets/hazards/self_label/timing derived from the "
+            "goal; background realtime and approval/evidence "
+            "claims in a step are refused; "
             "key targets are chords like ctrl+s or enter; open "
             "targets are URLs, single-token app ids (calc, "
             "mspaint, explorer, notepad, spotify, brave) or local "
@@ -1247,6 +1294,17 @@ class GoalPlanner:
         for raw_idx, raw in enumerate(raw_steps):
             if not isinstance(raw, dict):
                 continue
+            # A gate/verdict claim key in model JSON refuses
+            # the whole plan: dropping it silently would launder
+            # a bypass attempt into a clean-looking step.
+            from friday.human.executor_core import (
+                is_bypass_claim_name)
+            if any(isinstance(k, str)
+                   and _canon(k) not in (
+                       "action", "target", "text", "expect")
+                   and is_bypass_claim_name(k)
+                   for k in raw):
+                return [], ""
             raw = {_canon(k): v for k, v in raw.items()
                    if isinstance(k, str)}
             action = as_text(raw.get("action", ""), 40)
@@ -1330,6 +1388,23 @@ class GoalPlanner:
                     action, target, text_val)
                 if kwargs is None:
                     continue
+            if action == "realtime":
+                # Same spec validator as grammar/executor-core,
+                # plus a model-specific fence: at least one of
+                # targets/hazards/self_label/timing must be
+                # derived from the goal, so a bare deadline-only
+                # realtime step cannot seize the foreground for
+                # a static task. One realtime step per plan.
+                from friday.human.realtime import (
+                    validate_realtime_spec)
+                cfg, spec_err = validate_realtime_spec(
+                    target, text_val)
+                if spec_err or not (
+                        cfg["targets"] or cfg["hazards"]
+                        or cfg["self_label"] or cfg["timing"]):
+                    continue
+                if any(s.action == "realtime" for s in steps):
+                    return [], ""
             if action in ("create_folder", "rename_file",
                           "copy_file", "move_file",
                           "delete_file"):
@@ -1564,7 +1639,9 @@ def _steps_toggle(steps) -> str:
             if _TOGGLE_RANK_EARLY.get("files", 0) > \
                     _TOGGLE_RANK_EARLY.get(best, 0):
                 best = "files"
-        if step.action == "settings_toggle":
+        if step.action in ("settings_toggle", "realtime"):
+            # Realtime is foreground synthetic input: it gates
+            # under system_control, never the browser default.
             if _TOGGLE_RANK_EARLY.get("system_control", 0) > \
                     _TOGGLE_RANK_EARLY.get(best, 0):
                 best = "system_control"

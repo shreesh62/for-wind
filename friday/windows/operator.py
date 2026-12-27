@@ -14,6 +14,7 @@ from dataclasses import dataclass, field
 from typing import Callable, Dict, List, Optional
 
 from friday.exc_note import exc_note
+from friday.kill_control import kill_switch_blocked
 from friday.human.executor import KillSwitch
 from friday.secrets_text import redact as _redact
 from friday.windows.matrix import (
@@ -104,7 +105,7 @@ class WindowsOperator:
         # Corrupt background_only is restrictive (background
         # only), never permission to steal foreground.
         background_only = background_only is not False
-        if getattr(self.kill_switch, "tripped", True) is not False:
+        if kill_switch_blocked(self.kill_switch):
             return WindowsTaskResult(
                 goal, False, evidence="kill switch engaged; stopped")
         try:
@@ -154,8 +155,8 @@ class WindowsOperator:
                         # announcement itself fails, the
                         # foreground attempt does not run.
                         self.announce("using foreground input")
-                        if getattr(self.kill_switch, "tripped",
-                                   True) is not False:
+                        if kill_switch_blocked(
+                                self.kill_switch):
                             raise RuntimeError(
                                 "kill switch engaged")
                         return fn()
@@ -172,8 +173,8 @@ class WindowsOperator:
         result: LadderResult = walk_ladder(
             wrapped,
             human_lane=getattr(route, "human_lane", None),
-            should_stop=lambda: getattr(
-                self.kill_switch, "tripped", True) is not False)
+            should_stop=lambda: kill_switch_blocked(
+                self.kill_switch))
         result_ok = getattr(result, "ok", None) is True
         result_attempts = getattr(result, "attempts", [])
         if not isinstance(result_attempts, (list, tuple)):
@@ -187,7 +188,7 @@ class WindowsOperator:
         result_evidence = _redact(result_evidence)[:1000]
         result_rung = getattr(result, "rung", None)
         result_lane = getattr(result, "human_lane", None)
-        if getattr(self.kill_switch, "tripped", True) is not False:
+        if kill_switch_blocked(self.kill_switch):
             # Kill engaged during the task: even a claimed-ok
             # ladder result is not reported as success.
             return WindowsTaskResult(

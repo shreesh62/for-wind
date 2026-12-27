@@ -408,6 +408,17 @@ def bypass_claim(step, allow_confidence=False, human=False):
     return None
 
 
+def is_bypass_claim_name(name) -> bool:
+    """True when a field name asserts a gate/verdict claim.
+
+    Public fence for lanes that receive steps as raw dicts
+    (model planner JSON): a claim key there must refuse the
+    plan, not be silently dropped on the way to a RoutineStep
+    that then looks clean."""
+    _names, claims, exempt = _claim_sets(False, True)
+    return _is_claim_name(name, claims, exempt)
+
+
 def validate_capability_steps(steps, source="planner",
                               max_steps=MAX_STEPS):
     """(list|None, error): legacy capability-lane fence.
@@ -480,6 +491,17 @@ def validate_plan(steps, source="planner"):
                 return None, f"step {field_name} must be text"
             if len(value) > cap:
                 return None, f"step {field_name} is too large"
+        if step.action == "realtime":
+            # One spec validator for every lane: a realtime
+            # step with no goal text, an unbounded deadline, a
+            # background lane or claim keys inside its spec is
+            # refused here, before any surface sees it.
+            from friday.human.realtime import \
+                validate_realtime_spec
+            _cfg, err = validate_realtime_spec(
+                step.target, step.text)
+            if err:
+                return None, err
     return list(steps), ""
 
 

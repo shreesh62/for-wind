@@ -7685,14 +7685,12 @@ class ConversationEngine:
         return result
 
     def _killed(self) -> bool:
-        # Corrupt/missing kill state is unknown, never
-        # "not killed" (and never a crash out of handle()).
-        if not hasattr(self.panel, "kill"):
-            return True
-        kill = self.panel.kill
-        if kill is None:
-            return False  # explicitly no kill switch installed
-        return getattr(kill, "tripped", None) is not False
+        # Canonical strict reading (friday.kill_control):
+        # corrupt/missing kill state (including kill=None on
+        # a panel, which always wires a switch) is blocked,
+        # never "not killed", matching the panel/daemon.
+        from friday.kill_control import kill_blocked
+        return kill_blocked(self.panel)
 
     def _paused(self) -> bool:
         daemon = getattr(self.panel, "daemon", None)
@@ -7928,6 +7926,7 @@ class ConversationEngine:
         # Kill mid-compound stops remaining clauses too.
         self._bump_control_epoch(session, "cancel")
         daemon = getattr(self.panel, "daemon", None)
+        _durable_note = ""
         if daemon is not None:
             _status = daemon.kill(source="conversation")
             if isinstance(_status, dict) and \
@@ -7938,11 +7937,18 @@ class ConversationEngine:
                     "Kill confirm nahi hua; state unknown hai.",
                     status="unknown", killed=None)
         else:
-            self.panel.kill.trip()
-            for task in self.panel.tasks.values():
-                if task.status in ("queued", "running",
-                                   "waiting_approval"):
-                    task.status = "killed"
+            # No daemon: canonical kill, not the old partial
+            # copy (trip + three task states, no progress /
+            # persist / orb / cursor / voice / preview).
+            from friday.kill_control import trip_kill
+            verdict = trip_kill(self.panel)
+            if verdict.get("detail"):
+                _durable_note = " " + verdict["detail"] + "."
+            if not verdict["tripped"]:
+                return self._out(
+                    "kill",
+                    "Kill confirm nahi hua; state unknown hai.",
+                    status="unknown", killed=None)
         # Kill-first compound (crazy359): "kill kar pan
         # gaana vajav" tripped the switch and silently
         # dropped the sibling.  Like pause-first, the
@@ -7963,7 +7969,7 @@ class ConversationEngine:
         return self._out("kill",
                          "Kill switch tripped. Everything stopped. "
                          "Say 'reset kill switch' when ready."
-                         + _note,
+                         + _durable_note + _note,
                          killed=True)
 
     def _do_kill_reset(self, parsed, *, session, original):
@@ -7972,7 +7978,8 @@ class ConversationEngine:
             if daemon is not None:
                 daemon.reset_kill(source="conversation")
             else:
-                self.panel.kill.reset()
+                from friday.kill_control import reset_kill
+                reset_kill(self.panel)
             if self._killed():
                 return self._out(
                     "kill_reset",

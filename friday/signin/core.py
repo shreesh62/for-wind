@@ -1606,10 +1606,10 @@ class SignInExecutor:
     def _gate(self, spec: Optional[ServiceSpec], approved: bool,
               result: SignInResult) -> bool:
         toggle = spec.toggle if spec else "browser"
-        # Only exactly False is "not tripped"; a corrupt/missing
-        # kill flag fails closed.
-        if self.kill is not None and getattr(
-                self.kill, "tripped", None) is not False:
+        # Canonical: only exactly False is "not tripped";
+        # corrupt kill flag fails closed (unwired clear).
+        from friday.kill_control import kill_value_blocked
+        if kill_value_blocked(self.kill):
             result.status = "killed"
             result.detail = "kill switch is tripped"
             return False

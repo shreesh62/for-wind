@@ -4309,9 +4309,9 @@ class TerminalRunner:
         """Unknown kill-switch state reads tripped: a command
         must never run because the stop check crashed."""
         try:
-            # Only an exact False is "not tripped": a corrupt
-            # "false"/1/None state is unknown, hence tripped.
-            return self.kill_check() is not False
+            # Canonical: only an exact False is "not tripped".
+            from friday.kill_control import kill_value_blocked
+            return kill_value_blocked(self.kill_check)
         except Exception as exc:
             self.last_kill_error = (
                 "kill check failed: " + _exc_note(exc))

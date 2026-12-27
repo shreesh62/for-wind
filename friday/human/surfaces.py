@@ -22141,30 +22141,26 @@ class DesktopSurface:
         seen.  Goal evidence is the spec's expect text actually
         observed, never the loop merely running.
         """
-        import json as _json
         import time as _time
         from friday.human.realtime import (
-            GoalPolicy, RealtimeLoop, RecordingBackend)
-        try:
-            cfg = _json.loads(spec or "{}")
-        except ValueError as exc:
-            _record_error(self, "last_realtime_error",
-                          "realtime_task spec", exc)
-            raise SurfaceUnavailable(
-                "realtime spec is not valid JSON") from exc
-        if not isinstance(cfg, dict):
+            GoalPolicy, RealtimeLoop, RecordingBackend,
+            validate_realtime_spec)
+        # Same strict spec validator as planner/executor-core:
+        # malformed JSON, unknown/claim keys, a background lane
+        # or an unbounded deadline fail closed here too --
+        # never silently run on defaults or a clamped deadline.
+        cfg, spec_err = validate_realtime_spec(
+            goal if isinstance(goal, str) and goal.strip()
+            else "realtime goal", spec or "")
+        if spec_err:
             _record_error(
                 self, "last_realtime_error",
-                "realtime_task spec",
-                ValueError("spec is not an object"))
+                "realtime_task spec", ValueError(spec_err))
             raise SurfaceUnavailable(
-                "realtime spec is not an object")
-        deadline = cfg.get("deadline_s", 60)
-        deadline = float(deadline) if isinstance(
-            deadline, (int, float)) and not isinstance(
-            deadline, bool) else 60.0
-        expect = str(cfg.get("expect") or "").strip().lower()
-        self_label = str(cfg.get("self_label") or "").strip().lower()
+                f"realtime spec invalid: {spec_err}")
+        deadline = cfg["deadline_s"]
+        expect = cfg["expect"].strip().lower()
+        self_label = cfg["self_label"].strip().lower()
         prev = {}
         state = {"score": 0.0}
 
@@ -22239,8 +22235,10 @@ class DesktopSurface:
         user_active = getattr(guard, "user_moved_now", None)
         result = RealtimeLoop(
             perceive=perceive, backend=_Backend(),
-            policy=GoalPolicy(str(goal or "")),
-            deadline_s=max(1.0, min(600.0, deadline)),
+            policy=GoalPolicy(
+                str(goal or ""), targets=cfg["targets"],
+                hazards=cfg["hazards"], timing=cfg["timing"]),
+            deadline_s=deadline,
             user_active=user_active if callable(user_active)
             else None).run()
         return result.evidence()

@@ -4320,21 +4320,11 @@ class RepairPipeline:
         return ""
 
     def _killed(self) -> bool:
-        if self.kill is None:
-            return False
-        try:
-            # Only an explicit False is clear: a kill object
-            # without a tripped state, or tripped=None/"false",
-            # is unknown state and fails closed, matching the
-            # operator's own kill check.
-            return getattr(self.kill, "tripped", True) is not False
-        except Exception as exc:  # noqa: BLE001
-            # Unknown kill state is treated as tripped: repair
-            # must never promote past a broken kill switch.
-            logger.warning("repair kill-state check failed (%s); "
-                           "treating as tripped",
-                           type(exc).__name__)
-            return True
+        # Canonical strict reading (friday.kill_control):
+        # unwired (None) clear for standalone repair; wired
+        # switch only clears on exact False.
+        from friday.kill_control import kill_value_blocked
+        return kill_value_blocked(self.kill)
 
     def _paused(self) -> bool:
         """Paused (or unreadable pause state) blocks repair

@@ -137,15 +137,17 @@ def test_decide_unknown_kill_blocks_execute_not_deny(tmp_path):
 
 
 def test_legacy_refusal_corrupt_kill_pinned_preserved():
-    # fixes37 pin: corrupt kill/paused spellings do not refuse
-    # the legacy lane (only a real True tripped/paused does);
-    # unknown-state blocking lives at task/approval/voice
-    # execution gates, not here.
+    # Canonical kill (gaps-voicekill): corrupt kill state
+    # fails closed on every lane, including this bridge lane
+    # (supersedes the fixes37 pin that let unknown state run
+    # here).  Corrupt paused spellings still do not refuse.
     from friday.api.singular import legacy_command_refusal
     panel = NS(kill=NS(tripped="false"), paused="false",
                daemon=NS(paused=1))
     assert legacy_command_refusal(
-        NS(panel=panel), "open x") is None
+        NS(panel=panel), "open x") == (
+        "kill switch state is unknown; legacy "
+        "command lane refused")
     panel = NS(kill=NS(tripped=True), paused=False, daemon=None)
     assert legacy_command_refusal(
         NS(panel=panel), "open x") == (

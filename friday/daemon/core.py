@@ -650,120 +650,37 @@ class JarvisDaemon:
             return self.status()
 
     def kill(self, *, source: str = "api") -> dict:
-        trip_failed = False
-        try:
-            if _explicit_failure(self.panel.kill.trip()):
-                trip_failed = True
-                self._note_error(
-                    "kill switch trip",
-                    RuntimeError("trip reported refusal"))
-        except Exception as exc:  # noqa: BLE001
-            # Continue with tasks/voice regardless: a kill that
-            # stops halfway is worse than a recorded failure.
-            trip_failed = True
-            self._note_error("kill switch trip", exc)
-        try:
-            # Kill means every active task: a 1000-row snapshot
-            # left the rest running while status said killed.
-            tasks = list(self.panel.tasks.values())
-        except Exception as exc:  # noqa: BLE001
-            self._note_error("kill task snapshot", exc)
-            tasks = []
-        for task in tasks:
-            try:
-                # Same transition lock the panel claim uses:
-                # a finishing executor must not overwrite
-                # killed, nor be overwritten after terminal.
-                _lock = getattr(self.panel, "_inbox_lock",
-                                None)
-                _ctx = _lock if _lock is not None else \
-                    __import__("contextlib").nullcontext()
-                with _ctx:
-                    if task.status not in (
-                            "queued", "running",
-                            "waiting_approval", "paused",
-                            "blocked", "cancelling"):
-                        continue
-                    task.status = "killed"
-                    task.result = "kill switch tripped"
-            except Exception as exc:  # noqa: BLE001
-                self._note_error("kill task", exc)
-                continue
-            try:
-                self.panel.task_ledger.record(task.id, "killed")
-            except Exception as exc:  # noqa: BLE001
-                self._note_error("kill ledger record", exc)
-            try:
-                # Panel /kill terminalised the progress card;
-                # daemon kill (conversation, /daemon/kill) left
-                # it "running" with its cancel flag clear, so
-                # the card/orb counts lied and a cooperative
-                # executor saw no stop signal.
-                progress = getattr(self.panel, "progress", None)
-                if progress is not None:
-                    progress.task_error(
-                        task.id, error="kill switch tripped",
-                        state="killed")
-            except Exception as exc:  # noqa: BLE001
-                self._note_error("kill progress state", exc)
-        try:
-            progress = getattr(self.panel, "progress", None)
-            kill_all = getattr(progress, "kill_all_active",
-                               None)
-            if callable(kill_all):
-                # Progress-only cards are active work too.
-                kill_all()
-        except Exception as exc:  # noqa: BLE001
-            self._note_error("kill progress cards", exc)
-        try:
-            # Killed tasks must stay killed across a restart:
-            # without persisting, the inbox reload resurrects
-            # them as queued work.
-            persist = getattr(self.panel, "persist_inbox", None)
-            if callable(persist) and persist() is not True:
-                self._note_error(
-                    "kill inbox persist",
-                    RuntimeError("inbox persist refused"))
-        except Exception as exc:  # noqa: BLE001
-            self._note_error("kill inbox persist", exc)
-        try:
-            from friday.voice import OrbState
-            self.panel.orb_state = OrbState.ERROR
-        except Exception as exc:  # noqa: BLE001
-            self._note_error("kill orb", exc)
-        self._stop_voice_bounded()
+        # Canonical kill (friday.kill_control): same trip,
+        # task/progress/persist/cursor/voice cleanup and
+        # preview cancel as panel /kill and conversation.
+        # Daemon only adds its event/heartbeat bookkeeping.
+        from friday.kill_control import trip_kill
+        verdict = trip_kill(self.panel)
+        for label, detail in verdict.get("errors") or []:
+            self._note_error(label, RuntimeError(detail))
+        if verdict.get("detail"):
+            # Killed now but not durable: same honest detail
+            # the panel route returns, recorded here.
+            self._note_error("kill switch trip",
+                             RuntimeError(verdict["detail"]))
         # Tasks were killed either way, but a switch that
         # refused to trip is not a killed daemon: governed
         # work may still run and the event must say so.
-        self._event("kill_failed" if trip_failed else "killed",
-                    source)
+        self._event("killed" if verdict["tripped"]
+                    else "kill_failed", source)
         self._heartbeat_tick()
         return self.status()
 
     def reset_kill(self, *, source: str = "api") -> dict:
-        try:
-            self.panel.kill.reset()
-        except Exception as exc:  # noqa: BLE001
-            # A failed reset is not a reset: no kill_reset event,
-            # no idle orb, status keeps showing killed/unknown.
-            self._note_error("kill switch reset", exc)
-            self._event("kill_reset_failed", source)
-            self._heartbeat_tick()
-            return self.status()
-        if self._kill_tripped() is not False:
-            self._note_error(
-                "kill switch reset",
-                RuntimeError("kill switch still tripped/unknown "
-                             "after reset"))
-            self._event("kill_reset_failed", source)
-            self._heartbeat_tick()
-            return self.status()
-        try:
-            from friday.voice import OrbState
-            self.panel.orb_state = OrbState.IDLE
-        except Exception as exc:  # noqa: BLE001
-            self._note_error("kill reset orb", exc)
-        self._event("kill_reset", source)
+        # Canonical reset: explicit-failure return, raise, or
+        # still tripped/unknown afterwards is not a reset (no
+        # kill_reset event, no idle orb).
+        from friday.kill_control import reset_kill
+        verdict = reset_kill(self.panel)
+        for label, detail in verdict.get("errors") or []:
+            self._note_error(label, RuntimeError(detail))
+        self._event("kill_reset" if verdict["reset"]
+                    else "kill_reset_failed", source)
         self._heartbeat_tick()
         return self.status()
 
@@ -971,9 +888,10 @@ class JarvisDaemon:
         try:
             # Corrupt pause/kill flags fail closed: only an
             # exact False pause and exact False kill govern-on.
+            from friday.kill_control import kill_blocked
             return _strict_bool(self.paused) is False and \
                 self._panel_paused() is False and \
-                _strict_bool(self.panel.kill.tripped) is False
+                not kill_blocked(self.panel)
         except Exception as exc:  # noqa: BLE001
             # Unknown kill/pause state fails closed: heavy and
             # scheduled work does not run on a guess.
@@ -1549,32 +1467,26 @@ class JarvisDaemon:
         try:
             from friday.router.buddy import (
                 Presence, background_decision)
-            presence = None
             if self.presence_probe is not None:
                 presence = self.presence_probe()
-            if presence is None:
-                presence = Presence()
-                try:
-                    import psutil
-                    batt = psutil.sensors_battery()
-                    if batt is not None:
-                        plugged = _strict_bool(batt.power_plugged)
-                        if plugged is None:
-                            raise TypeError(
-                                "battery plugged state unknown")
-                        presence.on_battery = not plugged
-                        presence.plugged_in = plugged
-                        pct = _finite_float(batt.percent)
-                        if pct is None:
-                            raise TypeError(
-                                "battery percent unknown")
-                        presence.battery_percent = int(
-                            max(0.0, min(100.0, pct)))
-                    presence.user_cpu_percent = psutil.cpu_percent(
-                        interval=0.1)
-                except Exception as exc:  # noqa: BLE001
-                    self._note_error("presence probe", exc)
-                    presence.user_cpu_percent = 100.0
+                # A snapshot converts with unknowns intact; a
+                # probe returning None/corrupt is unknown and
+                # defers, never fabricated idle (the old code
+                # substituted an all-clear Presence() here, so
+                # maintenance ran during fullscreen/meetings).
+                from friday.presence import PresenceSnapshot
+                if isinstance(presence, PresenceSnapshot):
+                    presence = presence.to_presence()
+                elif presence is None:
+                    presence = Presence.unknown()
+            else:
+                # Real sample: last-input/fullscreen/meeting
+                # probe + battery/CPU. Unread signals stay
+                # unknown and gate; platform-absent signals
+                # are labelled unavailable.
+                from friday.presence import sample_presence
+                presence, _snapshot = sample_presence()
+                self.last_presence = _snapshot.to_dict()
             decision = background_decision(
                 presence, self.panel.router_service.budgets)
             out = decision.to_dict()
@@ -1584,6 +1496,12 @@ class JarvisDaemon:
             reasons = out.get("reasons")
             out["reasons"] = [str(r) for r in reasons[:10]] \
                 if isinstance(reasons, (list, tuple)) else []
+            notes = out.get("notes")
+            if isinstance(notes, (list, tuple)) and notes:
+                out["notes"] = [str(n)[:200]
+                                for n in notes[:10]]
+            else:
+                out.pop("notes", None)
             return out
         except Exception as exc:  # noqa: BLE001
             self._tick_error("maintenance", exc)
@@ -1593,10 +1511,8 @@ class JarvisDaemon:
 
     # -- status ------------------------------------------------------------------
     def _kill_tripped(self) -> Optional[bool]:
-        try:
-            return _strict_bool(self.panel.kill.tripped)
-        except Exception:  # noqa: BLE001
-            return None
+        from friday.kill_control import kill_state
+        return kill_state(self.panel)
 
     def state(self) -> str:
         killed = self._kill_tripped()
@@ -1922,6 +1838,15 @@ class JarvisDaemon:
             "jobs": jobs_count, "next_job_at": nxt,
             "watchers": watchers,
             "maintenance": maintenance,
+            # Last real presence sample; unknown until the
+            # maintenance lane has sampled, never idle-by-
+            # default.
+            "presence": getattr(self, "last_presence", None)
+            if isinstance(getattr(self, "last_presence", None),
+                          dict) else {
+                "activity": "unknown", "fullscreen": None,
+                "meeting_or_mic": None, "quiet": None,
+                "degraded": ["presence not sampled yet"]},
             "heartbeat_file": str(
                 self.state_dir / "heartbeat.json"),
             "log_file": str(self.state_dir / "logs" / "daemon.log"),
@@ -1983,6 +1908,7 @@ class JarvisDaemon:
                   f"JARVIS {status['state']}"),
             "pending_approvals": status["pending_approvals"],
             "active_tasks": status["active_tasks"],
+            "presence": status.get("presence"),
             "progress": status.get("progress", {}),
             "next_job_at": status["next_job_at"],
             "actions": ["pause", "resume", "kill", "reset_kill",

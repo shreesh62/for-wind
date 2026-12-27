@@ -52,12 +52,16 @@ CAPABILITIES: List[Dict[str, str]] = [
     {"id": "background", "can": "Work in background tabs/lanes "
      "and any unfocused window without stealing focus or cursor",
      "needs": "background-safe surface (CDP/UIA patterns)"},
-    {"id": "realtime", "can": "Keep up with a changing screen: "
-     "watch, predict where things will be, hold/release keys, "
-     "time clicks, and yield the moment you grab control",
-     "needs": "foreground lane; perception fast enough for the "
-     "screen (UIA/OCR/vision); occluded or purely visual "
-     "surfaces are bounded by frame rate and vision quality"},
+    {"id": "realtime", "can": "Keep up with a changing screen "
+     "for a bounded time: watch, predict where things will "
+     "be, hold/release keys, time clicks, and yield the "
+     "moment you grab control; success only when the screen "
+     "itself shows the goal reached",
+     "needs": "a goal naming the target, hazard or timing to "
+     "react to; foreground lane (never background); "
+     "perception fast enough for the screen (UIA/OCR/vision); "
+     "occluded or purely visual surfaces are bounded by "
+     "frame rate and vision quality"},
     {"id": "cloud_queue", "can": "Queue prepare/research work while "
      "the laptop is off; GUI work waits for the laptop",
      "needs": "cloud queue enabled + configured"},

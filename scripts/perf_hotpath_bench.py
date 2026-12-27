@@ -170,14 +170,18 @@ def scheduler_benches(tmp: Path):
         [(f"j{i:05d}", f"remind me about thing {i}", "browser",
           "interval", None, 3600, "", "", "run_once", now + 3600 + i,
           None, "", "active", "", now, None, None, 0, None)
-         for i in range(1000)])
+         # 960, not 1000: create() below adds warmup+30 jobs
+         # plus a watcher, and the active-job cap is 1000 --
+         # seeding at the cap made the create bench crash
+         # instead of measuring dedupe.
+         for i in range(960)])
     sched._conn.executemany(
         "INSERT INTO notifications VALUES(?,?,?,?,1)",
         [(f"n{i:05d}", now + i, "title", "body") for i in range(5000)])
     sched._conn.commit()
-    bench("scheduler.list", sched.list, n=50, size="1000 jobs")
+    bench("scheduler.list", sched.list, n=50, size="960 jobs")
     bench("scheduler.due (none due)", lambda: sched.due(now), n=50,
-          size="1000 jobs")
+          size="960 jobs")
     bench("scheduler.notifications", sched.notifications, n=50,
           size="5000 read")
     c = [0]
@@ -187,7 +191,7 @@ def scheduler_benches(tmp: Path):
         sched.create(Job(goal=f"unique new job {c[0]}", kind="interval",
                          interval_seconds=3600))
     bench("scheduler.create (dedupe scan)", create, n=30,
-          size="1000 jobs")
+          size="960 jobs")
     bench("scheduler.add_notification",
           lambda: sched.add_notification("t", "b"), n=30,
           size="5000 read")
@@ -197,7 +201,7 @@ def scheduler_benches(tmp: Path):
                      watch_path=str(watch)))
     bench("scheduler.run_due watcher unchanged",
           lambda: sched.run_due(now), n=20,
-          size="1000 jobs+1 watch 200KB")
+          size="~994 jobs+1 watch 200KB")
 
 
 def profile_benches(tmp: Path):

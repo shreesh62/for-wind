@@ -205,35 +205,13 @@ class VoicePipeline:
         }
 
     def _kill_blocked(self) -> bool:
-        checker = getattr(self, "kill_checker", None)
-        if checker is None:
-            return False
-        try:
-            if isinstance(checker, bool):
-                return checker is not False
-            if callable(checker):
-                return checker() is not False
-            seen = False
-            for attr in ("tripped", "killed", "is_set",
-                         "paused", "kill_unknown",
-                         "paused_unknown", "unknown",
-                         "stopped", "halted", "cancelled",
-                         "canceled"):
-                if hasattr(checker, attr):
-                    seen = True
-                    value = getattr(checker, attr)
-                    if callable(value):
-                        value = value()
-                    # Contradictory kill state (tripped=False
-                    # beside killed=True) is not clear: every
-                    # present field must be exactly False.
-                    if value is not False:
-                        return True
-            if seen:
-                return False
-        except Exception:
-            return True
-        return True  # wired but unreadable kill state: fail closed
+        # Canonical strict reading (friday.kill_control):
+        # unwired checker (None) is clear for direct pipeline
+        # use; a wired checker/object only clears on exact
+        # False, contradictory fields block.
+        from friday.kill_control import kill_value_blocked
+        return kill_value_blocked(
+            getattr(self, "kill_checker", None))
 
     def _note_spoken(self, text: str) -> None:
         if isinstance(text, str) and text.strip():

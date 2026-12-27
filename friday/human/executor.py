@@ -32,6 +32,7 @@ from friday.human.surfaces import (
     Surface, filename_in_text, ssrf_refusal)
 from friday.profile.autonomy import ProfileGate
 from friday.exc_note import exc_note
+from friday.kill_control import kill_switch_blocked
 from friday.re_gate import GatedRe as _GatedRe
 
 # Verify/classify lanes run many distinct regexes per step
@@ -3258,7 +3259,7 @@ class HumanOperator:
         task_id = getattr(self._ctx, "task_id", "")
 
         def _cancelled(tid=task_id, tracker=tracker):
-            if self.kill.tripped:
+            if kill_switch_blocked(self.kill):
                 return True
             if tracker is None or not tid:
                 return False
@@ -3299,7 +3300,7 @@ class HumanOperator:
         if tracker is None or not task_id:
             return "run"
         while True:
-            if self.kill.tripped:
+            if kill_switch_blocked(self.kill):
                 return "cancel"
             try:
                 flags = tracker.control_flags(task_id)
@@ -3541,7 +3542,7 @@ class HumanOperator:
             task_id = getattr(self._ctx, "task_id", "")
             _queued_noted = False
             while True:
-                if self.kill.tripped:
+                if kill_switch_blocked(self.kill):
                     yield False
                     return
                 try:
@@ -3604,7 +3605,7 @@ class HumanOperator:
         """Terminal killed state wins over a result that finished
         after the kill landed (final step verified, then kill):
         never report done/denied/waiting for a killed run."""
-        if self.kill.tripped and result.status != "killed":
+        if kill_switch_blocked(self.kill) and result.status != "killed":
             return TaskResult(
                 goal, False, list(result.steps or []),
                 status="killed", detail="kill switch tripped",
@@ -3616,7 +3617,7 @@ class HumanOperator:
     def _run_gated(self, goal, toggle, steps, *, lane, replan,
                    preapproved=False) -> TaskResult:
         preapproved = preapproved is True
-        if self.kill.tripped:
+        if kill_switch_blocked(self.kill):
             result = TaskResult(goal, False, status="killed",
                                 detail="kill switch tripped")
             self._finish_progress(result)
@@ -3627,7 +3628,7 @@ class HumanOperator:
                 True, False, getattr(decision, 'notify', False) is True,
                 "exact approval granted in inbox", toggle)
         if not _gate_allowed(decision):
-            if self.kill.tripped:
+            if kill_switch_blocked(self.kill):
                 result = TaskResult(
                     goal, False, status="killed",
                     detail="kill switch tripped")
@@ -3669,7 +3670,7 @@ class HumanOperator:
                                 "exact approval granted in inbox",
                                 "shopping_payments")
             if not _gate_allowed(pay):
-                if self.kill.tripped:
+                if kill_switch_blocked(self.kill):
                     result = TaskResult(
                         goal, False, status="killed",
                         detail="kill switch tripped")
@@ -3690,7 +3691,7 @@ class HumanOperator:
                             else "denied"),
                     detail="consequential step needs exact approval: "
                            + _gate_reason(pay))
-        if self.kill.tripped:
+        if kill_switch_blocked(self.kill):
             result = TaskResult(goal, False, status="killed",
                                 detail="kill switch tripped")
             self._finish_progress(result)
@@ -3702,7 +3703,7 @@ class HumanOperator:
                     detail="cancelled by user")
                 self._finish_progress(result)
                 return result
-            if self.kill.tripped:
+            if kill_switch_blocked(self.kill):
                 result = TaskResult(goal, False, status="killed",
                                     detail="kill switch tripped")
                 self._finish_progress(result)
@@ -3860,7 +3861,7 @@ class HumanOperator:
                                        toggle=toggle, lane=lane)
                 result.via_routine = True
                 self._ctx.via_routine = True
-                if self.routines and not self.kill.tripped:
+                if self.routines and not kill_switch_blocked(self.kill):
                     try:
                         self.routines.mark(goal, success=result.ok is True)
                     except Exception as exc:
@@ -3922,7 +3923,7 @@ class HumanOperator:
                              st.expect) not in completed]
             result = self._execute(goal, steps, replan,
                                    toggle=toggle, lane=lane)
-            if result.ok is True and not self.kill.tripped \
+            if result.ok is True and not kill_switch_blocked(self.kill) \
                     and self.routines is not None:
                 # Learning the routine is bookkeeping: a store
                 # failure must not turn a verified task into a
@@ -4060,7 +4061,7 @@ class HumanOperator:
                     status=("needs_approval"
                             if _gate_needs(decision) else "denied"),
                     detail=_gate_reason(decision))
-            if self.kill.tripped:
+            if kill_switch_blocked(self.kill):
                 self._orb("error")
                 return TaskResult(goal, False, results, status="killed",
                                   detail="kill switch tripped")
@@ -4152,7 +4153,7 @@ class HumanOperator:
                     goal, False, results,
                     status=(result.status or "failed"),
                     detail=_detail, final_text=final_text)
-        if self.kill.tripped:
+        if kill_switch_blocked(self.kill):
             return TaskResult(
                 goal, False, results, status="killed",
                 detail="kill switch tripped",
@@ -4371,7 +4372,7 @@ class HumanOperator:
         an ask/fail, not a licence to pick a different person,
         and an optional dialog must not invent work."""
         if replan is None or _flag(step, "exact") \
-                or _flag(step, "optional") or self.kill.tripped:
+                or _flag(step, "optional") or kill_switch_blocked(self.kill):
             return None
         used = getattr(self._ctx, "replans_used", 0)
         used = used if isinstance(used, int) \
@@ -4609,7 +4610,7 @@ class HumanOperator:
                            action=step.action, target=step.target,
                            label=self._step_label(step),
                            attempt=attempt)
-            if self.kill.tripped or \
+            if kill_switch_blocked(self.kill) or \
                     self._control_check() == "cancel":
                 return StepResult(step, False, "killed", attempt,
                                   status="killed"), ""
@@ -4746,7 +4747,7 @@ class HumanOperator:
                         status="needs_approval"), ""
                 if _kind:
                     recovery = self._recover_dialogs(step, goal)
-                    if self.kill.tripped or \
+                    if kill_switch_blocked(self.kill) or \
                             self._control_check() == "cancel":
                         return StepResult(
                             step, False, "killed", attempt,
@@ -5694,7 +5695,7 @@ class HumanOperator:
             remaining = max(0.0, min(30.0, seconds))
             while remaining > 0:
                 _kill = getattr(self, "kill", None)
-                if (_kill is not None and _kill.tripped) or \
+                if kill_switch_blocked(_kill) or \
                         (hasattr(self, "_ctx")
                          and self._control_check() == "cancel"):
                     exc = RuntimeError("cancelled by user")
@@ -5886,14 +5887,35 @@ class HumanOperator:
         # cancellation-aware sleepers keep working.
         from friday.polling import poll_until
 
+        polls = [0]
+        import inspect
+        try:
+            _params = inspect.signature(
+                self.surface.observe).parameters
+        except (TypeError, ValueError):
+            _params = {}
+        _poll_hint = "poll" in _params or any(
+            p.kind is inspect.Parameter.VAR_KEYWORD
+            for p in _params.values())
+
         def _check():
-            if self.kill.tripped or \
+            if kill_switch_blocked(self.kill) or \
                     self._control_check() == "cancel":
                 exc = RuntimeError("cancelled by user")
                 exc.cancelled = True
                 raise exc
             self.observe_count += 1
-            after = self.surface.observe()  # evidence, not hope
+            polls[0] += 1
+            # First verify observe is always a full fresh
+            # observe; repeat polls in the same burst pass
+            # the poll hint so a substrate may reuse repeated
+            # work (agent-desktop sole-window list cache).
+            # Surfaces without the hint are called as before;
+            # evidence demanded is identical either way.
+            if polls[0] > 1 and _poll_hint:
+                after = self.surface.observe(poll=True)
+            else:
+                after = self.surface.observe()  # evidence
             ok, evidence = self._verify(
                 step, before, after, output)
             return ok, (after, ok, evidence)

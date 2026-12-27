@@ -104,14 +104,13 @@ def _status(ctx):
                         or getattr(panel, "daemon_lock_error",
                                    ""))
         online = not degraded
-        kill = getattr(panel, "kill", None)
-        # Strict: "false"/1 is not a tripped kill or a pause;
+        # Canonical strict reading (friday.kill_control):
         # corrupt kill/pause state is unknown, never idle.
-        if kill is not None and \
-                getattr(kill, "tripped", False) is True:
+        from friday.kill_control import kill_state
+        _kill = kill_state(panel)
+        if _kill is True:
             mode = "killed"
-        elif kill is None \
-                or type(getattr(kill, "tripped", None)) is not bool \
+        elif _kill is None \
                 or type(getattr(panel, "paused", None)) \
                 is not bool:
             mode = "unknown"
@@ -139,12 +138,11 @@ def _status(ctx):
                             "reason": exc_note(exc)}
     panel = getattr(ctx, "panel", None)
     if panel is not None:
-        kill = getattr(panel, "kill", None)
-        if kill is not None and \
-                getattr(kill, "tripped", False) is True:
+        from friday.kill_control import kill_state
+        _kill = kill_state(panel)
+        if _kill is True:
             mode, online = "killed", False
-        elif kill is None or type(
-                getattr(kill, "tripped", None)) is not bool \
+        elif _kill is None \
                 or type(getattr(panel, "paused", None)) \
                 is not bool:
             # Corrupt/missing governance is unknown/offline
@@ -180,12 +178,11 @@ def _health(ctx):
         if getattr(ctx, "memory", None):
             return "ok", False
         return "degraded", True
-    kill = getattr(panel, "kill", None)
-    tripped = getattr(kill, "tripped", None) \
-        if kill is not None else None
+    from friday.kill_control import kill_state
+    tripped = kill_state(panel)
     if tripped is True:
         return "killed", True
-    if type(tripped) is not bool or type(
+    if tripped is None or type(
             getattr(panel, "paused", None)) is not bool:
         return "unknown", True
     degraded = bool(

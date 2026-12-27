@@ -29,6 +29,7 @@ Contract:
 """
 from __future__ import annotations
 
+import json
 import math
 import re
 import time
@@ -38,18 +39,182 @@ from typing import Callable, Dict, FrozenSet, List, Optional, Tuple
 _STOP = frozenset(
     "the a an and or to of in on at when every each all keep "
     "with for from into press click catch collect hit avoid "
-    "dodge steer move go get reach win play".split())
+    "dodge steer move go get reach win play "
+    # Hinglish/Hindi/Marathi function words: grammar, not labels.
+    "ko se aur ani aani me mein madhye madhe jab tak ho na "
+    "karo kar kara rakho rakha theva thev dabao bacho pakdo "
+    "को से और आणि मध्ये जेव्हा जब तक हो ना करो करा ठेवा "
+    "दाबा दबाओ बचो पकड़ो पकडा".split())
 _HAZARD_WORDS = ("hazard", "danger", "enemy", "obstacle",
                  "spike", "bomb", "trap", "threat")
 _AVOID_RE = re.compile(
     r"\b(?:avoid|dodge|escape|stay away from)\b([^.;]*)", re.I)
+# SOV avoid order: "<hazard> se bacho" / "<hazard> से बचो" names
+# the hazard before the verb, unlike English avoid/dodge.
+_AVOID_SOV_RE = re.compile(
+    r"([^.;,]*?)(?:^|\s)(?:se\s+bacho|bachke\s+raho|से\s+बचो|"
+    r"पासून\s+वाचा|pasun\s+vacha)(?=\s|$|[.;,])", re.I)
 
 
 def _tokens(text) -> List[str]:
     if not isinstance(text, str):
         return []
-    return [t for t in re.findall(r"[a-z0-9]+", text.lower())
-            if t not in _STOP and len(t) > 2]
+    out = []
+    # Latin/digit runs and Devanagari runs: combining vowel
+    # signs are not \w in Python, so a plain word regex
+    # shatters Hindi/Marathi labels into single letters.
+    for tok in re.findall(r"[a-z0-9]+|[\u0900-\u097f]+",
+                          text.lower()):
+        tok = tok.strip("\u0964\u0965")
+        if tok in _STOP:
+            continue
+        if tok.isascii() and len(tok) <= 2:
+            continue
+        if not tok.isascii() and len(tok) < 2:
+            continue
+        # Plural fold so a goal naming "stars" matches an
+        # entity labelled "star" (and vice versa).
+        if tok.isascii() and len(tok) > 3 \
+                and tok.endswith("s") \
+                and not tok.endswith("ss"):
+            tok = tok[:-1]
+        out.append(tok)
+    return out
+
+
+# -- Step IR spec -----------------------------------------------------
+# A realtime step is target=goal text (what to keep up with, in the
+# user's words) and text=JSON spec. One validator owns the spec
+# shape for every lane -- deterministic grammar, model planner,
+# executor-core Step IR validation and the desktop surface -- so a
+# spec one lane emits is never a spec another lane silently
+# reinterprets (clamped deadline, coerced expect, ignored unknown
+# keys). Unknown keys refuse: a caller asserting approval/evidence
+# or a background lane inside the spec is a bypass claim, not data.
+SPEC_KEYS = frozenset((
+    "deadline_s", "expect", "self_label", "targets", "hazards",
+    "timing", "until", "lane"))
+MAX_DEADLINE_S = 600.0
+MIN_DEADLINE_S = 1.0
+DEFAULT_DEADLINE_S = 60.0
+
+
+def validate_realtime_spec(target, text):
+    """(cfg|None, error): strict realtime Step IR spec.
+
+    cfg is normalised with defaults filled; nothing is clamped or
+    coerced -- an out-of-bound deadline or a non-text label is a
+    refused spec, whoever submitted it. ``lane`` may only ever
+    say foreground: realtime synthetic input in the background
+    lane is refused by the executor, and a spec asking for it is
+    refused here first.
+    """
+    if not isinstance(target, str) or not target.strip() \
+            or len(target) > 500 \
+            or not any(c.isalnum() for c in target):
+        return None, "realtime target must be goal text " \
+            "naming what to keep up with"
+    if not isinstance(text, str) or len(text) > 4000:
+        return None, "realtime spec must be JSON text"
+    if not text.strip():
+        raw = {}
+    else:
+        def _no_dupes(pairs):
+            obj = {}
+            for key, value in pairs:
+                if key in obj:
+                    raise ValueError("duplicate spec key")
+                obj[key] = value
+            return obj
+        try:
+            raw = json.loads(text, object_pairs_hook=_no_dupes)
+        except ValueError:
+            return None, "realtime spec is not valid JSON"
+    if not isinstance(raw, dict):
+        return None, "realtime spec is not an object"
+    unknown = set(raw) - SPEC_KEYS
+    if unknown:
+        return None, "realtime spec carries unknown keys: " \
+            + ", ".join(sorted(str(k) for k in unknown)[:5])
+    lane = raw.get("lane", "foreground")
+    if lane != "foreground":
+        return None, "realtime is foreground only; " \
+            "background realtime is refused"
+    deadline = raw.get("deadline_s", DEFAULT_DEADLINE_S)
+    if isinstance(deadline, bool) \
+            or not isinstance(deadline, (int, float)) \
+            or not math.isfinite(float(deadline)) \
+            or not MIN_DEADLINE_S <= float(deadline) \
+            <= MAX_DEADLINE_S:
+        return None, "realtime deadline_s must be a number " \
+            f"from {MIN_DEADLINE_S:g} to {MAX_DEADLINE_S:g}"
+    cfg = {"deadline_s": float(deadline), "lane": "foreground"}
+    for name, cap in (("expect", 200), ("self_label", 120),
+                      ("until", 200)):
+        value = raw.get(name, "")
+        if not isinstance(value, str) or len(value) > cap:
+            return None, f"realtime {name} must be text"
+        cfg[name] = " ".join(value.split())
+    for name in ("targets", "hazards"):
+        value = raw.get(name, [])
+        if not isinstance(value, list) or len(value) > 8 or any(
+                not isinstance(v, str) or not v.strip()
+                or len(v) > 80 for v in value):
+            return None, f"realtime {name} must be a list of " \
+                "short label phrases from the goal"
+        seen = []
+        for item in value:
+            cleaned = " ".join(item.split())
+            if cleaned.lower() not in [s.lower() for s in seen]:
+                seen.append(cleaned)
+        cfg[name] = seen
+    timing = raw.get("timing")
+    if timing is None:
+        cfg["timing"] = None
+    else:
+        if not isinstance(timing, dict) \
+                or set(timing) - {"marker", "zone", "key"}:
+            return None, "realtime timing must name marker/zone"
+        marker = timing.get("marker", "")
+        zone = timing.get("zone", "")
+        key = timing.get("key", "")
+        if not isinstance(marker, str) or not marker.strip() \
+                or len(marker) > 80 \
+                or not isinstance(zone, str) \
+                or not zone.strip() or len(zone) > 80 \
+                or not isinstance(key, str) or len(key) > 32 \
+                or (key and not re.fullmatch(
+                    r"[a-z0-9+_ -]+", key.strip().lower())):
+            return None, "realtime timing needs a marker and " \
+                "a zone from the goal"
+        cfg["timing"] = {
+            "marker": " ".join(marker.split()),
+            "zone": " ".join(zone.split()),
+            "key": key.strip().lower()}
+    return cfg, ""
+
+
+def build_realtime_spec(*, deadline_s=DEFAULT_DEADLINE_S,
+                        expect="", self_label="", targets=(),
+                        hazards=(), timing=None, until=""):
+    """Canonical spec JSON for a realtime step, or "" if the
+    fields do not validate (the caller then declines honestly
+    instead of emitting a step another lane would refuse)."""
+    raw = {"deadline_s": deadline_s, "lane": "foreground",
+           "targets": list(targets), "hazards": list(hazards)}
+    if expect:
+        raw["expect"] = expect
+    if self_label:
+        raw["self_label"] = self_label
+    if timing:
+        raw["timing"] = timing
+    if until:
+        raw["until"] = until
+    cfg, err = validate_realtime_spec("realtime goal",
+                                      json.dumps(raw))
+    if err:
+        return ""
+    return json.dumps(cfg, ensure_ascii=False, sort_keys=True)
 
 
 def _finite(v, default=0.0):
@@ -80,12 +245,37 @@ class GoalPolicy:
     not turn a hit into a miss.
     """
 
-    def __init__(self, goal: str, *, frame_dt: float = 1 / 30):
+    def __init__(self, goal: str, *, frame_dt: float = 1 / 30,
+                 targets=None, hazards=None, timing=None):
         self.goal = goal if isinstance(goal, str) else ""
         avoid_text = " ".join(_AVOID_RE.findall(self.goal))
+        # SOV capture is the clause before "se bacho"; the
+        # hazard is its trailing noun phrase, not the whole
+        # clause (which may name the target first).
+        for clause in _AVOID_SOV_RE.findall(self.goal):
+            avoid_text += " " + " ".join(
+                _tokens(clause)[-3:])
         self.avoid_tokens = set(_tokens(avoid_text))
         self.target_tokens = set(_tokens(self.goal)) \
             - self.avoid_tokens
+        # Spec labels (derived from the command by the planner
+        # grammar/model, never hardcoded here) are authoritative
+        # when present: they survive word orders and languages
+        # the goal-text heuristics above cannot parse.
+        self._spec_hazards = bool(
+            isinstance(hazards, (list, tuple)) and hazards)
+        if self._spec_hazards:
+            self.avoid_tokens = set()
+            for phrase in hazards:
+                self.avoid_tokens.update(_tokens(phrase))
+        if isinstance(targets, (list, tuple)) and targets:
+            self.target_tokens = set()
+            for phrase in targets:
+                self.target_tokens.update(_tokens(phrase))
+            self.target_tokens -= self.avoid_tokens
+        self.timing = timing if isinstance(timing, dict) \
+            and timing.get("marker") and timing.get("zone") \
+            else None
         self.frame_dt = frame_dt if 0 < frame_dt <= 1 else 1 / 30
         self._press_cooldown = 0.0
 
@@ -98,7 +288,12 @@ class GoalPolicy:
     def _is_hazard(self, ent) -> bool:
         words = set(_tokens(
             f"{ent.get('kind', '')} {ent.get('label', '')}"))
-        return bool(words & self.avoid_tokens) or any(
+        if bool(words & self.avoid_tokens):
+            return True
+        # Generic hazard class words only when the command did
+        # not name its hazards: a spec that says catch the
+        # falling bombs must not dodge its own targets.
+        return not self._spec_hazards and any(
             w in words for w in _HAZARD_WORDS)
 
     def _is_target(self, ent) -> bool:
@@ -122,14 +317,28 @@ class GoalPolicy:
             0.0, self._press_cooldown - self.frame_dt)
 
         # Timing press: a moving marker and a static zone.
-        marker = next((e for e in entities
-                       if "marker" in _tokens(
-                           f"{e.get('kind', '')} "
-                           f"{e.get('label', '')}")), None)
-        zone = next((e for e in entities
-                     if "zone" in _tokens(
-                         f"{e.get('kind', '')} "
-                         f"{e.get('label', '')}")), None)
+        # Labels come from the spec when the planner derived
+        # them from the command ("needle" in the "green band");
+        # the literal marker/zone words are only the fallback
+        # for a goal that named them that way.
+        if self.timing:
+            marker_tokens = set(_tokens(self.timing["marker"]))
+            zone_tokens = set(_tokens(self.timing["zone"]))
+            marker = next((e for e in entities
+                           if self._matches(e, marker_tokens)),
+                          None)
+            zone = next((e for e in entities
+                         if e is not marker
+                         and self._matches(e, zone_tokens)), None)
+        else:
+            marker = next((e for e in entities
+                           if "marker" in _tokens(
+                               f"{e.get('kind', '')} "
+                               f"{e.get('label', '')}")), None)
+            zone = next((e for e in entities
+                         if "zone" in _tokens(
+                             f"{e.get('kind', '')} "
+                             f"{e.get('label', '')}")), None)
         if marker is not None and zone is not None:
             # Predict where the marker will be when the press
             # lands (one frame of latency), press only inside.
@@ -150,7 +359,8 @@ class GoalPolicy:
                     and abs(py - _finite(zone.get("y"))) <= _cy \
                     and self._press_cooldown <= 0:
                 self._press_cooldown = 0.4
-                key = controls.get("action") or "space"
+                key = (self.timing or {}).get("key") \
+                    or controls.get("action") or "space"
                 if isinstance(key, str) and key.strip():
                     return Intent(keys=frozenset({key.strip()}))
             return Intent()

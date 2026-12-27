@@ -586,6 +586,17 @@ def core_registry() -> SettingsRegistry:
         SettingSpec("cloud.device_id", "str", "",
                     "Device id for the laptop-off cloud queue; "
                     "empty = jarvis-pc"),
+        SettingSpec("notifications.os_toast_enabled", "bool",
+                    True,
+                    "Show a Windows toast when JARVIS creates "
+                    "a notification (scheduled/proactive "
+                    "results); suppressed during fullscreen, "
+                    "meeting/mic use and OS quiet states, and "
+                    "the panel inbox always keeps the notice"),
+        SettingSpec("notifications.toast_app_id", "str", "",
+                    "Registered Windows app id (AUMID) toasts "
+                    "are sent under; empty = PowerShell route "
+                    "until packaging registers JARVIS itself"),
         SettingSpec("perception.unknown_ui_research", "bool", True,
                     "Research unknown UI on-device (cached "
                     "observations) instead of guessing"),

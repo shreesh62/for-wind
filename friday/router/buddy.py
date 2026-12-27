@@ -137,15 +137,63 @@ class BuddyBudgets:
 
 @dataclass
 class Presence:
-    """Signals that say 'the human is busy / machine is loaded'."""
-    on_battery: bool = False
-    battery_percent: Optional[int] = None
-    thermal_throttling: bool = False
-    fullscreen_app: bool = False
-    meeting_or_mic: bool = False
-    user_cpu_percent: float = 0.0
-    user_input_recent_s: float = 999.0
-    plugged_in: bool = True
+    """Signals that say 'the human is busy / machine is loaded'.
+
+    Bare ``Presence()`` is an explicit all-clear value (pinned
+    semantics for callers/tests that construct it knowingly);
+    it is NOT a measurement. Production sampling goes through
+    friday.presence, which leaves unread signals None
+    (unknown, gating) and names platform-absent signals in
+    ``unavailable`` (labelled, non-gating) instead of
+    fabricating idle values.
+    """
+    on_battery: Optional[bool] = False
+    battery_percent: Optional[float] = None
+    thermal_throttling: Optional[bool] = False
+    fullscreen_app: Optional[bool] = False
+    meeting_or_mic: Optional[bool] = False
+    user_cpu_percent: Optional[float] = 0.0
+    user_input_recent_s: Optional[float] = 999.0
+    plugged_in: Optional[bool] = True
+    # Signal names with no source on this platform
+    # (thermal/fullscreen/meeting/input/cpu/power). Only
+    # honoured beside an explicit None value: a corrupt or
+    # True value still gates exactly as before.
+    unavailable: frozenset = frozenset()
+
+    @classmethod
+    def unknown(cls) -> "Presence":
+        """Every signal unknown: defers, never reads idle."""
+        return cls(on_battery=None, battery_percent=None,
+                   thermal_throttling=None, fullscreen_app=None,
+                   meeting_or_mic=None, user_cpu_percent=None,
+                   user_input_recent_s=None, plugged_in=None)
+
+    def to_dict(self) -> dict:
+        def tri(value):
+            return value if isinstance(value, bool) else None
+        def num(value):
+            return float(value) if isinstance(
+                value, (int, float)) and not isinstance(
+                value, bool) and math.isfinite(float(value)) \
+                else None
+        return {
+            "on_battery": tri(self.on_battery),
+            "battery_percent": num(self.battery_percent),
+            "thermal_throttling": tri(self.thermal_throttling),
+            "fullscreen_app": tri(self.fullscreen_app),
+            "meeting_or_mic": tri(self.meeting_or_mic),
+            "user_cpu_percent": num(self.user_cpu_percent),
+            "user_input_recent_s": num(
+                self.user_input_recent_s),
+            "plugged_in": tri(self.plugged_in),
+            "unavailable": sorted(
+                name for name in self.unavailable
+                if isinstance(name, str))
+            if isinstance(self.unavailable,
+                          (set, frozenset, list, tuple))
+            else [],
+        }
 
 
 def _signal(value: Any) -> Optional[bool]:
@@ -176,6 +224,10 @@ def _signal(value: Any) -> Optional[bool]:
 class DeferDecision:
     defer: bool
     reasons: List[str] = field(default_factory=list)
+    # Labelled non-gating notes (e.g. signal unavailable on
+    # this platform). Notes never defer and never clear a
+    # defer; they keep the absence of evidence visible.
+    notes: List[str] = field(default_factory=list)
 
     def __post_init__(self):
         if isinstance(self.reasons, str):
@@ -210,6 +262,16 @@ class DeferDecision:
                 if len(cleaned) >= 16:
                     break
         self.reasons = cleaned
+        notes = []
+        if isinstance(self.notes, (list, tuple)):
+            for note in self.notes[:100]:
+                if isinstance(note, str) and note.strip():
+                    text = _redact(note[:20000])[:200]
+                    if text not in notes:
+                        notes.append(text)
+                if len(notes) >= 16:
+                    break
+        self.notes = notes
         self.defer = self.defer is True or bool(self.reasons) \
             or len(raw) > 10000
         if self.defer and not self.reasons:
@@ -222,7 +284,11 @@ class DeferDecision:
 
     def to_dict(self) -> dict:
         self.__post_init__()
-        return {"defer": self.defer, "reasons": list(self.reasons)}
+        out = {"defer": self.defer,
+               "reasons": list(self.reasons)}
+        if self.notes:
+            out["notes"] = list(self.notes)
+        return out
 
 
 def background_decision(presence: Presence,
@@ -236,6 +302,22 @@ def background_decision(presence: Presence,
         return DeferDecision(
             defer=True, reasons=["presence unknown"])
     reasons: List[str] = []
+    notes: List[str] = []
+    # Unavailable = no source on this platform (labelled,
+    # non-gating, only beside an explicit None). Unknown =
+    # source exists but the read failed/corrupt (gating).
+    _unavail = {name for name in (presence.unavailable or ())
+                if isinstance(name, str)} \
+        if isinstance(presence.unavailable,
+                      (set, frozenset, list, tuple)) else set()
+
+    def _unknown(name, value, reason):
+        if value is None and name in _unavail:
+            notes.append(f"{name} signal unavailable on "
+                         "this platform")
+        else:
+            reasons.append(reason)
+
     # Recognised "false"/0 signals are clear (pinned), but a
     # corrupt/unknown signal ("true" read by identity checks
     # as not-True, 1, None) is not evidence the human is
@@ -245,7 +327,11 @@ def background_decision(presence: Presence,
     on_battery = _signal(presence.on_battery)
     plugged_in = _signal(presence.plugged_in)
     if on_battery is None or plugged_in is None:
-        reasons.append("power source unknown")
+        if presence.on_battery is None \
+                and presence.plugged_in is None:
+            _unknown("power", None, "power source unknown")
+        else:
+            reasons.append("power source unknown")
     if on_battery is True or plugged_in is False:
         # Unknown level on battery defers: None is not a
         # full battery.
@@ -258,31 +344,35 @@ def background_decision(presence: Presence,
             reasons.append(
                 f"battery {battery:.0f}% below "
                 f"{b.battery_defer_below_percent}%")
-    for value, label, unknown in (
-            (presence.thermal_throttling, "thermal throttling",
-             "thermal state unknown"),
-            (presence.fullscreen_app, "fullscreen app in use",
-             "fullscreen state unknown"),
-            (presence.meeting_or_mic, "meeting/microphone in use",
+    for name, value, label, unknown in (
+            ("thermal", presence.thermal_throttling,
+             "thermal throttling", "thermal state unknown"),
+            ("fullscreen", presence.fullscreen_app,
+             "fullscreen app in use", "fullscreen state unknown"),
+            ("meeting", presence.meeting_or_mic,
+             "meeting/microphone in use",
              "meeting/microphone state unknown")):
         signal = _signal(value)
         if signal is True:
             reasons.append(label)
         elif signal is None:
-            reasons.append(unknown)
+            _unknown(name, value, unknown)
     recent = _finite(presence.user_input_recent_s, -1.0)
     if recent < 0:
-        reasons.append("recent user input unknown")
+        _unknown("input", presence.user_input_recent_s,
+                 "recent user input unknown")
     elif recent < 30.0:
         reasons.append("user input in the last 30s")
     cpu = _finite(presence.user_cpu_percent, -1.0)
     if cpu < 0:
         # A broken CPU probe is not evidence the machine is
         # idle; background work waits.
-        reasons.append("user CPU unknown")
+        _unknown("cpu", presence.user_cpu_percent,
+                 "user CPU unknown")
     elif cpu > b.user_cpu_defer_percent:
         reasons.append(f"user CPU {cpu:.0f}% sustained")
-    return DeferDecision(defer=bool(reasons), reasons=reasons)
+    return DeferDecision(defer=bool(reasons), reasons=reasons,
+                         notes=notes)
 
 
 @dataclass

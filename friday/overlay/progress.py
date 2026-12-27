@@ -323,6 +323,17 @@ class ProgressTracker:
         self._pending_notify: List = []
         self._dispatch_lock = threading.Lock()
         self._dispatch_owner: Optional[int] = None
+        # Per-task serialised dict cache for snapshot():
+        # {task_id: (field key, dict)}.  The panel polls
+        # snapshot ~1.2s and re-serialising every task/step
+        # (safe_text redaction battery per field) cost ~20ms
+        # at 100 tasks x 20 steps although almost nothing
+        # changed between polls.  The key carries every
+        # field to_dict reads except `now`; elapsed fields
+        # are re-patched on a hit, so a hit is byte-identical
+        # to a fresh to_dict(now).  Any field mutation --
+        # emitted or direct -- changes the key and misses.
+        self._snapshot_cache: Dict[str, tuple] = {}
 
     def _now(self) -> float:
         """Corrupt clock is unknown time (0.0), never a crash
@@ -573,7 +584,8 @@ class ProgressTracker:
     def get(self, task_id: str) -> Optional[dict]:
         with self._guard():
             task = self._task(task_id)
-            return task.to_dict(self._now()) if task else None
+            return self._task_dict_cached(
+                task, self._now()) if task else None
 
     def task_started(self, task_id: str, *, detail: str = "") -> None:
         with self._guard():
@@ -1298,6 +1310,116 @@ class ProgressTracker:
                         # latest_seq past unseen events.
                         or (not events and latest > since_seq))}
 
+    def _task_dict_cached(self, task: TaskView,
+                          now: float) -> dict:
+        """task.to_dict(now), reusing the last serialisation
+        when every field it reads is unchanged.  Caller holds
+        the guard.  Unhashable/corrupt fields bypass the
+        cache (to_dict's own defences decide the output)."""
+        try:
+            cursor = task.cursor
+            if isinstance(cursor, dict):
+                cursor_key = tuple(sorted(
+                    (str(k), repr(v))
+                    for k, v in cursor.items()))
+            else:
+                cursor_key = (type(cursor).__name__,
+                              repr(cursor))
+            key = (
+                task.id, task.goal, task.lane, task.agent,
+                task.kind, task.state, task.detail,
+                task.steps_total_known, task.current_step,
+                task.created_at, task.started_at,
+                task.finished_at, task.approval_id,
+                task.error, task.evidence,
+                task.cancel_requested, task.pause_requested,
+                task.queue_position, cursor_key, task.last_seq,
+                tuple(
+                    (s.index, s.label, s.action, s.status,
+                     s.attempts, s.evidence, s.delivery,
+                     s.effect, s.started_at, s.finished_at)
+                    for s in task.steps))
+            hash(key)
+        except Exception:  # noqa: BLE001 - cache only
+            return task.to_dict(now)
+        cache = getattr(self, "_snapshot_cache", None)
+        if cache is None:
+            cache = self._snapshot_cache = {}
+        hit = cache.get(task.id) \
+            if isinstance(task.id, str) else None
+        if hit is not None and hit[0] == key:
+            return self._patch_elapsed(task, hit[1], now)
+        fresh = task.to_dict(now)
+        if isinstance(task.id, str):
+            if len(cache) >= 600:
+                cache.clear()
+            # Store a copy: the returned dict is the caller's
+            # to mutate, the cached one must not change.
+            cache[task.id] = (key, self._copy_task_dict(fresh))
+        return fresh
+
+    @staticmethod
+    def _copy_task_dict(data: dict) -> dict:
+        copied = dict(data)
+        steps = data.get("steps")
+        if isinstance(steps, list):
+            by_id = {}
+            new_steps = []
+            for step in steps:
+                step_copy = dict(step) \
+                    if isinstance(step, dict) else step
+                if isinstance(step, dict):
+                    by_id[id(step)] = step_copy
+                new_steps.append(step_copy)
+            copied["steps"] = new_steps
+            for field in ("current_step", "next_step"):
+                ref = data.get(field)
+                if isinstance(ref, dict) \
+                        and id(ref) in by_id:
+                    copied[field] = by_id[id(ref)]
+            completed = data.get("completed_steps")
+            if isinstance(completed, list):
+                copied["completed_steps"] = [
+                    by_id.get(id(s), s)
+                    if isinstance(s, dict) else s
+                    for s in completed]
+        cursor = data.get("cursor")
+        if isinstance(cursor, dict):
+            copied["cursor"] = dict(cursor)
+        return copied
+
+    def _patch_elapsed(self, task: TaskView, cached: dict,
+                       now: float) -> dict:
+        """Copy of the cached dict with elapsed fields
+        recomputed for `now` (the only to_dict output that
+        moves without a field change)."""
+        import math
+        data = self._copy_task_dict(cached)
+        start = task.started_at or task.created_at
+        end = task.finished_at or now
+        data["elapsed_s"] = round(max(0.0, end - start), 2) \
+            if all(isinstance(v, (int, float))
+                   and not isinstance(v, bool)
+                   for v in (end, start)) else 0.0
+        steps = data.get("steps")
+        if isinstance(steps, list):
+            for step, step_dict in zip(task.steps, steps):
+                if not isinstance(step_dict, dict):
+                    continue
+                if step.started_at is None:
+                    step_dict["elapsed_s"] = None
+                    continue
+                step_end = step.finished_at or now
+                step_dict["elapsed_s"] = round(
+                    max(0.0, step_end - step.started_at), 2) \
+                    if all(isinstance(v, (int, float))
+                           and not isinstance(v, bool)
+                           and math.isfinite(float(v))
+                           for v in (step_end,
+                                     step.started_at)) \
+                    else None
+        return data
+
     def snapshot(self, *, include_finished: int = 8) -> dict:
         with self._guard():
             now = self._now()
@@ -1369,7 +1491,8 @@ class ProgressTracker:
                 or "nothing running"
             return {
                 "schema": SCHEMA,
-                "tasks": [t.to_dict(now) for t in shown],
+                "tasks": [self._task_dict_cached(t, now)
+                          for t in shown],
                 "active": len(active),
                 **counts,
                 "summary": summary,

@@ -416,6 +416,15 @@ class ProfileMemory:
         self._consolidate_lock = threading.Lock()
         self.quarantined = None
         self.last_error = ""
+        # Repeat-search cache: {(query, limit): (version,
+        # results)} where version is (total_changes,
+        # data_version) -- any write through this connection
+        # bumps the first, any committed write from another
+        # connection bumps the second, so a hit is exactly
+        # the result a fresh search would return.  Common-
+        # term FTS rank over thousands of matches is the
+        # cost this avoids on panel/recall repeats.
+        self._search_cache: dict = {}
         self._conn = self._open()
         for target, mode in ((self.dir, 0o700),
                              (self.path, 0o600)):
@@ -566,6 +575,24 @@ class ProfileMemory:
             CREATE INDEX IF NOT EXISTS idx_preferences_cast_ts
                 ON preferences(CAST(ts AS REAL) DESC);
             """)
+        # Favourite supersession candidates: norm LIKE
+        # '%favourite%' cannot use a btree, so every favourite
+        # add_fact scanned all facts.  A partial index over
+        # exactly the candidate predicate (norm missing, or
+        # containing a favourite word) holds only those rows;
+        # the add_fact query repeats the predicate literally
+        # so the planner can prove it.  If _FAVOURITE_WORDS
+        # ever changes, the stale predicate simply stops
+        # matching the query and the planner falls back to a
+        # scan -- correct, just slower (bump the index name
+        # to rebuild it).
+        _fav_pred = " OR ".join(
+            ["norm IS NULL", "norm=''"]
+            + [f"norm LIKE '%{word}%'" for word in
+               _FAVOURITE_WORDS])
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_facts_fav_hint_v1 "
+            f"ON facts(id) WHERE {_fav_pred}")
         conn.execute("SELECT count(*) FROM facts").fetchone()
         conn.commit()
 
@@ -712,32 +739,67 @@ class ProfileMemory:
                     esc = needle.replace("\\", "\\\\").replace(
                         "%", "\\%").replace("_", "\\_")
                     return f"%{esc}%"
-                clauses = ["norm IS NULL", "norm=''"]
-                params: list = []
-                if subject_rule:
-                    clauses.append("norm LIKE ? ESCAPE '\\'")
-                    params.append(_like(key))
-                    # Cross-language rows carry the variant
-                    # spelling, not the canonical key
-                    # ("mera sheher..." for key "city").
-                    for _tok in key.split():
-                        for _var in _SUBJECT_VARIANTS.get(
-                                _tok, ()):
-                            clauses.append(
-                                "norm LIKE ? ESCAPE '\\'")
-                            params.append(_like(_var))
+                # Candidate fetch split by rule so the
+                # favourite lane can use its partial index
+                # (literal predicate, see _schema) instead of
+                # scanning every fact.  The Python key checks
+                # below remain the exact decision for every
+                # candidate; the per-rule LIMIT 1000 cap only
+                # differs from the old single-query cap when
+                # >1000 candidates exist, where the old subset
+                # was scan-order arbitrary anyway.
+                rows_by_id: dict = {}
                 if fav:
-                    for word in _FAVOURITE_WORDS:
-                        clauses.append("norm LIKE ? ESCAPE '\\'")
-                        params.append(_like(word))
-                if relation:
-                    clauses.append("norm LIKE ? ESCAPE '\\'")
-                    params.append(
-                        _like(relation[0].split()[0]))
-                rows = self._conn.execute(
-                    "SELECT id,text FROM facts WHERE id!=? AND ("
-                    + " OR ".join(clauses) + ") LIMIT 1000",
-                    (ref, *params)).fetchall()
+                    _fav_pred = " OR ".join(
+                        ["norm IS NULL", "norm=''"]
+                        + [f"norm LIKE '%{word}%'"
+                           for word in _FAVOURITE_WORDS])
+                    for row in self._conn.execute(
+                            "SELECT id,text FROM facts "
+                            "WHERE id!=? AND ("
+                            + _fav_pred + ") LIMIT 1000",
+                            (ref,)).fetchall():
+                        rows_by_id[row["id"]] = row
+                # A subject key carrying the favourite token
+                # ("favourite colour") can only come from a
+                # row whose norm contains a favourite word
+                # (or no norm): every _subject_key path to
+                # that key reads the token from the text, and
+                # norm is normalise(text).lower().  Those
+                # rows are already fetched above, so the
+                # subject LIKE scan is redundant then.  Any
+                # other subject/relation rule still scans.
+                subject_scan = subject_rule and not (
+                    fav and "favourite" in key.split())
+                if subject_scan or relation:
+                    clauses = ["norm IS NULL", "norm=''"]
+                    params: list = []
+                    if subject_scan:
+                        clauses.append(
+                            "norm LIKE ? ESCAPE '\\'")
+                        params.append(_like(key))
+                        # Cross-language rows carry the
+                        # variant spelling, not the canonical
+                        # key ("mera sheher..." for "city").
+                        for _tok in key.split():
+                            for _var in _SUBJECT_VARIANTS.get(
+                                    _tok, ()):
+                                clauses.append(
+                                    "norm LIKE ? ESCAPE '\\'")
+                                params.append(_like(_var))
+                    if relation:
+                        clauses.append(
+                            "norm LIKE ? ESCAPE '\\'")
+                        params.append(
+                            _like(relation[0].split()[0]))
+                    for row in self._conn.execute(
+                            "SELECT id,text FROM facts "
+                            "WHERE id!=? AND ("
+                            + " OR ".join(clauses)
+                            + ") LIMIT 1000",
+                            (ref, *params)).fetchall():
+                        rows_by_id.setdefault(row["id"], row)
+                rows = list(rows_by_id.values())
                 for row in rows:
                     drop = False
                     if subject_rule and \
@@ -833,7 +895,46 @@ class ProfileMemory:
         # concurrent add_fact's uncommitted supersession is
         # visible mid-flight (and sqlite cursors interleave).
         with self._lock:
-            return self._search(query, limit=limit)
+            cache = getattr(self, "_search_cache", None)
+            key = None
+            version = None
+            if cache is not None and isinstance(query, str) \
+                    and isinstance(limit, int) \
+                    and not isinstance(limit, bool):
+                try:
+                    version = (
+                        self._conn.total_changes,
+                        self._conn.execute(
+                            "PRAGMA data_version"
+                        ).fetchone()[0])
+                    key = (query, limit)
+                    hit = cache.get(key)
+                except Exception:  # noqa: BLE001 - cache only
+                    hit = None
+                    key = None
+                if hit is not None and hit[0] == version:
+                    return [dict(row) for row in hit[1]]
+            results = self._search(query, limit=limit)
+            if key is not None and version is not None:
+                # Version re-read after the search: a write
+                # that landed during it (another connection;
+                # ours holds the lock) must not be cached
+                # under the pre-write version.
+                try:
+                    now_version = (
+                        self._conn.total_changes,
+                        self._conn.execute(
+                            "PRAGMA data_version"
+                        ).fetchone()[0])
+                except Exception:  # noqa: BLE001 - cache only
+                    now_version = None
+                if now_version == version:
+                    if len(cache) >= 64:
+                        cache.pop(next(iter(cache)), None)
+                    cache[key] = (
+                        version,
+                        [dict(row) for row in results])
+            return results
 
     def _search(self, query: str, *, limit: int = 20) -> List[dict]:
         if query is None:

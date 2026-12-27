@@ -424,10 +424,10 @@ class Heartbeat:
         self._thread: Optional[threading.Thread] = None
 
     def beat(self) -> dict:
-        # Unknown kill state ("false"/1) fails closed, like repair.
-        _tripped = getattr(self.kill, "tripped", False) \
-            if self.kill is not None else False
-        if self.kill is not None and _tripped is not False:
+        # Canonical strict reading: unknown kill state
+        # ("false"/1/raising) fails closed; unwired clear.
+        from friday.kill_control import kill_value_blocked
+        if kill_value_blocked(self.kill):
             self.last = {"status": "killed"}
             return self.last
         self.beats += 1

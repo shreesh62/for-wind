@@ -57,6 +57,16 @@ _PARSE_SHAPES = (
     "message hello to alex on instagram",
     "wifi band karo",
     "brightness kami kara pan volume vadhav",
+    # File/email/timer/media/memory lanes (gaps-speed):
+    # first delete-file plan still paid ~31ms of compile
+    # after warmup, and these shapes reach lanes the
+    # shapes above never compile.
+    "delete the file report.txt",
+    "send email to bob about the meeting",
+    "set a timer for 10 minutes",
+    "play despacito on youtube",
+    "what is my favourite colour",
+    "turn on bluetooth and open settings",
 )
 _ROUTE_SHAPES = ("open chrome", "play yellow on spotify",
                  "volume up", "open notepad")
@@ -64,6 +74,10 @@ _PLANNER_SHAPES = _ROUTE_SHAPES + (
     "message hello to alex on instagram",
     "wifi band karo",
     "brightness kami kara pan volume vadhav",
+    "delete the file report.txt",
+    "send email to bob about the meeting",
+    "send email to bob",
+    "set a timer for 10 minutes",
 )
 
 _lock = threading.Lock()
@@ -125,6 +139,48 @@ def warm_deterministic_lanes(
                  lambda shape=shape: match_desktop_command(shape))
     except Exception as exc:  # noqa: BLE001 - counted, typed
         failed.append(f"desktop_match:{type(exc).__name__}")
+    # Executor gate + substrate envelope + memory-key +
+    # secret-scan lanes: pure functions the first real
+    # command runs before any surface work; their regex
+    # batteries compiled inline on that command.
+    try:
+        from friday.human.executor_core import (
+            bypass_claim, classify_substrate_envelope,
+            validate_plan)
+        from friday.human.routines import RoutineStep
+        step = RoutineStep("click", "Send")
+        _run("executor_gate",
+             lambda: bypass_claim(step, human=True))
+        _run("executor_gate",
+             lambda: validate_plan([step]))
+        _run("executor_gate",
+             lambda: classify_substrate_envelope(
+                 {"ok": True, "data": {}}, 0))
+    except Exception as exc:  # noqa: BLE001 - counted, typed
+        failed.append(f"executor_gate:{type(exc).__name__}")
+    try:
+        from friday.brain.memory import (
+            _favourite_key, _relation_identity_key,
+            _subject_key)
+        _run("memory_keys", lambda: _favourite_key(
+            "my favourite colour is blue"))
+        _run("memory_keys", lambda: _subject_key(
+            "my city is Pune"))
+        _run("memory_keys", lambda: _relation_identity_key(
+            "Rahul mera dost hai"))
+    except Exception as exc:  # noqa: BLE001 - counted, typed
+        failed.append(f"memory_keys:{type(exc).__name__}")
+    try:
+        from friday.overlay.privacy import safe_text
+        from friday.secrets_text import contains_secret, redact
+        _run("secret_scan", lambda: contains_secret(
+            "open chrome and play music"))
+        _run("secret_scan", lambda: redact(
+            "open chrome and play music"))
+        _run("secret_scan", lambda: safe_text(
+            "Clicking Compose", limit=72))
+    except Exception as exc:  # noqa: BLE001 - counted, typed
+        failed.append(f"secret_scan:{type(exc).__name__}")
     return {
         "state": "done" if not failed else "partial",
         "warmed": len(done),
