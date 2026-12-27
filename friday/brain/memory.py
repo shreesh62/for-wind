@@ -467,6 +467,11 @@ class ProfileMemory:
         conn.execute("PRAGMA busy_timeout=5000")
         try:
             conn.execute("PRAGMA journal_mode=WAL")
+            # WAL + NORMAL: commits survive an app crash;
+            # only OS crash/power loss may drop the last
+            # transaction (never corruption).  FULL fsynced
+            # every write (~10ms) on the command path.
+            conn.execute("PRAGMA synchronous=NORMAL")
         except Exception:  # noqa: BLE001 - :memory:/ro fs
             pass
         conn.executescript(
@@ -550,6 +555,16 @@ class ProfileMemory:
                 ON events(consolidated, ts);
             CREATE INDEX IF NOT EXISTS idx_preferences_ts
                 ON preferences(ts);
+            -- List/recall order by CAST(ts AS REAL) so corrupt
+            -- text timestamps sort as numbers, never crowd
+            -- out real rows; plain ts indexes cannot serve
+            -- that ordering, expression indexes can.
+            CREATE INDEX IF NOT EXISTS idx_facts_cast_ts
+                ON facts(CAST(ts AS REAL) DESC);
+            CREATE INDEX IF NOT EXISTS idx_events_cast_ts
+                ON events(CAST(ts AS REAL) DESC);
+            CREATE INDEX IF NOT EXISTS idx_preferences_cast_ts
+                ON preferences(CAST(ts AS REAL) DESC);
             """)
         conn.execute("SELECT count(*) FROM facts").fetchone()
         conn.commit()
@@ -1162,6 +1177,56 @@ class ProfileMemory:
                 for kind, table in (("event", "events"),
                                     ("fact", "facts"),
                                     ("preference", "preferences"))}
+
+    def get_item(self, kind: str, ref: str) -> Optional[dict]:
+        """One item by (kind, ref), same shape/plausibility
+        rules as list_items; None when absent or corrupt.
+        Edit/delete lanes need the exact old text (list_items
+        caps at 1000, so scanning it can miss the row whose
+        mirrored brain copy must be forgotten)."""
+        if kind not in KINDS:
+            raise ValueError("unknown memory kind")
+        if not isinstance(ref, str) or not ref or len(ref) > 256:
+            return None
+        with self._lock:
+            if kind == "preference":
+                row = self._conn.execute(
+                    "SELECT key, value, ts, source FROM preferences"
+                    " WHERE key=?", (ref,)).fetchone()
+                if row is None or not _row_plausible(row["ts"]):
+                    return None
+                return {"kind": kind,
+                        "id": _safe_row_text(row["key"], 256),
+                        "text": _safe_row_text(
+                            f"{_row_text(row['key'])}: "
+                            f"{_row_text(row['value'])}",
+                            MAX_PREFERENCE_VALUE_CHARS),
+                        "ts": _safe_ts(row["ts"]),
+                        "source": _safe_row_text(row["source"], 256)}
+            table = "events" if kind == "event" else "facts"
+            _conf = ", confidence, norm" \
+                if kind == "fact" else ", meta"
+            row = self._conn.execute(
+                f"SELECT id, ts, text, source{_conf} FROM {table}"
+                " WHERE id=?", (ref,)).fetchone()
+            if row is None or not isinstance(row["text"], str) \
+                    or not _safe_row_text(
+                        row["text"], MAX_FACT_CHARS).strip() \
+                    or not _meta_plausible(
+                        row["id"], row["source"],
+                        row["norm"] if kind == "fact"
+                        else row["meta"]) \
+                    or not _row_plausible(
+                        row["ts"],
+                        row["confidence"]
+                        if kind == "fact" else None):
+                return None
+            return {"kind": kind,
+                    "id": _safe_row_text(row["id"], 256),
+                    "text": _safe_row_text(
+                        row["text"], MAX_FACT_CHARS),
+                    "ts": _safe_ts(row["ts"]),
+                    "source": _safe_row_text(row["source"], 256)}
 
     # -- edit / delete (Memory screen) ------------------------------------
     def update(self, kind: str, ref: str, text: str) -> bool:

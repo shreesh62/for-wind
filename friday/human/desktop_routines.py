@@ -22,6 +22,13 @@ from __future__ import annotations
 import ast
 import operator as _op
 import re
+
+from friday.re_gate import GatedRe as _GatedRe
+
+# Shared compiled-pattern cache + long-text gates (see
+# friday/re_gate.py): plain re.* thrashes the stdlib
+# 512-entry cache across this lane's pattern inventory.
+re = _GatedRe(re)  # type: ignore[assignment]
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
 from urllib.parse import quote_plus

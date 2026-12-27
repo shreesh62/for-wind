@@ -795,6 +795,12 @@ class CompositeSurface:
         method = self._desktop_method("file_operation")
         return self._call_desktop(method, op, **kwargs)
 
+    def realtime_task(self, goal: str, spec: str = "") -> str:
+        # Realtime dynamic-screen control lives on the desktop
+        # hand (foreground held keys/pointer), never browser.
+        method = self._desktop_method("realtime_task")
+        return self._call_desktop(method, goal, spec)
+
     def paint_draw(self, subject: str, spec_json: str) -> str:
         # Motor-layer Paint drawing lives on the desktop hand
         # (foreground real pointer); never the browser hand.
@@ -961,12 +967,28 @@ class CompositeSurface:
                 "delete reported an error beside deleted")
         return result
 
+    def _element_hand(self, element):
+        """The hand that observed an element owns acting on it:
+        a desktop/agent-desktop element clicked on the browser
+        hand (because Chrome acted last) is the wrong screen."""
+        attrs = getattr(element, "attrs", None)
+        if isinstance(attrs, dict) and (
+                attrs.get("substrate") == "agent-desktop"
+                or attrs.get("agent_desktop_ref")):
+            return self.desktop
+        return None
+
     def click(self, element) -> None:
         # OCR/vision-grounded bounds live on the desktop hand,
         # whichever hand acted last.
         attrs = getattr(element, "attrs", None)
         source = attrs.get("source") \
             if isinstance(attrs, dict) else None
+        if self._element_hand(element) is not None:
+            method = self._desktop_method("click")
+            result = self._call_desktop(method, element)
+            _raise_if_explicit_failure(result, "click")
+            return result
         if isinstance(source, str) and source.strip().lower() \
                 in ("ocr", "vision"):
             # Resolve first: a missing desktop hand must not
@@ -1070,6 +1092,16 @@ class CompositeSurface:
         if not isinstance(text, str):
             raise ValueError("type_text text must be a string")
         allow_submit_keys = allow_submit_keys is True
+        if self._element_hand(element) is not None:
+            method = self._desktop_method("type_text")
+            result = self._call_desktop(
+                method, element, text,
+                allow_submit_keys=allow_submit_keys) \
+                if "allow_submit_keys" in _signature_params(
+                    method)[0] else self._call_desktop(
+                    method, element, text)
+            _raise_if_explicit_failure(result, "type_text")
+            return
         surface = self._require()
         params, sig_error = _signature_params(
             surface.type_text)

@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import re
 import threading
 from dataclasses import dataclass, field
@@ -29,6 +30,45 @@ from friday.human.routines import RoutineStep, RoutineStore
 from friday.models.router import ModelCapability
 from friday.profile.fastpath import FastPathRouter
 from friday.exc_note import exc_note
+from friday.re_gate import GatedRe as _GatedRe
+
+# Compiled-pattern cache + long-text literal gates: this
+# lane runs ~900 distinct regexes per goal, past the stdlib
+# 512-entry cache, so plain re.* recompiled per call.
+re = _GatedRe(re)  # type: ignore[assignment]
+
+_LOG = logging.getLogger("jarvis.planner")
+
+_ALT_CACHE: dict = {}
+
+
+def _alt_for(keys, *, spaced=False, escaped_sort=False):
+    """Cached giant-alternation pattern fragment for a key
+    table (settings concepts: >1,300 keys).  Rebuilding it
+    escaped/joined/sorted every clause and the resulting
+    pattern string then had to be hashed for the compile
+    cache; the table is static, so build once.  Output is
+    byte-identical to the inline joins it replaces."""
+    cache_key = (keys, spaced, escaped_sort)
+    alt = _ALT_CACHE.get(cache_key)
+    if alt is None:
+        if escaped_sort:
+            parts = sorted(
+                (re.escape(k) for k in keys),
+                key=len, reverse=True)
+        elif spaced:
+            parts = [
+                re.escape(k).replace(r"\ ", r"\s+")
+                for k in sorted(keys, key=len, reverse=True)]
+        else:
+            parts = [
+                re.escape(k)
+                for k in sorted(keys, key=len, reverse=True)]
+        alt = "|".join(parts)
+        if len(_ALT_CACHE) >= 64:
+            _ALT_CACHE.clear()
+        _ALT_CACHE[cache_key] = alt
+    return alt
 
 
 from friday.verdict import FAILURE_STATUSES as _FAILURE_STATUSES  # noqa: F401  re-exported
@@ -58,6 +98,9 @@ _TOGGLE_HINTS = (
 _TOGGLE_RANK_EARLY = {"shopping_payments": 6, "messaging": 5,
                       "email": 5, "files": 4, "coding": 3,
                       "system_control": 2, "browser": 1}
+# Public alias: callers that accept a toggle from outside must
+# fence a planner-chosen toggle against it with the same ranks.
+TOGGLE_RANK = dict(_TOGGLE_RANK_EARLY)
 
 
 def infer_toggle(goal: str) -> str:
@@ -378,6 +421,156 @@ class GoalPlanner:
             raise TimeoutError(
                 "goal planning did not finish in time; not acting "
                 "on a partial plan")
+        if "error" in box:
+            raise box["error"]
+        return box["value"]
+
+    # -- repair replan (unexpected screen) ---------------------------
+    @staticmethod
+    def observation_summary(observation) -> str:
+        """Bounded, value-free screen summary for replanning.
+
+        Roles + accessible names only: field values and page
+        text never ride to the model (a password value or a
+        private message body is not planning input), and every
+        label is redacted + capped before it leaves.
+        """
+        from friday.secrets_text import redact
+        if observation is None:
+            return ""
+        def _clean(value, cap):
+            text = value if isinstance(value, str) else ""
+            return redact(" ".join(text.split()))[:cap]
+        lines = []
+        title = _clean(getattr(observation, "title", ""), 200)
+        url = _clean(getattr(observation, "url", ""), 300)
+        if title or url:
+            lines.append(f"window: {title} ({url})".strip())
+        elements = getattr(observation, "elements", ()) or ()
+        if not isinstance(elements, (list, tuple)):
+            elements = ()
+        for element in list(elements)[:60]:
+            role = _clean(getattr(element, "role", ""), 40)
+            name = _clean(getattr(element, "name", ""), 120)
+            if not (role or name):
+                continue
+            state = "" if getattr(element, "enabled", True) \
+                is True else " [disabled]"
+            lines.append(f"- {role}: {name}{state}".strip())
+        if getattr(observation, "truncated", False) is True:
+            lines.append("(element list truncated)")
+        return "\n".join(lines)[:3000]
+
+    async def _replan(self, goal: str, observation, *,
+                      toggle: str = "",
+                      original_steps=None) -> List[RoutineStep]:
+        """Corrected tail for a step that failed verification.
+
+        Model-only by design: plan()'s deterministic layers
+        would return the same steps that just failed (they do
+        not read the screen), so a repair replan that reused
+        them would repeat the failure, not repair it.  No
+        model configured means an honest empty tail.  Human-
+        lane screens (CAPTCHA/2FA/identity checks) never reach
+        the model: they are the user's to clear, not a puzzle
+        to route around.  The tail may not escalate past the
+        toggle the task was approved under, violate a goal
+        prohibition, or merely repeat the original steps.
+        """
+        from friday.planner._constraints import (
+            bounded_goal, categories_in, prohibited_categories)
+        goal = bounded_goal(goal, 4000)
+        if not goal.strip() or self.privacy_router is None:
+            return []
+        summary = self.observation_summary(observation)
+        if re.search(
+                r"(?i)\b(captcha|i am not a robot|verify you "
+                r"are human|two[- ]factor|2fa|one[- ]time "
+                r"(?:code|password)|otp|security check|verify "
+                r"your identity|authenticator)\b", summary):
+            return []
+        privacy = classify_privacy(goal)
+        if privacy is PrivacyClass.PUBLIC and summary.strip():
+            privacy = PrivacyClass.PERSONAL
+        prompt = self._user_prompt(goal, summary, "")
+        try:
+            response = await self.privacy_router.complete(
+                prompt, privacy=privacy,
+                capability=ModelCapability.REASONING,
+                system_prompt=self._system_prompt())
+        except Exception as exc:  # noqa: BLE001
+            _LOG.warning("replan model call failed (%s)",
+                         exc_note(exc, limit=200))
+            return []
+        steps, _rationale = self._parse(
+            response.text if isinstance(
+                getattr(response, "text", None), str) else "")
+        if not steps or len(steps) > 30:
+            return []
+        prohibited = prohibited_categories(goal)
+        if prohibited and any(
+                prohibited & categories_in(
+                    f"{s.action} {s.target} {s.text}")
+                for s in steps):
+            return []
+        if toggle in _TOGGLE_RANK_EARLY and \
+                _TOGGLE_RANK_EARLY.get(_steps_toggle(steps), 0) \
+                > _TOGGLE_RANK_EARLY[toggle]:
+            return []
+        def _key(step_list):
+            return [(getattr(s, "action", ""),
+                     getattr(s, "target", ""),
+                     getattr(s, "text", ""))
+                    for s in (step_list or [])]
+        if original_steps and _key(steps) == _key(original_steps):
+            return []
+        return steps
+
+    def replan_steps(self, goal: str, observation, *,
+                     toggle: str = "", original_steps=None,
+                     timeout_s: float = 45.0
+                     ) -> List[RoutineStep]:
+        """Sync repair-replan for the operator callback.
+
+        Bounded well under plan_sync's budget: the operator
+        holds the surface lock while replanning, so a hung
+        model must not freeze the desktop lane.
+        """
+        if isinstance(timeout_s, bool) or not isinstance(
+                timeout_s, (int, float)) \
+                or not _is_finite_number(timeout_s) \
+                or float(timeout_s) <= 0:
+            timeout_s = 45.0
+        timeout_s = max(1.0, min(float(timeout_s), 120.0))
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            async def _bounded():
+                return await asyncio.wait_for(
+                    self._replan(goal, observation,
+                                 toggle=toggle,
+                                 original_steps=original_steps),
+                    timeout=timeout_s)
+            return asyncio.run(_bounded())
+        box: Dict[str, Any] = {}
+
+        def run() -> None:
+            try:
+                box["value"] = asyncio.run(asyncio.wait_for(
+                    self._replan(goal, observation,
+                                 toggle=toggle,
+                                 original_steps=original_steps),
+                    timeout=timeout_s))
+            except BaseException as exc:
+                box["error"] = exc
+
+        thread = threading.Thread(target=run, daemon=True)
+        thread.start()
+        thread.join(timeout=timeout_s + 5.0)
+        if thread.is_alive():
+            raise TimeoutError(
+                "repair replan did not finish in time; "
+                "not acting on a partial tail")
         if "error" in box:
             raise box["error"]
         return box["value"]
@@ -2941,10 +3134,8 @@ def _plan_settings_toggle(clause: str):
                    "alt tab kar do", "alt tab kar"):
             return None
         _um215 = re.fullmatch(
-            r"(" + "|".join(
-                re.escape(k).replace(r"\ ", r"\s+")
-                for k in sorted(_unsup215, key=len,
-                                reverse=True)) + r")\s+"
+            r"(" + _alt_for(tuple(_unsup215),
+                            spaced=True) + r")\s+"
             r"(?:on|off|bandh?|chalu|suru|enable|disable|"
             r"badla|badlo|badal|pause|pin|"
             # Round10 commit verbs (crazy269): lapva/
@@ -3064,10 +3255,8 @@ def _plan_settings_toggle(clause: str):
                     and not k.endswith(
                         (" permission", " permissions"))]
         _pm358 = re.fullmatch(
-            r"(" + "|".join(
-                re.escape(k).replace(r"\ ", r"\s+")
-                for k in sorted(_keys358, key=len,
-                                reverse=True)) + r")"
+            r"(" + _alt_for(tuple(_keys358),
+                            spaced=True) + r")"
             r"(?:\s+(?:settings|mode))?\s+"
             r"(?:on|off|bandh?|chalu|suru|shuru|enable|"
             r"disable|badla|badlo|badal|kara|karo|kar|"
@@ -10505,9 +10694,8 @@ def _plan_clause(text: str, context: str = "", vehicle=None,
     _clow = " ".join(_canon163(clause).lower().split())
     from friday.human.fast_steps import (
         _SETTINGS_PAGES as _pages163)
-    _page_alt = "|".join(sorted(
-        (re.escape(k) for k in _pages163), key=len,
-        reverse=True))
+    _page_alt = _alt_for(tuple(_pages163),
+                         escaped_sort=True)
     _sp = re.fullmatch(
         r"(?:windows\s+)?settings\s+"
         r"(?:kholo|khol\s+do|ughda|open\s+karo|open)", _clow) \
@@ -11289,10 +11477,8 @@ def _plan_clause(text: str, context: str = "", vehicle=None,
                  and "password" not in k
                  and not k.startswith("clipboard")]
     _sm358 = re.fullmatch(
-        r"(" + "|".join(
-            re.escape(k).replace(r"\ ", r"\s+")
-            for k in sorted(_skeys358, key=len,
-                            reverse=True)) + r")\s+"
+        r"(" + _alt_for(tuple(_skeys358),
+                        spaced=True) + r")\s+"
         r"(?:(?:last\s+)?(?:kiti|kay|konta|konti|konte|"
         r"kashi|kasa|kevha|kitna|kitni|kitne|kya|"
         r"kaunsa|kaunsi|kaun)\s+"

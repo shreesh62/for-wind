@@ -546,6 +546,8 @@ class LaneRouter:
         "paint_draw": "send_input",
         # Held-button timeline dragging is foreground, always.
         "video_edit": "send_input",
+        # Realtime held-key/pointer control is foreground, always.
+        "realtime": "send_input",
     }
 
     def register_background(self, task_id: str,

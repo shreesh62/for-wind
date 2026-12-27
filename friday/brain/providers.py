@@ -389,6 +389,11 @@ class QuotaLedger:
         from friday.sqlite_guard import open_resilient
         def _init(conn):
             conn.execute("PRAGMA journal_mode=WAL")
+            # WAL + NORMAL: commits survive an app crash;
+            # only OS crash/power loss may drop the last
+            # transaction (never corruption).  FULL fsynced
+            # every write (~10ms) on the command path.
+            conn.execute("PRAGMA synchronous=NORMAL")
             conn.execute("PRAGMA busy_timeout=5000")
             conn.execute(
                 "CREATE TABLE IF NOT EXISTS quota_usage ("

@@ -130,6 +130,11 @@ class QuotaLedger:
 
         def init(conn):
             conn.execute("PRAGMA journal_mode=WAL")
+            # WAL + NORMAL: commits survive an app crash;
+            # only OS crash/power loss may drop the last
+            # transaction (never corruption).  FULL fsynced
+            # every write (~10ms) on the command path.
+            conn.execute("PRAGMA synchronous=NORMAL")
             # WAL + NORMAL: commits do not fsync per attempt
             # (the fsync-per-record stall), while a process
             # crash still cannot corrupt the ledger. Only an OS

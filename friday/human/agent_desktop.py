@@ -319,13 +319,55 @@ class AgentDesktopSurface:
         # only; a fallback/unexpected screen invalidates them.
         self._live_refs = frozenset()
 
+    # Delegated fallback methods that can change the screen:
+    # snapshot refs from before them describe a screen that may
+    # no longer exist, so they are invalidated (re-observe is
+    # the executor's next move, never a stale-ref click).
+    _MUTATING_DELEGATED = frozenset({
+        "media_control", "volume_control", "set_volume",
+        "set_brightness", "settings_toggle", "file_mutate",
+        "file_operation", "paint_draw", "video_edit",
+        "write_file", "close_and_reopen_file",
+        "recover_dialogs", "delete_jarvis_file",
+        "ground_vision", "desktop_awareness_pass",
+        "cleanup_jarvis_test_tabs"})
+
+    def _invalidate_refs(self):
+        self._live_refs = frozenset()
+
     def __getattr__(self, item):
-        return getattr(self.__dict__["_fallback"], item)
+        method = getattr(self.__dict__["_fallback"], item)
+        if item not in self._MUTATING_DELEGATED \
+                or not callable(method):
+            return method
+        import functools
+
+        @functools.wraps(method)
+        def _mutating(*args, **kwargs):
+            try:
+                return method(*args, **kwargs)
+            finally:
+                # Even a failed mutation may have changed the
+                # screen part-way; refs do not survive it.
+                self._invalidate_refs()
+        return _mutating
 
     def _enabled(self):
         return self._mode != "pywinauto" and self._client.available
 
     def observe(self):
+        """Observe every accessible window, focused first.
+
+        Any screen means any window: a target in a background
+        app, another virtual desktop or an unfocused window is
+        still perceivable and clickable headless by ref, with
+        zero focus/cursor theft.  Element attrs carry the
+        window identity so same-labelled controls in different
+        windows stay distinguishable.  A window that dies
+        mid-scan truncates the observation honestly instead of
+        blinding the rest; no window at all is an error, never
+        a fabricated blank desktop.
+        """
         if not self._enabled():
             self._live_refs = frozenset()
             self.substrate = "pywinauto"
@@ -345,45 +387,14 @@ class AgentDesktopSurface:
             if not accessible:
                 raise AgentDesktopError(
                     "WINDOW_NOT_FOUND", "no accessible window")
-            focused = [w for w in accessible
-                       if w.get("is_focused") is True]
-            if len(focused) == 1:
-                win = focused[0]
-            elif not focused and len(accessible) == 1:
-                win = accessible[0]
-            else:
-                # Unexpected screen: never guess which window
-                # the user is looking at.
-                raise AgentDesktopError(
-                    "AMBIGUOUS_TARGET",
-                    "focused window is ambiguous")
-            self._window_id = str(win["id"])[:128]
-            data = self._client.snapshot(window_id=self._window_id)
-            if isinstance(data, dict):
-                got = data.get("window_id", data.get("windowId"))
-                if got is not None and str(got) != self._window_id:
-                    raise AgentDesktopError(
-                        "AMBIGUOUS_TARGET",
-                        "snapshot is for another window")
-            rows, truncated = snapshot_elements(data)
-            if not rows:
-                raise AgentDesktopError(
-                    "WINDOW_NOT_FOUND",
-                    "empty snapshot is not a blank screen")
-            # Every live ref must belong to one shared
-            # snapshot (mixed ids are stale by construction);
-            # duplicates were already dropped as ambiguous
-            # twins by snapshot_elements.
-            _valid, ref_code = validate_snapshot_refs(
-                [str(r.get("ref_id") or r.get("ref"))
-                 for r in rows])
-            if not _valid:
-                raise AgentDesktopError(
-                    ref_code or "STALE_REF",
-                    "snapshot refs are not one live snapshot")
+            # Focused window first (it names the observation);
+            # every other accessible window still scanned.
+            accessible.sort(
+                key=lambda w: w.get("is_focused") is not True)
+            truncated = len(accessible) > 12
+            accessible = accessible[:12]
+
             def _text(v, cap):
-                # Only real text/numbers are identity; a dict or
-                # list stringified would fabricate a label.
                 if isinstance(v, str):
                     return v[:cap]
                 if isinstance(v, (int, float)) and not isinstance(
@@ -392,58 +403,114 @@ class AgentDesktopSurface:
                 return ""
 
             elements = []
-            for row in rows:
-                role = _text(row.get("role") or row.get("type"),
-                             128)
-                name = _text(row.get("name") or row.get("title")
-                             or row.get("label"), 1000)
-                secret = bool(
-                    row.get("is_password") is True
-                    or row.get("password") is True
-                    or re.search(
-                        r"(?i)\b(password|passcode|pin code|otp|"
-                        r"one[- ]time code|secret)\b",
-                        f"{role} {name}"))
-                value = "" if secret else _text(
-                    row.get("value"), 2000)
-                text = "" if secret else _text(row.get("text"), 2000)
-                bounds = row.get("bounds") or row.get("rect")
-                if isinstance(bounds, dict):
-                    bounds = (bounds.get("x"), bounds.get("y"),
-                              bounds.get("width"),
-                              bounds.get("height"))
-                if not (isinstance(bounds, (list, tuple))
-                        and len(bounds) == 4 and all(
-                            isinstance(v, (int, float))
-                            and not isinstance(v, bool)
-                            for v in bounds)):
-                    bounds = None
-                # Strict bools: "false"/"true" strings or other
-                # corrupt spellings never enable a control.
-                enabled = (
-                    row.get("enabled", True) is True
-                    and row.get("disabled", False) is False)
-                elements.append(Element(
-                    ref=str(row.get("ref_id") or row.get("ref")),
-                    role=role, name=name,
-                    text=text,
-                    value=value,
-                    enabled=enabled,
-                    bounds=tuple(bounds) if bounds else None,
-                    attrs={"agent_desktop_ref":
-                           str(row.get("ref_id")
-                               or row.get("ref")),
-                           "substrate": "agent-desktop"}))
+            total_seen = 0
+            primary = None
+            seen_refs = set()
+            for win in accessible:
+                wid = str(win["id"])[:128]
+                try:
+                    data = self._client.snapshot(window_id=wid)
+                    if isinstance(data, dict):
+                        got = data.get(
+                            "window_id", data.get("windowId"))
+                        if got is not None and str(got) != wid:
+                            raise AgentDesktopError(
+                                "AMBIGUOUS_TARGET",
+                                "snapshot is for another window")
+                    rows, win_truncated = snapshot_elements(data)
+                    # Refs must be one live snapshot per window;
+                    # across windows they differ by construction.
+                    _valid, ref_code = validate_snapshot_refs(
+                        [str(r.get("ref_id") or r.get("ref"))
+                         for r in rows]) if rows else (True, "")
+                    if not _valid:
+                        raise AgentDesktopError(
+                            ref_code or "STALE_REF",
+                            "snapshot refs are not one live "
+                            "snapshot")
+                except Exception as exc:
+                    # One dead/changed window truncates the
+                    # scan; it does not blind the others.
+                    truncated = True
+                    self.last_substrate_error = (
+                        f"window {wid} scan failed: "
+                        + exc_note(exc, limit=200))
+                    continue
+                truncated = truncated or win_truncated
+                total_seen += len(rows)
+                if primary is None:
+                    primary = win
+                    self._window_id = wid
+                for row in rows:
+                    ref = str(row.get("ref_id")
+                              or row.get("ref"))
+                    if ref in seen_refs:
+                        # Same ref claimed by two windows is
+                        # ambiguous identity: drop the twin.
+                        truncated = True
+                        continue
+                    seen_refs.add(ref)
+                    role = _text(row.get("role")
+                                 or row.get("type"), 128)
+                    name = _text(row.get("name")
+                                 or row.get("title")
+                                 or row.get("label"), 1000)
+                    secret = bool(
+                        row.get("is_password") is True
+                        or row.get("password") is True
+                        or re.search(
+                            r"(?i)\b(password|passcode|pin code|"
+                            r"otp|one[- ]time code|secret)\b",
+                            f"{role} {name}"))
+                    value = "" if secret else _text(
+                        row.get("value"), 2000)
+                    text = "" if secret else _text(
+                        row.get("text"), 2000)
+                    bounds = row.get("bounds") or row.get("rect")
+                    if isinstance(bounds, dict):
+                        bounds = (bounds.get("x"), bounds.get("y"),
+                                  bounds.get("width"),
+                                  bounds.get("height"))
+                    if not (isinstance(bounds, (list, tuple))
+                            and len(bounds) == 4 and all(
+                                isinstance(v, (int, float))
+                                and not isinstance(v, bool)
+                                for v in bounds)):
+                        bounds = None
+                    enabled = (
+                        row.get("enabled", True) is True
+                        and row.get("disabled", False) is False)
+                    elements.append(Element(
+                        ref=ref, role=role, name=name,
+                        text=text, value=value,
+                        enabled=enabled,
+                        bounds=tuple(bounds) if bounds else None,
+                        attrs={
+                            "agent_desktop_ref": ref,
+                            "substrate": "agent-desktop",
+                            "window_id": wid,
+                            "window_title": _text(
+                                win.get("title"), 512),
+                            "window_app": _text(
+                                win.get("app_name")
+                                or win.get("app"), 256),
+                            "window_focused":
+                                win.get("is_focused") is True}))
+            if not elements:
+                raise AgentDesktopError(
+                    "WINDOW_NOT_FOUND",
+                    "empty snapshot is not a blank screen")
             self.substrate = "agent-desktop"
             self.last_substrate_error = ""
             self._live_refs = frozenset(e.ref for e in elements)
+            win = primary or accessible[0]
             return Observation(
                 surface="desktop",
                 title=_text(win.get("title"), 1024),
                 url=_text(win.get("app_name") or win.get("app"),
                           4096),
                 elements=tuple(elements), source="uia",
-                truncated=truncated, total_seen=len(rows),
+                truncated=truncated, total_seen=total_seen,
                 process=_text(win.get("app_name"), 256))
         except Exception as exc:  # noqa: BLE001 - fallback lane
             self.last_substrate_error = exc_note(
@@ -481,9 +548,18 @@ class AgentDesktopSurface:
         if ref and self._enabled():
             # Stale/ambiguous raises: executor re-observes and
             # replans; never blind-fallback-click a twin.
-            self._client.click(ref)
+            try:
+                self._client.click(ref)
+            except Exception:
+                # Possibly-delivered failure: screen state is
+                # unknown, refs do not survive it.
+                self._invalidate_refs()
+                raise
             return
-        return self._fallback.click(element)
+        try:
+            return self._fallback.click(element)
+        finally:
+            self._invalidate_refs()
 
     def type_text(self, element, text, *,
                   allow_submit_keys=False):
@@ -492,10 +568,18 @@ class AgentDesktopSurface:
                             "agent-desktop field")
         ref = self._live_ref(element) if element is not None else ""
         if ref and self._enabled():
-            self._client.type_text(ref, str(text or ""))
+            try:
+                self._client.type_text(ref, str(text or ""))
+            except Exception:
+                self._invalidate_refs()
+                raise
             return
-        return self._fallback.type_text(
-            element, text, allow_submit_keys=allow_submit_keys)
+        try:
+            return self._fallback.type_text(
+                element, text,
+                allow_submit_keys=allow_submit_keys)
+        finally:
+            self._invalidate_refs()
 
     def press_key(self, key):
         if self.substrate == "agent-desktop" and self._enabled():
@@ -504,18 +588,42 @@ class AgentDesktopSurface:
                 return
             except AgentDesktopError as exc:
                 if not exc.not_delivered:
+                    self._invalidate_refs()
                     raise
                 self.last_substrate_error = exc_note(exc, limit=400)
-        return self._fallback.press_key(key)
+        try:
+            return self._fallback.press_key(key)
+        finally:
+            self._invalidate_refs()
 
     def scroll(self, direction="down", amount=3):
-        return self._fallback.scroll(direction, amount)
+        # Ref-based scroll is headless (no wheel over the user's
+        # cursor): use a live ref from the latest observation.
+        # No live ref = unknown target, fallback decides.  Any
+        # scroll mutates the screen, so refs invalidate either way.
+        try:
+            if self.substrate == "agent-desktop" and self._enabled() \
+                    and self._live_refs:
+                ref = sorted(self._live_refs)[0]
+                return self._client.scroll(ref, direction, amount)
+            return self._fallback.scroll(direction, amount)
+        finally:
+            self._invalidate_refs()
 
-    def open(self, target):
+    def open(self, target, argument=""):
         # Launch resolution stays JARVIS (RustyFiles, real
         # Chrome Profile 1, app registry); agent-desktop
-        # observes/acts once the window exists.
-        return self._fallback.open(target)
+        # observes/acts once the window exists.  The launch
+        # argument (browser search URL) must pass through:
+        # CompositeSurface refuses argument launches on a hand
+        # whose open() cannot accept one, and this wrapper is
+        # always the desktop hand in production.
+        try:
+            if argument:
+                return self._fallback.open(target, argument)
+            return self._fallback.open(target)
+        finally:
+            self._invalidate_refs()
 
     def screenshot(self):
         return self._fallback.screenshot()

@@ -22,6 +22,13 @@ from __future__ import annotations
 
 import math
 import re
+
+from friday.re_gate import GatedRe as _GatedRe
+
+# Shared compiled-pattern cache + long-text gates (see
+# friday/re_gate.py): plain re.* thrashes the stdlib
+# 512-entry cache across this lane's pattern inventory.
+re = _GatedRe(re)  # type: ignore[assignment]
 import time
 
 # Category -> lexical frame.  Inherently-live nouns (live
@@ -29,7 +36,7 @@ import time
 # rest need a question/current frame (see _QUESTION_FRAME).
 _CATEGORIES = (
     ("weather", re.compile(
-        r"\b(weather|mausam\w*|hawaman\w*|baarish|barish|"
+        r"\b(weather|mausam\w*|ha[wv]aman\w*|baarish|barish|"
         r"paus|paavs|pavas|barsaat|barsat|dhup|dhoop|sardi|"
         r"loo|ola\s+pad\w*|garaj|bijli\s+(kadk\w*|chamk\w*)|"
         r"aandhi|andhi|kohra|dhuke|os\s+pad\w*|baadal|badli|"
@@ -251,7 +258,7 @@ _FUTURE = re.compile(
 _PLACE_STOP = {
     "aaj", "kal", "abhi", "aata", "udya", "parso", "mein",
     "madhe", "ka", "ki", "ke", "hai", "hoga", "mausam",
-    "hawaman", "weather", "traffic", "temperature", "baje",
+    "hawaman", "havaman", "weather", "traffic", "temperature", "baje",
     "celsius", "fahrenheit", "rupees", "dollars", "india",
     "match", "score", "news", "khabar",
     # Language/detail/time words are not cities (crazy144):
@@ -441,7 +448,7 @@ def _place(text: str, low: str):
     # mausam batao" (crazy229 single-word city).
     m = re.match(
         r"\s*([A-Z][a-z]{2,}(?:\s+[A-Z][a-z]{2,}){0,2})"
-        r"\s+(?:weather|mausam|hawaman|traffic|temperature)\b",
+        r"\s+(?:weather|mausam|ha[wv]aman|traffic|temperature)\b",
         text)
     if m and m.group(1).split()[0].lower() not in _PLACE_STOP:
         return m.group(1)
@@ -449,9 +456,9 @@ def _place(text: str, low: str):
              r"las|greater)\s+[a-z]{3,}|[a-z]{3,})")
     for pat in (r"\b" + _city + r"\s+(?:mein|madhe)\b",
                 r"\b" + _city + r"\s+ka\s+"
-                r"(?:mausam|hawaman|temperature|traffic)\b",
+                r"(?:mausam|ha[wv]aman|temperature|traffic)\b",
                 r"\b" + _city + r"\s+(?:cha|chi|che)\s+"
-                r"(?:mausam|hawaman|weather|traffic|paus|"
+                r"(?:mausam|ha[wv]aman|weather|traffic|paus|"
                 r"temperature)\b",
                 r"\b(?:in|at)\s+" + _city + r"\b"):
         for m in re.finditer(pat, low):
@@ -671,7 +678,7 @@ def _historical(low: str) -> bool:
 # _CATEGORIES above; holdouts classify one example per
 # category alternative family.
 _CATEGORY_GATE_WORDS = frozenset({
-    "weather", "mausam", "hawaman", "baarish", "barish",
+    "weather", "mausam", "hawaman", "havaman", "baarish", "barish",
     "paus", "paavs", "pavas", "barsaat", "barsat", "dhup",
     "dhoop", "sardi", "loo", "mahangai", "bazaar", "overs",
     "batting", "target", "rupaye", "kilo",
@@ -836,7 +843,7 @@ def classify_live_info(text):
     if not _direct and not _pos_live and re.search(
             r"\b(mat batao|mat bata|don't tell|do not tell)\b"
             r"|\b(batmi|batmya|news|khabar|score|mausam|"
-            r"hawaman)\s+nako\b|\bnako\b"
+            r"ha[wv]aman)\s+nako\b|\bnako\b"
             r"|\bmat\s+(dikhao|sunao)\b"
             r"|\bnahi\s+(dekhna|janna|chahiye|sunna)\b"
             r"|मत\s*(बताओ|बता|batao|bata)\b"
@@ -1038,7 +1045,7 @@ _FOLLOWUP = re.compile(
     r"dusri team|dusra team|"
     r"dusrya team|other team|dusri|dusra)\b"
     r"(\s+(raat|subah))?"
-    r"(\s+(ka|cha|chi|score|mausam|hawaman|weather))?"
+    r"(\s+(ka|cha|chi|score|mausam|ha[wv]aman|weather))?"
     r"\s*\??$",
     re.IGNORECASE)
 
@@ -1537,7 +1544,7 @@ def _numbers(text, category=""):
 
 
 _KIND_WORDS = {
-    "weather": {"weather", "mausam", "hawaman", "rain",
+    "weather": {"weather", "mausam", "hawaman", "havaman", "rain",
                 "temperature", "degree", "degrees"},
     "score": {"score", "wicket", "wickets", "overs",
               "runs"},

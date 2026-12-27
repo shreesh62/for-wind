@@ -2643,7 +2643,16 @@ function summaryRows(rows) {
 const VOICE_LABELS = {wake: "Wake word", vad: "Voice activity detection",
   stt: "Speech to text", tts_model: "Text to speech model",
   tts_voices: "Text to speech voices"};
-function voiceSummary(files, loop) {
+const VOICE_OFF_REASONS = {
+  toggle_off: "Voice listening is off. Turn on the voice toggle to listen.",
+  models_missing: "Voice is not listening: voice models are not downloaded yet.",
+  kill_tripped: "Voice is not listening: the kill switch is tripped.",
+  kill_unknown: "Voice is not listening: kill switch state is unknown.",
+  not_production: "Voice is not listening outside production.",
+  env_disabled: "Voice autostart is disabled by environment.",
+  not_running: "Voice is not listening. Press Start listening to begin.",
+  unknown: "Voice listening state is unknown."};
+function voiceSummary(files, loop, autostart) {
   const entries = files && typeof files === "object"
       && !Array.isArray(files) ? Object.entries(files) : [];
   const missing = entries.filter(([, s]) => s === "missing");
@@ -2666,7 +2675,10 @@ function voiceSummary(files, loop) {
     rows.push(["More", `Showing ${rows.length} of `
       + `${entries.length} voice components.`]);
   const listening = loop && loop.running === true
-    ? '<p class="ok">Listening now.</p>' : "";
+    ? '<p class="ok">Listening now.</p>'
+    : `<p>${esc(own(VOICE_OFF_REASONS,
+        autostart && autostart.status,
+        VOICE_OFF_REASONS.unknown))}</p>`;
   return `<p>${esc(head)}</p>${summaryRows(rows)}${listening}`;
 }
 function surfaceSummary(surface) {
@@ -2858,7 +2870,7 @@ async function refreshOps() {
     });
     const v = await api("/api/panel/voice", {timeoutMs: 15000});
     setHTML($("voiceOut"), voiceSummary(
-      (v.components || {}).files, v.loop));
+      (v.components || {}).files, v.loop, v.autostart));
     const tts = v.tts || {};
     tts.catalog = arr(tts.catalog);
     if (tts.catalog.length && !$("voicePick").options.length) {

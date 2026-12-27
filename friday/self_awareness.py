@@ -50,8 +50,14 @@ CAPABILITIES: List[Dict[str, str]] = [
      "tests in an isolated copy, promote only on proof",
      "needs": "approval for consequential patches"},
     {"id": "background", "can": "Work in background tabs/lanes "
-     "without stealing focus or cursor",
+     "and any unfocused window without stealing focus or cursor",
      "needs": "background-safe surface (CDP/UIA patterns)"},
+    {"id": "realtime", "can": "Keep up with a changing screen: "
+     "watch, predict where things will be, hold/release keys, "
+     "time clicks, and yield the moment you grab control",
+     "needs": "foreground lane; perception fast enough for the "
+     "screen (UIA/OCR/vision); occluded or purely visual "
+     "surfaces are bounded by frame rate and vision quality"},
     {"id": "cloud_queue", "can": "Queue prepare/research work while "
      "the laptop is off; GUI work waits for the laptop",
      "needs": "cloud queue enabled + configured"},
@@ -72,6 +78,9 @@ LIMITS: List[str] = [
     "runs; real desktop/Chrome actions wait until it is on.",
     "I do not invent results: if a step cannot be verified, I say "
     "so instead of claiming success.",
+    "Realtime control is foreground and yields to your input; "
+    "if perception is slower than the screen changes, I say so "
+    "instead of acting blind.",
 ]
 
 _ANSWER_PATTERNS = [
@@ -267,6 +276,8 @@ def capability_registry(profile: Any = None,
                 "sanctioned CLI handoff")),
         "self_repair": wiring.get("repair") is True,
         "background": surface_attached,
+        "realtime": surface_attached
+        and _toggle_ready("system_control"),
         "cloud_queue": wiring.get("cloud_configured") is True,
     }
     capabilities = [{**c, "ready": ready_map.get(c["id"], False)}

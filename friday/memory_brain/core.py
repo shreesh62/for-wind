@@ -571,6 +571,11 @@ class MemoryBrain:
             conn.execute("PRAGMA busy_timeout=5000")
             try:
                 conn.execute("PRAGMA journal_mode=WAL")
+                # WAL + NORMAL: commits survive an app crash;
+                # only OS crash/power loss may drop the last
+                # transaction (never corruption).  FULL fsynced
+                # every write (~10ms) on the command path.
+                conn.execute("PRAGMA synchronous=NORMAL")
             except Exception:  # noqa: BLE001 - :memory:/ro fs
                 pass
             conn.executescript("""
@@ -2462,21 +2467,28 @@ class MemoryBrain:
 
     # ---------------------------------------------------------- forget
     def forget(self, *, person_id: str = "", domain: str = "",
-               subject: str = "", contains: str = "") -> dict:
+               subject: str = "", contains: str = "",
+               exact_text: str = "") -> dict:
         """Forget propagates through every tier + tombstones,
         including derived copies: FTS, graph edges/episodes/
         entities (orphans included), core blocks AND pending
         core proposals (a proposal approved after forget used
         to resurrect the forgotten text), and the working ring.
         ``tombstoned`` is only claimed when a tombstone was
-        actually written."""
+        actually written. ``exact_text`` matches the whole
+        stored text (case/whitespace-insensitive): deleting
+        one mirrored fact must not substring-delete a longer,
+        different fact that merely contains it."""
         person_id = _require_str(person_id, "person_id", 200)
         domain = _require_str(domain, "domain", 100)
         subject = _require_str(subject, "subject", 500)
         contains = _require_str(contains, "contains", 2000)
+        exact_text = _require_str(exact_text, "exact_text", 2000)
+        exact_norm = " ".join(exact_text.split()).lower()
         deleted = 0
         tombstoned = 0
-        if not (person_id or domain or subject or contains):
+        if not (person_id or domain or subject or contains
+                or exact_norm):
             return {"deleted": 0, "tiers": list(TIERS),
                     "tombstoned": False,
                     "detail": "no forget criteria given"}
@@ -2499,6 +2511,9 @@ class MemoryBrain:
                     continue
                 if contains and contains.lower() not in \
                         text.lower():
+                    continue
+                if exact_norm and " ".join(
+                        text.split()).lower() != exact_norm:
                     continue
                 if not isinstance(digest, str) or not digest:
                     # Corrupt row with no hash: recompute the
@@ -2532,7 +2547,8 @@ class MemoryBrain:
                             (ep_id,))
                 self._working.pop(item_id, None)
                 deleted += 1
-            needle = (contains or subject or person_id).lower()
+            needle = (contains or exact_text or subject
+                      or person_id).lower()
             if needle:
                 # Derived copies not tied to a deleted item id:
                 # orphan graph rows, core blocks/proposals and

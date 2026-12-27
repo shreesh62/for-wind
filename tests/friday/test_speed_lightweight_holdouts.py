@@ -225,7 +225,7 @@ def test_warmup_is_pure_and_one_shot():
         summary = warmup.warm_deterministic_lanes(
             sleep=lambda _s: None)
         assert summary["failed"] == []
-        assert summary["warmed"] == 30  # +3 parse shapes, +4 planner (crazy72)
+        assert summary["warmed"] == 36  # +3 parse, +3 planner messaging/settings shapes (speed audit)
         assert warmup.start_warmup_once() is True
         assert warmup.start_warmup_once() is False
         deadline = time.time() + 30

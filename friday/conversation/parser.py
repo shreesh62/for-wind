@@ -2236,7 +2236,8 @@ _MR_ROMAN_STRONG = {
     # Short Marathi command verbs (crazy52): a bare
     # "music lav" / "volume vadhav" / "screenshot ghe"
     # is Marathi-framed, not English.
-    "lav", "vadhav", "kami", "ghe", "vajav", "thambav",
+    "lav", "lava", "vadhav", "kami", "ghe", "vajav", "thambav",
+    "daha", "havaman",
     "fakt", "suddha", "namaskar", "dhanyavaad",
     "dhanyavad", "pudcha", "pudhe", "magcha", "tasach",
     "ughadu", "ughda", "gheun", "krupaya",
@@ -2395,6 +2396,13 @@ def language_scores(text: str) -> Dict[str, int]:
         if (a, b) in (("kar", "do"), ("kar", "de"),
                       ("kar", "dena")):
             scores["hinglish"] += 3
+        # Marathi imperative frame: "band kara" / "chalu kara"
+        # is the kara counterpart of Hindi "band karo"; kara
+        # alone stays weak (sibling collision), the frame is
+        # unambiguous Marathi.
+        if (a, b) in (("band", "kara"), ("chalu", "kara"),
+                      ("bandh", "kara")):
+            scores["mr-roman"] += 3
     # Leading "ani X" is a Marathi ellipsis frame ("ani
     # chrome" = and chrome too); ani-as-a-name sentences
     # carry enough English markers to outscore this.

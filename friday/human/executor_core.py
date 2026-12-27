@@ -68,6 +68,7 @@ MAX_STEPS = 500
 ACTIONS = ("open", "click", "type", "key", "scroll", "wait", "read",
            "screenshot", "media", "volume", "brightness",
            "write_file", "close_reopen_file", "paint_draw",
+           "realtime",
            "video_edit", "settings_toggle", "create_folder",
            "rename_file", "copy_file", "move_file", "delete_file",
            "extract_archive", "find_duplicates",
@@ -230,11 +231,27 @@ _CONFUSABLES = str.maketrans({
     "α": "a", "е": "e"})
 
 
+_CLAIM_TOKENS_CACHE: dict = {}
+
+
 def _claim_tokens(name):
     """Canonical tokens of a claim name: NFKC, format-char
-    and lookalike folding, camelCase and separator splits."""
+    and lookalike folding, camelCase and separator splits.
+    Memoised: the same field/claim names recur on every
+    step of every plan validation."""
     if not isinstance(name, str):
         return ()
+    cached = _CLAIM_TOKENS_CACHE.get(name)
+    if cached is not None:
+        return cached
+    tokens = _claim_tokens_compute(name)
+    if len(_CLAIM_TOKENS_CACHE) >= 8192:
+        _CLAIM_TOKENS_CACHE.clear()
+    _CLAIM_TOKENS_CACHE[name] = tokens
+    return tokens
+
+
+def _claim_tokens_compute(name):
     import unicodedata
     text = unicodedata.normalize("NFKC", name)
     text = "".join(c for c in text
@@ -299,6 +316,35 @@ def _param_claim(params, claims, depth=0, exempt=()):
     return None
 
 
+_CLAIM_SETS_CACHE: dict = {}
+
+
+def _claim_sets(allow_confidence, human):
+    """(names, canonical claims, exempt) for a lane, built
+    once: the claim vocabulary is static, rebuilding and
+    re-canonicalising it per step dominated plan
+    validation.  On the legacy lane the human-only names
+    are legitimate planner data (see HUMAN_ONLY_CLAIMS):
+    exempt their exact canonical forms from the token
+    heuristic; confidence keys stay claims in parameters
+    on both lanes, so they are not exempt."""
+    key = (bool(allow_confidence), bool(human))
+    cached = _CLAIM_SETS_CACHE.get(key)
+    if cached is None:
+        names = set(BYPASS_ATTRS) | set(_EXTRA_CLAIMS)
+        if human:
+            names |= set(HUMAN_ONLY_CLAIMS)
+        claims = {_canon_claim(n) for n in names}
+        if allow_confidence:
+            claims.discard("confidence")
+        exempt = frozenset() if human else frozenset(
+            _canon_claim(n) for n in HUMAN_ONLY_CLAIMS
+            if n not in ("confidence", "act_min_confidence"))
+        cached = (frozenset(names), frozenset(claims), exempt)
+        _CLAIM_SETS_CACHE[key] = cached
+    return cached
+
+
 def bypass_claim(step, allow_confidence=False, human=False):
     """The gate/verdict claim a step carries, or None.
 
@@ -322,12 +368,8 @@ def bypass_claim(step, allow_confidence=False, human=False):
     ``human=True`` adds the human-lane-only stale-identity
     claims (leases, handles, pixel-diff verdicts).
     """
-    names = set(BYPASS_ATTRS) | set(_EXTRA_CLAIMS)
-    if human:
-        names |= set(HUMAN_ONLY_CLAIMS)
-    claims = {_canon_claim(n) for n in names}
-    if allow_confidence:
-        claims.discard("confidence")
+    names, claims, exempt = _claim_sets(
+        allow_confidence, human)
     # On the legacy lane the human-only names are
     # legitimate planner data (see HUMAN_ONLY_CLAIMS):
     # exempt their exact canonical forms from the token
@@ -335,9 +377,6 @@ def bypass_claim(step, allow_confidence=False, human=False):
     # "deterministic_workflow" parameters do not brick
     # legacy steps.  Confidence keys stay claims in
     # parameters on both lanes, so they are not exempt.
-    exempt = frozenset() if human else frozenset(
-        _canon_claim(n) for n in HUMAN_ONLY_CLAIMS
-        if n not in ("confidence", "act_min_confidence"))
     # Attribute names the step actually carries: instance
     # state plus class-level declarations, never a dir() walk
     # that would fire foreign properties.

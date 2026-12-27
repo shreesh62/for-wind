@@ -14,6 +14,13 @@ from __future__ import annotations
 import logging
 import platform
 import re
+
+from friday.re_gate import GatedRe as _GatedRe
+
+# Shared compiled-pattern cache + long-text gates (see
+# friday/re_gate.py): plain re.* thrashes the stdlib
+# 512-entry cache across this lane's pattern inventory.
+re = _GatedRe(re)  # type: ignore[assignment]
 import sys
 from typing import Any, Dict, List, Optional, Protocol, runtime_checkable
 
@@ -22094,6 +22101,133 @@ class DesktopSurface:
                         f"route: {_exc_note(first)}; "
                         f"{_exc_note(second)}") from second
         return f"key {key} sent to the focused window"
+
+    def _vk_code(self, key: str) -> int:
+        part = str(key or "").strip().lower()
+        if part in self._VK:
+            return self._VK[part]
+        if part in self._MODIFIERS:
+            return self._MODIFIERS[part]
+        if len(part) == 1 and part.isalnum():
+            return ord(part.upper())
+        raise SurfaceUnavailable(
+            f"key {key!r} not on the desktop allowlist")
+
+    def key_down(self, key: str) -> None:
+        """Hold a key (realtime lane). Foreground, labelled;
+        the loop releases everything it holds on exit."""
+        code = self._vk_code(key)
+        if getattr(self, "_desktop_factory", None) is not None:
+            self._win().type_keys("{%s down}" % str(key).upper())
+            return
+        import ctypes
+        ctypes.windll.user32.keybd_event(code, 0, 0, 0)
+
+    def key_up(self, key: str) -> None:
+        code = self._vk_code(key)
+        if getattr(self, "_desktop_factory", None) is not None:
+            self._win().type_keys("{%s up}" % str(key).upper())
+            return
+        import ctypes
+        ctypes.windll.user32.keybd_event(code, 0, 0x0002, 0)
+
+    def realtime_task(self, goal: str, spec: str = "") -> str:
+        """Realtime perceive-decide-act on the live desktop.
+
+        Perception is the ordinary observation (every window
+        via the substrate when present); entity velocity is
+        tracked across frames by identity, so the generic
+        policy can predict intercepts on a screen it has never
+        seen.  Goal evidence is the spec's expect text actually
+        observed, never the loop merely running.
+        """
+        import json as _json
+        import time as _time
+        from friday.human.realtime import GoalPolicy, RealtimeLoop
+        try:
+            cfg = _json.loads(spec or "{}")
+        except ValueError:
+            cfg = {}
+        if not isinstance(cfg, dict):
+            cfg = {}
+        deadline = cfg.get("deadline_s", 60)
+        deadline = float(deadline) if isinstance(
+            deadline, (int, float)) and not isinstance(
+            deadline, bool) else 60.0
+        expect = str(cfg.get("expect") or "").strip().lower()
+        self_label = str(cfg.get("self_label") or "").strip().lower()
+        prev = {}
+        state = {"score": 0.0}
+
+        def perceive():
+            obs = self.observe()
+            now = _time.monotonic()
+            entities = []
+            body = None
+            for el in obs.elements:
+                if not el.bounds:
+                    continue
+                x = el.bounds[0] + el.bounds[2] / 2
+                y = el.bounds[1] + el.bounds[3] / 2
+                ident = (str(el.attrs.get("window_id", ""))
+                         if isinstance(el.attrs, dict) else "",
+                         el.role, el.name)
+                vx = vy = 0.0
+                if ident in prev:
+                    px, py, pt = prev[ident]
+                    dt = now - pt
+                    if 0 < dt <= 2:
+                        vx, vy = (x - px) / dt, (y - py) / dt
+                prev[ident] = (x, y, now)
+                ent = {"id": el.ref, "kind": el.role,
+                       "label": el.name, "x": x, "y": y,
+                       "vx": vx, "vy": vy,
+                       "w": el.bounds[2], "h": el.bounds[3]}
+                if self_label and self_label in el.name.lower():
+                    body = ent
+                else:
+                    entities.append(ent)
+            text = f"{obs.title} {obs.text}".lower()
+            reached = bool(expect) and expect in text
+            if reached:
+                state["score"] = 1.0
+            return {"t": now, "self": body, "entities": entities,
+                    "score": state["score"],
+                    "done": reached, "won": reached}
+
+        surface = self
+
+        class _Backend:
+            def key_down(self, key):
+                surface.key_down(key)
+
+            def key_up(self, key):
+                surface.key_up(key)
+
+            def move(self, x, y):
+                from friday.motor.executor import (
+                    Win32PointerBackend)
+                Win32PointerBackend().move(x, y)
+
+            def button_down(self, button="left"):
+                from friday.motor.executor import (
+                    Win32PointerBackend)
+                Win32PointerBackend().button_down(button)
+
+            def button_up(self, button="left"):
+                from friday.motor.executor import (
+                    Win32PointerBackend)
+                Win32PointerBackend().button_up(button)
+
+        guard = getattr(self, "_active_pointer_guard", None)
+        user_active = getattr(guard, "user_moved_now", None)
+        result = RealtimeLoop(
+            perceive=perceive, backend=_Backend(),
+            policy=GoalPolicy(str(goal or "")),
+            deadline_s=max(1.0, min(600.0, deadline)),
+            user_active=user_active if callable(user_active)
+            else None).run()
+        return result.evidence()
 
     # -- OS volume / brightness (read-back evidence) -----------
     def set_volume(self, target: str) -> str:

@@ -380,7 +380,7 @@ _READONLY_VERBS = frozenset({
     "seek", "volume", "brightness", "media", "key", "press",
     "type", "input", "fill", "enter", "click", "tap",
     "write_file", "close_reopen_file", "close_file_tab",
-    "paint_draw", "video_edit", "draw", "edit", "save",
+    "paint_draw", "video_edit", "realtime", "draw", "edit", "save",
     "create", "rename", "copy", "move", "download", "upload",
     # fix98 OS/file step verbs: benign by construction
     # (allowlisted toggle + read-before-click; confined

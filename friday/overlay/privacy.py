@@ -382,6 +382,8 @@ def step_label(action: str, target: object = "", *,
     if action == "paint_draw":
         return f"Drawing {label}".strip()[:MAX_LABEL] \
             if label else "Drawing"
+    if action == "realtime":
+        return "Realtime task"
     if action == "video_edit":
         return f"Editing {label}".strip()[:MAX_LABEL] \
             if label else "Editing"

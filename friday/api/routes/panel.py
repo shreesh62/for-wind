@@ -301,9 +301,11 @@ def _foreground_orb_state(panel) -> str:
     claiming waiting beside an idle aggregate (crazy210)."""
     raw = _raw_orb_state(panel)
     if raw == "waiting":
-        waiting, _r, _q, _p, known, _c = _panel_lane(panel)
-        if known and not waiting:
+        waiting, _r, _q, _p, known, corrupt = _panel_lane(panel)
+        if known and not waiting and not corrupt:
             return "idle"
+        if corrupt and not waiting:
+            return "unknown"
     return raw
 
 
@@ -469,6 +471,31 @@ def _panel_lane(panel):
                     # A corrupt status is not a decided
                     # approval: unknown, never idle.
                     corrupt = True
+    scheduler = getattr(panel, "scheduler", None)
+    if scheduler is not None:
+        # Unread notifications are waiting-on-the-user work:
+        # the scheduler notify callback sets raw WAITING, but
+        # the stale-waiting guard above cancelled it whenever
+        # no approval was pending, so a reminder/job notice
+        # never showed on the orb. The inbox is the truth
+        # (mark-read clears it; it survives restart).
+        known = True
+        page = getattr(scheduler, "notifications_page", None)
+        try:
+            if not callable(page):
+                raise TypeError("notifications_page missing")
+            view = page(limit=1, unread_only=True)
+            unread = view.get("unread_total") \
+                if isinstance(view, dict) else None
+            if isinstance(unread, bool) or \
+                    not isinstance(unread, int) or unread < 0:
+                raise TypeError("unread_total malformed")
+            if unread:
+                waiting = True
+        except Exception as exc:  # noqa: BLE001
+            _LOG.warning("inbox unread check failed (%s)",
+                         type(exc).__name__)
+            corrupt = True
     return waiting, running, queued, paused, known, corrupt
 
 
@@ -1946,8 +1973,32 @@ class PanelState:
                 self.focus_snapshot_error = type(exc).__name__
                 return None
             self.focus_snapshot_error = ""
+            user_input_ts = 0.0
+            try:
+                import ctypes as _ct
+                import time as _time
+
+                class _Lii(_ct.Structure):
+                    _fields_ = [("cbSize", _ct.c_uint),
+                                ("dwTime", _ct.c_uint)]
+                _lii = _Lii()
+                _lii.cbSize = _ct.sizeof(_Lii)
+                if _ct.windll.user32.GetLastInputInfo(
+                        _ct.byref(_lii)):
+                    _tick = _ct.windll.kernel32.GetTickCount64()
+                    _age_ms = max(0, int(_tick) - int(_lii.dwTime))
+                    if _age_ms <= 86_400_000:
+                        user_input_ts = _time.time() - _age_ms / 1000
+            except Exception as exc:
+                # Unknown input time, guard fails closed; the
+                # typed reason stays distinguishable.
+                self.focus_snapshot_error = (
+                    "last_input_unreadable:"
+                    + type(exc).__name__)
+                user_input_ts = 0.0
             return FocusSnapshot(foreground_hwnd=int(hwnd or 0),
-                                 cursor=cursor)
+                                 cursor=cursor,
+                                 user_input_ts=user_input_ts)
         self.focus_guard = FocusGuard(snapshot_fn=_focus_snapshot)
         # Virtual cursor + task progress overlay (friday.overlay):
         # one tracker every executor lane reports into, one distinct
@@ -3196,6 +3247,47 @@ class PanelState:
                    if not quarantined.startswith("could")
                    else quarantined))
 
+    def _operator_replan_kw(self, toggle, steps=None):
+        """Repair-replan callback for HumanOperator.run.
+
+        The operator's unexpected-screen repair lane was dead
+        in production: no caller supplied ``replan=``, so a
+        failed verification only retried the same steps and
+        then stopped.  This binds the planner's model-only
+        tail (screen-aware, toggle-fenced, human-lane screens
+        excluded) to the task's approved toggle and original
+        steps.  Returns None when the planner cannot replan
+        or the attached operator does not accept the keyword
+        (duck-typed lanes keep their exact old call shape).
+        Exact-step lanes whose goal is not the user's words
+        (DM draft/send macros) deliberately do not use this.
+        """
+        planner = getattr(self, "planner", None)
+        replan_steps = getattr(planner, "replan_steps", None)
+        operator = getattr(self, "operator", None)
+        run = getattr(operator, "run", None)
+        if not callable(replan_steps) or not callable(run):
+            return {}
+        import inspect as _inspect
+        try:
+            params = _inspect.signature(run).parameters
+        except (TypeError, ValueError):
+            return {}
+        if "replan" not in params and not any(
+                p.kind is _inspect.Parameter.VAR_KEYWORD
+                for p in params.values()):
+            return {}
+        original = list(steps) if isinstance(
+            steps, (list, tuple)) else None
+        bound_toggle = toggle if isinstance(toggle, str) else ""
+
+        def _replan(goal, observation):
+            return replan_steps(
+                goal, observation, toggle=bound_toggle,
+                original_steps=original)
+
+        return {"replan": _replan}
+
     def _wire_agents(self) -> None:
         import asyncio as _asyncio
         from friday.brain.agents import AgentRuntime
@@ -3275,12 +3367,14 @@ class PanelState:
             # support fails closed here (agent error state)
             # instead of running a confirmed action ungated.
             _toggle = plan_dict.get("toggle", "browser")
+            _toggle = _toggle if _toggle in TOGGLES else "browser"
             result = await _asyncio.to_thread(
                 run_operator, self.operator,
                 str(plan_dict.get("goal", "") or "")[:20000],
-                _toggle if _toggle in TOGGLES else "browser", steps,
+                _toggle, steps,
                 lane=lane,
-                task_id=task_id, preapproved=preapproved)
+                task_id=task_id, preapproved=preapproved,
+                **self._operator_replan_kw(_toggle, steps))
             return result.to_dict()
 
         def curate(goal: str, state: dict) -> None:
@@ -3405,6 +3499,40 @@ class PanelState:
         self.voice_autostart = self._maybe_autostart_voice()
         return self.voice_autostart
 
+    def _restart_voice_after_rewire(self, was_running) -> dict:
+        """Restart listening after a component rewire, or record
+        the honest reason it stays off in voice_autostart.
+
+        Every rewire path (voice settings, generic settings,
+        model download) shares this: previously the settings
+        paths restarted (or silently did not) without updating
+        voice_autostart, so the recorded start decision could
+        claim a state the loop was no longer in, and the
+        download path reported every refusal as models_missing
+        (kill/toggle/not-production included). A rewire never
+        starts listening that was not already running."""
+        if not was_running:
+            reason = self._voice_may_start()
+            if reason:
+                self.voice_autostart = {"status": reason}
+            elif (self.voice_components or {}).get(
+                    "ready") is not True:
+                self.voice_autostart = {
+                    "status": "models_missing"}
+            else:
+                self.voice_autostart = {
+                    "status": "not_running"}
+            return self.voice_autostart
+        reason = self._voice_may_start()
+        if reason:
+            self.voice_autostart = {"status": reason}
+            return self.voice_autostart
+        if (self.voice_components or {}).get("ready") is not True:
+            self.voice_autostart = {"status": "models_missing"}
+            return self.voice_autostart
+        self.voice_autostart = self.voice_loop.start()
+        return self.voice_autostart
+
     def _after_model_download(self, results) -> None:
         """Download finished with something installed: rewire
         voice components. Listening itself still follows the
@@ -3417,14 +3545,13 @@ class PanelState:
         self._wire_voice()
         # A partial/cancelled download that installed one file
         # must not restart listening on an incomplete set, and
-        # never under a tripped kill.
-        self.voice_autostart = (
-            self.voice_loop.start()
-            if was_running and not self._voice_may_start() and
-            (self.voice_components or {}).get("ready") is True
-            else {"status": "models_missing"}
-            if was_running
-            else self._maybe_autostart_voice())
+        # never under a tripped kill. Not-running follows the
+        # normal autostart policy (toggle left on + models now
+        # ready starts without a manual click).
+        if was_running:
+            self._restart_voice_after_rewire(True)
+        else:
+            self.voice_autostart = self._maybe_autostart_voice()
 
     def voice_models_installed(self) -> bool:
         """Default voice set actually complete on disk.
@@ -3812,7 +3939,9 @@ class PanelState:
                     "status": "queued", "routine": plan.routine,
                     "task": None}
         result = self.operator.run(
-            text, plan.toggle, list(plan.steps))
+            text, plan.toggle, list(plan.steps),
+            **self._operator_replan_kw(
+                plan.toggle, list(plan.steps)))
         evidence = result.steps[-1].evidence \
             if result.ok is True and result.steps \
             else result.detail
@@ -4595,7 +4724,8 @@ class PanelState:
                 toggle, steps = mapped
                 result = self.operator.run(
                     job.goal, toggle, steps, lane="background",
-                    task_id=self._scheduled_task_id(job))
+                    task_id=self._scheduled_task_id(job),
+                    **self._operator_replan_kw(toggle, steps))
                 self.memory.add_event(
                     f"Scheduled: {job.goal} -> {result.status}",
                     kind="scheduled")
@@ -4608,7 +4738,9 @@ class PanelState:
         if self.operator is not None and plan.steps:
             result = self.operator.run(
                 job.goal, plan.toggle, plan.steps, lane="background",
-                task_id=self._scheduled_task_id(job))
+                task_id=self._scheduled_task_id(job),
+                **self._operator_replan_kw(
+                    plan.toggle, plan.steps))
             self.memory.add_event(
                 f"Scheduled: {job.goal} -> {result.status}",
                 kind="scheduled")
@@ -5202,10 +5334,11 @@ class PanelState:
                 if was_running:
                     self.voice_loop.stop()
                 self._wire_voice()
-                if was_running and not self._voice_may_start():
-                    self.voice_loop.start()
+                restart = self._restart_voice_after_rewire(
+                    was_running)
                 return {"rewired": True,
                         "was_running": was_running,
+                        "restart": restart,
                         "tts": self.voice_components.get(
                             "tts_settings") or {}}
             _apply("voice", _voice)
@@ -5842,6 +5975,12 @@ class CandidateReview(BaseModel):
     model_config = ConfigDict(extra="forbid", validate_assignment=True)
     decision: str = Field(min_length=1, max_length=16)
     # approve | reject
+
+
+class PeopleExcludeChat(BaseModel):
+    model_config = ConfigDict(extra="forbid", validate_assignment=True)
+    platform: str = Field(min_length=1, max_length=100)
+    title: str = Field(min_length=1, max_length=200)
 
 
 class BrainRecall(BaseModel):
@@ -6957,7 +7096,8 @@ def build_router(ctx, auth) -> APIRouter:
             try:
                 result = panel.operator.run(
                     text, toggle, steps, lane=lane,
-                    task_id=progress_id)
+                    task_id=progress_id,
+                    **panel._operator_replan_kw(toggle, steps))
             except Exception as exc:
                 # The operator converts surface failures to a
                 # failed result itself; this is the belt to that
@@ -7347,10 +7487,29 @@ def build_router(ctx, auth) -> APIRouter:
                      "let the planner plan")
         steps = ([RoutineStep(s.action, s.target, s.text, s.expect)
                   for s in req.steps] if req.steps else None)
+        if steps is None:
+            # "Omit steps to let the planner plan" must actually
+            # plan: deterministic layers first (no model needed
+            # for everyday goals), repair-replan as the tail.
+            # A plan that escalates past the requested toggle
+            # is refused, never run under the lower toggle.
+            from friday.brain.planner import TOGGLE_RANK
+            plan = panel.planner.plan_sync(req.goal.strip())
+            if plan.steps and TOGGLE_RANK.get(
+                    plan.toggle, 0) > TOGGLE_RANK.get(
+                        req.toggle, 0):
+                return {"status": "denied",
+                        "detail": (
+                            f"planned work needs the "
+                            f"{plan.toggle} toggle, not "
+                            f"{req.toggle}; nothing executed"),
+                        "progress": panel.progress.snapshot()}
+            steps = list(plan.steps) or None
         result = run_operator(
             panel.operator, req.goal.strip(), req.toggle, steps,
             lane=_lane_for_steps(panel, steps) if steps
-            else "foreground")
+            else "foreground",
+            **panel._operator_replan_kw(req.toggle, steps))
         return {"status": result.status, "operator": result.to_dict(),
                 "progress": panel.progress.snapshot()}
 
@@ -7985,19 +8144,27 @@ def build_router(ctx, auth) -> APIRouter:
             clean_text = " ".join(req.text.split())
             ref = panel.memory.add_fact(
                 clean_text, source=req.source)
-            if ref is None:
-                # Duplicate fact: the brain must not mint a
-                # fresh active copy of a whitespace/case
-                # variant the fact store already deduped.
-                brain = {"status": "duplicate"}
-            else:
+            # Duplicate or not, the brain copy must exist:
+            # a fact stored before brain mirroring (or whose
+            # brain copy was forgotten) otherwise never
+            # reaches pack_context recall. remember() dedupes
+            # on the case-insensitive digest, so a whitespace/
+            # case variant refreshes the one copy instead of
+            # minting a second; explicit=True makes a panel
+            # re-add the user's un-forget (import/export
+            # sources still cannot lift a tombstone).
+            try:
                 brain = panel.memory_brain.remember(
                     clean_text, tier="semantic",
                     domain="personal",
                     source=req.source if req.source in (
                         "user", "manual", "import", "export")
                     else "user",
-                    provenance="panel memory (unified)")
+                    provenance="panel memory (unified)",
+                    explicit=True)
+            except Exception as exc:  # noqa: BLE001
+                brain = {"status": "error",
+                         "detail": _typed_error(exc)}
             return {"id": ref, "duplicate": ref is None,
                     "brain": brain}
         if req.kind == "event":
@@ -8028,22 +8195,79 @@ def build_router(ctx, auth) -> APIRouter:
             raise HTTPException(
                 422, "secret values are never stored in memory; "
                      "use the credential broker")
+        # Capture the old text first: the mirrored brain
+        # copy must be forgotten on edit/delete, or recall
+        # keeps answering with the superseded/deleted fact
+        # (add mirrored to the brain; edit/delete did not).
+        try:
+            old = panel.memory.get_item(kind, ref)
+        except Exception as exc:  # noqa: BLE001
+            _LOG.warning("memory old-item read failed (%s)",
+                         type(exc).__name__)
+            old = None
+        old_text = old.get("text") if isinstance(old, dict) \
+            else None
         try:
             updated = panel.memory.update(kind, ref, req.text.strip())
         except ValueError as exc:
             raise HTTPException(422, _exc_detail(exc))
         if updated is not True:
             raise HTTPException(404, "no such memory item")
-        return {"updated": ref}
+        brain: dict = {}
+        new_text = " ".join(req.text.split())
+        try:
+            if isinstance(old_text, str) and old_text.strip() \
+                    and " ".join(old_text.split()).lower() \
+                    != new_text.lower():
+                brain["forgotten"] = panel.memory_brain.forget(
+                    exact_text=old_text)
+            elif not isinstance(old_text, str):
+                brain["forgotten"] = {
+                    "status": "unknown_old_text",
+                    "detail": "old text unreadable; a mirrored "
+                              "brain copy may remain"}
+            if kind == "fact":
+                brain["remembered"] = \
+                    panel.memory_brain.remember(
+                        new_text, tier="semantic",
+                        domain="personal", source="user",
+                        provenance="panel memory edit (unified)",
+                        explicit=True)
+        except Exception as exc:  # noqa: BLE001
+            brain["status"] = "error"
+            brain["detail"] = _typed_error(exc)
+        return {"updated": ref, "brain": brain}
 
     @router.delete("/memory/{kind}/{ref}",
                    dependencies=[Depends(auth)])
     def memory_delete(kind: str, ref: str) -> dict:
         if kind not in ("fact", "event", "preference"):
             raise HTTPException(422, "unknown memory kind")
+        try:
+            old = panel.memory.get_item(kind, ref)
+        except Exception as exc:  # noqa: BLE001
+            _LOG.warning("memory old-item read failed (%s)",
+                         type(exc).__name__)
+            old = None
+        old_text = old.get("text") if isinstance(old, dict) \
+            else None
         if panel.memory.delete(kind, ref) is not True:
             raise HTTPException(404, "no such memory item")
-        return {"deleted": ref}
+        # Forget the mirrored brain copy exactly (never a
+        # substring sweep over longer facts) and report the
+        # outcome instead of claiming a clean forget.
+        if isinstance(old_text, str) and old_text.strip():
+            try:
+                brain = panel.memory_brain.forget(
+                    exact_text=old_text)
+            except Exception as exc:  # noqa: BLE001
+                brain = {"status": "error",
+                         "detail": _typed_error(exc)}
+        else:
+            brain = {"status": "unknown_old_text",
+                     "detail": "old text unreadable; a mirrored "
+                               "brain copy may remain"}
+        return {"deleted": ref, "brain": brain}
 
     # -- slice 7: cloud queue, self-repair, onboarding ----------------
     @router.get("/queue", dependencies=[Depends(auth)])
@@ -8057,18 +8281,55 @@ def build_router(ctx, auth) -> APIRouter:
                 and bool(settings["cloud.queue_url"].strip())}
 
     @router.post("/queue", dependencies=[Depends(auth)])
-    def queue_create(req: QueueCreate) -> dict:
+    async def queue_create(req: QueueCreate) -> dict:
         from friday.cloudqueue import ConflictError, QueueError
-        try:
-            task = panel.cloud_queue.enqueue(
-                req.goal, kind=req.kind, payload=req.payload,
-                idempotency_key=req.idempotency_key,
-                ttl_seconds=req.ttl_seconds)
-        except ConflictError as exc:
-            raise HTTPException(409, _exc_detail(exc))
-        except QueueError as exc:
-            raise HTTPException(422, _exc_detail(exc))
-        return {"task": task.to_dict()}
+
+        def _enqueue_and_push() -> dict:
+            try:
+                task = panel.cloud_queue.enqueue(
+                    req.goal, kind=req.kind, payload=req.payload,
+                    idempotency_key=req.idempotency_key,
+                    ttl_seconds=req.ttl_seconds)
+            except ConflictError as exc:
+                raise HTTPException(409, _exc_detail(exc))
+            except QueueError as exc:
+                raise HTTPException(422, _exc_detail(exc))
+            # Push now, not at the next idle maintenance tick
+            # (up to 10 min, deferred while the machine is
+            # busy): a laptop-off queue task that only exists
+            # locally when the lid closes was never queued.
+            # Kill/unknown governance still blocks the egress;
+            # the task then stays safely local and says so.
+            blocked = _execution_block_reason(panel)
+            if blocked:
+                sync = {"status": "blocked", "detail": blocked
+                        + "; task stays safely local"}
+            elif panel.cloud_client is None:
+                sync = {"status": "not_configured",
+                        "detail": "cloud queue not configured; "
+                                  "task stays safely local"}
+            else:
+                try:
+                    sync = panel.cloud_client.sync()
+                except Exception as exc:  # noqa: BLE001
+                    sync = {"status": "error",
+                            "detail": _typed_error(exc)
+                            + "; task stays safely local"}
+                if not isinstance(sync, dict):
+                    sync = {"status": "error",
+                            "detail": "cloud sync returned a "
+                                      "malformed result; task "
+                                      "stays safely local"}
+                # Report the post-push state, not the stale
+                # queued_local snapshot from before the sync.
+                refreshed = panel.cloud_queue.get(
+                    task.idempotency_key)
+                if refreshed is not None:
+                    task = refreshed
+            return {"task": task.to_dict(), "sync": sync}
+
+        from starlette.concurrency import run_in_threadpool
+        return await run_in_threadpool(_enqueue_and_push)
 
     @router.post("/queue/sync", dependencies=[Depends(auth)])
     async def queue_sync() -> dict:
@@ -8245,6 +8506,39 @@ def build_router(ctx, auth) -> APIRouter:
         return {"told_whom": panel.people_knowledge.told_whom(
             person=person, topic=topic, limit=limit),
             "people": panel.people_knowledge.people()}
+
+    @router.post("/people/merge/{suggestion_id}/confirm",
+                 dependencies=[Depends(auth)])
+    def people_merge_confirm(suggestion_id: str) -> dict:
+        # Merge suggestions were exposed in people() with no
+        # way to act on them: confirm_merge was library-only.
+        # Identity merge is a memory write, so kill/unknown
+        # governance blocks it like candidate approve.
+        _blocked = _execution_block_reason(panel)
+        if _blocked:
+            raise HTTPException(409, _blocked)
+        if not suggestion_id or len(suggestion_id) > 128:
+            raise HTTPException(422, "bad suggestion id")
+        if panel.people_knowledge.confirm_merge(
+                suggestion_id) is not True:
+            raise HTTPException(
+                404, "no such pending merge suggestion")
+        return {"merged": suggestion_id,
+                "people": panel.people_knowledge.people()}
+
+    @router.post("/people/exclude-chat",
+                 dependencies=[Depends(auth)])
+    def people_exclude_chat(req: PeopleExcludeChat) -> dict:
+        # Excluding a chat from people learning is the deny/
+        # privacy lane: it stays available even when kill is
+        # tripped, like candidate reject.
+        if not req.platform.strip() or not req.title.strip():
+            raise HTTPException(
+                422, "platform and title must not be blank")
+        panel.people_knowledge.exclude_chat(
+            req.platform.strip(), req.title.strip())
+        return {"excluded": {"platform": req.platform.strip(),
+                             "title": req.title.strip()}}
 
     @router.post("/memory-import/candidates/{fact_id}/review",
                  dependencies=[Depends(auth)])
@@ -8801,6 +9095,14 @@ def build_router(ctx, auth) -> APIRouter:
                     "stt_threads": built.get("stt_threads"),
                     "ready": built.get("ready") is True},
             "tts": built.get("tts_settings") or {},
+            # Last start/autostart decision with its honest
+            # reason (toggle_off/models_missing/kill_tripped/
+            # not_production/env_disabled/not_running/started):
+            # recorded since boot but previously never served,
+            # so the panel could not say why voice was off.
+            "autostart": getattr(
+                panel, "voice_autostart", None) or
+                {"status": "unknown"},
             "loop": panel.voice_loop.status()})
 
     def _download_specs(model_id: str):
@@ -8890,11 +9192,15 @@ def build_router(ctx, auth) -> APIRouter:
             raise HTTPException(
                 409, "voice listening does not start outside "
                      "production")
-        return panel.voice_loop.start()
+        panel.voice_autostart = panel.voice_loop.start()
+        return panel.voice_autostart
 
     @router.post("/voice/stop", dependencies=[Depends(auth)])
     def voice_stop() -> dict:
-        return panel.voice_loop.stop()
+        result = panel.voice_loop.stop()
+        panel.voice_autostart = {
+            **result, "status": "not_running"}
+        return result
 
     @router.post("/voice/settings", dependencies=[Depends(auth)])
     @_profile_mutation
@@ -8920,9 +9226,8 @@ def build_router(ctx, auth) -> APIRouter:
         if was_running:
             panel.voice_loop.stop()
         panel._wire_voice()
-        if was_running and not panel._voice_may_start():
-            panel.voice_loop.start()
-        return {"status": "saved",
+        restart = panel._restart_voice_after_rewire(was_running)
+        return {"status": "saved", "restart": restart,
                 "tts": panel.voice_components.get("tts_settings") or {}}
 
     @router.post("/voice/preview", dependencies=[Depends(auth)])
@@ -9626,7 +9931,9 @@ def _windows_attempts(panel: PanelState, goal: str, decision) -> dict:
             raise RuntimeError(panel.surface_status)
         if plan is not None and panel.operator is not None:
             result = panel.operator.run(
-                goal, plan.toggle, list(plan.steps))
+                goal, plan.toggle, list(plan.steps),
+                **panel._operator_replan_kw(
+                    plan.toggle, list(plan.steps)))
             if result.ok is True and result.steps:
                 return result.steps[-1].evidence or result.detail \
                     or "routine finished"
@@ -9793,7 +10100,10 @@ def _execute_task(panel: PanelState, ctx, task: PanelTask,
                     result = run_operator(
                         panel.operator, task.goal, desktop.toggle,
                         list(desktop.steps), task_id=task.id,
-                        preapproved=preapproved)
+                        preapproved=preapproved,
+                        **panel._operator_replan_kw(
+                            desktop.toggle,
+                            list(desktop.steps)))
                     task.evidence = {
                         "routine": desktop.routine,
                         "operator": result.to_dict()}

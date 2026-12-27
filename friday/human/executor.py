@@ -32,6 +32,11 @@ from friday.human.surfaces import (
     Surface, filename_in_text, ssrf_refusal)
 from friday.profile.autonomy import ProfileGate
 from friday.exc_note import exc_note
+from friday.re_gate import GatedRe as _GatedRe
+
+# Verify/classify lanes run many distinct regexes per step
+# over observation text; share the compiled cache + gates.
+re = _GatedRe(re)  # type: ignore[assignment]
 
 from friday.human.executor_core import ACTIONS  # noqa: F401  (single source: executor_core contract)
 from friday.human.executor_core import (
@@ -625,7 +630,7 @@ def _signature_params(fn):
 _EVIDENCE_ACTIONS = ("media", "volume", "brightness",
                      "screenshot", "wait", "write_file",
                      "close_reopen_file",
-                     "paint_draw", "video_edit",
+                     "paint_draw", "video_edit", "realtime",
                      "settings_toggle", "create_folder",
                      "rename_file", "copy_file", "move_file",
                      "delete_file", "extract_archive",
@@ -684,7 +689,7 @@ _CONSEQUENTIAL_STEP = _re.compile(
     r"cart\s+(?:me|mein|madhe)\s+(?:dalo|daalo|tak\w*))\b",
     _re.IGNORECASE)
 _NON_IDEMPOTENT = ("click", "key", "type", "media", "paint_draw",
-                   "video_edit", "delete_file", "move_file",
+                   "video_edit", "realtime", "delete_file", "move_file",
                    "rename_file", "extract_archive",
                    "confirm_bulk_rename", "compress_archive",
                    "confirm_empty_cleanup")
@@ -4183,6 +4188,16 @@ class HumanOperator:
             result.escalation = "foreground"
         return result, final
 
+    def _desktop_substrate(self) -> str:
+        """Which desktop hand is live: agent-desktop (headless
+        UIA patterns) or pywinauto (foreground input)."""
+        for obj in (getattr(self.surface, "desktop", None),
+                    self.surface):
+            sub = getattr(obj, "substrate", "")
+            if isinstance(sub, str) and sub:
+                return sub
+        return ""
+
     def _surface_is_browser(self) -> bool:
         """Production surface is a composite (Chrome + desktop);
         background eligibility depends on which hand is active."""
@@ -4432,10 +4447,17 @@ class HumanOperator:
                     lane: str = "foreground",
                     identity_anchors=None):
         if lane == "background":
+            # Headless UIA-pattern delivery (agent-desktop ref
+            # click/type/scroll) is background-safe on any
+            # window; the pywinauto hand and global keys are
+            # foreground input and stay refused here.
+            _uia = self._desktop_substrate() == "agent-desktop" \
+                and step.action in ("click", "type", "scroll")
             kind = ("cdp_input" if self._surface_is_browser()
                     and step.action in ("open", "click", "type", "key")
+                    else "uia_pattern" if _uia
                     else "read_tree" if step.action in (
-                        "read", "screenshot", "scroll", "wait",
+                        "read", "screenshot", "wait",
                         "media", "volume", "brightness")
                     else "send_input")
             decision = self.lane_router.route(kind)
@@ -4464,7 +4486,8 @@ class HumanOperator:
         from friday.safety.frozen_gates import (
             PlannedAction, classify_v13, scope_from_goal)
         _frozen_kind = (
-            "canvas" if step.action in ("paint_draw", "video_edit")
+            "canvas" if step.action in ("paint_draw", "video_edit",
+                                        "realtime")
             else "file" if step.action in (
                 "write_file", "close_reopen_file",
                 "close_file_tab") or step.action in FILE_MUTATE_OPS
@@ -4494,7 +4517,7 @@ class HumanOperator:
                 or _settings_consequential
                 or _secret_form_target(step)
                 or _consequential_form_step(step) or (
-                    step.action != "paint_draw"
+                    step.action not in ("paint_draw", "realtime")
                     and _consequential_search(_step_text))):
             _gate_toggle = ("shopping_payments"
                             if _payment_search(_step_text)
@@ -4567,6 +4590,7 @@ class HumanOperator:
         # timeout instead of surfacing the honest error.
         _attempts = 1 if step.action in (
             "media", "volume", "brightness", "write_file",
+            "realtime",
             "close_reopen_file", "close_file_tab",
             "settings_toggle") or step.action in FILE_MUTATE_OPS \
             or step.action in FILE_OPS \
@@ -5519,6 +5543,24 @@ class HumanOperator:
                 exc = RuntimeError(
                     "attached surface cannot draw; paint_draw "
                     "needs the desktop surface")
+                exc.retryable = False
+                raise exc
+            return handler(step.target, step.text)
+        elif action == "realtime":
+            # Dynamic screen: realtime perceive-decide-act on
+            # the desktop hand (foreground, labelled; the
+            # background lane already refused it above).
+            self._cursor_status("acting", "Realtime " + step.target,
+                                obs)
+            handler = getattr(self.surface, "realtime_task", None)
+            if handler is None:
+                handler = getattr(
+                    getattr(self.surface, "desktop", None),
+                    "realtime_task", None)
+            if handler is None:
+                exc = RuntimeError(
+                    "attached surface cannot run realtime tasks; "
+                    "realtime needs the desktop surface")
                 exc.retryable = False
                 raise exc
             return handler(step.target, step.text)
@@ -8006,6 +8048,21 @@ class HumanOperator:
                 return True, text
             return False, (text or "paint_draw gave no pixel "
                            "evidence")
+        if step.action == "realtime":
+            # Strict: goal-reached evidence with frame count and
+            # measured latency, or it did not happen.
+            text = _redact_cap(output, 2000) \
+                if isinstance(output, str) else ""
+            m = _re.search(
+                r"frames=(\d+)\s+score=(-?\d+(?:\.\d+)?)\s+"
+                r"p95_latency_ms=(\d+(?:\.\d+)?)", text)
+            if HumanOperator._explicit_failure_text(text) \
+                    or not text.startswith(
+                        "evidence: realtime goal reached") \
+                    or not m or int(m.group(1)) < 1:
+                return False, (text or
+                               "realtime gave no goal evidence")
+            return True, text
         if step.action == "video_edit":
             # Strict: exported path + measured duration /
             # resolution / fps / bytes + every file check

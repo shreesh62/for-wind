@@ -91,6 +91,11 @@ def _is_operational(exc: BaseException) -> bool:
     return any(hint in text for hint in _OPERATIONAL_HINTS)
 
 
+def _is_locked(exc: BaseException) -> bool:
+    text = str(exc).lower()
+    return "locked" in text or "busy" in text
+
+
 def _is_linked(path: Path) -> bool:
     try:
         return path.is_symlink() or (
@@ -330,7 +335,12 @@ class _InitConnection:
     def _begin(self):
         conn = object.__getattribute__(self, "_conn")
         if not conn.in_transaction:
-            conn.execute("BEGIN")
+            # IMMEDIATE takes the write lock up front (waiting
+            # out busy_timeout): concurrent fresh inits then
+            # serialise instead of both reading an empty schema
+            # and one dying on the deferred-upgrade lock, which
+            # open_resilient used to degrade to "unmovable".
+            conn.execute("BEGIN IMMEDIATE")
 
     def _commit_open(self):
         conn = object.__getattribute__(self, "_conn")
@@ -451,11 +461,21 @@ def open_resilient(path, init):
             f"{uuid.uuid4().hex[:8]}.db")]
     else:
         candidates = [path]
-    for attempt, candidate in enumerate(candidates):
+    lock_deadline = time.monotonic() + 30.0
+    first_failure = True
+    fallbacks = 0
+    for candidate in candidates:
         conn = None
         try:
-            conn = sqlite3.connect(str(candidate),
+            conn = sqlite3.connect(str(candidate), timeout=30.0,
                                    check_same_thread=False)
+            # Before init: several stores set journal_mode=WAL
+            # before their own busy_timeout, and switching the
+            # journal on a fresh file needs an exclusive lock.
+            # Without this, concurrent first-openers on Windows
+            # got "database is locked" and degraded to a
+            # recovered sibling ("unmovable") over a healthy DB.
+            conn.execute("PRAGMA busy_timeout=30000")
             if _init_failed(_run_init(conn, init)):
                 # Unknown cause: operational handling preserves
                 # the original store and degrades honestly.
@@ -482,7 +502,14 @@ def open_resilient(path, init):
                     logger.warning(
                         "sqlite close before quarantine failed "
                         "(%s)", type(close_exc).__name__)
-            if attempt == 0 and _is_operational(exc):
+            if first_failure and _is_locked(exc) \
+                    and time.monotonic() < lock_deadline:
+                # Another opener is mid-init on the same fresh
+                # file: wait and retry the real path instead of
+                # degrading a healthy store to "unmovable".
+                time.sleep(0.05)
+                candidates.append(candidate)
+            elif first_failure and _is_operational(exc):
                 # Locked/read-only/full disk: the store may be
                 # perfectly healthy. Preserve it untouched and
                 # degrade to a recovered sibling / memory with
@@ -491,25 +518,29 @@ def open_resilient(path, init):
                     "sqlite open operational failure (%s); "
                     "original store preserved", type(exc).__name__)
                 quarantined = "unmovable"
+                first_failure = False
                 candidates.append(path.with_name(
                     f"{path.stem}.recovered-"
                     f"{uuid.uuid4().hex[:8]}.db"))
-            elif attempt == 0 and candidate == path:
+            elif first_failure and candidate == path:
                 quarantined = quarantine_db_files(path) \
                     or "unmovable"
+                first_failure = False
                 candidates.append(path)
-            elif attempt == 0:
+            elif first_failure:
                 # Recovered sibling (linked original): a
                 # corrupt sibling never retries the linked
                 # original path.
+                first_failure = False
                 candidates.append(path.with_name(
                     f"{path.stem}.recovered-"
                     f"{uuid.uuid4().hex[:8]}.db"))
             else:
+                fallbacks += 1
                 candidates.append(path.with_name(
                     f"{path.stem}.recovered-"
                     f"{uuid.uuid4().hex[:8]}.db"))
-                if len(candidates) > 3:
+                if fallbacks > 2:
                     break
     conn = sqlite3.connect(":memory:", check_same_thread=False)
     _run_init(conn, init)

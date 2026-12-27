@@ -274,6 +274,11 @@ class LocalQueue:
 
         def init(conn):
             conn.execute("PRAGMA journal_mode=WAL")
+            # WAL + NORMAL: commits survive an app crash;
+            # only OS crash/power loss may drop the last
+            # transaction (never corruption).  FULL fsynced
+            # every write (~10ms) on the command path.
+            conn.execute("PRAGMA synchronous=NORMAL")
             # Multi-process enqueue/claim serialise on
             # BEGIN IMMEDIATE; wait for the writer instead of
             # surfacing "database is locked" as a queue error.

@@ -8,6 +8,13 @@ from __future__ import annotations
 
 import hashlib
 import re
+
+from friday.re_gate import GatedRe as _GatedRe
+
+# Shared compiled-pattern cache + long-text gates (see
+# friday/re_gate.py): plain re.* thrashes the stdlib
+# 512-entry cache across this lane's pattern inventory.
+re = _GatedRe(re)  # type: ignore[assignment]
 import threading
 from typing import Any
 

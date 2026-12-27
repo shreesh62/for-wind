@@ -50,9 +50,21 @@ _PARSE_SHAPES = (
     # span-gate derivation so the first long command does
     # not pay it inline.
     "please karo " * 60,
+    # Messaging / settings-toggle / compound level lanes:
+    # their planner alternations are the widest in the
+    # system and the first real command paid ~0.7s of
+    # compile for them even after warmup (speed audit).
+    "message hello to alex on instagram",
+    "wifi band karo",
+    "brightness kami kara pan volume vadhav",
 )
 _ROUTE_SHAPES = ("open chrome", "play yellow on spotify",
                  "volume up", "open notepad")
+_PLANNER_SHAPES = _ROUTE_SHAPES + (
+    "message hello to alex on instagram",
+    "wifi band karo",
+    "brightness kami kara pan volume vadhav",
+)
 
 _lock = threading.Lock()
 _started = False
@@ -99,7 +111,7 @@ def warm_deterministic_lanes(
         # goal would otherwise compile inline.
         from friday.brain.planner import GoalPlanner
         planner = GoalPlanner()
-        for shape in _ROUTE_SHAPES:
+        for shape in _PLANNER_SHAPES:
             _run("planner",
                  lambda shape=shape: planner.plan_sync(
                      shape, timeout_s=10.0))

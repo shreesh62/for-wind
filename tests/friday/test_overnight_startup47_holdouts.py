@@ -320,7 +320,7 @@ def test_legacy_partial_schema_migrates_in_one_batch(tmp_path):
         assert memory._conn.execute(
             "SELECT count(*) FROM memory_fts").fetchone()[0] >= 2
         assert memory._conn.execute(
-            "PRAGMA synchronous").fetchone()[0] == 2
+            "PRAGMA synchronous").fetchone()[0] == 1  # ProfileMemory chose WAL NORMAL (speed audit)
     finally:
         memory.close()
 
