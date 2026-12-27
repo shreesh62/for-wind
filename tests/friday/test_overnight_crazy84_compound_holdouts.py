@@ -452,7 +452,10 @@ def test_concurrent_same_goal_deduped_once(tmp_path):
     for t in threads:
         t.start()
     for t in threads:
-        t.join(15)
+        # 60s: a compound handle takes ~9s isolated and
+        # far longer under full-suite load (suite10 shard0
+        # exceeded 15s); this guards deadlock, not latency.
+        t.join(60)
     assert all(not t.is_alive() for t in threads)
     assert tasks(panel) == [("open chrome", "queued")], \
         tasks(panel)
@@ -473,7 +476,10 @@ def test_concurrent_same_app_conflicting_goals_both_queued(
     for t in threads:
         t.start()
     for t in threads:
-        t.join(15)
+        # 60s: a compound handle takes ~9s isolated and
+        # far longer under full-suite load (suite10 shard0
+        # exceeded 15s); this guards deadlock, not latency.
+        t.join(60)
     assert sorted(g for g, _ in tasks(panel)) == [
         "close chrome", "open chrome"], tasks(panel)
     assert all(o["status"] == "queued" for o in outs.values())
@@ -494,7 +500,10 @@ def test_concurrent_compounds_both_truthful(tmp_path):
     for t in threads:
         t.start()
     for t in threads:
-        t.join(15)
+        # 60s: a compound handle takes ~9s isolated and
+        # far longer under full-suite load (suite10 shard0
+        # exceeded 15s); this guards deadlock, not latency.
+        t.join(60)
     assert all(not t.is_alive() for t in threads)
     assert "4" in outs["a"]["answer"], outs["a"]
     assert jobs(panel) == ["dawai"], jobs(panel)

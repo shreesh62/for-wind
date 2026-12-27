@@ -1691,6 +1691,20 @@ class GoalExecutor:
                         "(outcome unverified)")
             size = self._file_size(_real_path)
             if size < 0:
+                # Bounded read-back retry (suite11): a
+                # just-written file can be momentarily
+                # invisible/unreadable (AV/indexer/sync
+                # on Windows, loaded FS); the writer
+                # already verified existence+size, so
+                # poll briefly before declaring it gone.
+                # Still honest failure if it never shows.
+                import time as _time
+                for _ in range(10):
+                    _time.sleep(0.05)
+                    size = self._file_size(_real_path)
+                    if size >= 0:
+                        break
+            if size < 0:
                 return ("File creation failed: created "
                         "file not found on read-back "
                         f"({self.last_perception_error})")

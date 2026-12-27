@@ -59,20 +59,29 @@ def _redact_text(value: str) -> str:
 
 def _encode_key(key: Any) -> str:
     raw = _safe_str(key).encode("utf-8", "surrogatepass")
-    body = base64.urlsafe_b64encode(
-        raw).decode("ascii").rstrip("=")
-    # Chunk the body: a long unbroken base64 run reads as
-    # secret material to the store screen, which masked it
-    # to pref_[redacted] and lost the key (suite68 numeric
-    # decision id).  Dots every 4 chars keep it an obvious
-    # identifier; decode strips them and still reads the
-    # legacy unchunked form.
-    return "pref_" + ".".join(
+    # Hex, chunked with dots every 4 chars.  The previous
+    # chunked-base64 form could spell a secret label across
+    # a chunk boundary (e.g. "...oTPg.r5A" reads as an OTP
+    # label plus code to the store screen), which masked
+    # the tail to [redacted] and silently lost the key
+    # (suite10 provenance property, decision id with
+    # mathematical/Tamil characters).  Hex chunks contain
+    # only [0-9a-f], so no label word can form, and the
+    # dots keep it from reading as one long hash/card run.
+    body = raw.hex()
+    return "prefh_" + ".".join(
         body[i:i + 4] for i in range(0, len(body), 4))
 
 
 def _decode_key(stored: Any) -> str:
     text = str(stored or "")
+    if text.startswith("prefh_"):
+        body = text[6:].replace(".", "")
+        try:
+            return bytes.fromhex(body).decode(
+                "utf-8", "surrogatepass")
+        except Exception:
+            return text
     if text.startswith("pref_"):
         body = text[5:].replace(".", "")
         try:

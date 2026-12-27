@@ -44,13 +44,19 @@ def _surface(windows, snaps, *, clock=None, delay=0.0,
         AgentDesktopClient, AgentDesktopSurface, PINNED_VERSION)
     calls = []
     lock = threading.Lock()
-    state = {"windows": windows, "snaps": snaps}
+    state = {"windows": windows, "snaps": snaps,
+             "intervals": []}
 
     def runner(argv, stdin_text=None):
         with lock:
             calls.append(argv[1])
         if delay:
+            started = time.perf_counter()
             time.sleep(delay)
+            with lock:
+                state["intervals"].append(
+                    (argv[1], started,
+                     time.perf_counter()))
         cmd = argv[1]
         if cmd == "version":
             data = {"version": PINNED_VERSION}
@@ -156,14 +162,21 @@ def test_observe_parallel_snapshots_order_and_failure():
             for i in (1, 2, 3)]
     snaps = {f"w{i}": _snap(f"w{i}", f"Btn{i}")
              for i in (1, 2, 3)}
-    surf, calls, _state = _surface(
+    surf, calls, state = _surface(
         wins, snaps, delay=0.05, fail_windows={"w2"})
-    started = time.perf_counter()
     obs = surf.observe()
-    wall = time.perf_counter() - started
-    # Serial would be list + 3 snapshots = 4 x 50ms = 200ms;
-    # parallel snapshots land well under that.
-    assert wall < 0.17
+    # Parallelism is proven by overlapping snapshot
+    # intervals, not an absolute wall budget: under suite
+    # load every sleep overshoots and a fixed 170ms cap
+    # fails a genuinely parallel scan (suite10).
+    snaps_iv = [(s, e) for cmd, s, e in state["intervals"]
+                if cmd == "snapshot"]
+    assert len(snaps_iv) == 3
+    overlaps = any(
+        s1 < e2 and s2 < e1
+        for i, (s1, e1) in enumerate(snaps_iv)
+        for s2, e2 in snaps_iv[i + 1:])
+    assert overlaps
     # Dead window truncates honestly, others still observed,
     # in focused-first window order.
     assert obs.truncated is True
