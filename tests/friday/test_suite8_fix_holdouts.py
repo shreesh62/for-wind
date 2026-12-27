@@ -12,9 +12,9 @@ def test_disk_small_excess_clamped_identity(tmp_path):
     home = _home(tmp_path)
     # Real overlayfs-style figures: used+free a hair over total.
     out = disk_space("Documents", home=home,
-                     usage=lambda p: (100000, 40050, 60000))
-    assert out["free"] == 60000
-    assert out["used"] == 40000
+                     usage=lambda p: (100000000, 40050000, 60000000))
+    assert out["free"] == 60000000
+    assert out["used"] == 40000000
     assert out["reserved"] == 0
     assert out["used"] + out["free"] + out["reserved"] == out["total"]
 
@@ -40,5 +40,6 @@ def test_secret_suspect_ref_handle_no_parser_import():
         "assert contains_secret_shape('@w1:e1') is False"
     )
     out = subprocess.run([sys.executable, "-c", code],
-                         capture_output=True, text=True, timeout=60)
+                         capture_output=True, text=True, encoding="utf-8",
+                         timeout=60)
     assert out.returncode == 0, out.stderr

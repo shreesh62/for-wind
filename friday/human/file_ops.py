@@ -1366,8 +1366,12 @@ def disk_space(path="home", *, home=None,
     # gross inconsistency is still refused, never fudged.
     # Tolerance applies to any backend reporting real OS
     # figures (an injected lambda may wrap shutil.disk_usage
-    # verbatim); gross excess is still refused below.
-    _excess_limit = max(1 << 20, total // 200)
+    # verbatim); gross excess is still refused below.  It is
+    # proportional only, and only on a realistic volume: an
+    # absolute floor would swallow gross inconsistency on a
+    # tiny total (600+600 on 1000), where exact figures are
+    # expected and any excess is refused.
+    _excess_limit = total // 200 if total >= (1 << 20) else 0
     if total == 0 or used > total or free > total \
             or used + free - total > _excess_limit:
         raise FileOpsError(

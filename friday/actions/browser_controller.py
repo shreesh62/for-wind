@@ -1779,9 +1779,11 @@ class BrowserController:
         self._thread = threading.Thread(target=self._run_loop, daemon=True)
         self._thread.start()
 
-        # Wait for loop to be ready (same 2.5s bound as the
-        # old 50x50ms poll, without the poll granularity).
-        self._loop_ready.wait(timeout=2.5)
+        # Wait for loop to be ready.  Thread creation is
+        # normally milliseconds; the bound is generous so a
+        # heavily loaded machine does not fail a healthy
+        # start (and orphan the late-starting thread).
+        self._loop_ready.wait(timeout=10)
 
         if self._loop is None:
             self._error = "Event loop failed to start"
@@ -2590,9 +2592,19 @@ class BrowserController:
         return values.
         """
         if not self._loop:
-            coro.close()
-            self._error = "Browser controller not started"
-            raise RuntimeError(self._error)
+            # A loop thread that is alive but has not yet
+            # published its loop (slow thread start under
+            # load) is starting, not "not started": wait
+            # bounded for it instead of failing the operation.
+            thread = self._thread
+            if thread is not None and thread.is_alive():
+                ready = getattr(self, "_loop_ready", None)
+                if ready is not None:
+                    ready.wait(timeout=10)
+            if not self._loop:
+                coro.close()
+                self._error = "Browser controller not started"
+                raise RuntimeError(self._error)
         before = self._error
         fut: Future = asyncio.run_coroutine_threadsafe(coro, self._loop)
         try:

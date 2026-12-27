@@ -249,6 +249,21 @@ class VirtualCursor:
         self._visible = False
         self._current_task_id = ""
         self.history: List[CursorIntent] = []
+        self._safe_label_key = None
+        self._safe_label_value = ""
+
+    def _safe_label(self) -> str:
+        # tick() runs at display rate; re-redacting the same
+        # label every frame made idle tick measurable.  The
+        # label only changes on intent/hide, so cache by value.
+        label = self.label
+        if isinstance(label, str) and label == self._safe_label_key:
+            return self._safe_label_value
+        value = safe_text(label, limit=90)
+        if isinstance(label, str):
+            self._safe_label_key = label
+            self._safe_label_value = value
+        return value
 
     # ------------------------------------------------------------ inputs
     def set_monitors(self, monitors: Sequence[Monitor]) -> None:
@@ -545,6 +560,13 @@ class VirtualCursor:
         """Current frame for rendering.  Pure read of state advanced
         by elapsed time; safe to call at any rate."""
         with self._lock:
+            if not self._visible:
+                return {"visible": False, "phase": "idle",
+                        "x": round(self.position[0], 2)
+                        if self.position else 0,
+                        "y": round(self.position[1], 2)
+                        if self.position else 0,
+                        "label": self._safe_label(), "trail": []}
             now = self._clock() if now is None else now
             import math as _math
             try:
@@ -561,7 +583,7 @@ class VirtualCursor:
                         if self.position else 0,
                         "y": round(self.position[1], 2)
                         if self.position else 0,
-                        "label": safe_text(self.label, limit=90), "trail": []}
+                        "label": self._safe_label(), "trail": []}
             if self._frames and self._started_at is not None:
                 elapsed_ms = (now - self._started_at) * 1000.0
                 idx = 0
@@ -601,7 +623,7 @@ class VirtualCursor:
                         if self.position else 0,
                         "y": round(self.position[1], 2)
                         if self.position else 0,
-                        "label": safe_text(self.label, limit=90), "trail": []}
+                        "label": self._safe_label(), "trail": []}
             style = PHASE_STYLES.get(self.phase, PHASE_STYLES["idle"])
             pulse = None
             if self._pulse:
@@ -638,7 +660,7 @@ class VirtualCursor:
                 "phase": self.phase,
                 "x": round(self.position[0], 2) if self.position else 0,
                 "y": round(self.position[1], 2) if self.position else 0,
-                "label": safe_text(self.label, limit=90),
+                "label": self._safe_label(),
                 "color": style["color"], "glyph": style["glyph"],
                 "delivery": self.delivery if self.delivery in
                 ("background", "foreground", "none") else "none",
@@ -750,7 +772,7 @@ class VirtualCursor:
             return {"enabled": self.settings.enabled is True,
                     "visible": self._visible is True,
                     "phase": phase,
-                    "label": safe_text(self.label, limit=90),
+                    "label": self._safe_label(),
                     "active": self.active,
                     "working": self.working,
                     "animating": self.animating,
