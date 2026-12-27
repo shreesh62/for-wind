@@ -1034,6 +1034,28 @@ class Observation:
     def assert_fresh(self, element: "Element") -> "Element":
         return self.resolve_ref(element.ref)
 
+    def _norm_rows(self) -> tuple:
+        """(element, label_norm, text_norm, role_norm) per element,
+        computed once per snapshot (run19).
+
+        Elements are frozen and the executor grounds many
+        steps/retries against one observation; re-norming
+        every label+text on every find/candidates/contains
+        pass was the dominant cost of grounding on a
+        300-element snapshot (find_exact p95 over its 5ms
+        budget on the Windows runner).  Same cache contract
+        as layout_hash: keyed on the elements tuple identity,
+        so a replaced element set recomputes."""
+        cached = self._hash_cache.get("norm_rows")
+        if cached is not None and cached[0] is self.elements:
+            return cached[1]
+        rows = tuple(
+            (e, _norm(e.label), _norm(e.text),
+             str(e.role or "").strip().lower())
+            for e in self.elements)
+        self._hash_cache["norm_rows"] = (self.elements, rows)
+        return rows
+
     def age_s(self, now: float = None) -> float:
         try:
             stamp = float(self.taken_at)
@@ -1139,15 +1161,12 @@ class Observation:
             return cand
 
         scored, rest = [], []
-        for e in self.elements:
+        for e, label, text, role_norm in self._norm_rows():
             if getattr(e, "enabled", False) is not True \
-                    or (role and str(e.role or "").strip()
-                        .lower() != role):
+                    or (role and role_norm != role):
                 continue
-            label = _norm(e.label)
             if not label:
                 continue
-            text = _norm(e.text)
             if label == q and getattr(
                     e, "label_truncated", False) is not False:
                 continue  # truncated prefix is not identity
@@ -1238,7 +1257,7 @@ class Observation:
         parts = [self.surface, _norm(self.title), self.url,
                  self.process, self.source,
                  str(self.truncated is True)]
-        for e in self.elements:
+        for e, _label, _text, _rn in self._norm_rows():
             val = hashlib.sha256(
                 (e.value or "").encode()).hexdigest()[:8] \
                 if e.value else ""
@@ -1250,7 +1269,6 @@ class Observation:
             # meaning (crazy140): "Delete" over "Delete
             # account" must not fence as the same layout as
             # "Delete" over "Delete photo".
-            _label, _text = _norm(e.label), _norm(e.text)
             parts.append(
                 f"{e.role}:{_label}:{_text}:"
                 f"{val}:{bounds}:"
@@ -1292,11 +1310,6 @@ class Observation:
         if not q:
             return None
 
-        def _role_ok(e):
-            return not role or str(
-                getattr(e, "role", "") or "").strip().lower() \
-                == role
-
         # crazy104: norm each pool label/text once; the
         # passes below used to re-norm every element up to
         # six times (exact, homoglyph, substring, identity,
@@ -1307,10 +1320,11 @@ class Observation:
         _folded_q = q.translate(_CONFUSABLES)
         _q_tokens = set(_WORD_TOKEN_RE.findall(q))
         _identity = _identity_query(q)
-        rows = [(e, _norm(e.label), _norm(e.text))
-                for e in self.elements
+        rows = [(e, label, text)
+                for e, label, text, role_norm
+                in self._norm_rows()
                 if getattr(e, "enabled", False) is True
-                and _role_ok(e)]
+                and (not role or role_norm == role)]
         pool = [e for e, _l, _t in rows]
         exact_rows = [(e, label, text)
                       for e, label, text in rows
@@ -1385,11 +1399,12 @@ class Observation:
         # it does not raise about a neighbour that is absent.
         _disabled_exact = any(
             getattr(e, "enabled", False) is not True
-            and _role_ok(e)
-            and _norm(e.label) == q
+            and (not role or role_norm == role)
+            and label == q
             and getattr(e, "label_truncated", False)
             is False
-            for e in self.elements)
+            for e, label, _text, role_norm
+            in self._norm_rows())
         if exact_only:
             return None
         sub_rows = [(e, label, text) for e, label, text in rows
@@ -1524,8 +1539,8 @@ class Observation:
             return False
         if t in _norm(self.text) or t in _norm(self.title):
             return True
-        for e in self.elements:
-            if t in _norm(e.label) or t in _norm(e.text):
+        for e, label, text, _rn in self._norm_rows():
+            if t in label or t in text:
                 return True
             # A password field's value is never a presence
             # oracle (crazy140), however it was captured.

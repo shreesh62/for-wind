@@ -80,7 +80,14 @@ def _decode_key(stored: Any) -> str:
         try:
             return bytes.fromhex(body).decode(
                 "utf-8", "surrogatepass")
-        except Exception:
+        except ValueError:
+            # fromhex / utf-8 decode failures only
+            # (UnicodeDecodeError included); a corrupt stored
+            # key reads back verbatim, never guessed.  Narrow
+            # on purpose: anything else is a real bug and must
+            # not masquerade as a legacy key, and the blind13
+            # exception inventory pins broad handlers exactly
+            # (run19 + suite13).
             return text
     if text.startswith("pref_"):
         body = text[5:].replace(".", "")
@@ -88,7 +95,9 @@ def _decode_key(stored: Any) -> str:
             return base64.urlsafe_b64decode(
                 body + "=" * (-len(body) % 4)).decode(
                     "utf-8", "surrogatepass")
-        except Exception:
+        except ValueError:
+            # binascii.Error and UnicodeDecodeError are both
+            # ValueError subclasses.
             return text
     return text  # legacy raw key
 

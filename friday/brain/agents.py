@@ -346,38 +346,79 @@ class CheckpointStore:
 
 
 class _CrossLoopLock:
-    """Async context manager over a threading.Lock.
+    """Async context manager serialising across event loops.
 
     Acquisition parks a threadpool thread, never the event loop,
     and the lock itself has no loop affinity, so concurrent
     run_goal() calls on different asyncio.run() loops (one per
     panel task thread) serialise instead of raising
-    "bound to a different event loop".  Cancellation while
-    waiting releases the lock when the parked acquire lands, so
-    a cancelled waiter can never leak the GUI."""
+    "bound to a different event loop".
+
+    Ownership is explicit state under a condition, not a bare
+    threading.Lock handoff: a cancelled waiter is marked under
+    the same mutex that grants ownership, so it can never be
+    granted after cancellation, and if the grant landed just
+    before the cancellation the except path itself revokes it
+    synchronously.  The previous design released a cancelled
+    waiter's late acquire from a loop done-callback, which
+    leaked the GUI forever when the loop closed (or the next
+    holder came and went) before that callback ran (suite13).
+    """
 
     def __init__(self) -> None:
-        self._lock = threading.Lock()
+        self._cond = threading.Condition()
+        self._owner = None
+        self._queue: list = []
+        self._cancelled: set = set()
+
+    def _wait(self, token) -> bool:
+        with self._cond:
+            while True:
+                if token in self._cancelled:
+                    self._cancelled.discard(token)
+                    if token in self._queue:
+                        self._queue.remove(token)
+                    self._cond.notify_all()
+                    return False
+                if self._owner is None and self._queue \
+                        and self._queue[0] is token:
+                    self._queue.pop(0)
+                    self._owner = token
+                    return True
+                self._cond.wait(timeout=1.0)
 
     async def __aenter__(self) -> "_CrossLoopLock":
+        token = object()
+        with self._cond:
+            self._queue.append(token)
         acquire = asyncio.ensure_future(
-            asyncio.to_thread(self._lock.acquire))
+            asyncio.to_thread(self._wait, token))
         try:
             await asyncio.shield(acquire)
         except BaseException:
-            def _release_if_acquired(fut) -> None:
-                if not fut.cancelled() and fut.exception() is None:
-                    self._lock.release()
-            acquire.add_done_callback(_release_if_acquired)
+            with self._cond:
+                self._cancelled.add(token)
+                if token in self._queue:
+                    self._queue.remove(token)
+                if self._owner is token:
+                    self._owner = None
+                if acquire.done():
+                    # Waiter thread already finished; it will
+                    # not clean the cancelled mark itself.
+                    self._cancelled.discard(token)
+                self._cond.notify_all()
             raise
         return self
 
     async def __aexit__(self, *exc) -> None:
-        self._lock.release()
+        with self._cond:
+            self._owner = None
+            self._cond.notify_all()
 
     @property
     def locked(self) -> bool:
-        return self._lock.locked()
+        with self._cond:
+            return self._owner is not None
 
 
 class AgentRuntime:

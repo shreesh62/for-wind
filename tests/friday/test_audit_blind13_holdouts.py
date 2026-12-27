@@ -151,6 +151,11 @@ that recompute uncached (memory search, progress snapshot),
 or best-effort interrupt/cleanup with the generation fence or
 recorded error carrying the verdict (voice preview, panel).
 Retired copies shrink panel/daemon/hardening/voice counts.
+Suite13 audit (2026-12-28): suite10's prefh_ decode added a
+third blind handler in preference_memory; fixed instead of
+pinned by narrowing both key-decode handlers to ValueError
+(fromhex/base64/decode failures), so that count shrinks
+2 -> 1 (only the fail-masked _redact_text remains).
 """
 from __future__ import annotations
 
@@ -289,7 +294,7 @@ _LEGIT_REMAINDER = {
     ('friday/kill_control.py', 'Exception', True, True): 1,
     ('friday/memory/interfaces.py', 'Exception', True, False): 2,
     ('friday/memory/interfaces.py', 'Exception', True, True): 1,
-    ('friday/memory/preference_memory.py', 'Exception', True, False): 2,
+    ('friday/memory/preference_memory.py', 'Exception', True, False): 1,
     ('friday/memory/retrieval_router.py', 'Exception', True, False): 1,
     ('friday/memory/stores.py', 'Exception', True, False): 4,
     ('friday/memory_brain/core.py', 'Exception', True, False): 1,

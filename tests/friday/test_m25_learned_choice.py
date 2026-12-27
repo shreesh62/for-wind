@@ -9,6 +9,7 @@ covering the full Preference Resolution Pipeline.
 from __future__ import annotations
 
 import json
+import uuid
 
 import pytest
 from hypothesis import assume, given, settings, HealthCheck
@@ -185,7 +186,7 @@ def test_property_1_empty_decision_id_raises(decision_id):
 def test_property_2_precedence_hierarchy(high_conf, low_conf, tmp_path):
     """Property 2: High-confidence exact-context match is selected over low-confidence.
     Validates: Requirements 4.2, 4.3"""
-    pref_mem = PreferenceMemory(store_path=str(tmp_path / "p2.json"))
+    pref_mem = PreferenceMemory(store_path=str(tmp_path / f"p2-{uuid.uuid4().hex}.json"))
     # Competing preferences: the generated confidences are the
     # stored confidences (previously generated and ignored, and
     # the assert accepted every possible source).
@@ -238,7 +239,10 @@ def test_property_3_contextual_scope_gating(goal, env, cat, tmp_path):
     from friday.secrets_text import contains_secret
     assume(not contains_secret(
         f"goal:{goal},env:{env},cat:{cat}"))
-    pref_mem = PreferenceMemory(store_path=str(tmp_path / "p3.json"))
+    # Unique store per example: tmp_path is shared across
+    # hypothesis examples, and accumulated preferences from
+    # earlier examples made this property flaky (suite13).
+    pref_mem = PreferenceMemory(store_path=str(tmp_path / f"p3-{uuid.uuid4().hex}.json"))
     # Store with a specific context scope
     pref_mem.record_preference(
         key="scoped_pref", value="val",
@@ -389,7 +393,7 @@ def test_property_7_event_serialization(decision_id, confidence):
 def test_property_8_pipeline_idempotence(decision_id, risk, reversible, tmp_path):
     """Property 8: resolve_sync called twice with no state change yields same result.
     Validates: Requirements 12.1"""
-    pref_mem = PreferenceMemory(store_path=str(tmp_path / "p8.json"))
+    pref_mem = PreferenceMemory(store_path=str(tmp_path / f"p8-{uuid.uuid4().hex}.json"))
     rr = RetrievalRouter()
     rr.register_source("pref", MemoryTier.PREFERENCE, pref_mem)
     kernel = FakeKernel()
@@ -469,7 +473,7 @@ def test_property_9_none_event_no_raise():
 def test_property_10_provenance_completeness(decision_id, tmp_path):
     """Property 10: explain() returns complete provenance after a preference is stored.
     Validates: Requirements 8.1, 8.2"""
-    pref_mem = PreferenceMemory(store_path=str(tmp_path / "p10.json"))
+    pref_mem = PreferenceMemory(store_path=str(tmp_path / f"p10-{uuid.uuid4().hex}.json"))
     kernel = FakeKernel()
     resolver = PreferenceResolver()
     resolver.attach(kernel, preference_memory=pref_mem)
