@@ -10,6 +10,7 @@ health and orb status stay reachable during long work.
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import math
 import time
@@ -144,11 +145,27 @@ async def _broadcast(ctx, message: dict,
     # per-client timeout: serial sends let N hung tabs stall
     # a finished command's response for N x timeout.
     snapshot = list(clients[:64])
+    # Serialise once (deep-gaps2-d): send_json re-dumped the
+    # same message per client (64 dumps of a 20k response).
+    # The payload is byte-identical to Starlette's send_json
+    # encoding; clients without send_text keep the old path,
+    # and an unserialisable message falls back to it too, so
+    # per-client failure/drop semantics are unchanged.
+    try:
+        payload = json.dumps(message, separators=(",", ":"),
+                             ensure_ascii=False)
+    except (TypeError, ValueError):
+        payload = None
 
     async def _send(ws):
         try:
-            await asyncio.wait_for(ws.send_json(message),
-                                   timeout=timeout)
+            send_text = getattr(ws, "send_text", None)
+            if payload is not None and callable(send_text):
+                await asyncio.wait_for(send_text(payload),
+                                       timeout=timeout)
+            else:
+                await asyncio.wait_for(ws.send_json(message),
+                                       timeout=timeout)
             return None
         except Exception as exc:  # noqa: BLE001 - drop dead client
             logger.warning("websocket broadcast send failed: %s",

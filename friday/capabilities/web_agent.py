@@ -325,14 +325,21 @@ class WebAgent:
                     "decision payload too long; refusing to "
                     "execute a truncated action")
                 break
+            # Key/direction spelling is model variation, not
+            # a different instruction: "enter"/"Down" mean
+            # Enter/down.  Unknown values still refuse below.
+            _key_raw = _text(decision.get("key"), 100).strip()
+            _key_canon = {k.lower(): k for k in _ALLOWED_KEYS}
             decision = {
                 "action": action,
                 "index": _index(decision.get("index")),
                 "text": _text(decision.get("text"), 10000),
-                "key": _text(decision.get("key"), 100) or "Enter",
+                "key": _key_canon.get(_key_raw.lower(),
+                                      _key_raw) or "Enter",
                 "url": _text(decision.get("url"), 8192),
-                "direction": _text(decision.get("direction"), 20)
-                or "down",
+                "direction": _text(
+                    decision.get("direction"), 20
+                ).strip().lower() or "down",
                 "describe": _text(decision.get("describe"), 500),
                 "why": _text(decision.get("why"), 500),
             }
@@ -430,6 +437,9 @@ class WebAgent:
                         last_action_summary = (
                             f"press Enter failed: {err or 'unknown'}")
                     awaiting_readback = bool(_ok(pr))
+                    # A new action voids any earlier read-back:
+                    # done after it needs a fresh observation.
+                    readback_verified = False
                     result.history.append(
                         "press: Enter (auto-submit after repeated type)")
                     self._record_step_evidence(evidence, step, url)
@@ -463,6 +473,11 @@ class WebAgent:
                 break
 
             # Execute and capture the observable effect for next-step feedback.
+            # Any new action voids an earlier read-back: a
+            # later "done" must rest on an observation after
+            # THIS action, not a stale verified state from
+            # before a failed/refused step.
+            readback_verified = False
             before_url = url
             action_result: Any = None
             try:

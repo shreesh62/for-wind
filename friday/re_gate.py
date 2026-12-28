@@ -81,7 +81,12 @@ _CACHE: dict = {}
 # and rescan it per literal.  Entries hold a reference to
 # the string, so identity can never alias a different
 # string; bounded to a few recent pastes.  Each entry is
-# [string, lowered, lowered_charset, original_charset].
+# [string, lowered, lowered_charset, original_charset,
+# lowered_presence, original_presence]: literal presence
+# verdicts memoised per haystack (deep-gaps2-d), since one
+# parse asks ~1400 gate questions whose literals repeat
+# across patterns, and each unmemoised survivor rescanned
+# the whole paste.
 # A literal can only occur if every character of it occurs
 # in the haystack, so a charset miss proves absence
 # without a scan; survivors still get the exact substring
@@ -94,7 +99,7 @@ def _hay_entry(string):
     for entry in _HAY_CACHE:
         if entry[0] is string:
             return entry
-    entry = [string, None, None, None]
+    entry = [string, None, None, None, {}, {}]
     _HAY_CACHE.append(entry)
     del _HAY_CACHE[:-_HAY_CACHE_MAX]
     return entry
@@ -1138,9 +1143,18 @@ def _checker(pattern, flags):
         if gate is None and span is None:
             checker = None
         else:
-            if gate is not None and icase:
+            if gate is not None:
+                if icase:
+                    gate = tuple(
+                        tuple(tuple(lit.lower() for lit in s)
+                              for s in branch)
+                        for branch in gate)
+                # Pair each literal with its charset once
+                # (deep-gaps2-d): the long-text check built
+                # set(lit) per literal per gate question.
                 gate = tuple(
-                    tuple(tuple(lit.lower() for lit in s)
+                    tuple(tuple((lit, frozenset(lit))
+                                for lit in s)
                           for s in branch)
                     for branch in gate)
             checker = (gate, icase, span)
@@ -1164,7 +1178,7 @@ def _gate_open_checker(checker, string) -> bool:
         else:
             hay = string
         return any(
-            all(any(lit in hay for lit in literals)
+            all(any(lit in hay for lit, _chars in literals)
                 for literals in branch)
             for branch in gate)
     entry = _hay_entry(string)
@@ -1178,17 +1192,32 @@ def _gate_open_checker(checker, string) -> bool:
         if entry[1] is None:
             entry[1] = string.lower()
             entry[2] = set(entry[1])
-        hay, charset = entry[1], entry[2]
+        hay, charset, presence = entry[1], entry[2], entry[4]
     else:
         hay = string
         if entry[3] is None:
             entry[3] = set(hay)
-        charset = entry[3]
-    return any(
-        all(any(set(lit) <= charset and lit in hay
-                for lit in literals)
-            for literals in branch)
-        for branch in gate)
+        charset, presence = entry[3], entry[5]
+    # Explicit loops (deep-gaps2-d): the any/all generator
+    # nest cost more than the substring scans it guarded at
+    # ~1400 gate questions per long parse.  Same verdict:
+    # some branch whose every mandatory set has a present
+    # literal.
+    for branch in gate:
+        for literals in branch:
+            for lit, chars in literals:
+                present = presence.get(lit)
+                if present is None:
+                    present = chars <= charset and lit in hay
+                    if len(presence) < 8192:
+                        presence[lit] = present
+                if present:
+                    break
+            else:
+                break
+        else:
+            return True
+    return False
 
 
 def _gate_open(pattern, string, flags) -> bool:

@@ -86,6 +86,17 @@ def _parse_daily_time(daily_time) -> tuple:
     return hour, minute
 
 
+_REDACT_IMPL = None
+
+
+def _redact_cached():
+    global _REDACT_IMPL
+    if _REDACT_IMPL is None:
+        from friday.secrets_text import redact
+        _REDACT_IMPL = redact
+    return _REDACT_IMPL
+
+
 def _safe_text(value, cap: int) -> str:
     """Bounded, secret-redacted text for results/notifications:
     runner detail and legacy goals must never echo a secret
@@ -95,7 +106,11 @@ def _safe_text(value, cap: int) -> str:
     else:
         text = value
     truncated = len(text) > cap
-    from friday.secrets_text import redact
+    # Lazy cached import (deep-gaps2-d): the import ran per
+    # field per job in list serialisation (~5500 import
+    # lookups for 500 jobs); secrets_text stays off this
+    # module's cold-import path until first use.
+    redact = _redact_cached()
     try:
         # Redact a wider window than shown: truncating first
         # splits a secret and leaks its first half.
@@ -629,7 +644,11 @@ def _fingerprint(path: str) -> str:
                 and cached[0][2] == stat.st_ino \
                 and cached[0][3] == stat.st_size:
             return cached[1]
-        return f"unreadable:{type(exc).__name__}"
+        # Stat identity rides along so a later tick can tell
+        # "same file, still unreadable" from a replacement.
+        return (f"unreadable:{type(exc).__name__}:"
+                f"{stat.st_mtime_ns}:{stat.st_ino}:"
+                f"{stat.st_size}")
     # mtime_ns + inode + size + content digest. ctime_ns is
     # excluded from the fingerprint: it settles
     # asynchronously after a write (and moves on metadata
@@ -1385,7 +1404,9 @@ class Scheduler:
         # Cosmetic fields coerce; identity/schedule fields keep
         # raw values so runnable-validation can quarantine a
         # corrupt row instead of silently rescheduling it.
-        created_at = self._row_epoch(created)
+        _rt = self._row_text
+        _re = self._row_epoch
+        created_at = _re(created)
         if created_at is None or not (
                 _EPOCH_MIN <= created_at <= _EPOCH_MAX):
             created_at = min(max(time.time(), _EPOCH_MIN),
@@ -1394,20 +1415,20 @@ class Scheduler:
                 or not isinstance(retry_count, int):
             retry_count = 0
         return Job(
-            self._row_text(goal, 4000), self._row_text(toggle, 64),
-            self._row_text(kind, 64), run_at, interval,
-            self._row_text(daily, 64), self._row_text(watch, 8192),
-            self._row_text(missed, 64),
-            self._row_text(job_id, 128), next_run,
-            self._row_epoch(last_run),
-            self._row_text(last_status, 400),
-            self._row_text(status, 64),
-            self._row_text(watch_state, 1024), created_at,
+            _rt(goal, 4000), _rt(toggle, 64),
+            _rt(kind, 64), run_at, interval,
+            _rt(daily, 64), _rt(watch, 8192),
+            _rt(missed, 64),
+            _rt(job_id, 128), next_run,
+            _re(last_run),
+            _rt(last_status, 400),
+            _rt(status, 64),
+            _rt(watch_state, 1024), created_at,
             weekday, month_day,
             max(0, min(retry_count, 1_000_000)), retry_after,
-            self._row_text(tz_name, 128), month,
-            self._row_epoch(paused_at),
-            self._row_epoch(ends_at), max_runs,
+            _rt(tz_name, 128), month,
+            _re(paused_at),
+            _re(ends_at), max_runs,
             runs_done if isinstance(runs_done, int)
             and not isinstance(runs_done, bool)
             and 0 <= runs_done <= 1_000_000 else 0)
@@ -1571,6 +1592,12 @@ class Scheduler:
             span = max(0.0, now - job.paused_at) \
                 if job.paused_at else 0.0
             job.next_run += span
+            if job.retry_after is not None:
+                # Backoff freezes with the occurrence: an
+                # unshifted retry_after in the past silently
+                # shortened the backoff by the paused span.
+                job.retry_after = min(
+                    job.retry_after + span, _EPOCH_MAX)
             _check_epoch(job.next_run, "job next_run")
             if job.kind in ("once", "interval") \
                     and job.run_at is not None:
@@ -1604,9 +1631,11 @@ class Scheduler:
             job.status, job.paused_at = "active", None
             cur = self._conn.execute(
                 "UPDATE jobs SET status='active',"
-                "paused_at=NULL,next_run=?,run_at=? "
+                "paused_at=NULL,next_run=?,run_at=?,"
+                "retry_after=? "
                 "WHERE id=? AND status='paused'",
-                (job.next_run, job.run_at, job.id))
+                (job.next_run, job.run_at,
+                 job.retry_after, job.id))
             self._conn.commit()
             return job if cur.rowcount else None
 
@@ -1817,6 +1846,13 @@ class Scheduler:
 
     def _prune_notifications(self) -> None:
         """Caller holds the lock."""
+        # Corrupt read flags (2, NULL, text) matched neither
+        # prune bucket and were retained forever. They are
+        # unread until proven read: visible, and bounded by
+        # the unread cap below.
+        self._conn.execute(
+            "UPDATE notifications SET read=0 "
+            "WHERE read IS NULL OR read NOT IN (0, 1)")
         for read_flag, kept in (
                 (1, self._READ_NOTIFICATIONS_KEPT),
                 (0, self._UNREAD_NOTIFICATIONS_KEPT)):
@@ -1986,6 +2022,16 @@ class Scheduler:
                     fingerprints[job.watch_path] = \
                         _fingerprint(job.watch_path)
                 current = fingerprints[job.watch_path]
+                if current.startswith("unreadable:"):
+                    # No evidence of a content change: firing
+                    # here (chmod, parent-dir permission, a
+                    # transient ACL) ran the job for a
+                    # non-change and consumed the state, so
+                    # access returning fired it again. The
+                    # stored fingerprint stands; when the file
+                    # is readable/missing again the comparison
+                    # below decides honestly.
+                    continue
                 if current != job.watch_state:
                     trigger = "file changed"
                     # State is consumed only when the change is

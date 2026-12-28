@@ -294,12 +294,17 @@ class GoalPolicy:
         # grammar/model, never hardcoded here) are authoritative
         # when present: they survive word orders and languages
         # the goal-text heuristics above cannot parse.
-        self._spec_hazards = bool(
-            isinstance(hazards, (list, tuple)) and hazards)
-        if self._spec_hazards:
-            self.avoid_tokens = set()
+        # A spec hazard list that tokenises to nothing
+        # (["the"], [123], ["!!"]) names no hazard: it must
+        # not disable the generic hazard words or the
+        # goal-text avoid clause and steer into a bomb.
+        _spec_tokens = set()
+        if isinstance(hazards, (list, tuple)):
             for phrase in hazards:
-                self.avoid_tokens.update(_tokens(phrase))
+                _spec_tokens.update(_tokens(phrase))
+        self._spec_hazards = bool(_spec_tokens)
+        if self._spec_hazards:
+            self.avoid_tokens = _spec_tokens
         if isinstance(targets, (list, tuple)) and targets:
             self.target_tokens = set()
             for phrase in targets:
@@ -398,10 +403,13 @@ class GoalPolicy:
             if abs(px - _finite(zone.get("x"))) <= _cx \
                     and abs(py - _finite(zone.get("y"))) <= _cy \
                     and self._press_cooldown <= 0:
-                self._press_cooldown = 0.4
                 key = (self.timing or {}).get("key") \
                     or controls.get("action") or "space"
                 if isinstance(key, str) and key.strip():
+                    # Only a delivered press spends the
+                    # cooldown; an unusable key claim must
+                    # not swallow the timing window.
+                    self._press_cooldown = 0.4
                     return Intent(keys=frozenset({key.strip()}))
             return Intent()
 
@@ -499,6 +507,21 @@ class GoalPolicy:
         # Nearest predicted intercept: lead the target by the
         # pointer's travel time so the click lands where it
         # will be, not where it was.
+        # A hazard sitting on the intercept blocks the click
+        # (the pointer would land on the hazard, not the
+        # target): prefer the nearest unblocked target; if
+        # every target is blocked, move but never click.
+        def _blocked(px, py):
+            for hz in hazards:
+                hx = _finite(hz.get("x")) + _bounded(
+                    hz.get("vx")) * self.frame_dt
+                hy = _finite(hz.get("y")) + _bounded(
+                    hz.get("vy")) * self.frame_dt
+                hr = max(3.0, _size(hz.get("w")) / 2)
+                if math.hypot(px - hx, py - hy) <= hr:
+                    return True
+            return False
+
         best = None
         for ent in targets:
             ex, ey = _finite(ent.get("x")), _finite(ent.get("y"))
@@ -506,9 +529,10 @@ class GoalPolicy:
             lead = min(0.5, dist / 400.0) + self.frame_dt
             px = ex + _bounded(ent.get("vx")) * lead
             py = ey + _bounded(ent.get("vy")) * lead
-            if best is None or dist < best[0]:
-                best = (dist, px, py, ent)
-        _dist, px, py, ent = best
+            cand = (_blocked(px, py), dist, px, py, ent)
+            if best is None or cand[:2] < best[:2]:
+                best = cand
+        _is_blocked, _dist, px, py, ent = best
         radius = max(3.0, _size(ent.get("w")) / 2)
         # Click timing: only when the pointer, once moved to the
         # intercept, will be inside the target next frame.
@@ -516,7 +540,8 @@ class GoalPolicy:
             + _bounded(ent.get("vx")) * self.frame_dt
         ny = _finite(ent.get("y")) \
             + _bounded(ent.get("vy")) * self.frame_dt
-        click = math.hypot(nx - px, ny - py) <= radius
+        click = not _is_blocked and \
+            math.hypot(nx - px, ny - py) <= radius
         if click:
             # No spray: a click needs both the cooldown elapsed
             # and a frame that advanced since the last click.

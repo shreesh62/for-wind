@@ -288,8 +288,12 @@ def capability_registry(profile: Any = None,
                 "cli", "gui", "background",
                 "sanctioned CLI handoff")),
         "self_repair": wiring.get("repair") is True,
-        "background": surface_attached and profile_supplied
-        and not toggles_error,
+        # Background work still needs a surface it may drive:
+        # with browser and system_control both off there is no
+        # CDP/UIA lane to be ready on, profile or not.
+        "background": surface_attached and (
+            _toggle_ready("browser")
+            or _toggle_ready("system_control")),
         "realtime": surface_attached
         and _toggle_ready("system_control"),
         "cloud_queue": wiring.get("cloud_configured") is True,
@@ -320,6 +324,95 @@ def capability_registry(profile: Any = None,
             "no desktop surface attached on this machine yet; "
             "laptop actions queue honestly"),
     }
+
+
+_ACT_VERBS = re.compile(
+    r"\b(open|close|send|email|message|book|buy|pay|download|"
+    r"upload|delete|move|rename|create|write|code|fix|search|"
+    r"play|schedule|remind|organise|organize|install|run|"
+    r"launch|click|type|fill|submit|order|kholo|bhejo|"
+    r"check|show|call|turn|start|stop)(?:ing|ed|s)?\b")
+_NEGATION = re.compile(
+    r"\b(don'?t|do not|never|not|no|mat|nako|nahi|nahin|"
+    r"band mat|ruk|ruko|stop)\b")
+
+
+def _negated_only(low: str) -> bool:
+    """True when every action clause is negated (or retracted
+    by a later negation of the same verb) and no positive
+    action clause survives after the last negation."""
+    if re.fullmatch(
+            r"(please |kindly )?(don'?t|do not|never|"
+            r"mat karo|nahi|no|wait|hold on|cancel that|"
+            r"stop)[!. ]*", low):
+        return True
+    clauses = [c.strip() for c in re.split(
+        r"[,;]|\b(?:and|but|then)\b", low) if c.strip()]
+    act = []
+    neg_carry = False
+    for c in clauses:
+        if not (_ACT_HINTS.search(c) or _ACT_VERBS.search(c)):
+            continue
+        neg = bool(_NEGATION.search(c))
+        if not neg and neg_carry:
+            # Verb-list continuation of a negated clause:
+            # "do not open, reply to, delete or mark
+            # anything" negates every listed verb; a clause
+            # naming its own object ("open notepad") is a
+            # fresh positive instruction.
+            words = re.findall(r"[a-z']+", c)
+            filler = {"or", "to", "anything", "everything",
+                      "it", "them", "that", "this", "reply",
+                      "mark", "archive", "accept", "decline",
+                      "anything."}
+            if words and all(
+                    w in filler or _ACT_VERBS.fullmatch(w)
+                    for w in words):
+                neg = True
+        neg_carry = neg
+        act.append((c, set(_ACT_VERBS.findall(c)), neg))
+    if not act:
+        return False
+    if all(neg for _c, _v, neg in act):
+        return True
+    # Bare trailing negation retracts ("open chrome, don't").
+    if clauses and re.fullmatch(
+            r"(actually |no wait |wait )?"
+            r"(don'?t|do not|no|never|mat karo)[!. ]*",
+            clauses[-1]) and any(not neg for _c, _v, neg in act):
+        return True
+    # Retraction: a later negated clause repeating an earlier
+    # positive verb cancels it ("open chrome, actually don't
+    # open it"), unless a positive clause follows.  A scoped
+    # prohibition naming its own object ("open Notes, do not
+    # open any note") is not a retraction: the negated clause
+    # must be anaphoric (pronoun object / retraction marker),
+    # carrying no new object of its own.
+    last_neg = max(i for i, (_c, _v, neg) in enumerate(act) if neg) \
+        if any(neg for _c, _v, neg in act) else -1
+    if last_neg < 0:
+        return False
+
+    def _anaphoric(clause):
+        if re.search(r"\b(actually|no wait|scratch that|"
+                     r"forget it|never mind)\b", clause):
+            return True
+        words = re.findall(r"[a-z']+", clause)
+        filler = {"don", "don't", "do", "not", "never", "no",
+                  "please", "it", "that", "this", "them",
+                  "anything", "any", "mat", "nako", "karo"}
+        return all(w in filler or _ACT_VERBS.fullmatch(w)
+                   for w in words)
+
+    if not all(_anaphoric(c) for c, _v, neg in act if neg):
+        return False
+    neg_verbs = set().union(
+        *(v for _c, v, neg in act if neg)) if act else set()
+    positive = [(i, v) for i, (_c, v, neg) in enumerate(act)
+                if not neg]
+    return bool(positive) and all(
+        i < last_neg and v and v <= neg_verbs
+        for i, v in positive)
 
 
 def decide(text: str, *, profile: Any = None, memory: Any = None,
@@ -378,6 +471,32 @@ def decide(text: str, *, profile: Any = None, memory: Any = None,
         return Decision("act", "memory_remember", "",
                         "memory-write intent: store the fact, "
                         "not recall and not a laptop task")
+    # Hypothetical / capability questions name an action to
+    # ask about it, not to order it: "what happens if you
+    # open chrome?", "are you able to open chrome?", "do you
+    # know how to send an email?" answer, never act.  A plain
+    # "can you open chrome?" stays a request (act below).
+    if re.match(
+            r"^(what (happens|would happen|if)\b|"
+            r"are you able to\b|do you know how to\b|"
+            r"is it possible for you to\b)", low) \
+            and not re.search(
+                r"\b(for me|do it|just do|go ahead|please do)\b",
+                low):
+        return Decision("answer", "question", "",
+                        "hypothetical/capability question: "
+                        "answer, do not act")
+    # A wholly negated imperative is an instruction NOT to
+    # act: "don't open chrome" / "never delete my files" /
+    # "open chrome, actually don't open it" must never route
+    # to the operator as a task.  A positive clause that
+    # survives the negation ("don't open chrome, open
+    # notepad"; "open chrome but don't send anything") is
+    # still a task with a scoped prohibition.
+    if _negated_only(low):
+        return Decision("answer", "negated_noop",
+                        "Okay, I won't do that.",
+                        "negated imperative: nothing to do")
     # An explicit laptop action wins over a greeting/thanks/identity
     # phrase riding along in the same command ("thanks, open chrome").
     if _ACT_HINTS.search(low):

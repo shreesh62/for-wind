@@ -24,6 +24,7 @@ error, never a silent pywinauto fallback.
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import shutil
@@ -95,7 +96,12 @@ class AgentDesktopClient:
     def __init__(self, binary=None, *, runner=None, timeout_s=20.0):
         self.binary = binary or find_binary()
         self._runner = runner or self._run
-        self.timeout_s = max(1.0, min(120.0, float(timeout_s)))
+        # A corrupt timeout (nan/inf/text/bool) is the
+        # default, never a crash or an unbounded wait.
+        self.timeout_s = max(1.0, min(120.0, float(timeout_s))) \
+            if isinstance(timeout_s, (int, float)) \
+            and not isinstance(timeout_s, bool) \
+            and math.isfinite(float(timeout_s)) else 20.0
         self._version_checked = False
 
     @property
@@ -188,10 +194,20 @@ class AgentDesktopClient:
     def snapshot(self, *, window_id="", app=""):
         self.ensure_pinned()
         args = ["snapshot", "-i", "--compact"]
+        # Overlong identity truncated is a prefix alias for a
+        # different window/app: refuse, never snapshot a twin.
         if window_id:
-            args += ["--window-id", str(window_id)[:128]]
+            if not isinstance(window_id, (str, int)) \
+                    or isinstance(window_id, bool) \
+                    or len(str(window_id)) > 128:
+                raise AgentDesktopError(
+                    "INVALID_ARGS", "bad window id")
+            args += ["--window-id", str(window_id)]
         elif app:
-            args += ["--app", str(app)[:256]]
+            if not isinstance(app, str) or len(app) > 256:
+                raise AgentDesktopError(
+                    "INVALID_ARGS", "bad app name")
+            args += ["--app", app]
         data = self.call(*args)
         if not isinstance(data, (dict, list)):
             raise AgentDesktopError("BAD_ENVELOPE",
@@ -216,29 +232,42 @@ class AgentDesktopClient:
 
     def type_text(self, ref, text):
         self.ensure_pinned()
+        if not isinstance(text, str):
+            # str(None) typed into a field is a fabricated
+            # payload, not an empty type.
+            raise AgentDesktopError("INVALID_ARGS", "bad text")
         # --stdin keeps typed text (possibly secret) out of argv.
         return self.call("type", self._ref(ref), "--stdin",
-                         stdin_text=str(text))
+                         stdin_text=text)
 
     def set_value(self, ref, text):
         self.ensure_pinned()
+        if not isinstance(text, str):
+            raise AgentDesktopError("INVALID_ARGS", "bad text")
         return self.call("set-value", self._ref(ref), "--stdin",
-                         stdin_text=str(text))
+                         stdin_text=text)
 
     def press(self, key):
         self.ensure_pinned()
-        key = str(key or "").strip()
-        if not key or len(key) > 64 or any(
-                ord(c) < 32 for c in key):
+        key = key.strip() if isinstance(key, str) else ""
+        # A leading dash is an argv option claim ("--help"),
+        # whitespace/control is not a key chord.
+        if not key or len(key) > 64 or key.startswith("-") \
+                or any(c.isspace() or ord(c) < 32 for c in key):
             raise AgentDesktopError("INVALID_ARGS", "bad key")
         return self.call("press", key)
 
     def scroll(self, ref, direction="down", amount=3):
         self.ensure_pinned()
-        direction = direction if direction in (
-            "up", "down", "left", "right") else "down"
+        # An unknown direction is refused, never silently
+        # scrolled down: the opposite scroll is a wrong
+        # action on the user's screen, not a default.
+        if direction not in ("up", "down", "left", "right"):
+            raise AgentDesktopError(
+                "INVALID_ARGS", "bad scroll direction")
         if isinstance(amount, bool) or not isinstance(
-                amount, (int, float)) or amount != amount:
+                amount, (int, float)) \
+                or not math.isfinite(float(amount)):
             raise AgentDesktopError("INVALID_ARGS", "bad amount")
         amount = max(1, min(50, int(amount)))
         return self.call("scroll", self._ref(ref),
@@ -570,6 +599,7 @@ class AgentDesktopSurface:
                             and len(bounds) == 4 and all(
                                 isinstance(v, (int, float))
                                 and not isinstance(v, bool)
+                                and math.isfinite(float(v))
                                 for v in bounds)):
                         bounds = None
                     enabled = (

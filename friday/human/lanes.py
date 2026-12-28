@@ -614,7 +614,24 @@ class LaneRouter:
         # refusal for press).  Refusing every input kind here
         # rewrote those reasons even when nobody asserted
         # read_only.
-        if _compact in _input_kinds and read_only is True:
+        # Synonym spellings are the same input: mouse_click,
+        # key_down, hotkey, set_value, scroll_wheel...  Token
+        # judgement, not an exact-name list a respelling walks
+        # around.  Only the read_only assertion is refused;
+        # without it the classification below owns the verdict.
+        _tokens = set(normalised.split("_"))
+        _input_tokens = {
+            "click", "tap", "drag", "drop", "key", "keys",
+            "keyboard", "hotkey", "mouse", "type", "typing",
+            "press", "invoke", "scroll", "swipe", "wheel",
+            "hover", "clipboard", "foreground", "input",
+            "keystroke", "sendinput"}
+        _is_input = _compact in _input_kinds \
+            or bool(_tokens & _input_tokens) \
+            or {"set", "value"} <= _tokens \
+            or _compact in ("setvalue", "mousemove",
+                            "key_down".replace("_", ""))
+        if _is_input and read_only is True:
             return LaneDecision(
                 "foreground", "background_unavailable",
                 f"{normalised} is synthetic input/foregrounding "
@@ -662,12 +679,21 @@ class LaneRouter:
             return LaneDecision(
                 "foreground", "background_unavailable",
                 f"{action_kind} needs the announced foreground lane")
-        if app and self.guard.capability.get(app) == \
-                "foreground_only" and action_kind in BACKGROUND_SAFE:
+        # Demotion identity is case/whitespace-insensitive:
+        # "chrome" / " Chrome " is the app that stole focus
+        # as "Chrome", not a fresh background candidate.
+        _app_key = app.strip().casefold() if app else ""
+        _demoted = bool(_app_key) and any(
+            isinstance(k, str)
+            and k.strip().casefold() == _app_key
+            and v == "foreground_only"
+            for k, v in self.guard.capability.items())
+        if _demoted and (action_kind in BACKGROUND_SAFE
+                         or read_only is True):
             return LaneDecision(
                 "foreground", "background_unavailable",
-                f"{app} previously stole focus in background; "
-                "demoted to foreground-only")
+                f"{app.strip()} previously stole focus in "
+                "background; demoted to foreground-only")
         if target_state == "elevated":
             return LaneDecision(
                 "human", "elevated",
@@ -684,20 +710,30 @@ class LaneRouter:
                 "minimised/cloaked window: UIA/pixels stale; "
                 "foreground lane or CDP route required")
         if target_state == "discarded":
+            # A discarded tab does not classify an unknown
+            # action: only background-safe kinds (or an
+            # explicitly read-only assertion that survived the
+            # input fence above) may reload in background.
+            if action_kind in BACKGROUND_SAFE \
+                    or read_only is True:
+                return LaneDecision(
+                    "background", "discarded_tab",
+                    "Memory Saver discarded the tab; reload and "
+                    "rebuild state instead of assuming continuity")
             return LaneDecision(
-                "background", "discarded_tab",
-                "Memory Saver discarded the tab; reload and rebuild "
-                "state instead of assuming continuity")
+                "foreground", "background_unavailable",
+                f"unknown action kind {action_kind[:64]!r}: "
+                "refused in background until classified")
         if target_state == "no_pattern":
             return LaneDecision(
                 "foreground", "no_pattern",
                 "control exposes no UIA pattern; background "
                 "unavailable, announced foreground lane")
-        if self.guard.capability.get(app) == "foreground_only" and app:
+        if _demoted:
             return LaneDecision(
                 "foreground", "background_unavailable",
-                f"{app} previously stole focus in background; "
-                "demoted to foreground-only")
+                f"{app.strip()} previously stole focus in "
+                "background; demoted to foreground-only")
         if action_kind in BACKGROUND_SAFE:
             return LaneDecision(
                 "background", "ok",

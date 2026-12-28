@@ -2392,60 +2392,67 @@ def language_scores(text: str) -> Dict[str, int]:
     dev = re.findall(r"[\u0900-\u097F]+", text or "")
     scores = {"en": 0, "hinglish": 0, "mr-roman": 0,
               "hi-devanagari": 0, "mr-devanagari": 0}
-    for a, b in zip(roman, roman[1:]):
+    # Count distinct tokens/bigrams once (deep-gaps2-d): a
+    # long paste repeats its vocabulary, and every score
+    # below is an integer weight times an occurrence count,
+    # so counting first is exact.
+    from collections import Counter as _Counter
+    _roman_counts = _Counter(roman)
+    _dev_counts = _Counter(dev)
+    for (a, b), _n in _Counter(zip(roman, roman[1:])).items():
         if (a, b) in (("kar", "do"), ("kar", "de"),
                       ("kar", "dena")):
-            scores["hinglish"] += 3
+            scores["hinglish"] += 3 * _n
         # Marathi imperative frame: "band kara" / "chalu kara"
         # is the kara counterpart of Hindi "band karo"; kara
         # alone stays weak (sibling collision), the frame is
         # unambiguous Marathi.
         if (a, b) in (("band", "kara"), ("chalu", "kara"),
                       ("bandh", "kara")):
-            scores["mr-roman"] += 3
+            scores["mr-roman"] += 3 * _n
     # Leading "ani X" is a Marathi ellipsis frame ("ani
     # chrome" = and chrome too); ani-as-a-name sentences
     # carry enough English markers to outscore this.
     if roman[:1] == ["ani"] and len(roman) <= 3:
         scores["mr-roman"] += 2
-    for w in roman:
+    for w, _n in _roman_counts.items():
         if w in _MR_ROMAN_STRONG:
-            scores["mr-roman"] += 2
+            scores["mr-roman"] += 2 * _n
         elif w in _MR_ROMAN_WEAK:
-            scores["mr-roman"] += 1
+            scores["mr-roman"] += _n
         if w in _HG_ROMAN_STRONG:
-            scores["hinglish"] += 2
+            scores["hinglish"] += 2 * _n
         elif w in _HG_ROMAN_WEAK:
-            scores["hinglish"] += 1
+            scores["hinglish"] += _n
         if w in _EN_STRONG:
-            scores["en"] += 2
-    # Verb/postposition suffixes: Marathi -cha/-chi/-che/-la/-le,
-    # -to/-te/-tat; Hindi -ka/-ki/-ke/-ko/-wala, -ta/-ti.
-    for w in roman:
+            scores["en"] += 2 * _n
+        # Verb/postposition suffixes: Marathi
+        # -cha/-chi/-che/-la/-le, -to/-te/-tat; Hindi
+        # -ka/-ki/-ke/-ko/-wala, -ta/-ti.
         if len(w) >= 5 and w.endswith(("cha", "chi", "che",
                                        "chya", "madhe", "sathi")):
-            scores["mr-roman"] += 1
+            scores["mr-roman"] += _n
         elif len(w) >= 5 and w.endswith(("wala", "wali", "wale")):
-            scores["hinglish"] += 1
-    for w in dev:
+            scores["hinglish"] += _n
+    for w, _n in _dev_counts.items():
         if w in _MR_DEV_STRONG:
-            scores["mr-devanagari"] += 2
+            scores["mr-devanagari"] += 2 * _n
         elif w in _MR_DEV_WEAK:
-            scores["mr-devanagari"] += 1
+            scores["mr-devanagari"] += _n
         if w in _HI_DEV_STRONG:
-            scores["hi-devanagari"] += 2
+            scores["hi-devanagari"] += 2 * _n
         elif w in _HI_DEV_WEAK:
-            scores["hi-devanagari"] += 1
+            scores["hi-devanagari"] += _n
         # Marathi possessive/postposition suffixes on any stem.
         if len(w) >= 4 and w.endswith(("चा", "ची", "चे", "च्या",
                                        "ला", "मध्ये", "साठी",
                                        "तून", "कडून", "मुळे",
                                        "शिवाय", "पर्यंत")):
-            scores["mr-devanagari"] += 1
+            scores["mr-devanagari"] += _n
         # Marathi present-tense verb endings on any stem
         # (करतो/बोलतात/करतं); Hindi uses करता/करती/करते.
         if len(w) >= 4 and w.endswith(("तो", "तात", "तं")):
-            scores["mr-devanagari"] += 1
+            scores["mr-devanagari"] += _n
     # Sentence-final का is the Marathi yes/no question particle
     # ("काम झालं का"); Hindi asks with क्या and का is a
     # possessive that never ends a sentence.
@@ -3453,14 +3460,28 @@ _CANON_TRIGGERS = frozenset({
 _DOUBLED_LETTER = re.compile(r"(.)\1")
 
 
+_CANON_PASSTHROUGH_CACHE: set = set()
+
+
 def canonicalise_command_tokens(text: str) -> str:
     words = str(text or "").split(" ")
     out = []
     for i, w in enumerate(words):
+        # Fast-path verdict cache (deep-gaps2-d): the
+        # pass-through condition below is context-free, and
+        # a long paste repeats its vocabulary; only words
+        # proven pass-through are retained, bounded.
+        if len(w) <= 32 and w in _CANON_PASSTHROUGH_CACHE:
+            out.append(w)
+            continue
         low = w.lower()
         if low.isascii() and low.isalpha() \
                 and low not in _CANON_TRIGGERS \
                 and not _DOUBLED_LETTER.search(low):
+            if len(w) <= 32:
+                if len(_CANON_PASSTHROUGH_CACHE) >= 8192:
+                    _CANON_PASSTHROUGH_CACHE.clear()
+                _CANON_PASSTHROUGH_CACHE.add(w)
             out.append(w)
             continue
         # Scoped Devanagari nouns (crazy179): viman is a
@@ -3870,40 +3891,62 @@ _COMPOUND_SEP_RE = re.compile(r"[A-Za-z]+(?:[-_,][A-Za-z]+)+")
 _COMPOUND_SEP_SPLIT_RE = re.compile(r"[-_,]")
 
 
+# Per-word split memo (deep-gaps2-d): the decision is a
+# pure function of the word, and a long paste repeats its
+# vocabulary hundreds of times.  Short alpha words only,
+# bounded, cleared when full.
+_SPLIT_COMPOUND_CACHE: dict = {}
+
+
 def _split_compounds(words):
     out = []
     for w in words:
-        low = w.lower()
-        # Hyphen/underscore/comma between command words is
-        # a word separator ("chrome-kholo", "open_chrome");
-        # inside a name ("my-file", "hello-world") it is not.
-        # Separator pre-check (crazy104): the fullmatch
-        # cannot succeed without one, and this ran per word
-        # on every parse.
-        if ("-" in w or "_" in w or "," in w) and \
-                _COMPOUND_SEP_RE.fullmatch(w):
-            parts = _COMPOUND_SEP_SPLIT_RE.split(low)
-            if any(p in ("open", "close", "play", "search",
-                         "remind", "kholo", "chalao", "bajao",
-                         "lagao", "karo", "band", "roko",
-                         "ughad", "badhao")
-                   for p in parts) and all(
-                    len(p) <= 10 for p in parts):
-                out.extend(parts)
+        if type(w) is str and len(w) <= 32 and w.isalpha():
+            hit = _SPLIT_COMPOUND_CACHE.get(w)
+            if hit is not None:
+                out.extend(hit)
                 continue
-        if len(low) <= _COMPOUND_MAX_LEN and low.isalpha() \
-                and low not in _COMPOUND_LEFT:
-            split = None
-            for cut in range(3, len(low) - 1):
-                if low[:cut] in _COMPOUND_LEFT and \
-                        low[cut:] in _COMPOUND_RIGHT:
-                    split = (low[:cut], low[cut:])
-                    break
-            if split:
-                out.extend(split)
-                continue
-        out.append(w)
+            before = len(out)
+            _split_compound_word(w, out)
+            if len(_SPLIT_COMPOUND_CACHE) >= 8192:
+                _SPLIT_COMPOUND_CACHE.clear()
+            _SPLIT_COMPOUND_CACHE[w] = tuple(out[before:])
+            continue
+        _split_compound_word(w, out)
     return out
+
+
+def _split_compound_word(w, out):
+    low = w.lower()
+    # Hyphen/underscore/comma between command words is
+    # a word separator ("chrome-kholo", "open_chrome");
+    # inside a name ("my-file", "hello-world") it is not.
+    # Separator pre-check (crazy104): the fullmatch
+    # cannot succeed without one, and this ran per word
+    # on every parse.
+    if ("-" in w or "_" in w or "," in w) and \
+            _COMPOUND_SEP_RE.fullmatch(w):
+        parts = _COMPOUND_SEP_SPLIT_RE.split(low)
+        if any(p in ("open", "close", "play", "search",
+                     "remind", "kholo", "chalao", "bajao",
+                     "lagao", "karo", "band", "roko",
+                     "ughad", "badhao")
+               for p in parts) and all(
+                len(p) <= 10 for p in parts):
+            out.extend(parts)
+            return
+    if len(low) <= _COMPOUND_MAX_LEN and low.isalpha() \
+            and low not in _COMPOUND_LEFT:
+        split = None
+        for cut in range(3, len(low) - 1):
+            if low[:cut] in _COMPOUND_LEFT and \
+                    low[cut:] in _COMPOUND_RIGHT:
+                split = (low[:cut], low[cut:])
+                break
+        if split:
+            out.extend(split)
+            return
+    out.append(w)
 
 
 # Hoisted (speed28): rebuilt on every normalise() call.
@@ -3919,7 +3962,26 @@ _COMMAND_TYPOS = {"statuz":"status","staus":"status","rember":"remember",
       "calcuate":"calculate","chorme":"chrome","spotfy":"spotify","watsapp":"whatsapp","whastapp":"whatsapp"}
 
 
+# Single-entry memo for long text (deep-gaps2-d): parse()
+# normalises the identical paste twice (shard routing and
+# the impl), and each pass tokenises/canonicalises every
+# word.  Exact-repeat memoisation cannot change the
+# result; short commands never touch it.
+_NORMALISE_MEMO = [None, None]
+
+
 def normalise(text: str) -> str:
+    if isinstance(text, str) and len(text) > 512:
+        if _NORMALISE_MEMO[0] == text:
+            return _NORMALISE_MEMO[1]
+        result = _normalise_impl(text)
+        _NORMALISE_MEMO[0] = text
+        _NORMALISE_MEMO[1] = result
+        return result
+    return _normalise_impl(text)
+
+
+def _normalise_impl(text: str) -> str:
     # NFKC folds fullwidth command words ("ｄｏ ｎｏｔ") to the
     # ASCII forms every deterministic lane matches; a hyphenated
     # "do-not" is the same negation as "do not".
@@ -11608,7 +11670,25 @@ def _arith_gate_words():
     return _ARITH_GATE_ALL
 
 
+# Single-entry memo for long text (deep-gaps2-d): parse()
+# probes arithmetic several times with the identical paste
+# and each probe re-tokenised the whole text.  Exact-repeat
+# memoisation cannot change the verdict.
+_ARITH_GATE_MEMO = [None, None]
+
+
 def _arith_gate_open(low: str) -> bool:
+    if isinstance(low, str) and len(low) > 512:
+        if _ARITH_GATE_MEMO[0] == low:
+            return _ARITH_GATE_MEMO[1]
+        verdict = _arith_gate_open_impl(low)
+        _ARITH_GATE_MEMO[0] = low
+        _ARITH_GATE_MEMO[1] = verdict
+        return verdict
+    return _arith_gate_open_impl(low)
+
+
+def _arith_gate_open_impl(low: str) -> bool:
     """True when ``low`` carries arithmetic evidence worth the
     full matcher: operator-adjacent digits, or maths vocabulary.
 
@@ -11671,6 +11751,20 @@ def _arith_gate_open(low: str) -> bool:
                     + r"(?![\u0900-\u097f])", low):
                 hits.append((match.start(), word, -1))
     hits.sort()
+    # Distinct-evidence precheck (deep-gaps2-d): the long
+    # path can only open on two distinct gate words in a
+    # window or one gate word beside a digit token, so with
+    # no gate word at all, or a single distinct one and no
+    # digit anywhere, the per-token cluster scan below
+    # cannot open it.  Token-set intersection is C-speed;
+    # the scan it replaces tokenised the whole paste in
+    # Python on every probe.
+    _distinct = {w for _p, w, _i in hits}
+    _distinct |= (set(re.findall(r"[^\W_]+", low, re.UNICODE))
+                  & gate) - _ARITH_WEAK_GATE
+    if not _distinct or (len(_distinct) < 2
+                         and not _has_digit):
+        return False
     recent = []
     last_digit_index = -10
     last_gate_index = -10

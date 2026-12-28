@@ -118,7 +118,7 @@ _SECRET_KEY_HINTS = (
     "password", "passwd", "secret", "token", "apikey",
     "credential", "privatekey", "authorization", "cookie",
     "bearer", "passphrase", "passcode", "passkey",
-    "mnemonic", "seedphrase")
+    "mnemonic", "seedphrase", "authcode")
 _SECRET_KEY_PAIRS = frozenset((
     ("api", "key"), ("access", "key"), ("signing", "key"),
     ("encryption", "key"), ("master", "key"),
@@ -134,7 +134,14 @@ _SECRET_KEY_PAIRS = frozenset((
     ("restore", "code"), ("confirmation", "code"),
     ("user", "pass"), ("database", "url"),
     ("connection", "string"),
-    ("activation", "code")))
+    ("activation", "code"),
+    # deep-gaps2 C: physical/account code family, same
+    # judgement as canonical is_secret_key.
+    ("unlock", "code"), ("door", "code"),
+    ("garage", "code"), ("gate", "code"),
+    ("alarm", "code"), ("safe", "code"),
+    ("locker", "code"), ("entry", "code"),
+    ("pass", "code")))
 
 
 def secret_key_name(key) -> bool:

@@ -63,7 +63,9 @@ def test_status_view_corrupt_row_bounded_and_sanitised(tmp_path):
     q._conn.commit()
     view = q.status_view()
     assert SECRET not in json.dumps(view)
-    assert view["counts"] == {"unknown": 1}
+    # Corrupt status normalises to failed (deep-gaps2 B):
+    # counted honestly, retention-bounded, secret unleaked.
+    assert view["counts"] == {"failed": 1}
     assert [(len(t["goal"]), t["status"]) for t in view["tasks"]] == [
         (2000, "failed")]
 

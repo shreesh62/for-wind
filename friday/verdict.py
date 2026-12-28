@@ -161,6 +161,14 @@ def record_failure(record, failure_statuses=FAILURE_STATUSES, *,
         return claim_ok(value)
 
     def _flag(value):
+        # Empty error containers / 0.0 are the clean shape
+        # every other lane accepts (errors=[] beside ok);
+        # flag_set alone read them as set (deep-gaps2 C).
+        if isinstance(value, (list, tuple, set, frozenset,
+                              dict)) and not value:
+            return False
+        if isinstance(value, float) and value == 0.0:
+            return False
         if extended:
             return flag_set(value, ("no_errors", "no_failure",
                                     "no_failures", "error_none"))
@@ -173,8 +181,23 @@ def record_failure(record, failure_statuses=FAILURE_STATUSES, *,
                     "landed_unknown", "needs_approval", "refusal",
                     "refused", "blocked", "cancelled", "canceled",
                     "completed_with_errors", "done_with_errors",
-                    "partial_success", "partially_successful"):
+                    "partial_success", "partially_successful",
+                    # Same failure evidence explicit_failure
+                    # judges (deep-gaps2 C): a partial/denied/
+                    # crashed/timed-out record beside ok is
+                    # not a clean success in this lane either.
+                    # Bare "timeout" stays out: provider
+                    # metadata carries it as a duration.
+                    "partial", "incomplete", "denied",
+                    "rejected", "aborted", "killed", "crashed",
+                    "timed_out", "skipped", "pending",
+                    "unverified", "exception", "failure"):
             if _flag(value):
+                return True
+        elif name in _COUNT_KEYS or (
+                name.endswith("_count")
+                and name[:-6] in _COUNT_STEMS):
+            if _count_failure(value, True):
                 return True
         elif name in ("exit_code", "return_code", "returncode",
                       "rc", "exit_status"):
@@ -451,7 +474,17 @@ FAILURE_FLAG_KEYS = (
     "is_failed", "queued", "running", "error_occurred",
     "has_failed", "completed_with_errors",
     "done_with_errors", "partial_success",
-    "partially_successful")
+    "partially_successful",
+    # Absence/corruption flags beside ok (deep-gaps2 C):
+    # the streaming lane already judged these words as
+    # failure statuses; as flags they are the same fact.
+    "crashed", "terminated", "interrupted", "halted",
+    "expired", "stale", "missing", "offline",
+    "unreachable", "corrupt", "unauthorized",
+    "unauthorised", "forbidden", "disconnected",
+    "invalid", "broken", "dead", "gone", "absent",
+    "malformed", "not_available", "not_present",
+    "not_connected", "not_reachable", "lost")
 
 # overlay/wiring extras.
 OVERLAY_FAILURE_FLAG_KEYS = FAILURE_FLAG_KEYS + (
@@ -465,12 +498,36 @@ _ERROR_KEYS = ("error", "errors", "exception", "failure",
 _COUNT_KEYS = ("failed_count", "failure_count", "error_count",
                "errors_count", "steps_failed", "remaining_steps",
                "failures", "failed_steps",
-               "remaining_count")
+               "remaining_count", "skipped_count",
+               "pending_count", "blocked_count",
+               "denied_count", "unverified_count",
+               "incomplete_count", "cancelled_count",
+               "canceled_count", "timeout_count",
+               "not_done_count", "rejected_count",
+               "aborted_count", "killed_count",
+               "crashed_count", "partial_count")
+# *_count keys whose stem names unfinished/failed work
+# (deep-gaps2 C): skipped_count=2 beside ok is partial
+# completion, exactly like failed_count. Benign counts
+# (warning_count, token_count, retry_count) keep clean.
+_COUNT_STEMS = frozenset({
+    "failed", "failure", "failures", "error", "errors",
+    "skipped", "pending", "blocked", "denied",
+    "unverified", "incomplete", "cancelled", "canceled",
+    "timeout", "timed_out", "not_done", "undone",
+    "remaining", "rejected", "aborted", "killed",
+    "crashed", "partial", "refused", "declined",
+    "dropped", "missing", "unresolved", "outstanding"})
 _CODE_KEYS = ("rc", "returncode", "return_code", "exit_code",
               "exit_status", "error_code", "errno")
 _NESTED_KEYS = ("result", "outcome", "data", "detail",
                 "payload", "response", "details", "sub_result",
-                "inner_result", "inner")
+                "inner_result", "inner",
+                # Collection verdicts (deep-gaps2 C): ok
+                # wrapping steps/items/results with a failed
+                # entry is partial success, not success.
+                "steps", "items", "results", "subtasks",
+                "children", "entries")
 _STATUS_KEYS = ("status", "state", "verdict", "phase",
                 "status_code", "http_status")
 
@@ -519,10 +576,21 @@ def _word_failure(word, failure_words) -> bool:
     # success-shaped their head word is.  The negated
     # forms ("completed without errors", "done with no
     # errors") stay clean.
-    if any(t in ("partial", "partially") for t in tokens) \
+    if any(t in ("partial", "partially", "mostly", "half")
+           for t in tokens) \
             and any(t in _SUCCESS_WORDS or t in (
                 "successful", "succeeded") for t in tokens):
         return True
+    # "success but incomplete" / "done but failed": the
+    # qualifier after but is the verdict (deep-gaps2 C).
+    if "but" in tokens:
+        tail = tokens[tokens.index("but") + 1:]
+        if any(t in ("incomplete", "failed", "failure",
+                     "error", "errors", "partial",
+                     "partially", "unverified", "skipped",
+                     "blocked", "denied", "refused")
+               for t in tail):
+            return True
     if "with" in tokens and any(
             t in ("error", "errors", "failure", "failures")
             for t in tokens) and not any(
@@ -711,7 +779,9 @@ def explicit_failure(value, _depth=0, *,
             return success_failure(v, depth)
         if key in _CODE_KEYS:
             return _code_failure(v)
-        if key in _COUNT_KEYS:
+        if key in _COUNT_KEYS or (
+                key.endswith("_count")
+                and key[:-6] in _COUNT_STEMS):
             return _count_failure(v, negative_count_failure)
         if key in ("message", "reason"):
             word = _verdict_word(v)

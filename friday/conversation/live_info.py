@@ -756,11 +756,20 @@ def classify_live_info(text):
         return None
     low = " ".join(text.lower().split())
     _gate_tokens = set(re.findall(r"[a-z]+", low))
-    if not (_gate_tokens & _CATEGORY_GATE_WORDS) and not any(
-            tok.startswith(w) for tok in _gate_tokens
-            for w in _CATEGORY_GATE_WORDS if len(w) >= 5) \
-            and not any(
-                lit in low for lit in _CATEGORY_GATE_SCRIPT):
+    # Gate checks in O(tokens) (deep-gaps2-d): the prefix
+    # lane compared every token against every gate word
+    # (~260 startswith per token), and the script lane
+    # substring-scanned the whole paste per Devanagari
+    # literal even for pure-ASCII text, which cannot
+    # contain one.  tok.startswith(w) with len(w) >= 5 is
+    # exactly "some length>=5 prefix of tok is a gate word".
+    _gate_open = bool(_gate_tokens & _CATEGORY_GATE_WORDS) \
+        or any(tok[:i] in _CATEGORY_GATE_WORDS
+               for tok in _gate_tokens
+               for i in range(5, len(tok) + 1)) \
+        or any(lit in low for lit in _CATEGORY_GATE_SCRIPT
+               if lit.isascii() or not low.isascii())
+    if not _gate_open:
         return None
     if _historical(low):
         return None

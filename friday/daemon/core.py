@@ -1411,7 +1411,7 @@ class JarvisDaemon:
             return []
         tasks = getattr(self.panel, "tasks", None)
         out = []
-        for queued in list(rows)[:100]:
+        for queued in list(rows)[:500]:
             panel_task_id = getattr(
                 queued, "panel_task_id", "") or ""
             if not panel_task_id:

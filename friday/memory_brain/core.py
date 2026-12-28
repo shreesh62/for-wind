@@ -39,10 +39,33 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence
 
-from friday.escalation.core import redact
-
 logger = logging.getLogger(__name__)
-from friday.secrets_text import contains_secret
+
+# Lazy heavy lanes (deep-gaps2-d): escalation.core (and its
+# exc_note/verdict chain) plus secrets_text cost ~70ms of
+# cold import, paid by every consumer of this module --
+# including engine's DOMAINS-only import.  First use pays
+# it once and caches; warmup's secret_scan already imports
+# secrets_text at panel boot, so recall never sees it cold
+# in production.  Semantics are the imported functions'.
+_redact_impl = None
+_contains_secret_impl = None
+
+
+def redact(text):
+    global _redact_impl
+    if _redact_impl is None:
+        from friday.escalation.core import redact as _impl
+        _redact_impl = _impl
+    return _redact_impl(text)
+
+
+def contains_secret(text):
+    global _contains_secret_impl
+    if _contains_secret_impl is None:
+        from friday.secrets_text import contains_secret as _impl
+        _contains_secret_impl = _impl
+    return _contains_secret_impl(text)
 
 TIERS = ("working", "episodic", "semantic", "people", "procedural",
          "prospective")  # six tiers; core blocks are a curated view
@@ -208,6 +231,42 @@ def tokenize(text: str) -> List[str]:
     return _TOKEN_RE.findall(normalized)
 
 
+def _norm_identity_text(text) -> str:
+    """Duplicate/forget identity for a fact: NFKC, zero-width
+    stripped, whitespace collapsed, casefolded, trailing
+    punctuation dropped. "Favourite colour blue hai" and
+    "favourite  colour blue hai." are one fact, not two
+    active copies recall returns side by side."""
+    normalized = unicodedata.normalize(
+        "NFKC", _clean_text(text if isinstance(text, str)
+                             else ""))
+    normalized = _ZERO_WIDTH_RE.sub("", normalized)
+    normalized = re.sub(r"\s+", " ", normalized).strip()
+    return normalized.casefold().strip(" .,;:!?").strip()
+
+
+def _item_digest(domain, person_id, subject, predicate,
+                 text) -> str:
+    """Person-scoped identity: the same words about two
+    people are two facts, and forgetting one person's copy
+    must not tombstone the other's."""
+    return hashlib.sha256(
+        f"{domain}|{person_id or ''}|"
+        f"{_norm_identity_text(subject)}|"
+        f"{_norm_identity_text(predicate)}|"
+        f"{_norm_identity_text(text)}".encode()).hexdigest()
+
+
+def _legacy_item_digest(domain, subject, predicate,
+                        text) -> str:
+    """Pre-normalisation digest, recognised only so legacy
+    rows/tombstones still match after the upgrade."""
+    return hashlib.sha256(
+        f"{domain}|{(subject or '').lower()}|"
+        f"{(predicate or '').lower()}|"
+        f"{(text or '').lower()}".encode()).hexdigest()
+
+
 def _embed_tokens(tokens, cache=None) -> List[float]:
     """Hashing embedding of already-tokenised text.
 
@@ -223,31 +282,37 @@ def _embed_tokens(tokens, cache=None) -> List[float]:
     # Bounded work: a 10MB paste must not mint millions of
     # trigram hashes on the recall hot path.
     for token in list(tokens)[:4096]:
-        # Per-token sparse contribution (the token plus its
-        # trigrams), memoised whole when a cache is given:
-        # repeated words across candidates then cost one
-        # dict hit instead of rebuilding/hashing features.
-        hit = cache.get(token) if cache is not None else None
-        if hit is None:
-            contrib: Dict[int, float] = {}
-            padded = f"#{token[:64]}#"
-            features = [token] + [
-                padded[i:i + 3]
-                for i in range(len(padded) - 2)]
-            for feature in features:
-                digest = hashlib.sha256(
-                    feature.encode()).digest()
-                index = int.from_bytes(
-                    digest[:2], "little") % VECTOR_DIM
-                contrib[index] = contrib.get(index, 0.0) + (
-                    1.0 if digest[2] % 2 == 0 else -1.0)
-            hit = tuple(contrib.items())
-            if cache is not None and len(cache) < 20000:
-                cache[token] = hit
-        for index, delta in hit:
+        for index, delta in _token_contrib(token, cache):
             vec[index] += delta
     norm = math.sqrt(sum(v * v for v in vec)) or 1.0
     return [round(v / norm, 5) for v in vec]
+
+
+def _token_contrib(token, cache=None):
+    """Per-token sparse contribution (the token plus its
+    trigrams) as ((index, delta), ...), memoised whole when
+    a cache is given.  Shared by the dense and sparse
+    embedders: the sparse path used to populate the memo by
+    building a whole dense 96-float vector (norm + 96
+    rounds) for a single token (deep-gaps2-d)."""
+    hit = cache.get(token) if cache is not None else None
+    if hit is not None:
+        return hit
+    contrib: Dict[int, float] = {}
+    padded = f"#{token[:64]}#"
+    features = [token] + [
+        padded[i:i + 3]
+        for i in range(len(padded) - 2)]
+    for feature in features:
+        digest = hashlib.sha256(feature.encode()).digest()
+        index = int.from_bytes(
+            digest[:2], "little") % VECTOR_DIM
+        contrib[index] = contrib.get(index, 0.0) + (
+            1.0 if digest[2] % 2 == 0 else -1.0)
+    hit = tuple(contrib.items())
+    if cache is not None and len(cache) < 20000:
+        cache[token] = hit
+    return hit
 
 
 def _sparse_embed_tokens(tokens, cache=None):
@@ -264,32 +329,18 @@ def _sparse_embed_tokens(tokens, cache=None):
     huge-memory latency under load)."""
     acc: Dict[int, float] = {}
     for token in list(tokens)[:4096]:
-        hit = cache.get(token) if cache is not None else None
-        if hit is None and cache is not None:
-            # Populate the shared memo via the dense path's
-            # own construction, then reuse it.
-            _embed_tokens([token], cache)
-            hit = cache.get(token)
-        if hit is None:
-            contrib: Dict[int, float] = {}
-            padded = f"#{token[:64]}#"
-            features = [token] + [
-                padded[i:i + 3]
-                for i in range(len(padded) - 2)]
-            for feature in features:
-                digest = hashlib.sha256(
-                    feature.encode()).digest()
-                index = int.from_bytes(
-                    digest[:2], "little") % VECTOR_DIM
-                contrib[index] = contrib.get(index, 0.0) + (
-                    1.0 if digest[2] % 2 == 0 else -1.0)
-            hit = tuple(contrib.items())
-        for index, delta in hit:
+        for index, delta in _token_contrib(token, cache):
             acc[index] = acc.get(index, 0.0) + delta
     norm = math.sqrt(sum(acc[i] * acc[i]
                          for i in sorted(acc))) or 1.0
-    return {i: round(acc[i] / norm, 5) for i in sorted(acc)
-            if round(acc[i] / norm, 5) != 0.0}
+    # Round each component once (the dict comprehension
+    # rounded twice per index).
+    out = {}
+    for i in sorted(acc):
+        value = round(acc[i] / norm, 5)
+        if value != 0.0:
+            out[i] = value
+    return out
 
 
 def _sparse_cosine(a: Dict[int, float],
@@ -355,13 +406,15 @@ def cosine(a: Sequence[float], b: Sequence[float]) -> float:
     # are not vectors, exactly as the per-element check
     # refused them, without a Python call per component on
     # the recall hot path (500 rows x 128 dims per query).
-    if not set(map(type, a)) <= {int, float} or \
-            not set(map(type, b)) <= {int, float}:
+    _types_a = set(map(type, a))
+    _types_b = set(map(type, b))
+    if not _types_a <= {int, float} or \
+            not _types_b <= {int, float}:
         return 0.0
     try:
-        left = a if set(map(type, a)) == {float} \
+        left = a if _types_a == {float} \
             else list(map(float, a))
-        right = b if set(map(type, b)) == {float} \
+        right = b if _types_b == {float} \
             else list(map(float, b))
     except OverflowError:
         return 0.0  # huge int component: not finite
@@ -386,6 +439,40 @@ def cosine(a: Sequence[float], b: Sequence[float]) -> float:
         return 0.0
     total = sum(map(_mul, left, right)) / denom
     return total if _finite(total) else 0.0
+
+
+def _vec_norm(vec):
+    """(float vector, sqrt(sum of squares)) when cosine()'s
+    guards pass on the unscaled path, else None.
+
+    Recall cosines ~600 stored vectors against one query:
+    re-running cosine()'s type/finiteness/scale guards and
+    both norm sums per candidate dominated match recall.
+    The norm is computed with the identical operations
+    cosine() uses, so dot/(query_norm*vec_norm) is
+    bit-identical to cosine(query, vec) whenever both
+    sides take this path; anything corrupt/extreme returns
+    None and the caller falls back to cosine() itself."""
+    if not isinstance(vec, (list, tuple)) or not vec or \
+            len(vec) > MAX_EMBEDDING_DIM:
+        return None
+    types = set(map(type, vec))
+    if not types <= {int, float}:
+        return None
+    try:
+        left = vec if types == {float} else list(map(float, vec))
+    except OverflowError:
+        return None
+    if not all(map(math.isfinite, left)):
+        return None
+    scale = max(map(abs, left))
+    if scale == 0.0 or not (1e-100 <= scale <= 1e100):
+        return None
+    from operator import mul as _mul
+    denom = math.sqrt(sum(map(_mul, left, left)))
+    if denom == 0.0 or not _finite(denom):
+        return None
+    return (list(left), denom)
 
 
 _COPULA = {"hai", "है", "हैं", "is", "are", "was", "आहे", "h"}
@@ -656,6 +743,17 @@ class MemoryBrain:
         self.working_capacity = _clamp_limit(
             working_capacity, 200, 10000)
         self._lock = threading.RLock()
+        # Recall row caches (deep-gaps2-d): token sets and
+        # parsed vectors per item id, validated against the
+        # exact row text/vector string, so a changed row
+        # always recomputes.  Bounded, cleared when full;
+        # recall re-tokenised and re-parsed JSON vectors for
+        # ~600 candidates on every query.
+        self._recall_cache_lock = threading.Lock()
+        self._token_cache: dict = {}
+        self._vector_cache: dict = {}
+        self._sparse_cache: dict = {}
+        self._feature_cache: dict = {}
         from friday.sqlite_guard import quarantine_if_corrupt
         self.quarantined = quarantine_if_corrupt(
             self.dir / "memory_brain.db")
@@ -1103,13 +1201,23 @@ class MemoryBrain:
         expires = now + ttl if ttl is not None else None
         if expires is not None and not _finite(expires):
             raise ValueError("ttl_s is too large")
-        digest = hashlib.sha256(
-            f"{domain}|{subject.lower()}|{predicate.lower()}|"
-            f"{text.lower()}".encode()).hexdigest()
+        if expires is not None and valid_from is not None \
+                and expires <= valid_from:
+            # Never valid at any instant; storing it would
+            # still supersede the current fact into a gap.
+            return {"status": "rejected",
+                    "detail": "memory expires before it "
+                              "becomes valid"}
+        digest = _item_digest(domain, person_id, subject,
+                              predicate, text)
+        legacy_digest = _legacy_item_digest(
+            domain, subject, predicate, text)
         with self._lock, self._txn():
             if self._conn.execute(
-                    "SELECT 1 FROM brain_tombstones WHERE key=?",
-                    (f"hash:{digest}",)).fetchone():
+                    "SELECT 1 FROM brain_tombstones WHERE "
+                    "key IN (?,?)",
+                    (f"hash:{digest}",
+                     f"hash:{legacy_digest}")).fetchone():
                 # Tombstones stop silent resurrection via
                 # consolidation/import/inference -- and via a
                 # bare remember() call, whose default source
@@ -1124,7 +1232,9 @@ class MemoryBrain:
                             "user", "manual", "curated"):
                     self._conn.execute(
                         "DELETE FROM brain_tombstones "
-                        "WHERE key=?", (f"hash:{digest}",))
+                        "WHERE key IN (?,?)",
+                        (f"hash:{digest}",
+                         f"hash:{legacy_digest}"))
                 else:
                     return {"status": "tombstoned",
                             "detail": "this was forgotten; "
@@ -1134,11 +1244,12 @@ class MemoryBrain:
                 "SELECT id,tier,subject,predicate,text,source,"
                 "provenance,person_id,thread,status,importance,"
                 "confidence,modality,trigger_at,expires_at,"
-                "valid_from,ttl_class FROM brain_items "
-                "WHERE hash=? AND "
+                "valid_from,ttl_class,valid_to FROM brain_items "
+                "WHERE hash IN (?,?) AND "
                 "status IN ('active','contested') AND "
                 "COALESCE(person_id,'')=?",
-                (digest, person_id or "")).fetchone()
+                (digest, legacy_digest,
+                 person_id or "")).fetchone()
             if existing:
                 # Duplicate remember merges/upgrades instead
                 # of discarding the new write's intent: tier
@@ -1196,19 +1307,27 @@ class MemoryBrain:
                         _row_text(existing[16]), ttl_class)
                     else ttl_class or _row_text(existing[16])
                     or None)
+                # A future-valid restatement must not reopen
+                # a validity interval that already closed.
+                _old_valid_to = _row_time(existing[17]) \
+                    if len(existing) > 17 else None
+                _merged_valid_to = _old_valid_to if (
+                    valid_from is not None
+                    and valid_from > now) else None
                 self._conn.execute(
                     "UPDATE brain_items SET ts=?, expires_at=?, "
-                    "valid_to=NULL, tier=?, modality=?, "
+                    "valid_to=?, tier=?, modality=?, "
                     "trigger_at=?, importance=?, confidence=?, "
                     "source=?, provenance=?, thread=?, "
                     "valid_from=coalesce(?, valid_from), "
-                    "ttl_class=? WHERE id=?",
-                    (now, merged_expires, merged_tier,
+                    "ttl_class=?, hash=? WHERE id=?",
+                    (now, merged_expires, _merged_valid_to,
+                     merged_tier,
                      merged_mod, merged_trigger,
                      merged_importance, merged_confidence,
                      merged_source, merged_provenance,
                      merged_thread, merged_valid,
-                     merged_ttl_class, existing[0]))
+                     merged_ttl_class, digest, existing[0]))
                 if merged_mod != old_mod:
                     self._conn.execute(
                         "UPDATE graph_edges SET modality=? "
@@ -1249,10 +1368,33 @@ class MemoryBrain:
                         "trigger_at": merged_trigger}
             # Contradiction supersession for fact-shaped items.
             superseded = []
+            scheduled = set()
             contested = False
+
+            def _supersede_old(old_id):
+                # Future-valid fact: close the old interval
+                # at valid_from but keep it active/recallable
+                # until then. Superseding it now left a gap
+                # where neither fact answered recall.
+                if valid_from is not None and valid_from > now:
+                    self._conn.execute(
+                        "UPDATE brain_items SET valid_to=? "
+                        "WHERE id=?", (float(valid_from), old_id))
+                    scheduled.add(old_id)
+                else:
+                    self._conn.execute(
+                        "UPDATE brain_items SET status="
+                        "'superseded', valid_to=?, "
+                        "invalidated_at=? WHERE id=?",
+                        (float(valid_from or now), now, old_id))
+                    self._conn.execute(
+                        "DELETE FROM brain_fts WHERE item_id=?",
+                        (old_id,))
+                superseded.append(old_id)
             if subject and predicate:
                 rows = self._conn.execute(
-                    "SELECT id,confidence,source FROM brain_items "
+                    "SELECT id,confidence,source,subject,"
+                    "predicate,text FROM brain_items "
                     "WHERE lower(subject)=lower(?) AND "
                     "lower(predicate)=lower(?) AND domain=? AND "
                     "status='active' AND "
@@ -1265,7 +1407,8 @@ class MemoryBrain:
                     rows = []  # a maybe never replaces a fact
                 trust = SOURCE_TRUST.get(source.split(":")[0], 0.7) \
                     * confidence
-                for old_id, old_conf, old_source in rows:
+                for (old_id, old_conf, old_source,
+                     old_subj, old_pred, old_text) in rows:
                     old_trust = SOURCE_TRUST.get(
                         _row_text(old_source).split(":")[0],
                         0.7) * _finite01(old_conf, 0.9)
@@ -1276,26 +1419,21 @@ class MemoryBrain:
                                 "'retracted', invalidated_at=?, "
                                 "valid_to=valid_from WHERE id=?",
                                 (now, old_id))
-                            old_hash = self._conn.execute(
-                                "SELECT hash FROM brain_items "
-                                "WHERE id=?", (old_id,)).fetchone()
-                            if old_hash:
-                                self._conn.execute(
-                                    "INSERT OR IGNORE INTO "
-                                    "brain_tombstones VALUES (?,?,?)",
-                                    (f"hash:{old_hash[0]}", now,
-                                     "correction"))
-                        else:
                             self._conn.execute(
-                                "UPDATE brain_items SET status="
-                                "'superseded', valid_to=?, "
-                                "invalidated_at=? WHERE id=?",
-                                (float(valid_from or now), now,
-                                 old_id))
-                        self._conn.execute(
-                            "DELETE FROM brain_fts WHERE item_id=?",
-                            (old_id,))
-                        superseded.append(old_id)
+                                "INSERT OR IGNORE INTO "
+                                "brain_tombstones VALUES (?,?,?)",
+                                ("hash:" + _item_digest(
+                                    domain, person_id,
+                                    _row_text(old_subj),
+                                    _row_text(old_pred),
+                                    _row_text(old_text)),
+                                 now, "correction"))
+                            self._conn.execute(
+                                "DELETE FROM brain_fts "
+                                "WHERE item_id=?", (old_id,))
+                            superseded.append(old_id)
+                        else:
+                            _supersede_old(old_id)
                     else:
                         contested = True
             # Free-text correction supersession: "favourite
@@ -1342,15 +1480,7 @@ class MemoryBrain:
                     if trust < old_trust - 0.05:
                         contested = True
                         continue
-                    self._conn.execute(
-                        "UPDATE brain_items SET status="
-                        "'superseded', valid_to=?, "
-                        "invalidated_at=? WHERE id=?",
-                        (float(valid_from or now), now, old_id))
-                    self._conn.execute(
-                        "DELETE FROM brain_fts WHERE item_id=?",
-                        (old_id,))
-                    superseded.append(old_id)
+                    _supersede_old(old_id)
             # Singular favourite restatement: "favourite colour
             # neela" then "favourite colour hara" (no copula, no
             # subject/predicate) supersedes the older value for
@@ -1392,15 +1522,7 @@ class MemoryBrain:
                     if trust < old_trust - 0.05:
                         contested = True
                         continue
-                    self._conn.execute(
-                        "UPDATE brain_items SET status="
-                        "'superseded', valid_to=?, "
-                        "invalidated_at=? WHERE id=?",
-                        (float(valid_from or now), now, old_id))
-                    self._conn.execute(
-                        "DELETE FROM brain_fts WHERE item_id=?",
-                        (old_id,))
-                    superseded.append(old_id)
+                    _supersede_old(old_id)
             # Relation-identity restatement: "Rahul mera bhai
             # hai" after "Rahul mera dost hai" is the same
             # person's corrected relation, never both active
@@ -1440,15 +1562,7 @@ class MemoryBrain:
                     if trust < old_trust - 0.05:
                         contested = True
                         continue
-                    self._conn.execute(
-                        "UPDATE brain_items SET status="
-                        "'superseded', valid_to=?, "
-                        "invalidated_at=? WHERE id=?",
-                        (float(valid_from or now), now, old_id))
-                    self._conn.execute(
-                        "DELETE FROM brain_fts WHERE item_id=?",
-                        (old_id,))
-                    superseded.append(old_id)
+                    _supersede_old(old_id)
             item = MemoryItem(
                 id=uuid.uuid4().hex[:16], tier=tier, domain=domain,
                 subject=subject, predicate=predicate, text=text,
@@ -1479,10 +1593,11 @@ class MemoryBrain:
                 self._conn.execute(
                     "UPDATE brain_items SET superseded_by=? "
                     "WHERE id=?", (item.id, old_id))
-                self._conn.execute(
-                    "UPDATE graph_edges SET valid_to=?, "
-                    "invalidated_at=? WHERE item_id=? AND "
-                    "valid_to IS NULL", (now, now, old_id))
+                if old_id not in scheduled:
+                    self._conn.execute(
+                        "UPDATE graph_edges SET valid_to=?, "
+                        "invalidated_at=? WHERE item_id=? AND "
+                        "valid_to IS NULL", (now, now, old_id))
             self._conn.execute("INSERT INTO brain_fts VALUES (?,?)",
                                (item.id,
                                 f"{subject} {predicate} {text}"))
@@ -1499,7 +1614,8 @@ class MemoryBrain:
             # working item recall can see, and a superseded
             # working copy must not keep answering recall.
             for old_id in superseded:
-                self._working.pop(old_id, None)
+                if old_id not in scheduled:
+                    self._working.pop(old_id, None)
             if tier == "working" and \
                     (valid_from is None or valid_from <= now):
                 self._working[item.id] = item
@@ -1528,7 +1644,26 @@ class MemoryBrain:
     def _candidates(self, query: str, domains: List[str],
                     limit: int = 300,
                     as_of: Optional[float] = None) -> List[tuple]:
-        tokens = tokenize(query)[:12]
+        raw_tokens = tokenize(query)
+        # Long paste: the first 12 tokens are rarely the
+        # needle. Keep the 12 most specific content tokens
+        # (longest first), occurrence order restored;
+        # stopword-only queries keep their tokens.
+        _content = list(dict.fromkeys(
+            t for t in raw_tokens if t not in _STOPWORDS))
+        if len(_content) > 12:
+            _ranked = sorted(
+                enumerate(_content),
+                key=lambda p: (-len(p[1]),
+                               not any(c.isdigit()
+                                       for c in p[1]),
+                               p[0]))[:12]
+            tokens = [_content[i] for i in
+                      sorted(i for i, _t in _ranked)]
+        elif _content:
+            tokens = _content
+        else:
+            tokens = raw_tokens[:12]
         expanded = tokens + [HINGLISH_ALIASES[t] for t in tokens
                              if t in HINGLISH_ALIASES]
         rows: Dict[str, tuple] = {}
@@ -1771,8 +1906,14 @@ class MemoryBrain:
         # first no-overlap candidate: the query content vector
         # is identical for every candidate (it was re-embedded
         # per row), and candidate features repeat across rows.
-        _feature_cache: Dict[str, tuple] = {}
+        # Instance feature memo (bounded inside
+        # _token_contrib): a fresh memo per recall
+        # re-hashed every distinct token's trigrams.
+        _feature_cache = getattr(self, "_feature_cache", None)
+        if _feature_cache is None:
+            _feature_cache = self._feature_cache = {}
         _content_vec = None
+        _query_normed = _vec_norm(query_vec)
         for row in rows:
             (item_id, tier, domain, subject, predicate, text, ts,
              importance, confidence, source, provenance, pid, thr,
@@ -1818,14 +1959,25 @@ class MemoryBrain:
             if stale and not include_stale and as_of is None:
                 self._enqueue_revalidation(item_id, "ttl_expired")
                 continue
-            if contains_secret(
-                    f"{subject} {predicate} {text} {provenance} "
-                    f"{source} {pid} {thr} {tier} {domain} "
-                    f"{status} {modality}"):
-                continue  # legacy secret row: never recalled
-            item_tokens = set(tokenize(f"{subject} {predicate} {text}"))
-            item_tokens |= {HINGLISH_ALIASES[t] for t in item_tokens
-                            if t in HINGLISH_ALIASES}
+            # Token set via the validated row cache: recall
+            # re-tokenised every candidate on every query.
+            _tok_key = (subject, predicate, text)
+            with self._recall_cache_lock:
+                _tok_hit = self._token_cache.get(item_id)
+            if _tok_hit is not None and _tok_hit[0] == _tok_key:
+                item_tokens = _tok_hit[1]
+            else:
+                _toks = set(tokenize(
+                    f"{subject} {predicate} {text}"))
+                _toks |= {HINGLISH_ALIASES[t] for t in _toks
+                          if t in HINGLISH_ALIASES}
+                item_tokens = frozenset(_toks)
+                if isinstance(item_id, str):
+                    with self._recall_cache_lock:
+                        if len(self._token_cache) >= 4096:
+                            self._token_cache.clear()
+                        self._token_cache[item_id] = (
+                            _tok_key, item_tokens)
             # Lexical relevance counts content tokens only:
             # sharing "kya hai" with a stored fact is not a
             # quarter-match, it is no match.
@@ -1870,28 +2022,72 @@ class MemoryBrain:
                     _content_vec = _sparse_embed_tokens(
                         sorted(content_tokens),
                         _feature_cache)
-                semantic = max(0.0, _sparse_cosine(
-                    _content_vec,
-                    _sparse_embed_tokens(
+                with self._recall_cache_lock:
+                    _sparse_hit = self._sparse_cache.get(item_id)
+                if _sparse_hit is not None and \
+                        _sparse_hit[0] == item_tokens:
+                    _item_vec = _sparse_hit[1]
+                else:
+                    _item_vec = _sparse_embed_tokens(
                         sorted(item_tokens - _STOPWORDS),
-                        _feature_cache)))
+                        _feature_cache)
+                    if isinstance(item_id, str):
+                        with self._recall_cache_lock:
+                            if len(self._sparse_cache) >= 4096:
+                                self._sparse_cache.clear()
+                            self._sparse_cache[item_id] = (
+                                item_tokens, _item_vec)
+                semantic = max(0.0, _sparse_cosine(
+                    _content_vec, _item_vec))
             else:
                 vec = []
+                _vec_normed = None
                 if isinstance(vector, str) and \
                         len(vector) <= 400000:
-                    try:
-                        parsed_vec = json.loads(vector)
-                    except ValueError:
-                        parsed_vec = []
-                    if isinstance(parsed_vec, list) and \
-                            len(parsed_vec) <= MAX_EMBEDDING_DIM:
-                        vec = parsed_vec
+                    # Parsed-vector cache validated by the
+                    # exact stored string: json.loads of a
+                    # 96-float vector per candidate per query
+                    # was ~17ms of a 600-candidate recall.
+                    with self._recall_cache_lock:
+                        _vec_hit = self._vector_cache.get(item_id)
+                    if _vec_hit is not None and \
+                            _vec_hit[0] == vector:
+                        vec, _vec_normed = _vec_hit[1], _vec_hit[2]
+                    else:
+                        try:
+                            parsed_vec = json.loads(vector)
+                        except ValueError:
+                            parsed_vec = []
+                        if isinstance(parsed_vec, list) and \
+                                len(parsed_vec) <= MAX_EMBEDDING_DIM:
+                            vec = parsed_vec
+                            _vec_normed = _vec_norm(vec)
+                        if isinstance(item_id, str):
+                            with self._recall_cache_lock:
+                                if len(self._vector_cache) >= 4096:
+                                    self._vector_cache.clear()
+                                self._vector_cache[item_id] = (
+                                    vector, vec, _vec_normed)
                 # Vectors from a different embedder live in a
                 # different space: comparing them is noise.
                 # Lexical + graph channels still rank those
                 # items until reembed_batch migrates them.
-                semantic = (max(0.0, cosine(query_vec, vec))
-                            if _emb == query_embedder else 0.0)
+                if _emb != query_embedder:
+                    semantic = 0.0
+                elif _query_normed is not None and \
+                        _vec_normed is not None and \
+                        len(_vec_normed[0]) == len(_query_normed[0]):
+                    from operator import mul as _mul
+                    _denom = _query_normed[1] * _vec_normed[1]
+                    _total = sum(map(
+                        _mul, _query_normed[0],
+                        _vec_normed[0])) / _denom \
+                        if _denom != 0.0 and _finite(_denom) \
+                        else 0.0
+                    semantic = max(
+                        0.0, _total if _finite(_total) else 0.0)
+                else:
+                    semantic = max(0.0, cosine(query_vec, vec))
             # Hash noise on short texts reaches ~0.37 with
             # zero shared content, so the hashing fallback
             # admits semantic-only items only at near-duplicate
@@ -1905,6 +2101,17 @@ class MemoryBrain:
                     and not (thread and thr == thread) \
                     and not (person_id and pid == person_id):
                 continue
+            # Secret screen last (deep-gaps2-d): it only ever
+            # excludes, and every gate above is independent
+            # of it, so screening only rows that pass them
+            # leaves the result identical while irrelevant
+            # candidates never pay the scan.  Rows that pass
+            # are screened exactly as before.
+            if contains_secret(
+                    f"{subject} {predicate} {text} {provenance} "
+                    f"{source} {pid} {thr} {tier} {domain} "
+                    f"{status} {modality}"):
+                continue  # legacy secret row: never recalled
             scored.append(dict(
                 row=row, lexical=_finite01(lexical),
                 semantic=_finite01(semantic),
@@ -1930,6 +2137,10 @@ class MemoryBrain:
             for rank, entry in enumerate(ranked, start=1):
                 entry[f"{name}_rank"] = rank if entry[name] > 0 else 0
         items: List[tuple] = []  # (item, ts, seq)
+        _query_lower = query.lower()
+        _query_nums = [t for t in query_tokens if t.isdigit()]
+        _half_lives = {"whatsapp": 30.0, "instagram": 30.0,
+                       "gmail": 60.0}
         for entry in scored:
             row = entry["row"]
             rrf = sum(w / (60 + entry[f"{name}_rank"])
@@ -1937,8 +2148,7 @@ class MemoryBrain:
                       if entry[f"{name}_rank"])
             rrf_norm = rrf / (sum(w for _n, w in channels) / 61.0)
             age_days = max(0.0, (now - entry["ts"]) / 86400.0)
-            half_life = {"whatsapp": 30.0, "instagram": 30.0,
-                         "gmail": 60.0}.get(row[2], 180.0)
+            half_life = _half_lives.get(row[2], 180.0)
             recency = math.exp(-age_days / half_life)
             context = 0.0
             if thread and row[12] == thread:
@@ -1956,11 +2166,11 @@ class MemoryBrain:
                             0.6 if entry["graph"] > 0.2 else 0.0)
             score = (0.75 * score + 0.25 * entry["lexical"]) \
                 * (0.08 + 0.92 * relevance)
-            _nums = [t for t in query_tokens if t.isdigit()]
-            if _nums and all(t in entry["item_tokens"]
-                             for t in _nums):
+            if _query_nums and all(
+                    t in entry["item_tokens"]
+                    for t in _query_nums):
                 score += 0.5  # exact numeric id wins (D-M11)
-            if query.lower() in entry["text"].lower():
+            if _query_lower in entry["text"].lower():
                 score += 0.3
             if entry["status"] == "contested":
                 score *= 0.7
@@ -2024,13 +2234,6 @@ class MemoryBrain:
                 continue
             if as_of is not None and item.ts > as_of:
                 continue
-            if contains_secret(
-                    f"{item.subject} {item.predicate} "
-                    f"{item.text} {item.provenance} "
-                    f"{item.source} {item.person_id} "
-                    f"{item.thread} {item.tier} {item.domain} "
-                    f"{item.status} {item.modality}"):
-                continue
             _wtokens = set(tokenize(item.text))
             if _fav_want and not (_fav_want & _wtokens):
                 continue
@@ -2038,9 +2241,17 @@ class MemoryBrain:
                 _item_fav = _favourite_key(item.text)
                 if _item_fav and _item_fav[0] != _fav_owner:
                     continue
-            overlap = len((query_tokens - _STOPWORDS)
-                          & _wtokens) / max(
-                              1, len(query_tokens - _STOPWORDS))
+            overlap = len(content_tokens & _wtokens) / max(
+                1, len(content_tokens))
+            # Screen only rows that will actually surface
+            # (same exclusion, later gate; see above).
+            if overlap and contains_secret(
+                    f"{item.subject} {item.predicate} "
+                    f"{item.text} {item.provenance} "
+                    f"{item.source} {item.person_id} "
+                    f"{item.thread} {item.tier} {item.domain} "
+                    f"{item.status} {item.modality}"):
+                continue
             if overlap:
                 clone = MemoryItem(**{**vars(item),
                                       "score": round(0.4 + 0.4 * overlap, 4),
@@ -2418,6 +2629,17 @@ class MemoryBrain:
                             continue
                         a, b = token_sets[i], token_sets[j]
                         if not a or not b:
+                            continue
+                        # A differing number or negation is a
+                        # different fact however long the
+                        # shared wording ("...at 10" vs
+                        # "...at 11", "confirmed" vs "not
+                        # confirmed" merged at jaccard>=0.9).
+                        _diff = a ^ b
+                        if any(any(c.isdigit() for c in t)
+                               or t in _NEGATION
+                               or t in ("not", "no", "never")
+                               for t in _diff):
                             continue
                         jaccard = len(a & b) / len(a | b)
                         if jaccard >= 0.9:
@@ -2827,9 +3049,11 @@ class MemoryBrain:
         person_id = _require_str(person_id, "person_id", 200)
         domain = _require_str(domain, "domain", 100)
         subject = _require_str(subject, "subject", 500)
-        contains = _require_str(contains, "contains", 2000)
-        exact_text = _require_str(exact_text, "exact_text", 2000)
-        exact_norm = " ".join(exact_text.split()).lower()
+        contains = _require_str(contains, "contains",
+                                MAX_TEXT_CHARS)
+        exact_text = _require_str(exact_text, "exact_text",
+                                  MAX_TEXT_CHARS)
+        exact_norm = _norm_identity_text(exact_text)
         deleted = 0
         derived_deleted = 0
         tombstoned = 0
@@ -2861,25 +3085,36 @@ class MemoryBrain:
                 if subject and subj.lower() != subject.lower():
                     continue
                 if contains and contains.lower() not in \
-                        text.lower():
+                        f"{text} {subj} {pred} {pid}".lower():
+                    # The name often lives in subject/person,
+                    # not the text: forget(contains="Rahul")
+                    # deleted derived copies and left the
+                    # item itself recallable.
                     continue
-                if exact_norm and " ".join(
-                        text.split()).lower() != exact_norm:
+                if exact_norm and _norm_identity_text(
+                        text) != exact_norm:
                     continue
                 deleted_items.append(
                     (item_id, pid, dom, subj, text))
-                if not isinstance(digest, str) or not digest:
-                    # Corrupt row with no hash: recompute the
-                    # remember() digest so the tombstone can
-                    # actually block re-learning it.
-                    digest = hashlib.sha256(
-                        f"{dom}|{subj.lower()}|{pred.lower()}|"
-                        f"{text.lower()}".encode()).hexdigest()
-                cur = self._conn.execute(
-                    "INSERT OR IGNORE INTO brain_tombstones VALUES "
-                    "(?,?,?)", (f"hash:{digest}", self._clock(),
-                                "forget"))
-                tombstoned += cur.rowcount
+                # Tombstone the person-scoped identity (and
+                # the stored hash when it is not the legacy
+                # person-less one, which would block another
+                # person's identical fact).
+                _legacy = _legacy_item_digest(
+                    dom, subj, pred, text)
+                _keys = {"hash:" + _item_digest(
+                    dom, pid, subj, pred, text)}
+                if isinstance(digest, str) and digest \
+                        and not (pid and digest == _legacy):
+                    _keys.add(f"hash:{digest}")
+                if not pid:
+                    _keys.add(f"hash:{_legacy}")
+                for _key in _keys:
+                    cur = self._conn.execute(
+                        "INSERT OR IGNORE INTO "
+                        "brain_tombstones VALUES (?,?,?)",
+                        (_key, self._clock(), "forget"))
+                    tombstoned += cur.rowcount
                 self._conn.execute(
                     "DELETE FROM brain_fts WHERE item_id=?", (item_id,))
                 self._conn.execute(
@@ -2911,10 +3146,12 @@ class MemoryBrain:
                         != subject.lower():
                     continue
                 if contains and contains.lower() not in \
-                        item.text.lower():
+                        f"{item.text} {item.subject} " \
+                        f"{item.predicate} " \
+                        f"{item.person_id}".lower():
                     continue
-                if exact_norm and " ".join(
-                        item.text.split()).lower() != exact_norm:
+                if exact_norm and _norm_identity_text(
+                        item.text) != exact_norm:
                     continue
                 self._working.pop(wid, None)
             # Derived sweep, including domain-only forget
@@ -2925,7 +3162,7 @@ class MemoryBrain:
                 "SELECT person_id,subject,text FROM brain_items"
             ).fetchall()
             remaining_texts = {
-                " ".join(_row_text(r[2]).split()).lower()
+                _norm_identity_text(_row_text(r[2]))
                 for r in remaining}
             remaining_names = {
                 _row_text(r[0]).lower() for r in remaining
@@ -2935,7 +3172,7 @@ class MemoryBrain:
             sweep_texts = []
             _seen_texts = set()
             for _id, _pid, _dom, _subj, text in deleted_items:
-                norm = " ".join(text.split()).lower()
+                norm = _norm_identity_text(text)
                 if norm and norm not in remaining_texts \
                         and norm not in _seen_texts:
                     _seen_texts.add(norm)
@@ -2969,7 +3206,7 @@ class MemoryBrain:
 
             def _derived_match(value) -> bool:
                 text = _row_text(value)
-                norm = " ".join(text.split()).lower()
+                norm = _norm_identity_text(text)
                 if norm in sweep_names:
                     return True
                 if exact_only:
@@ -2977,8 +3214,9 @@ class MemoryBrain:
                         norm in sweep_text_set
                 if norm in sweep_text_set:
                     return True
-                return bool(_substring_re and _substring_re.search(
-                    text.lower()))
+                return bool(_substring_re and (
+                    _substring_re.search(text.lower())
+                    or _substring_re.search(norm)))
 
             def _sweep_table(table, cols, key="rowid"):
                 nonlocal derived_deleted

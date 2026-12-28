@@ -411,7 +411,8 @@ class UnknownUiHook:
                 r"checkout|purchase|buy|send|submit|post|publish|"
                 r"password|confirm order|place order|transfer|"
                 r"uninstall|format|shutdown|sign out|log out|"
-                r"reset|deactivate|revoke)\b"
+                r"reset|deactivate|revoke|discard|destroy|"
+                r"overwrite|terminate|clear all)\b"
                 r"|हटवा|मिटाएँ|मिटाओ|पाठवा|भेजें|खरेदी|खरीदें",
                 label))
 
@@ -485,6 +486,20 @@ class UnknownUiHook:
         for _m in _QUOTED.finditer(text):
             q = _m.group(1).strip()
             if _norm(q) == _norm(target):
+                continue
+            # A control the docs warn AGAINST is not the
+            # candidate: 'Never click "Export"' / 'Do not use
+            # "Export"; it loses data' names Export to avoid
+            # it.  Negation is judged in the clause segment
+            # immediately before the quote, so "Do not click
+            # X, click Y" still candidates Y.
+            _seg = re.split(
+                r"[.;!?\n,]",
+                text[max(0, _m.start() - 120):_m.start()])[-1]
+            if re.search(
+                    r"(?i)\b(?:never|do not|don'?t|avoid|"
+                    r"refrain|not|no longer|instead of|"
+                    r"rather than|mat|nako)\b", _seg):
                 continue
             if _norm(q) in labels:
                 if labels[_norm(q)] not in _on_screen:

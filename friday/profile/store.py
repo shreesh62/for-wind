@@ -28,7 +28,7 @@ _SECRET_HINTS = ("password", "passwd", "secret", "token",
                  "apikey", "credential", "privatekey",
                  "authorization", "cookie", "bearer",
                  "passphrase", "passcode", "passkey",
-                 "mnemonic", "seedphrase")
+                 "mnemonic", "seedphrase", "authcode")
 _SECRET_PAIRS = frozenset((
     ("api", "key"), ("access", "key"), ("signing", "key"),
     ("encryption", "key"), ("master", "key"),
@@ -42,7 +42,12 @@ _SECRET_PAIRS = frozenset((
     ("security", "key"), ("backup", "key"),
     ("license", "key"), ("ssh", "key"), ("hmac", "key"),
     ("restore", "code"), ("confirmation", "code"),
-    ("activation", "code")))
+    ("activation", "code"),
+    ("unlock", "code"), ("door", "code"),
+    ("garage", "code"), ("gate", "code"),
+    ("alarm", "code"), ("safe", "code"),
+    ("locker", "code"), ("entry", "code"),
+    ("pass", "code")))
 
 
 def default_profiles_root() -> Path:

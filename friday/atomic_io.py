@@ -129,7 +129,6 @@ def write_text_atomic(path: Union[str, Path], text: str, *,
         raise TypeError(
             f"text is {type(text).__name__}, not str")
     path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
     # Bound the temp prefix: copying the full target name made
     # legal long filenames (and multibyte names under the byte
     # limit) fail with ENAMETOOLONG once mkstemp's random part
@@ -137,9 +136,20 @@ def write_text_atomic(path: Union[str, Path], text: str, *,
     # enough to identify stray temps.
     head = path.name.encode("utf-8", "surrogatepass")[:32]
     prefix = head.decode("utf-8", "ignore") + "."
-    fd, tmp = tempfile.mkstemp(dir=str(path.parent),
-                               prefix=prefix,
-                               suffix=".tmp")
+    try:
+        fd, tmp = tempfile.mkstemp(dir=str(path.parent),
+                                   prefix=prefix,
+                                   suffix=".tmp")
+    except (FileNotFoundError, NotADirectoryError):
+        # Parent missing (first save): create it and retry
+        # once.  The common case -- parent already exists --
+        # skips the mkdir/stat round-trip on every save
+        # (deep-gaps2-d); a parent that is a file still
+        # raises from mkdir, as it did when mkdir ran first.
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(dir=str(path.parent),
+                                   prefix=prefix,
+                                   suffix=".tmp")
     try:
         # newline="" so the stored bytes are exactly the
         # given text on Windows too (no \n -> \r\n rewrite).

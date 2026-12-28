@@ -25,6 +25,9 @@ _STOP_WORDS = frozenset({
     "mein", "me", "do", "does", "did", "i", "you"})
 
 
+_UNCACHEABLE = object()
+
+
 class JSONFileStore(MemoryStore):
     """JSON file-backed memory store. Simple, local, human-readable.
 
@@ -108,8 +111,10 @@ class JSONFileStore(MemoryStore):
         # Prove the whole row serializes (strict JSON: no NaN,
         # no sets/objects) BEFORE touching live state, so a bad
         # row can never half-apply: appended in memory, absent
-        # on disk, evicting good rows on the way.
-        json.dumps(self._row(prepared), allow_nan=False)
+        # on disk, evicting good rows on the way.  The proof
+        # serialisation is cached on the prepared row (see
+        # _row_json), so _save does not re-dump every row.
+        self._row_json(prepared)
         return prepared
 
     @staticmethod
@@ -124,6 +129,80 @@ class JSONFileStore(MemoryStore):
             "entry_id": e.entry_id,
             "expires_at": e.expires_at,
         }
+
+    @classmethod
+    def _row_json(cls, e: MemoryEntry) -> str:
+        """Serialised row, cached on the entry (deep-gaps2-d).
+
+        Every store rewrites the whole file; re-dumping
+        2,000 unchanged rows cost ~3.4ms of a 4.3ms store.
+        The cache is validated against a fingerprint of
+        every serialised field (tags/metadata by deep-copied
+        value), so any mutation -- including in-place nested
+        metadata edits by a matcher -- misses and re-dumps.
+        Bytes are identical to json.dumps of the row list
+        with the save separators."""
+        fingerprint = None
+        cached = getattr(e, "_row_json_cache", None)
+        if cached is not None:
+            fingerprint, text = cached
+            if (e.content == fingerprint[0]
+                    and e.tier.value == fingerprint[1]
+                    and e.timestamp == fingerprint[2]
+                    and e.relevance_score == fingerprint[3]
+                    and e.tags == fingerprint[4]
+                    and e.metadata == fingerprint[5]
+                    and e.entry_id == fingerprint[6]
+                    and e.expires_at == fingerprint[7]):
+                return text
+        text = json.dumps(cls._row(e), separators=(",", ":"),
+                          ensure_ascii=False, allow_nan=False)
+        # Fingerprint only plain JSON-shaped tags/metadata.
+        # The dumps above has already proved serialisability;
+        # anything more exotic (subclasses, very deep nesting)
+        # simply stays uncached and is re-dumped next save,
+        # rather than deepcopying arbitrary objects here.
+        tags_copy = cls._json_shape_copy(e.tags)
+        metadata_copy = cls._json_shape_copy(e.metadata)
+        if tags_copy is not _UNCACHEABLE \
+                and metadata_copy is not _UNCACHEABLE:
+            e._row_json_cache = ((
+                e.content, e.tier.value, e.timestamp,
+                e.relevance_score, tags_copy, metadata_copy,
+                e.entry_id, e.expires_at), text)
+        return text
+
+    @classmethod
+    def _json_shape_copy(cls, value, _depth=0):
+        """Deep copy of a plain JSON-shaped value, or the
+        _UNCACHEABLE sentinel for anything else."""
+        if _depth > 128:
+            return _UNCACHEABLE
+        kind = type(value)
+        if kind in (str, int, float, bool, type(None)):
+            return value
+        if kind is list or kind is tuple:
+            copied = []
+            for item in value:
+                item_copy = cls._json_shape_copy(
+                    item, _depth + 1)
+                if item_copy is _UNCACHEABLE:
+                    return _UNCACHEABLE
+                copied.append(item_copy)
+            return copied if kind is list else tuple(copied)
+        if kind is dict:
+            copied = {}
+            for key, item in value.items():
+                if type(key) not in (str, int, float, bool,
+                                     type(None)):
+                    return _UNCACHEABLE
+                item_copy = cls._json_shape_copy(
+                    item, _depth + 1)
+                if item_copy is _UNCACHEABLE:
+                    return _UNCACHEABLE
+                copied[key] = item_copy
+            return copied
+        return _UNCACHEABLE
 
     @staticmethod
     def _copy(e: MemoryEntry) -> MemoryEntry:
@@ -364,8 +443,7 @@ class JSONFileStore(MemoryStore):
                     _TOKEN_RE.findall(content_lower))
                 cache[id(entry)] = (entry.content, content_lower,
                                     content_words)
-            overlap = sum(1 for w in query_words
-                          if w in content_words)
+            overlap = len(query_words & content_words)
             substring = query_lower in content_lower
             if overlap == 0 and not substring:
                 continue
@@ -643,16 +721,16 @@ class JSONFileStore(MemoryStore):
         self._token_cache.clear()
 
     def _save(self) -> None:
-        self._path.parent.mkdir(parents=True, exist_ok=True)
-        data = [self._row(e) for e in self._entries]
         from friday.atomic_io import write_text_atomic
         # Compact separators: the whole file is rewritten on
         # every store (atomicity), and indent=2 inflated both
         # serialisation and bytes written by ~30% at 5,000
         # entries.  Same JSON value; _load parses either.
+        # Row strings come from the validated per-entry cache;
+        # write_text_atomic creates the parent directory.
         write_text_atomic(
             self._path,
-            json.dumps(data, separators=(",", ":"),
-                       ensure_ascii=False, allow_nan=False),
+            "[" + ",".join(self._row_json(e)
+                           for e in self._entries) + "]",
             mode=0o600)
         self._signature = self._file_signature()

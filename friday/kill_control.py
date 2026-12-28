@@ -148,7 +148,13 @@ def kill_value_blocked(value, *, unwired_clear: bool = True,
         for attr in ("tripped", "killed", "is_set", "paused",
                      "kill_unknown", "paused_unknown",
                      "unknown", "stopped", "halted",
-                     "cancelled", "canceled"):
+                     "cancelled", "canceled",
+                     # Contradictory spellings beside a clear
+                     # tripped=False must not read clear
+                     # (deep-gaps2 C).
+                     "emergency_stop", "kill_tripped",
+                     "is_tripped", "is_paused", "blocked",
+                     "disabled", "engaged"):
             if hasattr(value, attr):
                 seen = True
                 field = getattr(value, attr)

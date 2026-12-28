@@ -47,24 +47,58 @@ def _fuzzy_ratio(matcher, q_counts, q_len, label, threshold):
     """SequenceMatcher ratio of (q, label), or None when the
     ratio is provably below ``threshold`` (crazy126).
 
-    ratio = 2*matches/(len(q)+len(label)) and matches is at
-    most min(len) and at most the character-multiset
-    intersection, so either bound below threshold proves
-    ratio < threshold (float division is monotone, so the
-    rounded bound still bounds the rounded ratio).  The
-    matcher is reused with set_seq2: identical ratio to a
-    fresh SequenceMatcher(None, q, label), without rebuilding
+    ratio = 2*matches/(len(q)+len(label)) and the matching
+    blocks form a common subsequence, so matches is at most
+    the LCS length -- a bound at least as tight as the old
+    length and character-multiset bounds (LCS <= both), and
+    tight enough to prune a no-match query over a whole
+    snapshot, where the multiset bound stayed above 0.4 for
+    every label sharing common letters (deep-gaps2-d).
+    Float division is monotone, so the rounded bound still
+    bounds the rounded ratio.  The matcher is reused with
+    set_seq2: identical ratio to a fresh
+    SequenceMatcher(None, q, label), without rebuilding
     q's index per element on a 1000-element snapshot."""
-    total = q_len + len(label)
-    if 2 * min(q_len, len(label)) / total < threshold:
-        return None
-    label_counts = Counter(label)
-    inter = sum(min(n, label_counts.get(c, 0))
-                for c, n in q_counts.items())
-    if 2 * inter / total < threshold:
+    q = matcher.a
+    if not isinstance(q, str) or len(q) != q_len:
+        # Defensive: caller/matcher disagree on q; the old
+        # multiset bound needs only counts.
+        total = q_len + len(label)
+        label_counts = Counter(label)
+        inter = sum(min(n, label_counts.get(c, 0))
+                    for c, n in q_counts.items())
+        bound = min(2 * min(q_len, len(label)) / total,
+                    2 * inter / total)
+    else:
+        bound = _fuzzy_bound(_lcs_masks(q), q_len, label)
+    if bound < threshold:
         return None
     matcher.set_seq2(label)
     return matcher.ratio()
+
+
+def _lcs_masks(q: str) -> dict:
+    """Per-character position bitmasks of q for _fuzzy_bound."""
+    masks: dict = {}
+    for j, ch in enumerate(q):
+        masks[ch] = masks.get(ch, 0) | (1 << j)
+    return masks
+
+
+def _fuzzy_bound(q_masks, q_len, label) -> float:
+    """2*LCS(q,label)/(len(q)+len(label)): an upper bound on
+    the SequenceMatcher ratio (matching blocks are a common
+    subsequence).  Bit-vector LCS (Allison-Dix): one big-int
+    step per label character, exact for any alphabet."""
+    total = q_len + len(label)
+    if not total:
+        return 0.0
+    state = 0
+    get = q_masks.get
+    for ch in label:
+        union = get(ch, 0) | state
+        state = union & ~(union - ((state << 1) | 1))
+    return 2 * bin(state).count("1") / total
 
 
 _WORD_TOKEN_RE = re.compile(
@@ -327,7 +361,7 @@ def _sponsored_evidence(element, label_norm: str,
         # Key spelling never decides (crazy140): isAd,
         # data-ad and sponsored_badge name the same badge,
         # and a truthy string/1 value is the same fact.
-        for key, value in list(attrs.items())[:32]:
+        for key, value in itertools.islice(attrs.items(), 32):
             compact = _compact_key(key)
             if compact in ("badge", "adlabel",
                            "sponsoredbadge"):
@@ -381,15 +415,35 @@ _SECRET_SUSPECT = re.compile(
     re.IGNORECASE)
 
 
+# False-verdict cache (deep-gaps2-d): attr keys/values
+# repeat on every element of every snapshot ("selector",
+# "type", "", "button") and the suspect alternation costs
+# ~2us a scan.  Only False verdicts are retained -- by
+# construction those strings carry no secret shape, the
+# same argument as redacted_cap's cache -- bounded and
+# cleared when full.  A True verdict is never cached, so
+# no secret-shaped string is ever retained as a key.
+_SECRET_SHAPE_FALSE_CACHE: dict = {}
+
+
 def contains_secret_shape(value) -> bool:
     if not isinstance(value, str):
+        return False
+    cacheable = len(value) <= 128
+    if cacheable and value in _SECRET_SHAPE_FALSE_CACHE:
         return False
     if _SECRET_SHAPE.search(value):
         return True
     if not _SECRET_SUSPECT.search(value):
-        return False
-    redacted = redact_secret_shapes(value)
-    return redacted != value and "[redacted" in redacted
+        verdict = False
+    else:
+        redacted = redact_secret_shapes(value)
+        verdict = redacted != value and "[redacted" in redacted
+    if cacheable and not verdict:
+        if len(_SECRET_SHAPE_FALSE_CACHE) >= 1024:
+            _SECRET_SHAPE_FALSE_CACHE.clear()
+        _SECRET_SHAPE_FALSE_CACHE[value] = False
+    return verdict
 
 
 def redact_secret_shapes(value: str) -> str:
@@ -427,12 +481,20 @@ def _compact_key(key) -> str:
     Attr keys repeat on every element of every snapshot
     ("selector", "type", ...); cache ordinary identifier
     keys only, so a secret-shaped key is never retained."""
-    text = str(key)
-    if len(text) <= 64 and text.replace(
-            "-", "").replace("_", "").isalnum():
-        hit = _COMPACT_KEY_CACHE.get(text)
+    # Cache first (deep-gaps2-d): only vetted ordinary keys
+    # ever enter the cache, so a hit needs no re-vetting --
+    # the replace/isalnum screen ran on every one of the
+    # ~22 key checks per element per snapshot before the
+    # lookup it was guarding.
+    if type(key) is str:
+        hit = _COMPACT_KEY_CACHE.get(key)
         if hit is not None:
             return hit
+        text = key
+    else:
+        text = str(key)
+    if len(text) <= 64 and text.replace(
+            "-", "").replace("_", "").isalnum():
         # Homoglyph keys (crazy140): a Cyrillic а in
         # "aria-hidden"/"password" renders identically and
         # must judge identically, not strip to a new key.
@@ -446,6 +508,35 @@ def _compact_key(key) -> str:
         "", text.lower().translate(_CONFUSABLES))
 
 
+# Hidden-evidence vocabulary as sets (deep-gaps2-d): the
+# elif chain below scanned 18/4/2-tuples linearly and
+# strip/lowered every value, for every key of every row
+# and attrs mapping in a snapshot, although almost every
+# key (selector/type/name/...) names no visibility fact.
+# One union membership test skips ordinary keys outright;
+# the per-branch sets keep each judgement identical.
+_HIDDEN_TRUE_KEYS = frozenset((
+    "hidden", "ishidden", "ariahidden", "offscreen",
+    "isoffscreen", "occluded", "isoccluded", "covered",
+    "iscovered", "coveredby", "stale", "isstale",
+    "detached", "isdetached", "disabled", "isdisabled",
+    "inert", "isinert"))
+_VISIBLE_KEYS = frozenset(("visible", "isvisible"))
+_ARIA_DISABLED_KEYS = frozenset(
+    ("ariadisabled", "isariadisabled"))
+_ENABLED_KEYS = frozenset((
+    "enabled", "isenabled", "clickable", "isclickable"))
+_VISIBILITY_KEYS = frozenset(("visibility", "contentvisibility"))
+_CLIP_KEYS = frozenset(("clip", "clippath"))
+_SIZE_KEYS = frozenset(("width", "height"))
+_HIDDEN_EVIDENCE_KEYS = (
+    _HIDDEN_TRUE_KEYS | _VISIBLE_KEYS | _ARIA_DISABLED_KEYS
+    | _ENABLED_KEYS | _VISIBILITY_KEYS | _CLIP_KEYS
+    | _SIZE_KEYS | frozenset((
+        "display", "opacity", "pointerevents", "transform",
+        "fontsize", "color", "textindent")))
+
+
 def _hidden_indicated(mapping) -> bool:
     """Hidden/disabled/occluded evidence in a row or attrs
     mapping, key-spelling normalised (ariaHidden,
@@ -454,29 +545,25 @@ def _hidden_indicated(mapping) -> bool:
     unknown visibility is not visible."""
     if not isinstance(mapping, dict):
         return False
-    for key, value in list(mapping.items())[:64]:
+    for key, value in itertools.islice(mapping.items(), 64):
         compact = _compact_key(key)
+        if compact not in _HIDDEN_EVIDENCE_KEYS:
+            continue
         # String spellings of a proven boolean are the same
         # fact (crazy140, matching the fingerprint lane):
         # aria-hidden="false" is visible, hidden="true" is
         # hidden; anything else stays unknown = not visible.
         _text = value.strip().lower() \
             if isinstance(value, str) else None
-        if compact in (
-                "hidden", "ishidden", "ariahidden", "offscreen",
-                "isoffscreen", "occluded", "isoccluded",
-                "covered", "iscovered", "coveredby",
-                "stale", "isstale", "detached",
-                "isdetached", "disabled",
-                "isdisabled", "inert", "isinert"):
+        if compact in _HIDDEN_TRUE_KEYS:
             if value is not False and _text not in (
                     "false", "no", "0"):
                 return True
-        elif compact in ("visible", "isvisible"):
+        elif compact in _VISIBLE_KEYS:
             if value is not True and _text not in (
                     "true", "yes", "1"):
                 return True
-        elif compact in ("ariadisabled", "isariadisabled"):
+        elif compact in _ARIA_DISABLED_KEYS:
             # Custom controls disable via aria-disabled alone
             # (crazy88): the DOM lane read them as enabled
             # targets while the controller lane refused them.
@@ -487,8 +574,7 @@ def _hidden_indicated(mapping) -> bool:
                     isinstance(value, str)
                     and value.strip().lower() == "false"):
                 return True
-        elif compact in ("enabled", "isenabled",
-                         "clickable", "isclickable"):
+        elif compact in _ENABLED_KEYS:
             # enabled=false riding in attrs (crazy117) is the
             # same fact as the field; enabled="true" is the
             # proven spelling other lanes emit (crazy140).
@@ -499,7 +585,7 @@ def _hidden_indicated(mapping) -> bool:
             if not isinstance(value, str) \
                     or value.strip().lower() == "none":
                 return True
-        elif compact in ("visibility", "contentvisibility"):
+        elif compact in _VISIBILITY_KEYS:
             if not isinstance(value, str) \
                     or value.strip().lower() not in (
                         "visible", "inherit", "initial", "",
@@ -520,7 +606,7 @@ def _hidden_indicated(mapping) -> bool:
         elif compact == "pointerevents":
             if str(value).strip().lower() == "none":
                 return True
-        elif compact in ("clip", "clippath"):
+        elif compact in _CLIP_KEYS:
             # sr-only clipping (crazy117): rect(0 0 0 0) /
             # inset(100%) leaves bounds but no visible pixels.
             # Any inset side at 100% or a zero circle clips
@@ -577,7 +663,7 @@ def _hidden_indicated(mapping) -> bool:
                         _part.strip())
                     if _num and float(_num.group(1)) <= -999:
                         return True
-        elif compact in ("width", "height"):
+        elif compact in _SIZE_KEYS:
             _size = value
             if isinstance(_size, str):
                 _m = re.fullmatch(
@@ -650,9 +736,29 @@ _STATE_VOCAB = {
 # Virtual grid/tree position (crazy88) rides with the
 # virtual-list position keys: recycled rows are told apart
 # by index/level, never by label alone.
-_STATE_INDEX_KEYS = ("aria-posinset", "aria-setsize",
-                     "aria-rowindex", "aria-colindex",
-                     "aria-level")
+_STATE_INDEX_KEYS = frozenset((
+    "aria-posinset", "aria-setsize", "aria-rowindex",
+    "aria-colindex", "aria-level"))
+# Row keys repeat on every element; cache the normalised
+# state name for ordinary identifier keys only (the same
+# vetting as _compact_key, so no secret-shaped key is
+# retained), bounded and cleared when full.
+_STATE_NAME_CACHE: dict = {}
+
+
+def _state_name(key) -> str:
+    if type(key) is str:
+        hit = _STATE_NAME_CACHE.get(key)
+        if hit is not None:
+            return hit
+        name = key.strip().lower().replace("_", "-")
+        if len(key) <= 64 and key.replace(
+                "-", "").replace("_", "").isalnum():
+            if len(_STATE_NAME_CACHE) >= 256:
+                _STATE_NAME_CACHE.clear()
+            _STATE_NAME_CACHE[key] = name
+        return name
+    return str(key).strip().lower().replace("_", "-")
 
 
 def clean_element_state(mapping) -> Dict[str, str]:
@@ -660,8 +766,8 @@ def clean_element_state(mapping) -> Dict[str, str]:
     if not isinstance(mapping, dict):
         return {}
     out: Dict[str, str] = {}
-    for key, value in list(mapping.items())[:64]:
-        name = str(key).strip().lower().replace("_", "-")
+    for key, value in itertools.islice(mapping.items(), 64):
+        name = _state_name(key)
         if name in _STATE_VOCAB:
             if isinstance(value, bool):
                 text = "true" if value else "false"
@@ -820,22 +926,35 @@ class Element:
                 clean = tuple(nums)
         object.__setattr__(self, "bounds", clean)
         attrs = self.attrs if isinstance(self.attrs, dict) else {}
-        object.__setattr__(self, "attrs", {
-            str(k)[:128]: (v[:1000] if isinstance(v, str) else v)
-            for k, v in list(attrs.items())[:32]
-            if isinstance(v, (str, int, float, bool))
-            and not (isinstance(v, int)
-                     and not isinstance(v, bool)
-                     and abs(v) > 10 ** 15)
-            and not (str(k).lower() == "selector"
-                     and isinstance(v, str) and len(v) > 1000)
-            and not (isinstance(v, float)
-                     and not math.isfinite(v))
-            and not contains_secret_shape(str(k))
-            and not contains_secret_shape(
-                v if isinstance(v, str) else "")
-            and not _SECRET_KEY_MARKER_RE.search(
-                _compact_key(k))})
+        # Explicit loop (deep-gaps2-d): the dict comprehension
+        # re-stringified every key three times (slice, lower,
+        # secret screen) plus once more inside _compact_key,
+        # per attr per element per snapshot.  Same predicates,
+        # same overwrite order for duplicate truncated keys.
+        clean_attrs = {}
+        for k, v in itertools.islice(attrs.items(), 32):
+            if not isinstance(v, (str, int, float, bool)):
+                continue
+            if isinstance(v, int) and not isinstance(v, bool) \
+                    and abs(v) > 10 ** 15:
+                continue
+            ks = k if type(k) is str else str(k)
+            if isinstance(v, str) and len(v) > 1000 \
+                    and ks.lower() == "selector":
+                continue
+            if isinstance(v, float) \
+                    and not math.isfinite(v):
+                continue
+            if contains_secret_shape(ks):
+                continue
+            if contains_secret_shape(
+                    v if isinstance(v, str) else ""):
+                continue
+            if _SECRET_KEY_MARKER_RE.search(_compact_key(k)):
+                continue
+            clean_attrs[ks[:128]] = \
+                v[:1000] if isinstance(v, str) else v
+        object.__setattr__(self, "attrs", clean_attrs)
         object.__setattr__(self, "_validated", (
             self.role, self.name, self.text, self.value,
             self.enabled, self.bounds, self.label_truncated,
@@ -1289,27 +1408,58 @@ class Observation:
         # cheap signals did not already fill the candidate list.
         if len(scored) < limit and rest:
             _matcher = SequenceMatcher(None, q, "")
-            _q_counts = Counter(q)
+            _q_masks = _lcs_masks(q)
+            # Bound-first with a rising top-`limit` threshold
+            # (deep-gaps2-d): only the returned slice matters,
+            # so once `limit` rows hold final scores above a
+            # row's provable ceiling (ratio bound, less the
+            # demotion, plus rounding slack) that row cannot
+            # enter the slice and its SequenceMatcher -- and
+            # its sponsored-evidence scan -- are skipped.
+            # Rows are still visited in snapshot order and
+            # every kept row gets the identical score, so
+            # ordering/ties are unchanged; duplicate labels
+            # share one bound/ratio computation.
+            import bisect as _bisect
+            _top = sorted(s for s, _e, _l in scored)
+            _bound_memo: dict = {}
+            _ratio_memo: dict = {}
             for e, label, text in rest:
+                _cut = _top[0] if len(_top) >= limit else None
+                _need = 0.4 if _cut is None else max(
+                    0.4, _cut - 0.001)
+                _bound = _bound_memo.get(label)
+                if _bound is None:
+                    _bound = _fuzzy_bound(
+                        _q_masks, len(q), label)
+                    _bound_memo[label] = _bound
+                if _bound < _need:
+                    continue
                 _demoted = _sponsored_evidence(e, label, text) \
                     and not _q_sponsored
                 # Appending needs final score >= 0.4, and the
                 # caps/demotion below only lower the ratio,
                 # so ratio >= 0.4 (+0.2 when demoted) is
-                # necessary; _fuzzy_ratio prunes the rest.
-                score = _fuzzy_ratio(
-                    _matcher, _q_counts, len(q), label,
-                    0.6 if _demoted else 0.4)
-                if score is None:
+                # necessary; the bound prunes the rest.
+                if _demoted and _bound < _need + 0.2:
                     continue
+                score = _ratio_memo.get(label)
+                if score is None:
+                    _matcher.set_seq2(label)
+                    score = _matcher.ratio()
+                    _ratio_memo[label] = score
                 if _identity and not \
                         _boundary_contains(label, q):
                     score = min(score, 0.6)
                 if _demoted:
                     score = max(0.0, score - 0.2)
                 if score >= 0.4:
-                    scored.append((round(_adjusted(
-                        e, label, text, score), 3), e, label))
+                    _final = round(_adjusted(
+                        e, label, text, score), 3)
+                    scored.append((_final, e, label))
+                    _bisect.insort(_top, _final)
+                    if len(_top) > limit:
+                        del _top[0]
         # Sort before building (deep-gaps-d): the old bucket
         # keep retained every element sharing the cutoff
         # score (300 prefix matches at 0.9), then built and
@@ -1440,9 +1590,7 @@ class Observation:
             raise LookupError(
                 f"ambiguous: homoglyph twin of {query!r} "
                 "present; refusing to guess")
-        if any(_scope_widened_tokens(
-                _q_tokens,
-                set(_WORD_TOKEN_RE.findall(text)))
+        if any(_scope_widened_normed(_q_tokens, text)
                for _e, _l, text in exact_rows):
             # Visible text widens the exact name (crazy117):
             # aria "Delete" over visible "Delete account" is
@@ -1526,10 +1674,8 @@ class Observation:
         # so repair asks instead of clicking the wider scope;
         # an ordinary qualified neighbour still wins below.
         _widened = [e for e, label, text in sub_rows
-                    if _scope_widened_tokens(
-                        _q_tokens,
-                        set(_WORD_TOKEN_RE.findall(label)),
-                        set(_WORD_TOKEN_RE.findall(text)))]
+                    if _scope_widened_normed(
+                        _q_tokens, label, text)]
         _had_subs = bool(subs)
         if _widened:
             # Identity removal: an equal twin shares the
@@ -1599,22 +1745,40 @@ class Observation:
                 # the boundary rule just refused.
                 and not (_identity and not
                          _boundary_contains(label, q))
-                and not _scope_widened_tokens(
-                    _q_tokens,
-                    set(_WORD_TOKEN_RE.findall(label)),
-                    set(_WORD_TOKEN_RE.findall(text)))]
+                and not _scope_widened_normed(
+                    _q_tokens, label, text)]
             # Only the top ratio and a possible tie at
             # >= 0.6 matter below; a ratio provably under
             # 0.6 - 1e-9 can be neither (crazy126 prune).
             _matcher = SequenceMatcher(None, q, "")
-            _q_counts = Counter(q)
+            _q_masks = _lcs_masks(q)
             _fuzzy_scored = []
+            # Rising threshold (deep-gaps2-d): once a best
+            # ratio exists, a row whose bound is below
+            # best-1e-9 can neither win nor tie, so its
+            # SequenceMatcher is skipped; duplicate labels
+            # share one computation.  Kept rows and ratios
+            # are identical, in snapshot order.
+            _best = 0.6 - 1e-9
+            _bound_memo = {}
+            _ratio_memo = {}
             for e, label in _fuzzy_rows:
-                _ratio = _fuzzy_ratio(
-                    _matcher, _q_counts, len(q), label,
-                    0.6 - 1e-9)
-                if _ratio is not None:
+                _bound = _bound_memo.get(label)
+                if _bound is None:
+                    _bound = _fuzzy_bound(
+                        _q_masks, len(q), label)
+                    _bound_memo[label] = _bound
+                if _bound < _best:
+                    continue
+                _ratio = _ratio_memo.get(label)
+                if _ratio is None:
+                    _matcher.set_seq2(label)
+                    _ratio = _matcher.ratio()
+                    _ratio_memo[label] = _ratio
+                if _ratio >= 0.6 - 1e-9:
                     _fuzzy_scored.append((_ratio, e))
+                    if _ratio - 1e-9 > _best:
+                        _best = _ratio - 1e-9
             scored = sorted(
                 _fuzzy_scored,
                 key=lambda item: item[0], reverse=True)
@@ -2279,6 +2443,11 @@ def _form_attrs(row) -> Dict[str, Any]:
     return out
 
 
+_SPONSORED_ATTR_KEYS = frozenset((
+    "sponsored", "promoted", "isad", "dataad",
+    "sponsoredbadge", "advertisement", "isadvertisement"))
+
+
 def _evidence_attrs(row) -> Dict[str, Any]:
     """Badge/reading evidence from a raw row (crazy117):
     dropping a sponsored badge or OCR source/confidence at
@@ -2296,11 +2465,8 @@ def _evidence_attrs(row) -> Dict[str, Any]:
     # Sponsored spellings (crazy140): dropping isAd /
     # sponsored=true at the lane boundary resurrects the
     # ad twin as an organic exact match downstream.
-    for key, value in list(row.items())[:64]:
-        if _compact_key(key) in (
-                "sponsored", "promoted", "isad", "dataad",
-                "sponsoredbadge", "advertisement",
-                "isadvertisement") \
+    for key, value in itertools.islice(row.items(), 64):
+        if _compact_key(key) in _SPONSORED_ATTR_KEYS \
                 and isinstance(value, (str, int, float, bool)) \
                 and not (isinstance(value, str) and (
                     len(value) > 128

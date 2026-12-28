@@ -69,8 +69,18 @@ _LABEL = (r"(?:passwords?|passwds?|pwd|passcodes?|pass[ _-]codes?|"
           # ordinary; benign values (field/expired/page) are
           # filtered by _BENIGN_VALUES as for other labels.
           r"(?:auth|authentication|verification|login|"
-          r"sign[- ]?in|security|access|2fa|two[- ]?factor|mfa)"
-          r"[ _-]?code|"
+          r"sign[- ]?in|security|access|2fa|two[- ]?factor|mfa|"
+          # Physical/account code family (deep-gaps2 C):
+          # terminal/models lanes already treated door/safe/
+          # alarm/unlock codes as secrets while canonical
+          # text/object/backup lanes leaked them, and panel/
+          # export knew confirmation/activation/reset codes
+          # canonical did not. One family, benign state/guide
+          # values filtered as for other labels.
+          r"confirmation|activation|reset|restore|unlock|"
+          r"door|garage|gate|alarm|safe|locker|entry)"
+          r"[ _-]?codes?|authcode|"
+          r"(?:safe|locker|vault|door)[ _-]?combination|"
           # Bare one-time-code labels: "totp: 123456",
           # "2fa: 123456", "mfa: 123456" state the code;
           # state words (enabled/settings) stay benign.
@@ -495,7 +505,10 @@ _LABEL_GATE = (
     "\u092a\u093e\u0938\u0935\u0930\u094d\u0921",
     "secret", "security", "api", "access", "auth",
     "bearer", "private", "seed", "mnemonic", "recovery",
-    "code", "totp", "2fa", "mfa", "card", "peeche",
+    "code", "combination", "door", "alarm", "unlock",
+    "safe", "locker", "garage", "gate", "entry",
+    "confirmation", "activation", "authcode",
+    "totp", "2fa", "mfa", "card", "peeche",
     "pichhe", "back", "atm", "backup", "cvv", "cvc",
     "token", "session", "cookie", "credential",
     "ओटीपी", "गुप्त", "सत्यापन", "पडताळणी", "सुरक्षा",
@@ -1181,7 +1194,10 @@ _OTHER_CODE_LABEL = (
     r"ओटीपी|पिन|atm\s+pin|pin|otp|passcode|one[- ]time "
     r"(?:code|password)|(?:auth|authentication|"
     r"verification|login|sign[- ]?in|access|2fa|"
-    r"two[- ]?factor|recovery|secret)[ _-]?code|"
+    r"two[- ]?factor|recovery|secret|confirmation|"
+    r"activation|reset|restore|unlock|door|garage|"
+    r"gate|alarm|safe|locker|entry)[ _-]?codes?|"
+    r"(?:safe|locker|vault|door)[ _-]?combination|"
     # Bare "code <6 digits>" is an OTP shape (crazy129:
     # zero-width-split "code 482<zwsp>910" normalised to it);
     # the 6-digit floor + postal guard in the span scanner
@@ -2238,7 +2254,12 @@ def _encoded_candidates(s: str) -> list:
 # while any changed text is always re-scanned.
 _SCAN_CACHE: dict = {}
 _SCAN_CACHE_LOCK = threading.Lock()
-_SCAN_CACHE_MAX = 512
+# Sized above the recall candidate bound (deep-gaps2-d):
+# one recall screens ~600 candidate rows, so a 512-entry
+# FIFO cache thrashed -- every recall evicted the previous
+# recall's verdicts and re-scanned all 600.  Keys are
+# 32-byte digests, so 8192 entries cost ~1MB worst case.
+_SCAN_CACHE_MAX = 8192
 
 
 def _scan_cache_key(kind: str, s: str):
@@ -2832,7 +2853,14 @@ _SECRET_KEYS = {
     # are sensitive while the public receiving ids
     # (wallet_address, upi_id) stay usable, so these are
     # exact names, not wallet/upi heads.
-    "wallet_balance", "upi_transaction"}
+    "wallet_balance", "upi_transaction",
+    # deep-gaps2 C code family (see _LABEL): exact forms;
+    # prefixed/plural forms via suffixes/stem below.
+    "two_factor_code", "confirmation_code",
+    "activation_code", "reset_code", "restore_code",
+    "unlock_code", "door_code", "garage_code", "gate_code",
+    "alarm_code", "safe_code", "locker_code", "entry_code",
+    "pass_code", "authcode", "factor_code"}
 _SECRET_KEY_SUFFIXES = ("_password", "_secret", "_token", "_api_key",
                         "_private_key", "_passcode", "_signature",
                         "_pwd", "_key_base", "_pin", "_cookie",
@@ -2887,7 +2915,23 @@ _SECRET_KEY_SUFFIXES = ("_password", "_secret", "_token", "_api_key",
                         "_work_location",
                         "_emergency_contact",
                         "_private_key_pem",
-                        "_recovery_phrase", "_backup_codes")
+                        "_recovery_phrase", "_backup_codes",
+                        "_two_factor_code", "_confirmation_code",
+                        "_activation_code", "_reset_code",
+                        "_restore_code", "_unlock_code",
+                        "_door_code", "_garage_code",
+                        "_gate_code", "_alarm_code",
+                        "_safe_code", "_locker_code",
+                        "_entry_code", "_pass_code",
+                        "_factor_code", "_two_factor_codes",
+                        "_confirmation_codes",
+                        "_activation_codes", "_reset_codes",
+                        "_restore_codes", "_unlock_codes",
+                        "_door_codes", "_garage_codes",
+                        "_gate_codes", "_alarm_codes",
+                        "_safe_codes", "_locker_codes",
+                        "_entry_codes", "_pass_codes",
+                        "_factor_codes")
 
 
 # --- shared secret-key judgement for the other lanes ---------
@@ -3199,7 +3243,7 @@ def _is_secret_key(key: Any) -> bool:
     stem = k
     for _ in range(4):
         stripped = _STEM_DIGITS_RE.sub("", stem)
-        for suffix in ("_value", "_code"):
+        for suffix in ("_values", "_value", "_codes", "_code"):
             if stripped.endswith(suffix):
                 stripped = stripped[:-len(suffix)]
         if stripped == stem:
@@ -3210,7 +3254,11 @@ def _is_secret_key(key: Any) -> bool:
                 or stem in (
                 "otp", "pin", "cvv", "cvc", "totp", "auth",
                 "verification", "security", "access",
-                "login", "recovery", "backup"):
+                "login", "recovery", "backup",
+                "two_factor", "factor", "confirmation",
+                "activation", "reset", "restore", "unlock",
+                "door", "garage", "gate", "alarm", "safe",
+                "locker", "entry", "pass"):
             return True
     return False
 

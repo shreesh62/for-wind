@@ -59,6 +59,13 @@ class ConflictError(QueueError):
     """Same idempotency key, different payload."""
 
 
+def _clamp_limit(value, default: int, maximum: int) -> int:
+    number = _finite_number(value)
+    if number is None:
+        return default
+    return max(1, min(int(number), maximum))
+
+
 def _validate_json_value(value: Any, depth: int = 0,
                          budget: list = None) -> None:
     """Payloads must be finite, JSON-shaped and bounded.
@@ -80,7 +87,11 @@ def _validate_json_value(value: Any, depth: int = 0,
             raise QueueError("payload string too long or malformed")
         return
     if isinstance(value, int):
-        if abs(value) > 10 ** 18:
+        # JS numbers are doubles: an integer past 2**53-1
+        # rounds on JSON.parse in the Worker, so its
+        # recomputed hash can never match and the task
+        # quarantines on first sync. Refuse it up front.
+        if abs(value) > 2 ** 53 - 1:
             raise QueueError("payload integer out of range")
         return
     if isinstance(value, float):
@@ -162,6 +173,20 @@ def _canonical_json(value: Any) -> str:
                       separators=(",", ":"))
 
 
+# JS \s whitespace set (worker.js normalizeGoal splits on
+# it): Python str.split also splits on \x1c-\x1f/\x85 and
+# does not split on \ufeff, so the two sides hashed
+# different goals for those characters.
+_JS_WS_RE = re.compile(
+    "[\t\n\v\f\r \u00a0\u1680\u2000-\u200a\u2028"
+    "\u2029\u202f\u205f\u3000\ufeff]+")
+
+
+def _normalize_goal(goal: str) -> str:
+    parts = [part for part in _JS_WS_RE.split(goal) if part]
+    return " ".join(parts).casefold().rstrip(".!?")
+
+
 def payload_hash(goal: str, kind: str, payload: dict) -> str:
     if not isinstance(goal, str) or not isinstance(kind, str) \
             or not isinstance(payload, dict) \
@@ -173,7 +198,7 @@ def payload_hash(goal: str, kind: str, payload: dict) -> str:
     # whitespace/case/trailing-period variants of one goal
     # hash as the same queued task (crazy210), matching
     # panel task/approval dedupe.
-    norm_goal = " ".join(goal.split()).casefold().rstrip(".!?")
+    norm_goal = _normalize_goal(goal)
     body = _canonical_json(
         {"goal": norm_goal, "kind": kind, "payload": payload})
     return hashlib.sha256(body.encode("utf-8")).hexdigest()
@@ -350,6 +375,11 @@ class LocalQueue:
             raise QueueError("goal is malformed")
         if not goal:
             raise QueueError("goal is empty")
+        if re.search(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]",
+                     goal):
+            # The Worker refuses these outright; accepting
+            # locally only quarantines the task on first sync.
+            raise QueueError("goal contains control characters")
         if len(goal) > MAX_GOAL_CHARS:
             raise QueueError(
                 f"goal too long (>{MAX_GOAL_CHARS} chars); "
@@ -545,7 +575,7 @@ class LocalQueue:
             kind=row[2] if row[2] in KINDS else "gui",
             payload=redact_obj(payload), status=status,
             created_at=_num(row[6]), expires_at=_num(row[7]),
-            version=max(1, _int(row[8], 1)),
+            version=max(1, min(_int(row[8], 1), 10 ** 9)),
             prepared_result=redact(row[9])[:8000]
             if isinstance(row[9], str) else "",
             result=redact(row[10])[:8000]
@@ -640,7 +670,7 @@ class LocalQueue:
     def pending_acks(self, limit: int = 100) -> List[dict]:
         """Terminal work the cloud has not acknowledged yet:
         live terminal rows plus unacked tombstones."""
-        limit = max(1, min(int(limit), 500))
+        limit = _clamp_limit(limit, 100, 500)
         with self._lock:
             rows = self._conn.execute(
                 "SELECT key,status FROM tasks WHERE status IN "
@@ -666,6 +696,8 @@ class LocalQueue:
             return out
 
     def mark_acked(self, keys) -> int:
+        if not isinstance(keys, (list, tuple, set)):
+            return 0  # a bare string would mark single-char keys
         keys = [k for k in keys if isinstance(k, str)
                 and IDEMPOTENCY_KEY_RE.fullmatch(k)][:500]
         if not keys:
@@ -744,6 +776,16 @@ class LocalQueue:
     def expire_due(self) -> int:
         now = self._now()
         with self._lock:
+            # Unknown status is failed in every view
+            # (_row_task); leaving it in the row made it
+            # immortal: never expired, never pruned, and
+            # counted against the active cap forever.
+            self._conn.execute(
+                "UPDATE tasks SET status='failed', "
+                "claim_token='' WHERE status NOT IN "
+                "('queued_local','queued_cloud','prepared',"
+                "'ready_gui','executing','done','expired',"
+                "'conflict','failed')")
             # Executing lease: reclaim after 15 min (crash/approval
             # strand), expire after TTL.
             # typeof guards: a text/NULL expiry compares greater
@@ -842,6 +884,24 @@ class LocalQueue:
                     claimed.append(task)
             return claimed
 
+    def _push_intact(self, task) -> bool:
+        """Stored row is exactly the task being pushed: a
+        legacy secret-bearing goal/payload surfaces redacted
+        in _row_task, and pushing that redacted copy stored
+        a mutated task in the cloud that local claim then
+        failed. Quarantine instead."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT goal,kind,payload FROM tasks "
+                "WHERE key=?",
+                (task.idempotency_key,)).fetchone()
+        if row is None or row[0] != task.goal:
+            return False
+        from friday.secrets_text import contains_secret
+        if contains_secret(row[0]):
+            return False
+        return self._payload_intact((None, None, None, row[2]))
+
     @staticmethod
     def _payload_intact(row) -> bool:
         """Stored payload parses, validates, and carries no
@@ -862,6 +922,10 @@ class LocalQueue:
     def _check_claim_token(self, key, claim_token):
         if claim_token is None:
             return
+        if not isinstance(claim_token, str) or not claim_token:
+            # An empty token matches a cleared claim_token
+            # column; it is not lease proof.
+            raise QueueError("stale claim token")
         with self._lock:
             row = self._conn.execute(
                 "SELECT claim_token FROM tasks WHERE key=?",
@@ -881,12 +945,7 @@ class LocalQueue:
         Only the lease holder may renew."""
         if not isinstance(key, str) or len(key) > 128:
             return False
-        if panel_task_id is not None and (
-                not isinstance(panel_task_id, str)
-                or len(panel_task_id) > 128
-                or any(ord(c) < 32 or ord(c) == 127
-                       for c in panel_task_id)):
-            raise QueueError("bad panel task id")
+        self._check_panel_task_id(panel_task_id)
         self._check_claim_token(key, claim_token)
         fields = {"claimed_at": self._now()}
         if panel_task_id:
@@ -894,14 +953,16 @@ class LocalQueue:
         return self._set(key, _expected=("executing",),
                          _expected_token=claim_token, **fields)
 
-    def executing_claims(self, limit: int = 100) -> List[QueueTask]:
+    def executing_claims(self, limit: int = 500) -> List[QueueTask]:
         """Executing rows with lease proof, for the daemon to
         poll the persisted panel task and settle/renew."""
-        limit = max(1, min(int(limit), 500))
+        limit = _clamp_limit(limit, 500, 500)
         with self._lock:
             rows = self._conn.execute(
                 f"SELECT {self._COLS},claim_token FROM tasks "
-                "WHERE status='executing' ORDER BY created_at "
+                "WHERE status='executing' ORDER BY "
+                "(typeof(claimed_at) IN ('integer','real')), "
+                "claimed_at, created_at "
                 "LIMIT ?", (limit,)).fetchall()
             out = []
             for row in rows:
@@ -911,11 +972,21 @@ class LocalQueue:
                 out.append(task)
             return out
 
+    @staticmethod
+    def _check_panel_task_id(panel_task_id) -> None:
+        if panel_task_id is not None and (
+                not isinstance(panel_task_id, str)
+                or len(panel_task_id) > 128
+                or any(ord(c) < 32 or ord(c) == 127
+                       for c in panel_task_id)):
+            raise QueueError("bad panel task id")
+
     def complete(self, key: str, result: str,
                  claim_token: Optional[str] = None,
                  panel_task_id: Optional[str] = None) -> QueueTask:
         if not isinstance(key, str):
             raise QueueError("no such task")
+        self._check_panel_task_id(panel_task_id)
         self._check_claim_token(key, claim_token)
         task = self.get(key)
         if task is None:
@@ -949,6 +1020,7 @@ class LocalQueue:
              panel_task_id: Optional[str] = None) -> QueueTask:
         if not isinstance(key, str):
             raise QueueError("no such task")
+        self._check_panel_task_id(panel_task_id)
         self._check_claim_token(key, claim_token)
         task = self.get(key)
         if task is None:
@@ -1137,6 +1209,10 @@ class CloudQueueClient:
                 if not task.goal.strip() or \
                         len(task.goal) > MAX_GOAL_CHARS:
                     raise QueueError("bad goal")
+                if not self.queue._push_intact(task):
+                    raise QueueError(
+                        "stored task is corrupt or "
+                        "secret-bearing")
             except Exception as exc:
                 if self.queue._set(
                         task.idempotency_key,
@@ -1153,8 +1229,12 @@ class CloudQueueClient:
                     "goal": task.goal, "kind": task.kind,
                     "payload": task.payload,
                     "payload_hash": _hash,
-                    "expires_at": task.expires_at,
-                    "version": task.version})
+                    # Worker bounds: a legacy version/expiry
+                    # past them 422-quarantined a valid task.
+                    "expires_at": min(
+                        task.expires_at,
+                        self.queue._now() + MAX_TTL_SECONDS),
+                    "version": max(1, min(task.version, 1000))})
             except Exception as exc:
                 self.queue._set(task.idempotency_key,
                                 attempts=task.attempts + 1)
@@ -1317,6 +1397,12 @@ class CloudQueueClient:
             key = remote.get("idempotency_key", "")
             if not isinstance(key, str) \
                     or not IDEMPOTENCY_KEY_RE.fullmatch(key):
+                conflicts += 1
+                continue
+            if remote.get("payload_corrupt") is True:
+                # The cloud copy is unreadable; its hash
+                # cannot match, and conflicting the intact
+                # local row over it loses executable work.
                 conflicts += 1
                 continue
             # Remote numeric fields are untrusted: malformed
