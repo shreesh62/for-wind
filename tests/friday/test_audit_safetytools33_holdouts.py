@@ -162,9 +162,19 @@ def test_vault_invalid_keys_and_service(monkeypatch):
 
 
 def test_vault_bad_fallback_path_does_not_crash(monkeypatch):
+    import sys
+
     from friday.safety.vault import SecretVault
 
+    # Hermetic: a usable OS keychain (Windows Credential
+    # Manager on the GitHub runner) legitimately selects the
+    # keyring backend regardless of the malformed legacy
+    # fallback_path, which is never written. Pin the
+    # no-keychain lane explicitly instead of assuming the
+    # host has none, and clear both dry-run spellings.
+    monkeypatch.setitem(sys.modules, "keyring", None)
     monkeypatch.delenv("FRIDAY_DRY_RUN", raising=False)
+    monkeypatch.delenv("JARVIS_DRY_RUN", raising=False)
     vault = SecretVault(fallback_path=12345)
     assert vault._backend == "memory"
 
