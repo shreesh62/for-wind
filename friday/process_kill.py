@@ -129,10 +129,20 @@ def _kill_tree_step(pid: int, proc, timeout: float):
                 return None
         return f"taskkill exit {done.returncode}"
 
-    killpg = getattr(os, "killpg", None)
+    # Guard before capability: identifying the target group
+    # and proving it is not our own comes first, so the
+    # refusal reason is the safety reason even on a platform
+    # missing killpg/SIGKILL (Windows has neither; a POSIX
+    # leg reached there must still fail closed on the guard,
+    # never report a generic capability note that hides an
+    # own-group target).  A missing getpgrp is likewise
+    # fail-closed: without it we cannot prove the group is
+    # not ours, so group kill is refused, not skipped past.
     getpgid = getattr(os, "getpgid", None)
-    sigkill = getattr(signal, "SIGKILL", None)
-    if killpg is None or getpgid is None or sigkill is None:
+    killpg = getattr(os, "killpg", None)
+    if getpgid is None or killpg is None:
+        # No group kill is possible at all, so the generic
+        # capability note hides nothing.
         return "no process-group kill on this platform"
     try:
         pgid = getpgid(pid)
@@ -142,14 +152,18 @@ def _kill_tree_step(pid: int, proc, timeout: float):
             or pgid <= 1:
         return f"unusable process group {pgid!r}"
     getpgrp = getattr(os, "getpgrp", None)
-    if getpgrp is not None:
-        try:
-            if pgid == getpgrp():
-                return "refusing to kill own process group"
-        except Exception as exc:  # noqa: BLE001 - fail closed:
-            # if we cannot prove the target group is not our
-            # own, refusing is the only safe outcome.
-            return "getpgrp: " + exc_note(exc)
+    if getpgrp is None:
+        return "getpgrp: unavailable on this platform"
+    try:
+        if pgid == getpgrp():
+            return "refusing to kill own process group"
+    except Exception as exc:  # noqa: BLE001 - fail closed:
+        # if we cannot prove the target group is not our
+        # own, refusing is the only safe outcome.
+        return "getpgrp: " + exc_note(exc)
+    sigkill = getattr(signal, "SIGKILL", None)
+    if sigkill is None:
+        return "no process-group kill on this platform"
     try:
         killpg(pgid, sigkill)
     except ProcessLookupError:
