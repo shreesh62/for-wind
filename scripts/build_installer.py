@@ -731,6 +731,22 @@ def dry_run(for_distribution: bool = False,
           and all(_tz_match.values()),
           f"tzdata rows: {_tz} (must be tzdata==2025.2; "
           "platform_system == \"Windows\" in all three)")
+    # The hashed Windows lock is what the release install
+    # actually runs (--require-hashes): a tzdata pin in the
+    # direct requirements that never made the lock ships a
+    # daemon with no Windows zoneinfo supply, however clean
+    # the requirements look. Known lock gap = warning here,
+    # failure under --strict-release/--for-distribution,
+    # never a silent pass. Never hand-write the hash.
+    _lock_warnings = []
+    if not _pin_present(win_lock, "tzdata==2025.2"):
+        _lock_warnings.append(
+            "tzdata==2025.2 missing from "
+            "requirements-lock-windows.txt: regenerate the "
+            "Windows lock with hashes on Windows and confirm "
+            "the tzdata licence from the wheel metadata "
+            "(docs/release-signing.md); never hand-write "
+            "the hash")
     # Single canonical installer (see module docstring).
     try:
         import json as _json
@@ -978,7 +994,7 @@ def dry_run(for_distribution: bool = False,
         warnings.append(
             "LICENSE is a placeholder: owner decision required "
             "before release")
-    all_warnings = warnings + shell_warnings
+    all_warnings = warnings + shell_warnings + _lock_warnings
     # Distribution is a stronger claim than a local owner build:
     # unsigned, placeholder updater key, missing Cargo.lock and
     # GPL components are warnings locally, failures to publish.

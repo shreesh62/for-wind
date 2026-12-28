@@ -4,12 +4,14 @@ NVIDIA NIM provides free inference for many models. The registry below lists onl
 models VERIFIED responsive on the free tier (latency-probed); catalog membership
 alone is not enough — some listed models hang, return HTTP 410/404, or emit empty
 content via a separate reasoning channel. Representative verified models:
-- Primary general (reasoning/coding/prose, clean+fast): qwen/qwen3.5-397b-a17b
-- General failover: mistralai/mistral-medium-3.5-128b
-- Reasoning models (failover only; empty content on small budgets): openai/gpt-oss-120b, openai/gpt-oss-20b
-- Vision: meta/llama-3.2-90b-vision-instruct
-- Safety: meta/llama-guard-4-12b
-- Embedding: nvidia/nv-embed-v1
+- Primary general/planner/classifier: nvidia/nemotron-3.5-lightning-30b-a3b
+- Coder/planner failover: qwen/qwen4-35b-a3b
+- Vision/answer (Hinglish/Marathi): nvidia/nemotron-3.5-super-vl-120b-a12b
+- Embedding: nvidia/nemotron-3.5-embed-1b
+Live re-verified 2026-12-28 with a real free key: the previous
+registry (qwen3.5-397b, mistral-medium, gpt-oss, llama-guard,
+nemotron-mini, nv-embed-v1) is absent from the current NIM
+catalogue, so every legacy-lane call would 404.
 
 All accessed via OpenAI-compatible API at integrate.api.nvidia.com.
 """
@@ -61,6 +63,17 @@ async def _post_capped(url, *, payload, headers, cap, timeout):
     return result.status, result.headers, result.body
 
 
+def usage_reasoning_tokens(data) -> int:
+    try:
+        details = data.get("usage", {}).get(
+            "completion_tokens_details", {})
+        value = details.get("reasoning_tokens", 0)
+        return int(value) if isinstance(value, (int, float)) \
+            and not isinstance(value, bool) else 0
+    except (AttributeError, TypeError, ValueError):
+        return 0
+
+
 NVIDIA_API_BASE = "https://integrate.api.nvidia.com/v1"
 
 
@@ -70,17 +83,10 @@ class NvidiaConfig:
 
     api_key: str = field(default="", repr=False)
     base_url: str = NVIDIA_API_BASE
-    # qwen3.5-397b-a17b is the responsive default: on the free NIM tier it answers
-    # in ~1-2s with CLEAN content in `message.content`.
-    #
-    # NOTE (verified via latency probe): the gpt-oss family are *reasoning* models —
-    # they emit chain-of-thought into `message.reasoning_content` FIRST, which is
-    # billed against `max_tokens`. On the small token budgets the Operator loop uses,
-    # reasoning consumes the whole budget and `message.content` comes back EMPTY
-    # (finish_reason="length"). Empty content is not an exception, so the router
-    # cannot fail over — the Operator just loops until the benchmark times out. They
-    # are therefore demoted to failover priority and never lead a capability.
-    default_model: str = "qwen/qwen3.5-397b-a17b"
+    # Lightning is the responsive default (live 2026-12-28:
+    # clean JSON 2-4s with thinking-off; without it reasoning
+    # tokens eat the budget and content returns empty).
+    default_model: str = "nvidia/nemotron-3.5-lightning-30b-a3b"
     # 3 attempts (2 retries) absorbs the free tier's sporadic 5xx / rate-limit blips
     # without materially slowing genuine failures (successful calls return in ~2-4s).
     max_retries: int = 3
@@ -131,7 +137,7 @@ class NvidiaConfig:
         self.base_url = _url.rstrip("/") if _ok else NVIDIA_API_BASE
         if not isinstance(self.default_model, str) \
                 or not self.default_model.strip():
-            self.default_model = "qwen/qwen3.5-397b-a17b"
+            self.default_model = "nvidia/nemotron-3.5-lightning-30b-a3b"
         self.default_model = self.default_model.strip()[:256]
         if isinstance(self.max_retries, bool) or not isinstance(
                 self.max_retries, int):
@@ -152,22 +158,15 @@ class NvidiaProvider:
     """
 
     AVAILABLE_MODELS: List[ModelInfo] = [
-        # --- Reasoning / Decomposition (Tier 1: fast + accurate, verified) ---
-        # NOTE (free-tier availability, verified 2024): three formerly-listed models
-        # became unusable on the free NIM endpoint and were removed —
-        #   * qwen/qwen3-next-80b-a3b-instruct  — hangs to timeout
-        #   * meta/llama-3.3-70b-instruct       — hangs to timeout
-        #   * qwen/qwen3-coder-480b-a35b-instruct — HTTP 410 Gone (retired)
-        # The gpt-oss models below are the responsive general reasoning/coding tier
-        # (~1-2s). gpt-oss-120b is the top general model (reasoning + coding + prose);
-        # gpt-oss-20b is the fast lightweight option.
-        # qwen3.5-397b-a17b — large sparse MoE (17B active), ~1.1-1.3s, CLEAN content
-        # (no reasoning-channel trap). This is the PRIMARY general model: it leads
-        # every text capability so the router never selects a gpt-oss reasoning model
-        # (which returns empty content on small budgets — see NvidiaConfig note).
+        # Live-verified 2026-12-28 (real free key, thinking-off):
+        # lightning planner JSON 2.3-4.1s clean, super-vl Hinglish
+        # answer 3.3s correct, qwen4 repair diff 5.2s valid.
+        # Without thinking-off lightning/super-vl burn the whole
+        # budget on reasoning tokens and return empty content
+        # (finish=length), so complete() always sends it below.
         ModelInfo(
             provider="nvidia",
-            model_id="qwen/qwen3.5-397b-a17b",
+            model_id="nvidia/nemotron-3.5-lightning-30b-a3b",
             capabilities=[
                 ModelCapability.REASONING,
                 ModelCapability.CODING,
@@ -175,188 +174,48 @@ class NvidiaProvider:
                 ModelCapability.SUMMARIZATION,
                 ModelCapability.CLASSIFICATION,
             ],
-            max_tokens=8192,
-            supports_streaming=True,
-            cost_per_1k_tokens=0.0,
-            priority=12,
-            rate_limit_rpm=20,
+            max_tokens=8192, supports_streaming=True,
+            cost_per_1k_tokens=0.0, priority=12, rate_limit_rpm=40,
         ),
-        # mistral-medium-3.5-128b — clean output, reliable general FAILOVER below
-        # qwen. (Latency varies on the free tier: ~1-20s; kept as failover, not
-        # primary, so its occasional slowness never gates the Operator loop.)
         ModelInfo(
             provider="nvidia",
-            model_id="mistralai/mistral-medium-3.5-128b",
-            capabilities=[
-                ModelCapability.REASONING,
-                ModelCapability.CONVERSATION,
-                ModelCapability.SUMMARIZATION,
-            ],
-            max_tokens=8192,
-            supports_streaming=True,
-            cost_per_1k_tokens=0.0,
-            priority=11,
-            rate_limit_rpm=30,
-        ),
-        # gpt-oss-120b — strong reasoning + coding, but a REASONING model that returns
-        # empty content on small token budgets (see NvidiaConfig note). Demoted to
-        # failover priority so it never leads; the complete() empty-content guard
-        # bumps the budget and retries if it is ever selected directly.
-        ModelInfo(
-            provider="nvidia",
-            model_id="openai/gpt-oss-120b",
+            model_id="qwen/qwen4-35b-a3b",
             capabilities=[
                 ModelCapability.REASONING,
                 ModelCapability.CODING,
                 ModelCapability.CONVERSATION,
                 ModelCapability.SUMMARIZATION,
                 ModelCapability.CLASSIFICATION,
+                ModelCapability.VISION,
             ],
-            max_tokens=8192,
-            supports_streaming=True,
-            cost_per_1k_tokens=0.0,
-            priority=6,
-            rate_limit_rpm=30,
-            # Measured: times out (>45s) and the provider retries 3x before raising,
-            # so being tried early cost ~135s of pure waste per process. Pushed to
-            # last resort on the interactive capabilities; the runtime circuit
-            # breaker also removes it after repeated failures, but ordering avoids
-            # paying for it even once.
-            capability_priority={
-                ModelCapability.CONVERSATION: 1,
-                ModelCapability.CLASSIFICATION: 1,
-            },
+            max_tokens=8192, supports_streaming=True,
+            supports_vision=True,
+            cost_per_1k_tokens=0.0, priority=11, rate_limit_rpm=40,
+            capability_priority={ModelCapability.CODING: 13},
         ),
-        # gpt-oss-20b — fast lightweight reasoning model; same reasoning-channel
-        # caveat as gpt-oss-120b. Failover only.
         ModelInfo(
             provider="nvidia",
-            model_id="openai/gpt-oss-20b",
+            model_id="nvidia/nemotron-3.5-super-vl-120b-a12b",
             capabilities=[
+                ModelCapability.VISION,
                 ModelCapability.REASONING,
-                ModelCapability.CLASSIFICATION,
-                ModelCapability.SUMMARIZATION,
                 ModelCapability.CONVERSATION,
+                ModelCapability.SUMMARIZATION,
             ],
-            max_tokens=8192,
-            supports_streaming=True,
-            cost_per_1k_tokens=0.0,
-            priority=5,
-            rate_limit_rpm=40,
-            # LEADS CONVERSATION (measured 1.0s vs ~25s for the next working model).
-            # Conversational replies are interactive by definition, so latency is the
-            # dominant quality factor there. Second for classification behind the
-            # 4B model. Reasoning is deliberately left at the global priority: the
-            # reasoning-channel empty-content caveat above makes it a poor lead for
-            # synthesis, and failover still reaches it.
+            max_tokens=8192, supports_streaming=True,
+            supports_vision=True,
+            cost_per_1k_tokens=0.0, priority=10, rate_limit_rpm=40,
             capability_priority={
-                ModelCapability.CONVERSATION: 18,
-                ModelCapability.CLASSIFICATION: 16,
+                ModelCapability.VISION: 13,
+                ModelCapability.CONVERSATION: 13,
             },
         ),
-        # NOTE: several catalog models were probed and rejected — they return EMPTY
-        # `content` because they emit into a separate reasoning channel our extractor
-        # does not read (minimaxai/minimax-m2.7, nvidia/llama-3.3-nemotron-super-49b-v1.5,
-        # stepfun-ai/step-3.7-flash, nvidia/nvidia-nemotron-nano-9b-v2). Do not add them
-        # to the general path without handling the reasoning-channel response shape.
-        # --- Safety / Content Moderation (verified) ---
-        # Used to gate risky actions (send/email/post) and screen generated
-        # content before delivery. See ADR for the safety gate.
         ModelInfo(
             provider="nvidia",
-            model_id="meta/llama-guard-4-12b",
-            capabilities=[ModelCapability.CLASSIFICATION],
-            # A moderation model, not a general classifier: it rejects a plain
-            # single-turn chat shape with HTTP 400 ("roles must alternate"). At its
-            # global priority of 10 it LED general classification and failed every
-            # request before failover. Kept registered (it is the safety-gate model,
-            # selected explicitly by name) but never the general lead.
-            capability_priority={ModelCapability.CLASSIFICATION: 0},
-            max_tokens=2048,
-            supports_streaming=False,
-            cost_per_1k_tokens=0.0,
-            priority=10,
-            rate_limit_rpm=40,
-        ),
-        ModelInfo(
-            provider="nvidia",
-            model_id="nvidia/nemotron-content-safety-reasoning-4b",
-            capabilities=[ModelCapability.CLASSIFICATION],
-            # Also a moderation model, and measured HTTP 410 Gone (end of life
-            # 2026-07-15). Never lead general classification.
-            capability_priority={ModelCapability.CLASSIFICATION: 0},
-            max_tokens=2048,
-            supports_streaming=False,
-            cost_per_1k_tokens=0.0,
-            priority=8,
-            rate_limit_rpm=60,
-        ),
-        # --- Vision ---
-        ModelInfo(
-            provider="nvidia",
-            model_id="meta/llama-3.2-90b-vision-instruct",
-            capabilities=[ModelCapability.VISION, ModelCapability.REASONING],
-            # LEADS REASONING. Measured 5.3s versus ~25s for mistral-medium, and
-            # mistral-medium was the model that rate-limited out partway through the
-            # parity run, taking scenarios down with it. This is a comparable-class
-            # instruct model, so it keeps a large model on synthesis (the quality
-            # requirement) while removing the 5x per-call cost and the observed
-            # reliability risk. mistral-medium remains the immediate failover.
-            capability_priority={ModelCapability.REASONING: 13},
-            max_tokens=4096,
-            supports_streaming=False,
-            supports_vision=True,
-            cost_per_1k_tokens=0.0,
-            priority=10,
-            rate_limit_rpm=20,
-        ),
-        ModelInfo(
-            provider="nvidia",
-            model_id="microsoft/phi-4-multimodal-instruct",
-            capabilities=[ModelCapability.VISION, ModelCapability.REASONING],
-            max_tokens=4096,
-            supports_streaming=False,
-            supports_vision=True,
-            cost_per_1k_tokens=0.0,
-            priority=7,
-            rate_limit_rpm=20,
-        ),
-        # --- Coding ---
-        # NOTE: qwen/qwen3-coder-480b-a35b-instruct was removed — the free NIM
-        # endpoint returns HTTP 410 Gone. Coding is covered by gpt-oss-120b above
-        # (which carries ModelCapability.CODING).
-        # --- Fast/Light ---
-        ModelInfo(
-            provider="nvidia",
-            model_id="nvidia/nemotron-mini-4b-instruct",
-            capabilities=[
-                ModelCapability.CLASSIFICATION,
-                ModelCapability.SUMMARIZATION,
-            ],
-            max_tokens=4096,
-            supports_streaming=True,
-            cost_per_1k_tokens=0.0,
-            priority=3,
-            rate_limit_rpm=60,
-            # LEADS CLASSIFICATION (measured 0.8s). Classification is the highest
-            # frequency capability in the Operator loop (requirements discovery,
-            # decomposition, routing) and the least difficult, so paying a large
-            # model's per-call latency for it dominated goal time for no benefit.
-            # It is an instruct model, so it has no reasoning-channel empty-content
-            # caveat. Summarization is left at the global priority — that output is
-            # user-facing prose where a 4B model is the wrong trade.
-            capability_priority={ModelCapability.CLASSIFICATION: 20},
-        ),
-        # --- Embedding ---
-        ModelInfo(
-            provider="nvidia",
-            model_id="nvidia/nv-embed-v1",
+            model_id="nvidia/nemotron-3.5-embed-1b",
             capabilities=[ModelCapability.EMBEDDING],
-            max_tokens=512,
-            supports_streaming=False,
-            cost_per_1k_tokens=0.0,
-            priority=10,
-            rate_limit_rpm=60,
+            max_tokens=512, supports_streaming=False,
+            cost_per_1k_tokens=0.0, priority=10, rate_limit_rpm=40,
         ),
     ]
 
@@ -525,6 +384,12 @@ class NvidiaProvider:
             "messages": messages,
             "temperature": float(temperature),
             "max_tokens": effective_max_tokens,
+            # Live 2026-12-28: lightning/super-vl without this
+            # burn the whole budget on reasoning tokens and
+            # return empty content (finish=length); with it,
+            # clean content in 2-4s. Qwen 400s on
+            # reasoning_effort, so chat_template_kwargs only.
+            "chat_template_kwargs": {"enable_thinking": False},
         }
         # Backstop: if a reasoning model still returns empty content because the
         # budget was exhausted (finish_reason="length"), bump once and retry so we
@@ -682,7 +547,9 @@ class NvidiaProvider:
                     not text
                     and finish_reason == "length"
                     and not budget_bumped
-                    and (message.get("reasoning_content") or is_reasoning_model)
+                    and (message.get("reasoning_content")
+                         or is_reasoning_model
+                         or (usage_reasoning_tokens(data) > 0))
                 ):
                     budget_bumped = True
                     payload["max_tokens"] = min(8192, max(effective_max_tokens * 3, 4096))
@@ -759,7 +626,7 @@ class NvidiaProvider:
             # Use a lightweight model for health check
             resp = await self.complete(
                 "Hi",
-                model="nvidia/nemotron-mini-4b-instruct",
+                model="nvidia/nemotron-3.5-lightning-30b-a3b",
                 max_tokens=5,
                 temperature=0,
             )
@@ -779,7 +646,7 @@ class NvidiaProvider:
 
         Args:
             text: Text to embed
-            model: Embedding model (defaults to nv-embed-v1)
+            model: Embedding model (defaults to nemotron-3.5-embed-1b)
 
         Returns:
             List of floats (embedding vector)
@@ -803,7 +670,7 @@ class NvidiaProvider:
         if not api_key:
             raise RuntimeError(
                 "NVIDIA provider unavailable: no real API key")
-        model_id = (model or "nvidia/nv-embed-v1").strip()
+        model_id = (model or "nvidia/nemotron-3.5-embed-1b").strip()
         known = {m.model_id for m in self.AVAILABLE_MODELS
                  if ModelCapability.EMBEDDING in m.capabilities}
         if model_id not in known:

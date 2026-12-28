@@ -858,6 +858,8 @@ _ABBREV = [(r"\bpls\b", "please"), (r"\bplz\b", "please"),
            (r"(?<=\d)\s*hrs?\b|\bhrs\b", " hours"),
            (r"(?<=\d)\s*mins?\b", " minutes"),
            (r"(?<=\d)\s*secs?\b", " seconds"),
+           (r"(?<=\d)\s*tb\b|\btb\b", " terabytes"),
+           (r"(?<=\d)\s*pb\b|\bpb\b", " petabytes"),
            (r"(?<=\d)\s*gb\b|\bgb\b", " gigabytes"),
            (r"(?<=\d)\s*mb\b|\bmb\b", " megabytes"),
            (r"(?<=\d)\s*kb\b|\bkb\b", " kilobytes"),
@@ -1046,7 +1048,28 @@ def verbalize_for_speech(text: str, *, max_chars: int = 600) -> str:
     # vulgar fractions arrive NFKC-decomposed (1⁄2) from redaction
     t = re.sub(r"(\d)\u2044(\d)", r"\1 out of \2", t)
     t = re.sub(r"\b(\d+)\s*[-–—]\s*(\d+)\b", r"\1 to \2", t)
+    # Compact durations: "3h 45m" / "2h" / "30s" / "5m 20s" are
+    # time, never "3h 45 metres". A bare "5m" stays metres
+    # (abbrev table); only an h- or s-anchored m is minutes.
+    t = re.sub(r"\b(\d+)h\s*(\d+)m(?:\s*(\d+)s)?\b",
+               lambda m: f"{m.group(1)} hours {m.group(2)} minutes"
+               + (f" {m.group(3)} seconds" if m.group(3) else ""), t)
+    t = re.sub(r"\b(\d+)m\s*(\d+)s\b",
+               r"\1 minutes \2 seconds", t)
+    t = re.sub(r"\b(\d+)h\b", r"\1 hours", t)
+    t = re.sub(r"\b(\d+)s\b", r"\1 seconds", t)
+    # Ratios/scores with a single-digit side ("16:9", "4:3")
+    # are "16 to 9", never a comma pause; HH:MM stays a time.
+    t = re.sub(r"\b(\d{1,3}):(\d)\b", r"\1 to \2", t)
     t = re.sub(r"\b(\d+):(\d{2})\b", r"\1 \2", t)
+    # File names are said with "dot" ("notes dot txt"), the
+    # way a human names a file; decimals already said "point"
+    # and abbreviations (e.g./mr.) are not file extensions.
+    t = re.sub(
+        r"\b([\w][\w ]*?)\.("
+        r"txt|pdf|docx?|xlsx?|pptx?|csv|json|md|png|jpe?g|gif|"
+        r"mp3|mp4|wav|zip|exe|py|js|html?|toml|ya?ml)\b",
+        r"\1 dot \2", t, flags=re.I)
     # symbols as a human would say them, never their names
     repl = [("&", " and "), ("+", " plus "), ("=", " equals "),
             ("<", " less than "), (">", " greater than "),

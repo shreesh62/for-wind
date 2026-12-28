@@ -40,7 +40,7 @@ def test_build_installer_strict_bool_and_distribution_gate():
         bi.dry_run(strict_release=1)
     local = bi.dry_run()
     assert local["ok"] is True
-    assert len(local["warnings"]) == 4
+    assert len(local["warnings"]) == 5  # +tzdata lock gap
     assert local["warnings"][0].startswith("GPL-3.0-or-later")
     assert local["warnings"][3].startswith("Cargo.lock missing")
     assert all(c["ok"] is True for c in local["checks"])

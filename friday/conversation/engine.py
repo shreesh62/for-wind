@@ -105,6 +105,143 @@ _CLEAR_NO = re.compile(
 # hijack the next command (fix87).
 _ACTION_ANSWER = {"negated_noop", "research", "draft"}
 
+# --- secret-compound decomposition (suite24 fix B) ----------
+# A compound whose one clause asks to remember a secret
+# ("remember that my locker code is <value>") beside a benign
+# clause ("remind me in 45 seconds to stretch", either order)
+# must not lose the benign part to the whole-text secret
+# refusal, and must never store/repeat/queue the secret part.
+# The splitter below is deliberately conservative: explicit
+# clause boundaries only, the secret clause must be a
+# remember/store head or a plain secret statement (never a
+# send/type/use action on the secret, never a multi-word
+# phrase-family value that could span the conjunction), and
+# every benign clause must parse as a clear standalone intent
+# (never an anaphoric fragment like "note it" that could
+# refer to the secret). Anything else keeps the whole-text
+# refusal exactly as before.
+_SECRET_CLAUSE_SEP = re.compile(
+    r"\s*(?:;|(?<=[.!?])\s+"
+    r"|,?\s+(?:and|aur|ani|aani|phir|then|mag|nantar|but|"
+    r"lekin)\s+"
+    r"|,\s*(?:and|aur|ani|aani|phir|then|mag|nantar|but|"
+    r"lekin|pan)\s+"
+    r"|,\s+)\s*", re.IGNORECASE)
+_SECRET_REMEMBER_HEAD = re.compile(
+    r"\b(?:remember|yaad\s+rakho|yaad\s+rakhna|"
+    r"note\s+(?:kar|karo|kar\s+lo|my|that|this)|"
+    r"save\s+(?:my|this|it|kar)|store\s+(?:my|this|it)|"
+    r"likh\s+lo|dhyaan\s+me\s+rakho|dimag\s+me\s+rakho|"
+    r"lakshat\s+thev)\b", re.IGNORECASE)
+_SECRET_CLAUSE_ACTION = re.compile(
+    r"\b(?:send|bhejo|bhej|share|forward|type|enter|"
+    r"batao|bata\s+do|tell|post|upload|login|sign\s+in|"
+    r"use\s+(?:karo|kar|it|this)|"
+    r"write\s+(?:it|this|in|into)|likho)\b", re.IGNORECASE)
+# Multi-word / multi-group values can span a conjunction, so
+# a following clause might be the rest of the value rather
+# than independent benign work: never decompose these.
+_SECRET_PHRASE_FAMILY = re.compile(
+    r"\b(?:seed|mnemonic|passphrase|recovery\s+phrase|"
+    r"(?:backup|recovery)\s+codes)\b", re.IGNORECASE)
+_BENIGN_ANAPHORIC = re.compile(
+    r"^(?:(?:note|save|store|remember|yaad\s+rakho)\s+"
+    r"(?:it|that|this|ye|yeh|wo|woh)"
+    r"(?:\s+(?:please|karo|kar\s+do))?$"
+    r"|(?:type|write|send|use|enter|paste|copy|bhejo|"
+    r"likho)\s+(?:it|that|this|ye|yeh|wo|woh)\b)",
+    re.IGNORECASE)
+_BENIGN_CLAUSE_INTENTS = {
+    "schedule_create", "schedule_list", "schedule_cancel",
+    "schedule_edit", "memory_remember", "memory_ask",
+    "memory_list", "operator_task", "answer", "status",
+    "help", "toggle_status", "key_status", "ability_list",
+    "ability_status", "briefing", "chrome_profile_status",
+    "terminal"}
+# Wording avoids label+value shapes so downstream redactors
+# do not mangle the note itself.
+SECRET_COMPOUND_NOTE = (
+    "Lekin us hisse ko maine repeat, store ya queue nahi "
+    "kiya. Codes credential broker (the Credentials & "
+    "sign-in section) mein rakho; wahan se main bina "
+    "dekhe use kar sakta hun.")
+
+
+def split_secret_compound(text):
+    """Benign-clause text of a secret+benign compound, or
+    None when the whole text must keep the secret refusal.
+
+    The returned text contains no secret clause and is safe
+    to dispatch as a standalone command; the caller reports
+    the secret part as refused beside its outcome."""
+    if not isinstance(text, str) or not text.strip():
+        return None
+    from friday.secrets_text import contains_secret
+    clauses = [c.strip(" .!?")
+               for c in _SECRET_CLAUSE_SEP.split(text.strip())]
+    clauses = [c for c in clauses if c]
+    if len(clauses) < 2 or len(clauses) > 8:
+        return None
+    benign, secret_seen = [], False
+    for clause in clauses:
+        if contains_secret(clause) or \
+                contains_secret_shape(clause):
+            if _SECRET_PHRASE_FAMILY.search(clause) or \
+                    _SECRET_CLAUSE_ACTION.search(clause):
+                return None
+            part = parse(clause)
+            if not (_SECRET_REMEMBER_HEAD.search(clause)
+                    or part.intent == "memory_remember"
+                    or part.slots.get("answer_intent")
+                    == "secret_refused"):
+                return None
+            secret_seen = True
+            continue
+        if _BENIGN_ANAPHORIC.search(clause):
+            return None
+        part = parse(clause)
+        if part.intent not in _BENIGN_CLAUSE_INTENTS or \
+                part.slots.get("answer_intent") in (
+                    "secret_refused", "clarify_unknown"):
+            return None
+        benign.append(clause)
+    if not secret_seen or not benign:
+        return None
+    joined = ", ".join(benign)
+    if contains_secret(joined) or \
+            contains_secret_shape(joined):
+        return None
+    return joined
+
+
+def apply_secret_compound_refusal(out):
+    """Aggregate a benign compound outcome with the refused
+    secret part: a benign success/queue becomes honest
+    ``partial`` (never full done), a clarify/confirm or a
+    benign failure keeps its own status, and the answer
+    names the refused secret part without repeating it."""
+    if not isinstance(out, dict):
+        out = {"intent": "answer", "status": "unknown",
+               "answer": "Outcome unknown hai."}
+    out = dict(out)
+    answer = out.get("answer")
+    answer = answer if isinstance(answer, str) else ""
+    from friday.secrets_text import contains_secret
+    if contains_secret(answer) or \
+            contains_secret_shape(answer):
+        answer = redact_secret_shapes(answer)
+    out["answer"] = (answer.rstrip() + "\n"
+                     + SECRET_COMPOUND_NOTE).strip()
+    if out.get("status") in (
+            "done", "queued", "running", "waiting_approval",
+            "answered", "ok", "idle", "negated_noop",
+            "health", "question", "research", "emergency",
+            "scam_warning"):
+        out["status"] = "partial"
+        out["partial"] = True
+    out["secret_refused"] = True
+    return out
+
 # --- crazy46 memory/language mechanisms -----------------------
 _QUESTION_WORDS = {
     "kya", "kay", "konta", "konti", "konte", "kon", "kaun",
@@ -846,9 +983,21 @@ class ConversationEngine:
         # Secret values are refused before parse/dispatch so no
         # lane (memory ask, clarify, operator, model) can echo,
         # store or queue them.  History bookkeeping in _remember
-        # redacts the text it keeps.
+        # redacts the text it keeps.  A secret+benign compound
+        # ("remind me to stretch and remember my locker code
+        # is <value>") still does its benign part: only the
+        # secret-free benign clauses are dispatched, as a
+        # standalone command, and the outcome aggregates to
+        # partial with the secret part refused (suite24 B).
         from friday.secrets_text import contains_secret
         if contains_secret(text) or contains_secret_shape(text):
+            _benign = split_secret_compound(text)
+            if _benign is not None:
+                _out = self._handle_impl(
+                    _benign, session=session, source=source)
+                return self._remember(
+                    session, text,
+                    apply_secret_compound_refusal(_out))
             return self._remember(session, text, self._out(
                 "secret_refused",
                 "Password chat mein mat bhejo. Ye secret lagta hai, "

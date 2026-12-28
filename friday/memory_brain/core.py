@@ -3746,6 +3746,170 @@ class MemoryBrain:
                 "working_ring": len(self._working),
                 "consent": dict(self.consent)}
 
+    # ------------------------------------------------- export / import
+    def export_items(self, *, limit: int = 10000) -> dict:
+        """Portable snapshot of live memory (the user's own data).
+
+        Only active/contested, unexpired, non-working items in
+        consent-enabled domains leave; a domain the user turned
+        off is not exported behind their back, and secret-
+        looking rows (planted/corrupt) are dropped, never
+        copied out. Bounded, with truncation stated, so a huge
+        store cannot mint an unbounded export silently.
+        Tombstones are NOT exported: importing elsewhere must
+        not resurrect forgotten facts there, and this profile's
+        forgets stay this profile's."""
+        limit = _clamp_limit(limit, 10000, 100000)
+        now = self._clock()
+        if not isinstance(now, (int, float)) or \
+                isinstance(now, bool) or not _finite(now):
+            now = time.time()
+        domains = [d for d in DOMAINS if self.consent.get(d)]
+        items: List[dict] = []
+        dropped_secret = 0
+        truncated = False
+        if domains:
+            marks = ",".join("?" * len(domains))
+            with self._lock:
+                rows = self._conn.execute(
+                    "SELECT tier,domain,subject,predicate,text,ts,"
+                    "importance,confidence,provenance,person_id,"
+                    "thread,expires_at,valid_from,ttl_class,"
+                    "trigger_at,modality FROM brain_items WHERE "
+                    "status IN ('active','contested') AND "
+                    "tier != 'working' AND domain IN (" + marks + ") "
+                    "AND (expires_at IS NULL OR "
+                    "(typeof(expires_at) IN ('integer','real') "
+                    "AND expires_at > ?)) "
+                    "ORDER BY ts, id LIMIT ?",
+                    (*domains, now, limit + 1)).fetchall()
+            for row in rows:
+                if len(items) >= limit:
+                    truncated = True
+                    break
+                (tier, domain, subject, predicate, text, ts,
+                 importance, confidence, provenance, person_id,
+                 thread, expires_at, valid_from, ttl_class,
+                 trigger_at, modality) = row
+                text = _row_text(text).strip()
+                if not text or tier not in TIERS:
+                    continue
+                if contains_secret(text) or contains_secret(
+                        f"{_row_text(subject)} "
+                        f"{_row_text(predicate)} "
+                        f"{_row_text(provenance)} "
+                        f"{_row_text(person_id)}".strip()):
+                    dropped_secret += 1
+                    continue
+                items.append({
+                    "tier": tier, "domain": domain,
+                    "subject": _row_text(subject),
+                    "predicate": _row_text(predicate),
+                    "text": text,
+                    "ts": _row_time(ts),
+                    "importance": _finite01(importance, 0.5),
+                    "confidence": _finite01(confidence, 0.9),
+                    "provenance": _row_text(provenance),
+                    "person_id": _row_text(person_id),
+                    "thread": _row_text(thread),
+                    "expires_at": _row_time(expires_at),
+                    "valid_from": _row_time(valid_from),
+                    "ttl_class": ttl_class if ttl_class in
+                        TTL_CLASSES else "",
+                    "trigger_at": _row_time(trigger_at),
+                    "modality": modality if modality in
+                        MODALITIES else "fact"})
+        return {"format": "jarvis-memory-export", "version": 1,
+                "exported_at": now, "items": items,
+                "count": len(items), "truncated": truncated,
+                "dropped_secret": dropped_secret,
+                "domains": domains}
+
+    def import_items(self, data, *, limit: int = 10000) -> dict:
+        """Re-import an export_items snapshot through remember().
+
+        Import is not a back door: every item passes the same
+        consent, secret, GUI-source and tombstone gates as a
+        fresh write (source="import", never explicit), so a
+        snapshot cannot resurrect a fact forgotten here, plant
+        a credential, or learn into a consent-off domain.
+        Malformed entries are counted, never fatal to the rest.
+        Remaining TTL is preserved, not restarted."""
+        limit = _clamp_limit(limit, 10000, 100000)
+        if not isinstance(data, dict) or \
+                data.get("format") != "jarvis-memory-export" or \
+                not isinstance(data.get("items"), list):
+            raise ValueError("not a jarvis-memory-export snapshot")
+        now = self._clock()
+        if not isinstance(now, (int, float)) or \
+                isinstance(now, bool) or not _finite(now):
+            now = time.time()
+        counts = {"imported": 0, "duplicate": 0, "refused": 0,
+                  "malformed": 0, "truncated": 0}
+        for entry in data["items"]:
+            if counts["imported"] + counts["duplicate"] + \
+                    counts["refused"] + counts["malformed"] >= limit:
+                counts["truncated"] += 1
+                continue
+            if not isinstance(entry, dict) or \
+                    not isinstance(entry.get("text"), str) or \
+                    entry.get("tier", "semantic") not in TIERS or \
+                    entry.get("domain", "personal") not in DOMAINS:
+                counts["malformed"] += 1
+                continue
+            expires_at = _row_time(entry.get("expires_at"))
+            ttl_s = None
+            if expires_at is not None:
+                ttl_s = expires_at - now
+                if ttl_s <= 0:
+                    counts["refused"] += 1
+                    continue
+            try:
+                result = self.remember(
+                    entry["text"],
+                    tier=entry.get("tier", "semantic"),
+                    domain=entry.get("domain", "personal"),
+                    subject=entry.get("subject", "")
+                        if isinstance(entry.get("subject"), str)
+                        else "",
+                    predicate=entry.get("predicate", "")
+                        if isinstance(entry.get("predicate"), str)
+                        else "",
+                    importance=entry.get("importance", 0.5),
+                    confidence=entry.get("confidence", 0.9),
+                    source="import",
+                    provenance=entry.get("provenance", "")
+                        if isinstance(
+                            entry.get("provenance"), str) else "",
+                    person_id=entry.get("person_id", "")
+                        if isinstance(
+                            entry.get("person_id"), str) else "",
+                    thread=entry.get("thread", "")
+                        if isinstance(entry.get("thread"), str)
+                        else "",
+                    ttl_s=ttl_s,
+                    valid_from=_row_time(entry.get("valid_from")),
+                    ttl_class=entry.get("ttl_class", "")
+                        if entry.get("ttl_class") in TTL_CLASSES
+                        and ttl_s is None else "",
+                    trigger_at=_row_time(entry.get("trigger_at")),
+                    modality=entry.get("modality", "fact")
+                        if entry.get("modality") in MODALITIES
+                        else "fact",
+                    explicit=False)
+            except (ValueError, TypeError):
+                counts["malformed"] += 1
+                continue
+            status = result.get("status") if isinstance(
+                result, dict) else None
+            if status == "active":
+                counts["imported"] += 1
+            elif status in ("duplicate", "unchanged"):
+                counts["duplicate"] += 1
+            else:
+                counts["refused"] += 1
+        return counts
+
     def status_view(self) -> dict:
         # Stable schema: "embedder" keeps its back-compat key
         # (hashing fallback named honestly), "reranker" is the

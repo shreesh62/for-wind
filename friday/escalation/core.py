@@ -39,6 +39,18 @@ from friday.exc_note import exc_note
 KINDS = ("image_gen", "video_gen", "critical_reasoning",
          "long_research", "code", "general")
 SENSITIVITIES = ("public", "personal", "secret")
+# Personal-class spellings, one source: assess() normalises
+# private/confidential to personal and build_packet() drops
+# their context, so every consent gate (panel confirm_personal
+# included) must read the same set -- a gate listing only
+# personal/private let a "confidential" goal leave unconfirmed.
+PERSONAL_SENSITIVITIES = frozenset(
+    {"personal", "private", "confidential"})
+
+
+def is_personal_sensitivity(value) -> bool:
+    return isinstance(value, str) and \
+        value.strip().lower() in PERSONAL_SENSITIVITIES
 
 
 def _num(value, default=0.0, lo=None, hi=None):
@@ -572,7 +584,7 @@ def build_packet(req: EscalationRequest, service: str, *,
             dropped.append(
                 f"{redact(str(item.label))[:80]}: secret/unknown, never sent")
             continue
-        if _isens in ("personal", "private", "confidential") \
+        if _isens in PERSONAL_SENSITIVITIES \
                 and not allow_personal:
             dropped.append(
                 f"{redact(str(item.label))[:80]}: personal, toggle off")

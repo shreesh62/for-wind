@@ -1183,13 +1183,10 @@ SEED_PROVIDERS: List[ProviderSpec] = [
             _m("scaledown/toolcall:free",
                [Role.EXECUTOR], 32768, quality=0.65,
                tools_required=True, deny_compatible=True),
-            # Verified live 2026-12-22 (round15): exact tool
-            # call under data_collection=deny in 1.61s, cost
-            # 0 -- second tool-only candidate, same
-            # tools_required guard as toolcall above.
-            _m("scaledown/toolcall-fast:free",
-               [Role.EXECUTOR], 32768, quality=0.65,
-               tools_required=True, deny_compatible=True),
+            # scaledown/toolcall-fast:free removed 2026-12-28:
+            # absent from live free catalogue, 404 "unavailable
+            # for free, paid version available" -- seeding it
+            # would burn quota on a paid upsell.
         ]),
     ProviderSpec(
         id="sambanova", name="SambaNova (free, no card linked)",

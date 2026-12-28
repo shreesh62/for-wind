@@ -225,7 +225,7 @@ def test_store_row_json_cache_and_mutation(tmp_path):
         MemoryEntry(content=f"fact {i}", tier=MemoryTier.WORKING,
                     tags=["t"], metadata={"n": i, "nest": {"x": 1}})
         for i in range(20)])
-    raw = path.read_text()
+    raw = path.read_text(encoding="utf-8")
     rows = json.loads(raw)
     assert raw == json.dumps(rows, separators=(",", ":"),
                               ensure_ascii=False)
@@ -237,7 +237,7 @@ def test_store_row_json_cache_and_mutation(tmp_path):
     store.upsert_matching(
         MemoryEntry(content="new fact", tier=MemoryTier.WORKING),
         mutate)
-    rows = json.loads(path.read_text())
+    rows = json.loads(path.read_text(encoding="utf-8"))
     assert all(r["metadata"].get("nest", {}).get("x") == 99
                for r in rows if r["content"].startswith("fact"))
     assert store.retrieve("fact 3")
@@ -248,11 +248,11 @@ def test_atomic_write_creates_parent_and_rejects_file_parent(
     from friday.atomic_io import write_text_atomic
     target = tmp_path / "a" / "b" / "f.txt"
     write_text_atomic(target, "hello", mode=0o600)
-    assert target.read_text() == "hello"
+    assert target.read_text(encoding="utf-8") == "hello"
     write_text_atomic(target, "again", mode=0o600)
-    assert target.read_text() == "again"
+    assert target.read_text(encoding="utf-8") == "again"
     blocker = tmp_path / "blocker"
-    blocker.write_text("x")
+    blocker.write_text("x", encoding="utf-8")
     with pytest.raises(OSError):
         write_text_atomic(blocker / "f.txt", "nope")
 
@@ -388,7 +388,7 @@ def test_memory_brain_import_does_not_drag_heavy_lanes():
         "'friday.secrets_text' in sys.modules)")
     out = subprocess.run(
         [sys.executable, "-c", code], capture_output=True,
-        text=True, timeout=60,
+        text=True, encoding="utf-8", timeout=60,
         cwd=str(Path(__file__).resolve().parents[2]))
     assert out.returncode == 0, out.stderr
     assert out.stdout.strip() == "False False"

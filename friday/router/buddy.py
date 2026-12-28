@@ -156,10 +156,19 @@ class Presence:
     user_input_recent_s: Optional[float] = 999.0
     plugged_in: Optional[bool] = True
     # Signal names with no source on this platform
-    # (thermal/fullscreen/meeting/input/cpu/power). Only
+    # (thermal/fullscreen/meeting/input/cpu/power/
+    # notification). Only
     # honoured beside an explicit None value: a corrupt or
     # True value still gates exactly as before.
     unavailable: frozenset = frozenset()
+    # OS notification state (SHQueryUserNotificationState,
+    # normalised by friday.presence). Bare Presence() is the
+    # pinned all-clear, hence "accepts"; a sampled unknown
+    # gates unless labelled unavailable (no platform source),
+    # and busy/presentation/quiet/fullscreen-D3D defer even
+    # when mic/fullscreen geometry read clear -- a windowed
+    # presentation is still a presentation.
+    notification_state: str = "accepts"
 
     @classmethod
     def unknown(cls) -> "Presence":
@@ -167,7 +176,8 @@ class Presence:
         return cls(on_battery=None, battery_percent=None,
                    thermal_throttling=None, fullscreen_app=None,
                    meeting_or_mic=None, user_cpu_percent=None,
-                   user_input_recent_s=None, plugged_in=None)
+                   user_input_recent_s=None, plugged_in=None,
+                   notification_state="unknown")
 
     def to_dict(self) -> dict:
         def tri(value):
@@ -187,6 +197,11 @@ class Presence:
             "user_input_recent_s": num(
                 self.user_input_recent_s),
             "plugged_in": tri(self.plugged_in),
+            "notification_state": self.notification_state
+            if self.notification_state in (
+                "not_present", "busy", "fullscreen_d3d",
+                "presentation", "accepts", "quiet_time",
+                "app", "unknown") else "unknown",
             "unavailable": sorted(
                 name for name in self.unavailable
                 if isinstance(name, str))
@@ -357,6 +372,19 @@ def background_decision(presence: Presence,
             reasons.append(label)
         elif signal is None:
             _unknown(name, value, unknown)
+    _notif = presence.notification_state
+    if _notif in ("busy", "presentation", "quiet_time",
+                  "fullscreen_d3d"):
+        reasons.append(
+            f"OS notification state: {_notif}")
+    elif _notif not in ("accepts", "not_present", "app"):
+        # Unknown gates unless the platform has no source
+        # (labelled unavailable beside the explicit unknown);
+        # a corrupt spelling beside an unavailable claim
+        # still gates, like every other signal here.
+        _unknown("notification",
+                 None if _notif == "unknown" else _notif,
+                 "OS notification state unknown")
     recent = _finite(presence.user_input_recent_s, -1.0)
     if recent < 0:
         _unknown("input", presence.user_input_recent_s,

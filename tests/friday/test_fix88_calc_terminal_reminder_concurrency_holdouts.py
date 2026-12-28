@@ -139,16 +139,27 @@ def test_terminal_prose_shell_not_assembled():
     "my dog is called Biscuit",
 ])
 def test_remind_and_remember_both_happen(tmp_path, text):
+    # Suite24 fix B semantics: a locker code is a secret
+    # (deep-gaps2 C code family), so the remember part is
+    # refused and never stored/repeated, but the benign
+    # reminder part still happens and the aggregate status
+    # is honest partial, not full done. The benign dog fact
+    # still does both and reports done.
     panel = make_panel(tmp_path)
     out = panel.conversation.handle(text, session="chat")
-    assert out["status"] == "done", out
     jobs = panel.scheduler.list()
     assert jobs, out
     assert any("stretch" in j.goal or "call home" in j.goal
                for j in jobs), [j.goal for j in jobs]
-    facts = panel.memory.search("plum99") + \
-        panel.memory.search("Biscuit")
-    assert any(f["kind"] == "fact" for f in facts), facts
+    if "locker code" in text:
+        assert out["status"] == "partial", out
+        assert out.get("secret_refused") is True, out
+        assert "plum99" not in out["answer"], out
+        assert panel.memory.search("plum99") == []
+    else:
+        assert out["status"] == "done", out
+        facts = panel.memory.search("Biscuit")
+        assert any(f["kind"] == "fact" for f in facts), facts
 
 
 def test_relative_seconds_reminder_alone(tmp_path):

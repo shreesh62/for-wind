@@ -40,57 +40,44 @@ def _order(router, provider, capability):
 
 def test_classification_is_led_by_a_fast_model(router, provider):
     order = _order(router, provider, ModelCapability.CLASSIFICATION)
-    assert order[0] == "nvidia/nemotron-mini-4b-instruct"
+    assert order[0] == "nvidia/nemotron-3.5-lightning-30b-a3b"
 
 
-def test_moderation_models_never_lead_general_classification(router, provider):
-    order = _order(router, provider, ModelCapability.CLASSIFICATION)
-    for moderation in (
-        "meta/llama-guard-4-12b",
-        "nvidia/nemotron-content-safety-reasoning-4b",
-    ):
-        assert moderation in order, "the safety-gate model must stay registered"
-        assert order.index(moderation) > 0, (
-            f"{moderation} is a moderation model and must not lead classification"
-        )
-
-
-def test_conversation_is_led_by_the_fastest_working_model(router, provider):
-    order = _order(router, provider, ModelCapability.CONVERSATION)
-    assert order[0] == "openai/gpt-oss-20b"
-
-
-def test_the_timing_out_model_is_last_resort_on_interactive_capabilities(router, provider):
-    # Exact tails per capability: a set-membership check would
-    # pass if the two capabilities' orderings were swapped.
-    expected_last = {
-        ModelCapability.CONVERSATION: "openai/gpt-oss-120b",
-        ModelCapability.CLASSIFICATION:
-            "nvidia/nemotron-content-safety-reasoning-4b",
+def test_no_stale_catalogue_models_registered(provider):
+    # Live 2026-12-28: previous registry absent from NIM catalogue.
+    ids = {m.model_id for m in provider.models}
+    assert ids == {
+        "nvidia/nemotron-3.5-lightning-30b-a3b",
+        "qwen/qwen4-35b-a3b",
+        "nvidia/nemotron-3.5-super-vl-120b-a12b",
+        "nvidia/nemotron-3.5-embed-1b",
     }
-    for capability, last in expected_last.items():
-        order = _order(router, provider, capability)
-        assert order[-1] == last, capability
-        assert order.index("openai/gpt-oss-120b") > 1, (
-            f"a model that times out must not be tried early for {capability.value}"
-        )
 
 
-def test_reasoning_is_led_by_a_large_instruct_model(router, provider):
-    """Synthesis keeps a large model — just not the 25s one."""
+def test_conversation_is_led_by_super_vl(router, provider):
+    order = _order(router, provider, ModelCapability.CONVERSATION)
+    assert order[0] == "nvidia/nemotron-3.5-super-vl-120b-a12b"
+
+
+def test_coding_is_led_by_qwen(router, provider):
+    order = _order(router, provider, ModelCapability.CODING)
+    assert order[0] == "qwen/qwen4-35b-a3b"
+
+
+def test_reasoning_is_led_by_lightning(router, provider):
     order = _order(router, provider, ModelCapability.REASONING)
-    assert order[0] == "meta/llama-3.2-90b-vision-instruct"
-    assert "mistralai/mistral-medium-3.5-128b" in order, "failover must remain"
+    assert order[0] == "nvidia/nemotron-3.5-lightning-30b-a3b"
+    assert "qwen/qwen4-35b-a3b" in order, "failover must remain"
 
 
-def test_the_4b_model_does_not_lead_summarization(router, provider):
+def test_summarization_led_by_lightning(router, provider):
     """Summarization is user-facing prose; a 4B model is the wrong trade there."""
     order = _order(router, provider, ModelCapability.SUMMARIZATION)
-    assert order[0] != "nvidia/nemotron-mini-4b-instruct"
+    assert order[0] == "nvidia/nemotron-3.5-lightning-30b-a3b"
 
 
 def test_embedding_stays_isolated_from_chat_capabilities(provider):
-    embed = next(m for m in provider.models if m.model_id == "nvidia/nv-embed-v1")
+    embed = next(m for m in provider.models if m.model_id == "nvidia/nemotron-3.5-embed-1b")
     assert embed.capabilities == [ModelCapability.EMBEDDING]
 
 

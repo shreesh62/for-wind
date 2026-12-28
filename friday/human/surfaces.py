@@ -2573,12 +2573,26 @@ class DesktopSurface:
                         from friday.actions.chrome_profiles \
                             import discover_profiles as discover
                     profiles = discover() or []
-                    primary = next(
-                        (p for p in profiles
-                         if getattr(p, "is_primary", False)),
-                        profiles[0] if profiles else None)
+                    # Strict primary identity, same rule as
+                    # chrome_profiles.primary_profile: exactly
+                    # one profile marked primary (real True).
+                    # None marked, duplicates, or a corrupt
+                    # "true"/1 marker is ambiguous -- never
+                    # first-profile substitution, which would
+                    # operate a profile nobody selected.
+                    primaries = [
+                        p for p in profiles
+                        if getattr(p, "is_primary", None)
+                        is True] if isinstance(
+                            profiles, (list, tuple)) else []
+                    primary = primaries[0] \
+                        if len(primaries) == 1 else None
                     allowed = str(getattr(
                         primary, "directory", "") or "")
+                    if not allowed and profiles:
+                        discovery_error = (
+                            "primary profile ambiguous or "
+                            "not marked")
                 except Exception as exc:
                     if isinstance(exc, TaskCancelled):
                         raise
@@ -2673,14 +2687,29 @@ class DesktopSurface:
                     f"not found: {_exc_note(exc)}")
                 err.retryable = False
                 raise err
-            if pref is not None and pref.kind in ("exe", "shortcut"):
-                import os as _os
-                folder_arg = spec.target if spec.kind in (
-                    "folder", "path") else (
-                    argument if argument and not argument.startswith(
-                        "shell:") else _os.path.expanduser("~"))
-                return (pref, pref.target, folder_arg,
-                        pref.target, False)
+            if pref is None or getattr(pref, "kind", None) \
+                    not in ("exe", "shortcut"):
+                # A configured preferred file manager that
+                # resolves to nothing / a non-launchable kind
+                # must refuse, never silently substitute
+                # Explorer: the profile chose RustyFiles (or
+                # another manager) precisely so folder tasks
+                # do not land in Explorer, and the label
+                # already names the preferred app.
+                err = SurfaceUnavailable(
+                    f"preferred file manager "
+                    f"{self._file_manager!r} not found as a "
+                    "launchable app; refusing to substitute "
+                    "File Explorer")
+                err.retryable = False
+                raise err
+            import os as _os
+            folder_arg = spec.target if spec.kind in (
+                "folder", "path") else (
+                argument if argument and not argument.startswith(
+                    "shell:") else _os.path.expanduser("~"))
+            return (pref, pref.target, folder_arg,
+                    pref.target, False)
         if spec.name == "File Explorer" and spec.kind == "exe":
             return (spec, spec.target,
                     argument or spec.argument

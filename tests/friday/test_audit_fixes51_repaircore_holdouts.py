@@ -233,9 +233,9 @@ def test_checkpoint_name_content_time_mismatch_refused(tmp_path):
     from friday.events.store import EventStore
     store = EventStore(str(tmp_path / "events.jsonl"))
     path = store.checkpoint({"a": 1}, 5)
-    payload = json.loads(open(path).read())
+    payload = json.loads(open(path, encoding="utf-8").read())
     payload["logical_time"] = 1
-    open(path, "w").write(json.dumps(payload))
+    open(path, "w", encoding="utf-8").write(json.dumps(payload))
     with pytest.raises(ValueError):
         store.load_checkpoint(path)
 

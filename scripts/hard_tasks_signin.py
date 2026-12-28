@@ -352,7 +352,7 @@ def task6_data(ctx) -> dict:
         writer = csv.writer(fh)
         writer.writerow(["month", "sales"])
         writer.writerows(rows)
-    with csv_path.open() as fh:
+    with csv_path.open(encoding="utf-8") as fh:
         data = [(r["month"], int(r["sales"]))
                 for r in csv.DictReader(fh)]
     total = sum(v for _m, v in data)

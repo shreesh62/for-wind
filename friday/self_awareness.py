@@ -91,7 +91,8 @@ _ANSWER_PATTERNS = [
     (r"^(hi|hello|hey|namaste|नमस्ते|yo|good (morning|afternoon|evening|"
      r"night)|suprabhat|shubh (prabhat|ratri)|bye|alvida|"
      r"see you)( jarvis| bhai| dost| yaar)?[!. ]*$", "greeting"),
-    (r"who are you|what are you|your name|tum kaun ho|तुम कौन हो|"
+    (r"who are you|what are you(?!\s+doing\b)|your name|"
+     r"tum kaun ho|तुम कौन हो|"
      r"aap kaun ho|आप कौन हो|tu kon aahes|tu kon ahes|"
      r"तू कोण आहेस|tumhi kon aahat|तुम्ही कोण आहात|"
      r"are you (jarvis|friday|self.?aware|alive|conscious)|"
@@ -331,46 +332,292 @@ _ACT_VERBS = re.compile(
     r"upload|delete|move|rename|create|write|code|fix|search|"
     r"play|schedule|remind|organise|organize|install|run|"
     r"launch|click|type|fill|submit|order|kholo|bhejo|"
-    r"check|show|call|turn|start|stop)(?:ing|ed|s)?\b")
+    r"check|show|call|turn|start|stop|cancel|pause|resume|"
+    r"remove|clear|mute|unmute|restart|shut|bajao|vajav|"
+    r"ughad|ughadu|chalao|lagao|dikhao|pathav|hatao|"
+    r"thambav|thambva|karo|kar|khol|lav|ghe|band|chalu|"
+    r"rok|roko|batao|sang|karu|gheu|sangu|vachu|pathavu|"
+    r"thambavu|chalavu|vajavu|bheju)(?:ing|ed|s)?\b")
+# "stop/cancel/pause/delete/turn off <object>" are actions,
+# not negation: only a bare hold ("stop", "wait") or
+# "stop <verb>ing" ("stop opening chrome") prohibits.
+# Devanagari negation has no reliable \b (virama), so it is
+# matched as bare tokens alongside the roman forms.
 _NEGATION = re.compile(
     r"\b(don'?t|do not|never|not|no|mat|nako|nahi|nahin|"
-    r"band mat|ruk|ruko|stop)\b")
+    r"ruk|ruko)\b|नाही|नको|नहीं|मत|नका")
+_STOP_GERUND = re.compile(r"\bstop\s+\w+ing\b")
+_DEV_VERBS = {
+    "उघड", "उघडा", "उघडू", "खोल", "खोलो", "खोलू", "वाजव",
+    "बजाओ", "पाठव", "पाठवू", "भेजो", "बंद", "चालू", "चालव",
+    "चालवू", "थांबव", "थांबवा", "थांबवू", "रोको", "हटाओ",
+    "हटव", "हटवू", "चलाओ", "दिखाओ", "दाखव", "दाखवू",
+    "लगाओ", "लाव", "लावू", "कर", "करा", "करो", "करू",
+    "सांग", "सांगू", "बताओ", "घे", "घेऊ", "काढ", "काढू",
+    "टाक", "टाकू", "वाजवू",
+}
+_NEG_TOKENS = {
+    "don't", "dont", "never", "not", "no", "mat", "nako",
+    "nahi", "nahin", "नाही", "नको", "नहीं", "मत", "नका",
+}
+# Negation that discards one alternative for a surviving
+# one ("chrome nahi calculator kholo", "mom ko nahi dad ko
+# bhejo") is a correction, not a prohibition of the verb.
+_DISCARD_NEG = {"nahi", "nahin", "nako", "नाही", "नको",
+                "नहीं", "नका"}
+_FILLER = {
+    "the", "a", "an", "it", "that", "this", "them",
+    "anything", "everything", "please", "kindly", "hi",
+    "bhi", "ko", "la", "ला", "को", "mein", "me", "par",
+    "pe", "to", "for", "of", "my", "mera", "meri", "mujhe",
+    "you", "do", "does", "or", "aur", "and", "but", "ani",
+    "wala", "wali", "wale", "any",
+}
+_HOLD_TOKENS = {
+    "stop", "wait", "ruk", "ruko", "thamba", "hold", "on",
+    "please", "थांबा", "थांब", "रुको",
+}
+_MODAL_GUARD = {
+    "could", "would", "can", "will", "shall", "should",
+    "may", "might", "you", "please", "kindly", "do",
+    "does", "don't", "dont", "never", "mat",
+}
+_CORRECTION_MARKER = re.compile(
+    r"\b(no wait|wait wait|arre nahi|actually|sorry|"
+    r"galat bola|galti ho gayi|mistake|instead|balki|"
+    r"rather|ki jagah|ke bajaye|tya aivaji|chya aivaji|"
+    r"sodun|wait|ruko|ruk|thamba)\b|थांबा")
+
+
+def _tokens(clause: str):
+    return [t.strip(".,!?;:\"'()[]{}") for t in clause.split()
+            if t.strip(".,!?;:\"'()[]{}")]
+
+
+def _is_verb(token: str) -> bool:
+    return token in _DEV_VERBS or bool(
+        _ACT_VERBS.fullmatch(token))
+
+
+def _is_object(token: str) -> bool:
+    return bool(token) and token not in _FILLER \
+        and token not in _NEG_TOKENS \
+        and token not in _HOLD_TOKENS \
+        and not _is_verb(token)
+
+
+def _verbs_in(tokens):
+    return {t for t in tokens if _is_verb(t)}
+
+
+def _positive_action(tokens) -> bool:
+    """A surviving positive imperative: a verb with its own
+    object, and no negation scoping over that verb.  A
+    trailing discarded alternative ("calculator kholo
+    chrome nahi", "open calculator not chrome") or an
+    X-nahi-Y correction inside the segment still counts."""
+    if not _verbs_in(tokens):
+        return False
+    if not any(_is_object(t) for t in tokens):
+        return False
+    neg_at = [i for i, t in enumerate(tokens)
+              if t in _NEG_TOKENS]
+    if not neg_at:
+        return True
+    if _discard_correction(tokens) or \
+            _trailing_discard(tokens):
+        return True
+    # Negation only after the verb+object, naming a bare
+    # discarded phrase with no verb of its own.
+    first_verb = min(i for i, t in enumerate(tokens)
+                     if _is_verb(t))
+    return all(i > first_verb for i in neg_at) and not any(
+        _is_verb(t) for t in tokens[neg_at[0]:])
+
+
+def _discard_correction(tokens) -> bool:
+    """X <nahi/nako/नाही> Y <verb>: the negation discards X,
+    Y is the surviving object/recipient/value.  Y must
+    carry its own object and verb ("chrome nahi kholo" and
+    "mom ko nahi bhejo" discard nothing survivable and
+    stay prohibitions), and X must not be a modal/question
+    frame ("could you please not ..." is not this shape;
+    roman not/no are handled by other patterns)."""
+    for i, t in enumerate(tokens):
+        if t not in _DISCARD_NEG:
+            continue
+        left, right = tokens[:i], tokens[i + 1:]
+        if not left or not right:
+            continue
+        if _MODAL_GUARD & set(left):
+            continue
+        if _NEG_TOKENS & set(right):
+            continue
+        if _verbs_in(right) and any(
+                _is_object(x) for x in right):
+            return True
+    return False
+
+
+def _trailing_discard(tokens) -> bool:
+    """<positive head> <discarded> nahi / <head> not
+    <discarded>: the head action stands, only the trailing
+    alternative is rejected.  "chrome kholo nahi" has no
+    discarded token after the verb and stays negated."""
+    if len(tokens) < 3:
+        return False
+    head = list(tokens)
+    while head and head[0] in _HOLD_TOKENS:
+        head.pop(0)
+    if len(head) < 3:
+        return False
+    if head[-1] in _DISCARD_NEG:
+        body = head[:-1]
+        if _NEG_TOKENS & set(body):
+            return False
+        verb_at = [i for i, t in enumerate(body)
+                   if _is_verb(t)]
+        if not verb_at:
+            return False
+        # Discarded tokens sit after the head verb; the
+        # head itself needs an object before that verb or
+        # the discarded phrase is its only object.
+        last = verb_at[-1]
+        return last < len(body) - 1 and any(
+            _is_object(t) for t in body[:last + 1])
+    if "not" in head:
+        i = head.index("not")
+        before, after = head[:i], head[i + 1:]
+        return bool(after) and not (
+            _NEG_TOKENS & set(before)) and \
+            _positive_action(before) and not _verbs_in(after)
+    return False
+
+
+def _negated_then_positive(tokens) -> bool:
+    """Negated action followed in the same clause by a
+    fresh positive action with its own object: "don't open
+    chrome open notepad", "chrome mat kholo calculator
+    kholo".  A verb list with no fresh object ("do not
+    open delete or mark anything") stays negated."""
+    neg_at = [i for i, t in enumerate(tokens)
+              if t in _NEG_TOKENS]
+    if not neg_at:
+        return False
+    i = neg_at[0]
+    # Leading negation discarding a named alternative:
+    # "not chrome open calculator" / "nahi chrome
+    # calculator kholo" (but not "nahi calculator kholo",
+    # which names no discarded alternative, nor a time
+    # word: "not now open chrome" still prohibits).
+    if i == 0 and len(tokens) > 2 \
+            and not _is_verb(tokens[1]) \
+            and tokens[1] not in (
+                "now", "abhi", "ata", "aaj", "today",
+                "please", "kindly"):
+        rest = tokens[1:]
+        verb_at = [j for j, t in enumerate(rest)
+                   if _is_verb(t)]
+        if verb_at:
+            v = verb_at[0]
+            objects_before = [t for t in rest[:v]
+                              if _is_object(t)]
+            objects_after = [t for t in rest[v + 1:]
+                             if _is_object(t)]
+            if objects_after or len(objects_before) >= 2:
+                return True
+    verb_at = [j for j in range(i + 1, len(tokens))
+               if _is_verb(tokens[j])]
+    if not verb_at:
+        return False
+    # Everything after the negated verb: a second action
+    # there (verb + own object, not an "or" verb list)
+    # survives the scoped prohibition.
+    rest = tokens[verb_at[0] + 1:]
+    for j, t in enumerate(rest):
+        if not _is_verb(t):
+            continue
+        if j and rest[j - 1] == "or":
+            continue
+        # The negated action's own object rides in the
+        # segment; require an object adjacent to the new
+        # verb (before it, Indic order, or after it).
+        before = rest[j - 1] if j else ""
+        after = rest[j + 1] if j + 1 < len(rest) else ""
+        if _is_object(before) or _is_object(after):
+            if j == 0 and not _is_object(after):
+                continue
+            return True
+    return False
+
+
+def _clause_negated(clause: str) -> bool:
+    """True when this clause prohibits its action and no
+    corrected/surviving positive action rides in it."""
+    tokens = _tokens(clause)
+    if not (_NEGATION.search(clause)
+            or _STOP_GERUND.search(clause)):
+        return False
+    # Correction marker: what follows it is the surviving
+    # instruction ("open chrome no wait open calculator",
+    # "ruko calculator kholo", "sorry open calculator not
+    # chrome"), unless what follows is itself negated
+    # ("actually don't open it", "wait, mat kholo").
+    marker = _CORRECTION_MARKER.search(clause)
+    if marker:
+        after = _tokens(clause[marker.end():])
+        if after and after[0] not in _NEG_TOKENS \
+                and _positive_action(after):
+            return False
+    if _discard_correction(tokens) \
+            or _trailing_discard(tokens) \
+            or _negated_then_positive(tokens):
+        return False
+    return True
 
 
 def _negated_only(low: str) -> bool:
     """True when every action clause is negated (or retracted
     by a later negation of the same verb) and no positive
-    action clause survives after the last negation."""
+    action clause survives after the last negation.
+    Correction clauses keep their corrected positive goal:
+    the negation there discards a superseded alternative,
+    it does not prohibit the surviving action."""
     if re.fullmatch(
             r"(please |kindly )?(don'?t|do not|never|"
             r"mat karo|nahi|no|wait|hold on|cancel that|"
-            r"stop)[!. ]*", low):
+            r"ruko|ruk|thamba|stop)[!. ]*", low):
         return True
     clauses = [c.strip() for c in re.split(
-        r"[,;]|\b(?:and|but|then)\b", low) if c.strip()]
+        r"[,;]|\b(?:and|but|then|aur|ani)\b|\s(?:आणि|और)\s",
+        low) if c.strip()]
     act = []
     neg_carry = False
     for c in clauses:
-        if not (_ACT_HINTS.search(c) or _ACT_VERBS.search(c)):
+        tokens = _tokens(c)
+        if tokens and all(t in _HOLD_TOKENS for t in tokens):
+            # Bare hold clause ("stop, don't open chrome"):
+            # it neither acts nor rescues a negation.
             continue
-        neg = bool(_NEGATION.search(c))
-        if not neg and neg_carry:
+        if not (_ACT_HINTS.search(c) or _verbs_in(tokens)):
+            continue
+        neg = _clause_negated(c)
+        if not neg and neg_carry \
+                and not _NEGATION.search(c):
             # Verb-list continuation of a negated clause:
             # "do not open, reply to, delete or mark
             # anything" negates every listed verb; a clause
             # naming its own object ("open notepad") is a
             # fresh positive instruction.
-            words = re.findall(r"[a-z']+", c)
             filler = {"or", "to", "anything", "everything",
                       "it", "them", "that", "this", "reply",
-                      "mark", "archive", "accept", "decline",
-                      "anything."}
-            if words and all(
-                    w in filler or _ACT_VERBS.fullmatch(w)
-                    for w in words):
+                      "mark", "archive", "accept", "decline"}
+            if tokens and all(
+                    t in filler or _is_verb(t)
+                    for t in tokens):
                 neg = True
         neg_carry = neg
-        act.append((c, set(_ACT_VERBS.findall(c)), neg))
+        act.append((c, _verbs_in(tokens), neg))
     if not act:
         return False
     if all(neg for _c, _v, neg in act):
@@ -397,12 +644,13 @@ def _negated_only(low: str) -> bool:
         if re.search(r"\b(actually|no wait|scratch that|"
                      r"forget it|never mind)\b", clause):
             return True
-        words = re.findall(r"[a-z']+", clause)
         filler = {"don", "don't", "do", "not", "never", "no",
                   "please", "it", "that", "this", "them",
-                  "anything", "any", "mat", "nako", "karo"}
-        return all(w in filler or _ACT_VERBS.fullmatch(w)
-                   for w in words)
+                  "anything", "any", "mat", "nako", "karo",
+                  "नाही", "नको", "नहीं", "मत"}
+        tokens = _tokens(clause)
+        return bool(tokens) and all(
+            t in filler or _is_verb(t) for t in tokens)
 
     if not all(_anaphoric(c) for c, _v, neg in act if neg):
         return False
@@ -413,7 +661,6 @@ def _negated_only(low: str) -> bool:
     return bool(positive) and all(
         i < last_neg and v and v <= neg_verbs
         for i, v in positive)
-
 
 def decide(text: str, *, profile: Any = None, memory: Any = None,
            router_providers: Optional[List[dict]] = None,
@@ -497,6 +744,39 @@ def decide(text: str, *, profile: Any = None, memory: Any = None,
         return Decision("answer", "negated_noop",
                         "Okay, I won't do that.",
                         "negated imperative: nothing to do")
+    # Screen-contents questions are a perception fetch, not a
+    # canned answer: "what's on my screen" / "can you see
+    # what's on my screen" must act (observe + report), never
+    # answer with an empty string.
+    if re.search(
+            r"\bwhat(?:'s| is) (?:currently )?on (?:my|the) "
+            r"screen\b", low):
+        return Decision("act", "task", "",
+                        "screen-contents question: observe "
+                        "the screen and report")
+    # Capability-scope questions ask about the boundary of
+    # what JARVIS can do anywhere/background, not for one
+    # concrete act: "can you control any app", "do you work
+    # in the background", "can you hear/speak" answer from
+    # the registry.  A concrete delegation ("for me",
+    # "please ...") stays a request below.
+    if not re.search(r"\b(for me|please|go ahead|do it)\b",
+                     low) and (
+            re.match(
+                r"^(can|could|do|are) you\b[^?]*\b(any|"
+                r"anything|anywhere|background|while i)\b",
+                low)
+            or re.match(
+                r"^(can you (hear|speak|listen)\b|"
+                r"can you see( me| now)?[? ]*$|"
+                r"are you listening\b)", low)):
+        return Decision(
+            "answer", "capabilities",
+            _answer("capabilities", name, user, profile,
+                    memory, router_providers,
+                    surface_attached, now, wiring),
+            "capability-scope question: answer from the "
+            "registry, do not act")
     # An explicit laptop action wins over a greeting/thanks/identity
     # phrase riding along in the same command ("thanks, open chrome").
     if _ACT_HINTS.search(low):

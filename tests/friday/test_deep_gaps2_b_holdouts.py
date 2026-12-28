@@ -241,7 +241,7 @@ def test_watcher_unreadable_never_fires_or_consumes(
         runner=lambda job: ran.append(job.id)
         or {"status": "done"})
     path = tmp_path / "w.txt"
-    path.write_text("hello")
+    path.write_text("hello", encoding="utf-8")
     job = sched.create(Job(
         "watch it", "proactive_scheduled", "watch_file",
         watch_path=str(path)))
@@ -254,7 +254,7 @@ def test_watcher_unreadable_never_fires_or_consumes(
     assert sched.get(job.id).watch_state == state
     monkeypatch.undo()
     # Real change after access returns still fires once.
-    path.write_text("changed content")
+    path.write_text("changed content", encoding="utf-8")
     results = sched.run_due(clock() + 20)
     assert ran == [job.id]
     assert results[0]["status"] == "done"

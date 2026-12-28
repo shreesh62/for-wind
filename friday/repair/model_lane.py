@@ -469,10 +469,19 @@ def _identity_problem(provider: str, model: str) -> str:
     NVIDIA is allowed here because context is redacted and
     secret/personal-scanned (public), which is exactly the
     class NVIDIA may receive."""
-    ident = f"{provider} {model}".casefold()
-    if "groq" in ident:
+    # Canonical identity, not a local substring/endswith
+    # copy: open-router/open_router aliases and homoglyph
+    # Groq spellings are the same providers, and only the
+    # exact :free shape the router enforces counts here
+    # (model:FREE / model::free / vendor/:free do not).
+    from friday.router.providers import (
+        is_free_model_id, model_id_is_groq,
+        provider_identity_has)
+    if provider_identity_has("groq", provider, model) \
+            or model_id_is_groq(model):
         return "groq model refused (owner rule: no Groq)"
-    if "openrouter" in ident and not model.casefold().endswith(":free"):
+    if provider_identity_has("openrouter", provider, model) \
+            and not is_free_model_id(model):
         return "openrouter model refused: only :free models may run"
     return ""
 

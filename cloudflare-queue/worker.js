@@ -153,6 +153,54 @@ async function verifySignature(request, env, bodyText, url) {
   return device;
 }
 
+// Pre-ack deployments have a tasks table without acked_at;
+// every query below names it, so such a deployment 500s on
+// every call until a human runs the ALTER by hand. Migrate
+// in place instead: once per isolate/DB, inspect the table
+// and add the column if (and only if) the table exists
+// without it. A missing table is left to schema.sql -- the
+// queries then fail honestly rather than inventing schema.
+const _schemaReady = new WeakMap();
+function ensureSchema(env) {
+  const db = env && env.DB;
+  if (!db || typeof db.prepare !== "function") {
+    return Promise.resolve();
+  }
+  let pending = _schemaReady.get(db);
+  if (!pending) {
+    pending = (async () => {
+      const listed = await db.prepare(
+        "PRAGMA table_info(tasks)").all();
+      const rows = listed && Array.isArray(listed.results)
+        ? listed.results : [];
+      const names = rows.map((r) => r && r.name)
+        .filter((n) => typeof n === "string");
+      if (!names.length || names.includes("acked_at")) return;
+      try {
+        await db.prepare(
+          "ALTER TABLE tasks ADD COLUMN acked_at REAL").run();
+      } catch (err) {
+        // A concurrent isolate may have added it first; that
+        // is success, anything else still fails the request.
+        const again = await db.prepare(
+          "PRAGMA table_info(tasks)").all();
+        const now = again && Array.isArray(again.results)
+          ? again.results.map((r) => r && r.name) : [];
+        if (!now.includes("acked_at")) throw err;
+      }
+    })();
+    _schemaReady.set(db, pending);
+    // A failed migration must not poison the isolate: the
+    // next request retries instead of replaying the failure.
+    pending.catch(() => {
+      if (_schemaReady.get(db) === pending) {
+        _schemaReady.delete(db);
+      }
+    });
+  }
+  return pending;
+}
+
 async function createTask(request, env, device, bodyText) {
   let body;
   try {
@@ -415,6 +463,7 @@ async function readBodyBounded(request) {
 
 export default {
   async fetch(request, env) {
+    await ensureSchema(env);
     const url = new URL(request.url);
     const bodyText = request.method === "GET"
       ? "{}" : await readBodyBounded(request);
@@ -446,6 +495,7 @@ export default {
   // may call Workers AI here within the free envelope); GUI tasks
   // only become ready_gui for the desktop. Nothing GUI runs here.
   async scheduled(event, env, ctx) {
+    await ensureSchema(env);
     const now = Date.now() / 1000;
     await env.DB.prepare(
       "UPDATE tasks SET status = 'expired' WHERE expires_at < ? " +

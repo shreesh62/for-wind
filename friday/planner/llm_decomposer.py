@@ -146,6 +146,14 @@ class LLMDecomposer:
         "sufficient.\n"
         "- SEARCH_WEB is only needed when the goal requires information the operator "
         "does not already have (e.g. 'research X', 'find out about Y').\n"
+        "- Local files/folders/apps on this computer are NEVER a web search: "
+        "use READ_FILE/RUN_COMMAND/READ_UI_CONTROLS on the local target. "
+        "Never plan OS-specific shell syntax (bash/PowerShell) unless the goal "
+        "names that shell; describe the local operation itself.\n"
+        "- A report/summary/shortlist file needs its content produced first: "
+        "GENERATE_TEXT (or SUMMARIZE) before CREATE_FILE, never CREATE_FILE alone "
+        "for content nobody composed. Do not create a file the goal did not ask "
+        "to save. End consequential multi-step plans with VERIFY_RESULT.\n"
         "- Fewer steps is better. 2-6 steps is typical. More than 8 is almost always "
         "over-decomposed.\n\n"
         f"{_CAPABILITY_DESCRIPTIONS}\n\n"
@@ -207,7 +215,7 @@ class LLMDecomposer:
                 prompt,
                 capability=ModelCapability.REASONING,
                 # Let the ModelRouter select by capability priority (primary:
-                # qwen3.5-397b — fast ~1s, clean JSON). No hardcoded model pin.
+                # lightning — clean JSON live-verified). No hardcoded model pin.
                 max_tokens=600,
                 temperature=0.2,
                 system_prompt=self.SYSTEM_PROMPT,

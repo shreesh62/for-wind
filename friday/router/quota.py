@@ -163,6 +163,19 @@ class _LiveTotals:
                  self._now - 60.0)).fetchone()
         return int(row[0])
 
+    def model_tokens_last_minute(self, spec, model_id):
+        ledger = self._ledger
+        with ledger._lock:
+            row = ledger._conn.execute(
+                "SELECT " + _TOKENS_IN_SUM + " + "
+                + _TOKENS_OUT_SUM + " FROM router_usage"
+                " WHERE provider=? AND model=? AND ts>?",
+                (spec.id,
+                 model_id[:256]
+                 if isinstance(model_id, str) else "",
+                 self._now - 60.0)).fetchone()
+        return int(row[0])
+
     def neurons_used_today(self, spec):
         return self._ledger.neurons_used_today(
             spec, self._now)
@@ -226,7 +239,7 @@ class QuotaSnapshot:
         totals = {"provider_day": 0, "provider_minute": 0,
                   "model_day": 0, "model_minute": 0,
                   "tokens_minute": 0, "model_tokens_day": 0,
-                  "neurons": 0.0}
+                  "model_tokens_minute": 0, "neurons": 0.0}
         day_entry = self._reserved_day.get(
             (provider, self._day(spec)))
         if day_entry:
@@ -240,8 +253,15 @@ class QuotaSnapshot:
         if minute_entry:
             totals["provider_minute"] = minute_entry["count"]
             totals["tokens_minute"] = minute_entry["tokens"]
-            totals["model_minute"] = minute_entry[
-                "models"].get(wanted, 0)
+            _model_minute = minute_entry["models"].get(
+                wanted, (0, 0))
+            if isinstance(_model_minute, (list, tuple)):
+                totals["model_minute"] = _model_minute[0]
+                totals["model_tokens_minute"] = \
+                    _model_minute[1] if len(
+                        _model_minute) > 1 else 0
+            else:  # legacy count-only shape
+                totals["model_minute"] = _model_minute
         return totals
 
     def used_today(self, spec):
@@ -273,13 +293,23 @@ class QuotaSnapshot:
         _counted, tin, tout = self._model_day(spec, model_id)
         return int(tin + tout)
 
-    def model_used_last_minute(self, spec, model_id):
+    def _model_minute(self, spec, model_id):
         entry = self._minute_usage.get(self._provider(spec))
         if not entry:
-            return 0
+            return (0, 0)
         wanted = model_id[:256] \
             if isinstance(model_id, str) else ""
-        return int(entry["models"].get(wanted, 0))
+        value = entry["models"].get(wanted, (0, 0))
+        if isinstance(value, (list, tuple)):
+            return (int(value[0]),
+                    int(value[1]) if len(value) > 1 else 0)
+        return (int(value), 0)  # legacy count-only shape
+
+    def model_used_last_minute(self, spec, model_id):
+        return self._model_minute(spec, model_id)[0]
+
+    def model_tokens_last_minute(self, spec, model_id):
+        return self._model_minute(spec, model_id)[1]
 
     def neurons_used_today(self, spec):
         # Same arithmetic as the live path, over the
@@ -508,7 +538,7 @@ class QuotaLedger:
         totals = {"provider_day": 0, "provider_minute": 0,
                   "model_day": 0, "model_minute": 0,
                   "tokens_minute": 0, "model_tokens_day": 0,
-                  "neurons": 0.0}
+                  "model_tokens_minute": 0, "neurons": 0.0}
         day = day_key(spec.quota.reset_tz, now)
         provider = spec.id if isinstance(spec.id, str) else ""
         wanted_model = model_id[:256] \
@@ -554,6 +584,7 @@ class QuotaLedger:
                 totals["tokens_minute"] += est
                 if model == wanted_model:
                     totals["model_minute"] += 1
+                    totals["model_tokens_minute"] += est
         return totals
 
     def snapshot(self, specs, now=None) -> QuotaSnapshot:
@@ -628,8 +659,10 @@ class QuotaLedger:
                                    "models": {}})
                     minute_entry["count"] += 1
                     minute_entry["tokens"] += est
-                    minute_entry["models"][model] = \
-                        minute_entry["models"].get(model, 0) + 1
+                    _mm = minute_entry["models"].setdefault(
+                        model, [0, 0])
+                    _mm[0] += 1
+                    _mm[1] += est
             for provider, model, day, counted, tin, tout \
                     in day_rows:
                 entry = day_usage.setdefault(
@@ -644,7 +677,7 @@ class QuotaLedger:
                                "models": {}})
                 entry["counted"] += counted
                 entry["tokens"] += tokens
-                entry["models"][model] = counted
+                entry["models"][model] = (counted, tokens)
         return QuotaSnapshot(self, now, day_usage,
                              minute_usage, reserved_day,
                              reserved_minute)
@@ -774,6 +807,18 @@ class QuotaLedger:
                         + reserved["model_minute"] \
                         >= model.rpm:
                     return False, f"per-model rpm {model.rpm} reached"
+            if model.tpm is not None:
+                # Per-model TPM (Gemini seeds carry it while
+                # the provider quota has no tpm): validating
+                # the limit without enforcing it let a model
+                # burn past its free-tier token minute.
+                if totals.model_tokens_last_minute(
+                        spec, model_id) \
+                        + reserved.get(
+                            "model_tokens_minute", 0) \
+                        + max(est_tokens, 1) > model.tpm:
+                    return False, \
+                        f"per-model tpm {model.tpm} would be exceeded"
         if q.neurons_per_day is not None and model is not None:
             est_neurons = (max(est_tokens, 500) / 1000.0
                            * model.neurons_per_1k_in

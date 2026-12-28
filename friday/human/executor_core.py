@@ -648,7 +648,27 @@ _FAILURE_WORDS = ("failed", "failure", "error", "refused",
                   "read-only file", "write protected",
                   "not successful", "unsuccessful",
                   "no success", "without success",
-                  "proof missing", "no proof")
+                  "proof missing", "no proof",
+                  # whole-vision A: negated / inconclusive /
+                  # deferred-effect evidence must never
+                  # serialise beside ok either.  Phrases,
+                  # not bare stems ("still shown" alone can
+                  # be a success report).
+                  "not actually", "not confirmed",
+                  "did not receive", "didn't receive",
+                  "stuck in outbox", "stuck in drafts",
+                  "still in drafts", "still in outbox",
+                  "button greyed", "button grayed",
+                  "wrong one", "wrong folder",
+                  "wrong window", "old version still",
+                  "spinner still", "still spinning",
+                  "login wall", "captcha appeared",
+                  "no response from", "cannot verify",
+                  "can't verify", "could not verify",
+                  "inconclusive", "half the items",
+                  "half done", "will send later",
+                  "will be sent", "sent later",
+                  "delivery pending", "not delivered")
 
 
 @dataclass(frozen=True)

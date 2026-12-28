@@ -335,7 +335,9 @@ def test_seed_demotions_and_toolcall_fast():
     glm = by_id["z-ai/glm-5.3-flash"]
     assert Role.EXECUTOR not in glm.roles
     assert Role.ANSWER not in glm.roles
-    fast = by_id["scaledown/toolcall-fast:free"]
+    # Removed 2026-12-28: live catalogue absent, 404 paid upsell.
+    assert "scaledown/toolcall-fast:free" not in by_id
+    fast = by_id["scaledown/toolcall:free"]
     assert fast.tools_required is True
     assert list(fast.roles) == [Role.EXECUTOR]
     # OpenRouter seeds stay :free only, no Groq anywhere.

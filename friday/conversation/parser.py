@@ -9172,18 +9172,31 @@ def _scoped_negation(clean: str):
     # read-only).  A verb-less rejected phrase and a
     # verb-final replacement are required, so temporal
     # corrections ("kal nahi parso") stay untouched.
+    # Suite24: the same correction with nako/nahin and a
+    # Devanagari rejected/surviving object ("paint nako
+    # नोटपॅड kholo", "mom ko nahi dad ko hi bhejo") fell
+    # through to the bare-nako standalone lane below and
+    # no-opped the corrected goal.  The surviving goal
+    # must still carry its own object and verb, with no
+    # fresh negation inside it.
     _corr2 = re.match(
         r"^(?:sorry[, ]+|arre[, ]+|nahi[, ]+)?"
-        r"(?P<rej>[a-z]+(?:\s+(?:wala|wali|wale))?)"
-        r"\s+nahi\s+(?P<goal>[a-z]+(?:\s+[a-z]+)*?\s+"
-        r"(?:kholo|khol\s+do|chalao|bajao|lagao|bhejo|"
-        r"bhej\s+do|open|play|send|band\s+karo|"
-        r"chalu\s+karo|likho|dikhao|sunao|search\s+karo))$",
+        r"(?P<rej>\S+(?:\s+(?:wala|wali|wale|ko|la|ला|को))?)"
+        r"\s+(?P<neg>nahi|nahin|nako)\s+"
+        r"(?P<goal>\S+(?:\s+\S+)*?\s+"
+        r"(?:kholo|khol\s+do|ughad|chalao|bajao|vajav|"
+        r"lagao|bhejo|bhej\s+do|pathav|open|play|send|"
+        r"band\s+karo|chalu\s+karo|likho|dikhao|sunao|"
+        r"hatao|karo|kar\s+do|search\s+karo))$",
         clean.strip(), re.IGNORECASE)
     if _corr2 and _corr2.group("rej").lower() not in (
-            "kal", "parso", "tomorrow", "aaj", "abhi", "today"):
+            "kal", "parso", "tomorrow", "aaj", "abhi", "today") \
+            and not re.search(
+                r"\b(?:mat|nahi|nahin|nako|don't|do not)\b",
+                _corr2.group("goal").lower()):
         return (_corr2.group("goal").strip(),
-                [_corr2.group("rej").strip() + " nahi"], False)
+                [_corr2.group("rej").strip() + " "
+                 + _corr2.group("neg").lower()], False)
     # Correction prefix (fix96): "no, cancel that and open
     # Settings" / "nahi, woh cancel karo aur Settings kholo" /
     # "yes but open Calculator instead" / "haan lekin pehle

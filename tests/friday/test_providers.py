@@ -74,21 +74,22 @@ class TestNvidiaProvider:
         models = NvidiaProvider.AVAILABLE_MODELS
         vision_models = [m for m in models if ModelCapability.VISION in m.capabilities]
         assert [m.model_id for m in vision_models] == [
-            "meta/llama-3.2-90b-vision-instruct",
-            "microsoft/phi-4-multimodal-instruct"]
+            "qwen/qwen4-35b-a3b",
+            "nvidia/nemotron-3.5-super-vl-120b-a12b"]
 
     def test_models_include_coding(self):
         """Provider exposes coding-capable models."""
         models = NvidiaProvider.AVAILABLE_MODELS
         coding_models = [m for m in models if ModelCapability.CODING in m.capabilities]
         assert [m.model_id for m in coding_models] == [
-            "qwen/qwen3.5-397b-a17b", "openai/gpt-oss-120b"]
+            "nvidia/nemotron-3.5-lightning-30b-a3b",
+            "qwen/qwen4-35b-a3b"]
 
     def test_models_include_embedding(self):
         """Provider exposes embedding model."""
         models = NvidiaProvider.AVAILABLE_MODELS
         embed_models = [m for m in models if ModelCapability.EMBEDDING in m.capabilities]
-        assert [m.model_id for m in embed_models] == ["nvidia/nv-embed-v1"]
+        assert [m.model_id for m in embed_models] == ["nvidia/nemotron-3.5-embed-1b"]
 
     @patch("friday.models.providers.nvidia_provider._post_capped")
     def test_complete_success(self, mock_post):
@@ -176,5 +177,5 @@ class TestRouterWithProviders:
         # Check which models are available for vision
         vision_models = router.get_models_for_capability(ModelCapability.VISION)
         assert [(m.model_id, m.provider) for m in vision_models] == [
-            ("meta/llama-3.2-90b-vision-instruct", "nvidia"),
-            ("microsoft/phi-4-multimodal-instruct", "nvidia")]
+            ("nvidia/nemotron-3.5-super-vl-120b-a12b", "nvidia"),
+            ("qwen/qwen4-35b-a3b", "nvidia")]

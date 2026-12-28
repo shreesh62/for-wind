@@ -3237,28 +3237,50 @@ def _is_secret_key(key: Any) -> bool:
     # Numbered/value/code spellings of the same names, in
     # any stacking order: token2, secret123, apiKeyValue,
     # otp_code, passwordValue2, apiKey2Value. Strip the
-    # decorations iteratively; the remaining stem must
-    # itself be a secret name, so token_count /
-    # password_length metadata keys stay usable.
+    # decorations one at a time and judge every intermediate
+    # stem: batch-stripping "_value" and "_codes" together
+    # skipped the secret stem in my_backup_codes_value
+    # (my_backup_codes -> my_backup) and leaked its value.
+    # A prefixed code-family head (my_recovery_value,
+    # nested_backup_value) is the same container as its
+    # bare head. The remaining stem must itself be a secret
+    # name, so token_count / password_length / *_guide
+    # metadata keys stay usable.
+    _heads = (
+        "otp", "pin", "cvv", "cvc", "totp", "auth",
+        "verification", "security", "access",
+        "login", "recovery", "backup",
+        "two_factor", "factor", "confirmation",
+        "activation", "reset", "restore", "unlock",
+        "door", "garage", "gate", "alarm", "safe",
+        "locker", "entry", "pass")
+
+    def _stem_is_secret(stem: str, decorated: bool) -> bool:
+        # A prefixed head counts only once a value/code
+        # decoration came off: my_recovery_value is a
+        # container, a bare front_door2 device name is not.
+        return stem in _SECRET_KEYS or stem.endswith(
+            _SECRET_KEY_SUFFIXES) or _pii_family_key(stem) \
+            or (stem.endswith("password")
+                and len(stem) > len("password")) \
+            or stem in _heads or (decorated and stem.endswith(
+                tuple("_" + head for head in _heads)))
+
     stem = k
-    for _ in range(4):
+    decorated = False
+    for _ in range(8):
         stripped = _STEM_DIGITS_RE.sub("", stem)
-        for suffix in ("_values", "_value", "_codes", "_code"):
-            if stripped.endswith(suffix):
-                stripped = stripped[:-len(suffix)]
         if stripped == stem:
+            for suffix in ("_values", "_value",
+                           "_codes", "_code"):
+                if stem.endswith(suffix):
+                    stripped = stem[:-len(suffix)]
+                    decorated = True
+                    break
+        if stripped == stem or not stripped:
             break
         stem = stripped
-        if stem in _SECRET_KEYS or stem.endswith(
-                _SECRET_KEY_SUFFIXES) or _pii_family_key(stem) \
-                or stem in (
-                "otp", "pin", "cvv", "cvc", "totp", "auth",
-                "verification", "security", "access",
-                "login", "recovery", "backup",
-                "two_factor", "factor", "confirmation",
-                "activation", "reset", "restore", "unlock",
-                "door", "garage", "gate", "alarm", "safe",
-                "locker", "entry", "pass"):
+        if _stem_is_secret(stem, decorated):
             return True
     return False
 

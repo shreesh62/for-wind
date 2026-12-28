@@ -29,6 +29,7 @@ import base64
 import re
 import subprocess
 import sys
+import unicodedata
 from dataclasses import dataclass
 from typing import Any, Callable, Optional, Tuple
 
@@ -48,6 +49,21 @@ _STATUSES = frozenset((
     "unavailable", "failed"))
 
 
+def _strip_spoof(text: str) -> str:
+    """Drop bidi/invisible format characters.
+
+    A toast is an OS surface the user reads as JARVIS saying
+    something; U+202E and friends can reverse/spoof that
+    text (the shell already refuses such characters in
+    update consent text). Format (Cf), line/paragraph
+    separators and C1 controls never carry meaning here.
+    """
+    return "".join(
+        ch for ch in text
+        if unicodedata.category(ch) not in ("Cf", "Zl", "Zp")
+        and not (0x80 <= ord(ch) <= 0x9F))
+
+
 @dataclass
 class ToastResult:
     status: str
@@ -60,7 +76,8 @@ class ToastResult:
         if not isinstance(self.detail, str):
             self.detail = ""
         from friday.secrets_text import redact
-        self.detail = redact(self.detail[:20000])[:300]
+        self.detail = _strip_spoof(
+            redact(self.detail[:20000]))[:300]
 
     @property
     def submitted(self) -> bool:
@@ -76,7 +93,7 @@ def _clean_text(value: Any, cap: int) -> str:
     from friday.secrets_text import redact
     # Redact a wider window than shown so truncation cannot
     # split a secret and leak its first half.
-    text = redact(value[:20000])
+    text = _strip_spoof(redact(value[:20000]))
     text = "".join(
         ch if (ch >= " " and ch != "\x7f") else " "
         for ch in text)
@@ -231,8 +248,19 @@ class ToastLane:
                 candidate = None
             if isinstance(candidate, str) \
                     and candidate.strip() \
-                    and len(candidate) <= 300:
-                app_id = candidate.strip()
+                    and len(candidate) <= 300 \
+                    and candidate.strip() == _strip_spoof(
+                        candidate.strip()) \
+                    and not any(
+                        ord(ch) < 0x20 or ord(ch) == 0x7F
+                        for ch in candidate.strip()):
+                # A corrupt/secret-shaped app id must not
+                # become the identity a toast is sent under;
+                # fall back to the documented PowerShell
+                # route instead of impersonating/spoofing.
+                from friday.secrets_text import contains_secret
+                if not contains_secret(candidate.strip()):
+                    app_id = candidate.strip()
         if self.backend is None and self.platform != "win32":
             return self._finish(ToastResult(
                 "unavailable",

@@ -126,8 +126,15 @@ class PresenceSnapshot:
         self.title_meeting_hint = _tri(self.title_meeting_hint)
         if self.notification_state not in _NOTIFICATION_STATES:
             self.notification_state = "unknown"
+        if self.notification_state == "fullscreen_d3d":
+            # Positive OS evidence wins over a geometry read
+            # that said False/unknown (the Windows backend
+            # already forced this; an injected/other backend
+            # must not lose it in conversion to deferral).
+            self.fullscreen = True
         known = {"thermal", "fullscreen", "meeting", "input",
-                 "cpu", "power", "mic", "camera"}
+                 "cpu", "power", "mic", "camera",
+                 "notification"}
         self.unavailable = tuple(sorted({
             name for name in (self.unavailable or ())
             if isinstance(name, str) and name in known}))
@@ -264,6 +271,8 @@ class PresenceSnapshot:
             unavailable.discard("meeting")
         if self.user_input_age_s is not None:
             unavailable.discard("input")
+        if self.notification_state != "unknown":
+            unavailable.discard("notification")
         if power_unavailable:
             unavailable.add("power")
         if cpu_unavailable:
@@ -286,6 +295,7 @@ class PresenceSnapshot:
             user_cpu_percent=cpu,
             user_input_recent_s=self.user_input_age_s,
             plugged_in=_tri(plugged_in),
+            notification_state=self.notification_state,
             unavailable=frozenset(unavailable))
 
 
@@ -341,7 +351,7 @@ def probe_presence(backend: Optional[Callable[[], Any]] = None,
         # values unknown. Not "idle", not "absent".
         return PresenceSnapshot(
             unavailable=("input", "fullscreen", "meeting",
-                         "mic", "camera"),
+                         "mic", "camera", "notification"),
             source=f"unavailable:{plat}"[:40],
             sampled_at=sampled_at)
     try:

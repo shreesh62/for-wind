@@ -7486,8 +7486,24 @@ def build_router(ctx, auth) -> APIRouter:
         # answer ("mera password hunter2 hai" used to return
         # verbatim inside a memory_ask reply).  Benign mentions
         # ("password field") are not secret values and pass.
+        # A secret+benign compound still does its benign part:
+        # only the secret-free benign clauses re-enter routing,
+        # aggregated to partial with the secret part refused
+        # (suite24 B, same splitter as the conversation lane).
         from friday.secrets_text import contains_secret as _has_secret
         if _has_secret(text):
+            from friday.conversation.engine import (
+                apply_secret_compound_refusal,
+                split_secret_compound)
+            _benign = split_secret_compound(text)
+            if _benign is not None:
+                _result = _submit_command_inner(
+                    _benign, progress_id)
+                _result = apply_secret_compound_refusal(
+                    _result)
+                _result.setdefault("progress_id",
+                                   progress_id)
+                return _result
             return {"path": "answer", "mode": "answer",
                     "intent": "secret_refused", "routine": "",
                     "args": {}, "task": None, "status": "denied",
@@ -9626,8 +9642,8 @@ def build_router(ctx, auth) -> APIRouter:
                              default=True):
             return {"status": "disabled",
                     "detail": "escalation.enabled is off"}
-        if req.sensitivity.strip().lower() in (
-                "personal", "private") \
+        from friday.escalation import is_personal_sensitivity
+        if is_personal_sensitivity(req.sensitivity) \
                 and req.confirm_personal is not True:
             raise HTTPException(
                 422, "personal escalation needs confirm_personal=true "

@@ -233,7 +233,7 @@ def test_controller_dedicated_dir_not_real(tmp_path, monkeypatch):
     assert sel.is_dedicated_fallback is True
     src = open(os.path.join(
         os.path.dirname(__file__), "..", "..", "friday", "actions",
-        "browser_controller.py")).read()
+        "browser_controller.py"), encoding="utf-8").read()
     assert "navigator, 'webdriver'" not in src
     assert "__playwright" not in src
 
@@ -292,7 +292,8 @@ def test_signin_plan_labels_dedicated():
 def test_no_captcha_click_instruction():
     root = os.path.join(os.path.dirname(__file__), "..", "..")
     src = open(os.path.join(
-        root, "friday", "capabilities", "desktop_agent.py")).read()
+        root, "friday", "capabilities", "desktop_agent.py"),
+        encoding="utf-8").read()
     assert "click on it to try solving" not in src
 
 
