@@ -838,15 +838,23 @@ class MotorExecutor:
                 elif step.kind == "wait":
                     self._sleep_checked(step.wait_ms / 1000.0)
                 elif step.kind == "observe":
-                    if self._reobserve is not None:
-                        fresh = self._fresh_canvas(
-                            step.checkpoint or step.label)
-                        if fresh is not None and \
-                                fresh != self.canvas_rect:
-                            result.corrections.append(
-                                f"canvas moved at "
-                                f"{step.checkpoint!r}; remapped")
-                            self.canvas_rect = fresh
+                    if self._reobserve is None:
+                        # An observe step with no re-observe
+                        # hook observed nothing; counting it
+                        # done would fabricate the correction
+                        # checkpoint the plan relied on.
+                        raise MotorRefusal(
+                            "observe step but no re-observe "
+                            "hook wired; refusing to count an "
+                            "unobserved checkpoint as done")
+                    fresh = self._fresh_canvas(
+                        step.checkpoint or step.label)
+                    if fresh is not None and \
+                            fresh != self.canvas_rect:
+                        result.corrections.append(
+                            f"canvas moved at "
+                            f"{step.checkpoint!r}; remapped")
+                        self.canvas_rect = fresh
                 elif step.kind in ("select_tool", "select_color",
                                    "select_size"):
                     if self._select is None:

@@ -206,6 +206,13 @@ class WebAgent:
         # honestly instead of re-executing.
         landed_unknown_sig = ""
         last_fill_state = ""  # "verified" | "not_landed" | "unknown"
+        # Read-back law: "done" is a model claim, not evidence.
+        # It counts as achieved only after a known-clean
+        # re-observation following an executed action whose
+        # outcome was not unknown.  A first-step done (nothing
+        # acted, nothing read back) is unverified.
+        awaiting_readback = False
+        readback_verified = False
 
         for step in range(self._max_steps):
             try:
@@ -287,7 +294,14 @@ class WebAgent:
                     f"goal state: {text_unknown or url_note}")
                 break
 
-            decision = self._decide(goal, url, title, elements,
+            if awaiting_readback:
+                readback_verified = True
+                awaiting_readback = False
+            # The model is shown elements[:100] (see _decide);
+            # index validation and dispatch use that same
+            # shown set, never the wider observed list.
+            shown_elements = elements[:100]
+            decision = self._decide(goal, url, title, shown_elements,
                                     result.history, last_action_summary)
             if not isinstance(decision, dict):
                 decision = {"action": "stuck",
@@ -321,7 +335,7 @@ class WebAgent:
             # observed: an index that is not on the page, a
             # free-form key chord, or an unknown scroll direction
             # is refused, never executed blind.
-            _indices = [e.get("index") for e in elements
+            _indices = [e.get("index") for e in shown_elements
                         if isinstance(e, dict)]
             if action in ("click", "type") and \
                     _indices.count(decision["index"]) != 1:
@@ -380,7 +394,7 @@ class WebAgent:
                     # Auto-Enter in a message/comment field is
                     # a send the model never chose: stop with
                     # the verified text in place instead.
-                    _el = next((e for e in elements
+                    _el = next((e for e in shown_elements
                                 if isinstance(e, dict) and
                                 e.get("index") ==
                                 decision.get("index")), {})
@@ -409,6 +423,9 @@ class WebAgent:
                                else f"{type(pr).__name__}, not dict")
                         last_action_summary = (
                             f"press Enter failed: {err or 'unknown'}")
+                    awaiting_readback = bool(
+                        _ok(pr) and not landed_unknown(pr)
+                        and signature != landed_unknown_sig)
                     result.history.append(
                         "press: Enter (auto-submit after repeated type)")
                     self._record_step_evidence(evidence, step, url)
@@ -428,6 +445,12 @@ class WebAgent:
                 if not decision.get("why", "").strip():
                     result.stuck_reason = (
                         "done claimed with no reason; not achieved")
+                    break
+                if not readback_verified:
+                    result.achieved = False
+                    result.stuck_reason = (
+                        "done claimed without read-back "
+                        "verification; unverified, not achieved")
                     break
                 result.achieved = True
                 break
@@ -471,7 +494,7 @@ class WebAgent:
                             f"failed: {err or 'unknown'}")
                 elif action == "click":
                     r = self._browser.click_index(
-                        decision.get("index", -1), elements)
+                        decision.get("index", -1), shown_elements)
                     action_result = r
                     if _ok(r):
                         notes = result_notes(r)
@@ -491,7 +514,7 @@ class WebAgent:
                     # landed and its effect is unmeasured; a second
                     # (vision) click could duplicate a send/submit.
                     clicked_el = next(
-                        (e for e in elements
+                        (e for e in shown_elements
                          if isinstance(e, dict)
                          and e.get("index") == decision.get("index")), None)
                     no_op = (_ok(r)
@@ -523,7 +546,7 @@ class WebAgent:
                 elif action == "type":
                     fr = self._browser.fill_index(
                         decision.get("index", -1),
-                        decision.get("text", ""), elements)
+                        decision.get("text", ""), shown_elements)
                     action_result = fr
                     if not _ok(fr):
                         err = (fr.get("error") if isinstance(fr, dict)
@@ -622,6 +645,11 @@ class WebAgent:
             else:
                 last_action_summary += " → page did NOT change"
 
+            awaiting_readback = bool(
+                action_result is not None
+                and _ok(action_result)
+                and not landed_unknown(action_result)
+                and signature != landed_unknown_sig)
             result.steps_taken = step + 1
             self._record_step_evidence(evidence, step, after_url)
 

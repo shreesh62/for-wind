@@ -29,6 +29,9 @@ Nothing here was deployed from the build VM. To switch it on:
 4. `wrangler d1 create jarvis-queue` — copy the printed
    `database_id` into `wrangler.toml` (replacing `REPLACE_ME...`).
 5. `wrangler d1 execute jarvis-queue --remote --file=schema.sql`
+   (existing deployments from before completion acks also run
+   `wrangler d1 execute jarvis-queue --remote --command
+   "ALTER TABLE tasks ADD COLUMN acked_at REAL"` once)
 6. Generate a long random queue secret in JARVIS Settings (it is
    stored in Windows Credential Manager), then set the same value
    on the Worker: `wrangler secret put JARVIS_QUEUE_SECRET`

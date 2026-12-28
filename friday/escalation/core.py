@@ -364,32 +364,30 @@ def service_order(kind: str,
 
 
 # ---------------------------------------------------------------- privacy
-_SECRET_PATTERNS = [
-    (re.compile(r"\b[a-z][a-z0-9+.-]*://[^\s/@:]+:[^\s/@]+@",
-                re.IGNORECASE), "[redacted-url]@"),
-    (re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._\-]{8,}"),
-     "Bearer [redacted]"),
-    (re.compile(r"\beyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{4,}"
-                r"\.[A-Za-z0-9_\-]{4,}\b"), "[redacted-jwt]"),
-    (re.compile(r"(?i)([?&](?:token|api[_-]?key|secret|password|"
-                r"access_token)=)[^&\s]+"), r"\1[redacted]"),
-    (re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END "
-                r"[A-Z ]*PRIVATE KEY-----", re.S), "[redacted-private-key]"),
-    (re.compile(r"\b(?:sk|nvapi|ghp|gho|xox[baprs])[-_][A-Za-z0-9\-_]{8,}\b"),
+# Credential redaction delegates to the canonical
+# friday.secrets_text policy (deep-gaps C): this module's old
+# private pattern list leaked plural/compound labels
+# (passwords/api_keys/ssh_key_data) and leet labels
+# (p455w0rd/t0ken) that the canonical lane already judged,
+# and its label pattern masked benign state words the
+# canonical lane keeps ("password is important").
+# secrets_text imports only friday.re_gate, so the lazy
+# import below cannot cycle back into escalation.
+# What stays local is only what canonical policy does not
+# own: escalation packets also strip email/phone PII, a
+# bare 6-digit code before its label, and credential
+# prefixes glued to other characters (xxxxsk-...), which
+# boundary-based canonical shapes miss.
+_EXTRA_PATTERNS = [
+    (re.compile(r"(?:sk-[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9]{8,}"
+                r"|AKIA[0-9A-Z]{12,}|xox[baprs]-[A-Za-z0-9-]{8,}"
+                r"|nvapi-[A-Za-z0-9_-]{8,}|AIza[0-9A-Za-z_-]{20,}"
+                r"|hf_[A-Za-z0-9]{16,}|glpat-[A-Za-z0-9_-]{12,}"
+                r"|npm_[A-Za-z0-9]{16,}|pypi-[A-Za-z0-9_-]{16,}"
+                r"|xai-[A-Za-z0-9]{16,}|pplx-[A-Za-z0-9]{16,}"
+                r"|dop_v1_[a-f0-9]{32,}|shpat_[a-f0-9]{16,}"
+                r"|sq0atp-[A-Za-z0-9_-]{16,}|ya29\.[A-Za-z0-9_-]{16,})"),
      "[redacted-key]"),
-    (re.compile(r"\bAKIA[0-9A-Z]{16}\b"), "[redacted-key]"),
-    (re.compile(r"(?i)\b(password|passwd|otp|pin|cvv|secret|api[_ ]?key|"
-                r"access[_ ]?token|client[_ ]?secret|auth[_ ]?token|"
-                r"refresh[_ ]?token|session[_ ]?id|cookie)\b\s*(?:is|hai|[:=])\s*\S+"),
-     r"\1=[redacted]"),
-    (re.compile(r"(?i)\b(?:clientSecret|authToken|accessToken|"
-                r"refreshToken|apiKey|sessionId)\s*[:=]\s*\S+"),
-     "[redacted]"),
-    (re.compile(r"\b(?:github_pat|AIza|xai|sk-ant|sk-proj)[-_]"
-                r"[A-Za-z0-9_\-]{8,}\b"), "[redacted-key]"),
-    (re.compile(r"\bAIza[A-Za-z0-9_\-]{20,}\b"), "[redacted-key]"),
-    (re.compile(r"\b\d{4}[\s-]?\d{4}[\s-]?\d{4}[\s-]?\d{4}\b"),
-     "[redacted-card]"),
     (re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b"),
      "[redacted-email]"),
     (re.compile(r"(?<!\d)(?:\+?\d{1,3}[\s-]?)?\d{10}(?!\d)"),
@@ -397,6 +395,8 @@ _SECRET_PATTERNS = [
     (re.compile(r"(?i)\b\d{6}\b(?=\s*(?:is your|otp|code))"),
      "[redacted-code]"),
 ]
+# Back-compat name: the extra (non-canonical) patterns only.
+_SECRET_PATTERNS = _EXTRA_PATTERNS
 _FORBIDDEN_WORDS = ()  # redacted forms are safe to send
 
 
@@ -407,8 +407,9 @@ _SECRET_KEY_PARTS = ("password", "passwd", "secret", "token", "api_key",
 
 
 def _is_secret_key(key: Any) -> bool:
-    from friday.secrets_text import secret_key_by_parts
-    return secret_key_by_parts(key, _SECRET_KEY_PARTS)
+    from friday.secrets_text import is_secret_key, secret_key_by_parts
+    return is_secret_key(key) or secret_key_by_parts(
+        key, _SECRET_KEY_PARTS)
 
 
 def redact(text: str) -> str:
@@ -417,9 +418,15 @@ def redact(text: str) -> str:
     # Redact BEFORE truncating (bounded window past the cap):
     # truncating first cuts a secret token straddling the cap in
     # half and leaks the prefix no pattern recognises.
+    # Local email/phone/glued extras first (their
+    # [redacted-key]/[redacted-email] placeholders are the
+    # established packet spelling), then canonical
+    # credential policy for everything else.
+    from friday.secrets_text import redact as _canonical_redact
     out = text[:200000 + 1024]
-    for pattern, repl in _SECRET_PATTERNS:
+    for pattern, repl in _EXTRA_PATTERNS:
         out = pattern.sub(repl, out)
+    out = _canonical_redact(out)
     out = out[:200000]
     if len(text) > 200000 and out and not out[-1].isspace():
         tail = out.rsplit(None, 1)[-1]
@@ -443,7 +450,13 @@ def leak_scan(text: str,
     if isinstance(forbidden, (list, tuple, set, frozenset)) \
             and len(forbidden) > 100:
         return ["forbidden list too large to scan fully"]
-    for pattern, _ in _SECRET_PATTERNS:
+    # Same canonical judgement redact() delegates to, so a
+    # plural/compound/leet label leak_scan once missed is
+    # flagged here and a benign frame redact() kept is not.
+    from friday.secrets_text import contains_secret
+    if contains_secret(text):
+        leaks.append("secret-like pattern: canonical")
+    for pattern, _ in _EXTRA_PATTERNS:
         for match in pattern.finditer(text):
             match = match.group(0)
             token = match if isinstance(match, str) else match[0]

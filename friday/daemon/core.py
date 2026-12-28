@@ -1298,6 +1298,154 @@ class JarvisDaemon:
         out["revalidation_notified"] = notified
         return out
 
+    # Panel task outcome taxonomy for cloud settle: only a
+    # terminal panel status settles the queue lease.
+    # queued/running/waiting_approval are NOT done -- the
+    # lease is renewed with the panel task id persisted, and
+    # later ticks poll that panel task instead of letting
+    # the lease reclaim into a duplicate submit.
+    _PANEL_SUCCESS = ("done", "completed", "succeeded",
+                      "success", "finished", "complete")
+    _PANEL_FAILURE = ("denied", "killed", "error", "failed",
+                      "unverified", "interrupted", "cancelled",
+                      "canceled", "timeout", "timed_out",
+                      "expired", "rejected", "declined",
+                      "stopped", "halted", "aborted",
+                      "terminated", "errored", "failure",
+                      "crashed")
+    _PANEL_NONTERMINAL = ("queued", "running",
+                          "waiting_approval",
+                          "awaiting_approval",
+                          "needs_approval", "paused", "blocked",
+                          "cancelling", "pending", "created",
+                          "started", "in_progress", "processing")
+
+    @staticmethod
+    def _queue_settle(queue, method, key, value, token,
+                      panel_task_id):
+        """queue.complete/fail with lease proof when the
+        queue accepts it (real LocalQueue does; minimal
+        fakes keep their old two-argument shape)."""
+        fn = getattr(queue, method)
+        kwargs = {}
+        try:
+            import inspect
+            params = inspect.signature(fn).parameters
+            variadic = any(
+                p.kind == inspect.Parameter.VAR_KEYWORD
+                for p in params.values())
+        except (TypeError, ValueError):
+            params, variadic = {}, True
+        if token and (variadic or "claim_token" in params):
+            kwargs["claim_token"] = token
+        if panel_task_id and (variadic
+                              or "panel_task_id" in params):
+            kwargs["panel_task_id"] = panel_task_id
+        return fn(key, value, **kwargs)
+
+    def _settle_panel_outcome(self, queue, key, goal, token,
+                              panel_task_id, status, result):
+        """Settle or renew one claimed lease from a panel
+        outcome. Returns the claimed-entry dict."""
+        if _explicit_failure({"status": status,
+                              "result": result}) \
+                and status in self._PANEL_SUCCESS:
+            status = "error"
+        try:
+            settle = None
+            if status in self._PANEL_FAILURE:
+                settle = self._queue_settle(
+                    queue, "fail", key,
+                    _safe_text(result or status, cap=500),
+                    token, panel_task_id)
+            elif status in self._PANEL_SUCCESS:
+                settle = self._queue_settle(
+                    queue, "complete", key,
+                    {"task_id": panel_task_id,
+                     "status": status, "result": result},
+                    token, panel_task_id)
+            elif status in self._PANEL_NONTERMINAL:
+                renew = getattr(queue, "renew_claim", None)
+                if callable(renew):
+                    renewed = renew(
+                        key, claim_token=token or None,
+                        panel_task_id=panel_task_id or None)
+                    if renewed is False:
+                        raise RuntimeError(
+                            "queue lease renew refused")
+                # No renew support: lease reclaim is the
+                # fallback, never a fabricated completion.
+            else:
+                # Unknown outcome is never a completed lease.
+                settle = self._queue_settle(
+                    queue, "fail", key,
+                    _safe_text(
+                        f"unknown submit status {status!r}",
+                        cap=200), token, panel_task_id)
+            if _explicit_failure(settle):
+                raise RuntimeError(
+                    "queue settle reported refusal")
+        except Exception as exc:  # noqa: BLE001
+            self._note_error("cloud queue settle", exc)
+            return {"goal": _safe_text(goal),
+                    "status": "settle_error",
+                    "error": _safe_text(
+                        f"{type(exc).__name__}: {exc}", cap=500)}
+        return {"goal": _safe_text(goal),
+                "status": _safe_text(status, cap=80)}
+
+    def _poll_executing_cloud(self, queue) -> list:
+        """Settle/renew executing leases from their persisted
+        panel task. A missing panel task renews (never
+        resubmits): the work may have finished while this
+        process was down, and TTL expiry is the honest end."""
+        poll = getattr(queue, "executing_claims", None)
+        if not callable(poll):
+            return []
+        try:
+            rows = poll()
+        except Exception as exc:  # noqa: BLE001
+            self._note_error("cloud queue poll", exc)
+            return []
+        if not isinstance(rows, (list, tuple)):
+            return []
+        tasks = getattr(self.panel, "tasks", None)
+        out = []
+        for queued in list(rows)[:100]:
+            panel_task_id = getattr(
+                queued, "panel_task_id", "") or ""
+            if not panel_task_id:
+                continue  # legacy lease: reclaim path owns it
+            key = getattr(queued, "idempotency_key", "")
+            goal = getattr(queued, "goal", "")
+            token = getattr(queued, "claim_token", "") or None
+            panel_task = tasks.get(panel_task_id) \
+                if isinstance(tasks, dict) else None
+            if panel_task is None:
+                entry = self._settle_panel_outcome(
+                    queue, key, goal, token, panel_task_id,
+                    "running", None)
+                if entry["status"] == "running":
+                    entry["status"] = "awaiting_panel_task"
+                out.append(entry)
+                continue
+            if isinstance(panel_task, dict):
+                status = panel_task.get("status", "")
+                result = panel_task.get("result")
+                failed = _explicit_failure(panel_task)
+            else:
+                status = getattr(panel_task, "status", "")
+                result = getattr(panel_task, "result", None)
+                failed = _explicit_failure(
+                    {"status": status, "result": result})
+            if failed and status in self._PANEL_SUCCESS:
+                status = "error"
+            out.append(self._settle_panel_outcome(
+                queue, key, goal, token, panel_task_id,
+                status if isinstance(status, str) else "",
+                result))
+        return out
+
     def _claim_cloud_tasks(self, queue) -> list:
         panel = self.panel
         submit = getattr(getattr(panel, "conversation", None),
@@ -1305,6 +1453,9 @@ class JarvisDaemon:
         claimed = []
         if queue is None or submit is None:
             return claimed
+        # Persisted panel tasks settle/renew first; claiming
+        # new work must not starve or duplicate them.
+        claimed.extend(self._poll_executing_cloud(queue))
         rows = queue.claim_ready_gui(allow_local=False)
         if not isinstance(rows, (list, tuple)):
             raise TypeError("claim_ready_gui did not return a list")
@@ -1312,6 +1463,7 @@ class JarvisDaemon:
         for queued in list(rows)[:100]:
             goal = getattr(queued, "goal", "")
             key = getattr(queued, "idempotency_key", "")
+            token = getattr(queued, "claim_token", "") or None
             if key and key in seen_keys:
                 # Duplicate delivery of one lease submits once.
                 claimed.append({"goal": _safe_text(goal),
@@ -1334,7 +1486,9 @@ class JarvisDaemon:
                 # Per-task isolation: one bad submission must
                 # not strand every other claimed task.
                 try:
-                    queue.fail(key, exc_note(exc))
+                    self._queue_settle(
+                        queue, "fail", key, exc_note(exc),
+                        token, None)
                 except Exception as fail_exc:  # noqa: BLE001
                     self._note_error("cloud queue fail", fail_exc)
                 claimed.append({
@@ -1343,42 +1497,20 @@ class JarvisDaemon:
                         f"{type(exc).__name__}: {exc}", cap=500)})
                 continue
             status = task.get("status", "queued")
-            if _explicit_failure(task):
-                # ok:False/error beside "completed" is not a
-                # completed lease.
+            if _explicit_failure(task) and status in (
+                    self._PANEL_SUCCESS
+                    + self._PANEL_NONTERMINAL):
+                # ok:False/error beside a live/completed
+                # status is not that status.
                 status = "error"
-            try:
-                settle = None
-                if status in ("denied", "killed", "error"):
-                    settle = queue.fail(key, _safe_text(
-                        task.get("result") or status, cap=500))
-                elif status == "waiting_approval":
-                    pass  # lease reclaims if approval never comes
-                elif status not in ("queued", "running",
-                                    "completed", "done"):
-                    # Unknown outcome is never a completed lease.
-                    settle = queue.fail(key, _safe_text(
-                        f"unknown submit status {status!r}",
-                        cap=200))
-                else:
-                    settle = queue.complete(
-                        key,
-                        {"task_id": task.get("id"),
-                         "status": status,
-                         "result": task.get("result")})
-                if _explicit_failure(settle):
-                    raise RuntimeError(
-                        "queue settle reported refusal")
-            except Exception as exc:  # noqa: BLE001
-                self._note_error("cloud queue settle", exc)
-                claimed.append({
-                    "goal": _safe_text(goal),
-                    "status": "settle_error",
-                    "error": _safe_text(
-                        f"{type(exc).__name__}: {exc}", cap=500)})
-                continue
-            claimed.append({"goal": _safe_text(goal),
-                            "status": _safe_text(status, cap=80)})
+            panel_task_id = task.get("id")
+            if not isinstance(panel_task_id, str) \
+                    or len(panel_task_id) > 128:
+                panel_task_id = None
+            claimed.append(self._settle_panel_outcome(
+                queue, key, goal, token, panel_task_id,
+                status if isinstance(status, str) else "",
+                task.get("result")))
         if len(rows) > 100:
             claimed.append({"status": "truncated",
                             "skipped": len(rows) - 100})

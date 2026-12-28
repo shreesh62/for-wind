@@ -19,7 +19,7 @@ import threading
 from typing import Any
 
 # label + value forms: password is X, otp: 123456, api key = ...
-_LABEL = (r"(?:passwords?|passwds?|pwd|passcode|pass[ _-]code|"
+_LABEL = (r"(?:passwords?|passwds?|pwd|passcodes?|pass[ _-]codes?|"
           # Separator-spelled / heavier leet labels and
           # pin-number / account-number frames (crazy267):
           # pass-word, pa55word, p@55w0rd, o7p and pin-no
@@ -30,7 +30,10 @@ _LABEL = (r"(?:passwords?|passwds?|pwd|passcode|pass[ _-]code|"
           # Leet-obfuscated labels (crazy249): p@ssword /
           # passw0rd / p4ssword / 0tp state the same value;
           # benign following words still filter as usual.
+          # Deep-gaps C: heavier leet p455w0rd / t0ken /
+          # s3cret / api_k3y likewise, benign guards intact.
           r"p[@4]ssword|passw0rd|0tp|"
+          r"p455w0rds?|t0kens?|s3crets?|api[ _-]?k3ys?|"
           # Translated labels (crazy129): Hindi/Marathi OTP and
           # secret/verification-code names carry the same value
           # as their English forms; a Devanagari label must not
@@ -45,12 +48,18 @@ _LABEL = (r"(?:passwords?|passwds?|pwd|passcode|pass[ _-]code|"
           # "secret key <value>": the label is the
           # two-word noun; matching bare "secret" masked the
           # word "key" and left the value visible in redact().
-          r"(?:secret|security)[ _-]?answer|"
-          r"pass[ _-]?phrase|"
-          r"secrets?(?:\s+(?:key|token|code))?|"
-          r"(?:client|api|app)[ _-]?secret|"
-          r"api[ _-]?key|access[ _-]?token|"
-          r"auth[ _-]?token|bearer|private[ _-]?key|seed phrase|"
+          r"(?:secret|security)[ _-]?answers?|"
+          r"pass[ _-]?phrases?|"
+          # Plural/compound labels (deep-gaps C): "api keys",
+          # "secret keys", "private keys", "ssh_key_data"
+          # state values exactly like their singular forms;
+          # matching the singular head masked "keys"/"s"
+          # and left the value visible.
+          r"secrets?(?:[ _-]+(?:keys?|tokens?|codes?))?|"
+          r"(?:client|api|app)[ _-]?secrets?|"
+          r"api[ _-]?keys?|access[ _-]?tokens?|"
+          r"auth[ _-]?tokens?|bearer|private[ _-]?keys?|"
+          r"ssh[ _-]?keys?(?:[ _-]?data)?|seed phrase|"
           r"mnemonic phrase|recovery phrase|passphrase|"
           # One-time codes under their other everyday names:
           # "auth code 998877", "verification code: 123456",
@@ -450,6 +459,7 @@ _DIGIT_RE = re.compile(r"[0-9]")
 _LABEL_GATE = (
     "pass", "pwd", "pin", "otp", "one-time", "one time",
     "p@ss", "p4ss", "passw0", "0tp", "pa55", "p@55", "o7p",
+    "p455", "t0ken", "s3cret", "k3y", "ssh",
     "khata", "आधार", "पास",
     "\u092a\u093e\u0938\u0935\u0930\u094d\u0921",
     "secret", "security", "api", "access", "auth",
@@ -730,7 +740,8 @@ _NUMERIC_CODE_LABELS = {"pin", "mpin", "otp", "cvv", "cvc", "passcode",
                         "cardverificationvalue", "atmpin"}
 
 
-_BARE_NOUN_LABELS = ("token", "session", "cookie", "credential")
+_BARE_NOUN_LABELS = ("token", "t0ken", "session", "cookie",
+                     "credential")
 
 
 def _is_hostname_label(text: str, label_start: int,
@@ -1405,8 +1416,9 @@ _LETTER_SPACED_VALUE = re.compile(
     r"(?P<val>(?:[A-Za-z0-9] ){7,}[A-Za-z0-9])\b")
 _UNDERSCORE_LABEL_VALUE = re.compile(
     r"(?i)(?<![A-Za-z0-9_])"
-    r"(?:secret_key|api_key|access_token|auth_token|"
-    r"private_key|refresh_token|session_token)"
+    r"(?:secret_keys?|api_keys?|access_tokens?|auth_tokens?|"
+    r"private_keys?|refresh_tokens?|session_tokens?|"
+    r"ssh_keys?(?:_data)?|passwords|tokens)"
     r"\s*[:=]?\s*(?P<val>[^\s,;'\"]{4,})")
 # Qualified spelled/morse values (crazy288): an explicit
 # "spaced"/"morse" qualifier makes a short single-char run
@@ -1492,8 +1504,11 @@ def _spaced_and_underscore_value_spans(text: str):
             continue
         spans.append((m.start("first"), m.end("val")))
     for m in _UNDERSCORE_LABEL_VALUE.finditer(text):
-        if m.group("val").lower().strip(",.;:") in \
-                _BENIGN_VALUES:
+        # "_count"/"_policy" tails are metadata naming the
+        # label (api_key_count), not a stated value.
+        if m.group("val").lower().strip("_-.,;:") in \
+                _BENIGN_VALUES or m.group("val").lower() \
+                .strip("_-.,;:") in _ASSIGN_METADATA:
             continue
         spans.append((m.start("val"), m.end("val")))
     return spans
@@ -1525,7 +1540,9 @@ _ASSIGN_LABELS = (
     "securityanswer", "secretanswer", "sshkey", "gpgkey",
     "pgpkey")
 _ASSIGN_TAILS = {
-    "", "value", "hash", "key", "code", "id", "header", "s",
+    "", "value", "hash", "key", "keys", "code", "codes", "id",
+    "header", "s", "tokens", "passwords", "secrets",
+    "credentials", "cookies", "sessions",
     "data", "text", "string", "material"}
 # Precompiled (crazy104): _compound_secret_key/_is_secret_key
 # run per dict key on payload scans; literal re.* calls
@@ -1555,13 +1572,20 @@ def _compound_secret_key(key: str) -> bool:
     compact = "".join(segments)
     if compact in ("auth", "bearer", "jwt", "signature", "sig"):
         return True
-    for label in _ASSIGN_LABELS:
-        idx = compact.find(label)
-        while idx >= 0:
-            tail = compact[idx + len(label):]
-            if tail in _ASSIGN_TAILS or tail.isdigit():
-                return True
-            idx = compact.find(label, idx + 1)
+    # Leet-folded spelling is the same key name (p455w0rd,
+    # t0ken, s3cret, api_k3y): judge the folded compact too,
+    # metadata tails above still stay usable.
+    folded = compact.translate(str.maketrans(
+        {"0": "o", "1": "i", "3": "e", "4": "a", "5": "s",
+         "7": "t", "@": "a", "$": "s"}))
+    for candidate in {compact, folded}:
+        for label in _ASSIGN_LABELS:
+            idx = candidate.find(label)
+            while idx >= 0:
+                tail = candidate[idx + len(label):]
+                if tail in _ASSIGN_TAILS or tail.isdigit():
+                    return True
+                idx = candidate.find(label, idx + 1)
     return False
 
 
@@ -3113,6 +3137,20 @@ def _is_secret_key(key: Any) -> bool:
     return False
 
 
+def is_secret_key(key: Any) -> bool:
+    """Canonical secret-key judgement for object lanes:
+    the exact/stem names (_is_secret_key) OR the plural/
+    compound names (_compound_secret_key: passwords,
+    tokens, api_keys, ssh_key_data, apiKeys).  Either lane
+    alone leaked the other's spellings in redact_obj /
+    payload_has_secret (deep-gaps C).  Metadata tails
+    (token_count, api_key_count) stay usable in both."""
+    if isinstance(key, (bytes, bytearray)):
+        key = bytes(key).decode("utf-8", "replace")
+    return _is_secret_key(key) or _compound_secret_key(
+        key if isinstance(key, str) else "")
+
+
 _MAX_OBJ_DEPTH = 32
 
 
@@ -3149,9 +3187,8 @@ def redact_obj(obj: Any, _depth: int = 0, _seen=None) -> Any:
                 # carrying an actual secret shape (sk-...,
                 # password=<value>) still redacts as text.
                 _label_key = bool(re.fullmatch(
-                    r"[A-Za-z][A-Za-z0-9_-]*", k)) and (
-                    _is_secret_key(k)
-                    or _compound_secret_key(k))
+                    r"[A-Za-z][A-Za-z0-9_-]*", k)) and \
+                    is_secret_key(k)
                 safe_key = k if _label_key else (
                     redact(k) if contains_secret(k) else k)
             elif isinstance(k, (bytes, bytearray)):
@@ -3186,7 +3223,7 @@ def redact_obj(obj: Any, _depth: int = 0, _seen=None) -> Any:
                         safe_key = candidate
                         break
                     suffix += 1
-            if _is_secret_key(k):
+            if is_secret_key(k):
                 out[safe_key] = "[redacted]"
             else:
                 out[safe_key] = redact_obj(v, _depth + 1, seen)
@@ -3221,12 +3258,11 @@ def payload_has_secret(obj: Any, _depth: int = 0,
             return False
         seen = seen | {id(obj)}
         return any(
-            (_is_secret_key(k) and bool(v))
+            (is_secret_key(k) and bool(v))
             or (isinstance(k, str) and contains_secret(k)
                 and not (re.fullmatch(
                     r"[A-Za-z][A-Za-z0-9_-]*", k)
-                    and (_is_secret_key(k)
-                         or _compound_secret_key(k))))
+                    and is_secret_key(k)))
             or (isinstance(k, (bytes, bytearray))
                 and contains_secret(
                     bytes(k).decode("utf-8", "replace")))

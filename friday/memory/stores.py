@@ -194,6 +194,62 @@ class JSONFileStore(MemoryStore):
         entry.timestamp = prepared.timestamp
         return prepared.entry_id
 
+    def store_many(self, entries) -> List[str]:
+        """Store a batch with ONE whole-file save.
+
+        Durability is identical to store(): every entry is
+        prepared/validated before any mutation, the batch
+        lands in a single atomic save, and a failed save
+        rolls memory back to disk truth.  No debounce: a
+        returned id is on disk, exactly as store() promises.
+        (deep-gaps-d: N store() calls rewrote the whole
+        file N times.)  Duplicate ids within the batch:
+        last wins, one row per id, as sequential store()
+        would leave it.
+        """
+        prepared = [self._prepare(e) for e in entries]
+        if self._max_entries == 0:
+            return ["" for _ in prepared]
+        if not prepared:
+            return []
+        with self._lock:
+            self._refresh_locked()
+            existing = {e.entry_id for e in self._entries}
+            now = time.time()
+            for row in prepared:
+                if not row.entry_id:
+                    row.entry_id = str(uuid.uuid4())[:8]
+                    while row.entry_id in existing:
+                        row.entry_id = str(uuid.uuid4())[:8]
+                existing.add(row.entry_id)
+                if not row.timestamp:
+                    row.timestamp = now
+            batch_ids = {row.entry_id for row in prepared}
+            snapshot = self._entries
+            kept = [e for e in snapshot
+                    if e.entry_id not in batch_ids]
+            # Last wins within the batch, at its last position.
+            seen = set()
+            rows = []
+            for row in reversed(prepared):
+                if row.entry_id in seen:
+                    continue
+                seen.add(row.entry_id)
+                rows.append(row)
+            self._entries = kept + list(reversed(rows))
+            if len(self._entries) > self._max_entries:
+                self._entries = \
+                    self._entries[-self._max_entries:]
+            try:
+                self._save()
+            except BaseException:
+                self._entries = snapshot
+                raise
+        for entry, row in zip(entries, prepared):
+            entry.entry_id = row.entry_id
+            entry.timestamp = row.timestamp
+        return [row.entry_id for row in prepared]
+
     def update(self, entry: MemoryEntry) -> bool:
         """Replace the stored row with this id, in place.
 

@@ -240,12 +240,21 @@ def capability_registry(profile: Any = None,
         and p.get("id")))
     wiring = wiring if isinstance(wiring, dict) else {}
     surface_attached = surface_attached is True
-    # A supplied profile with its toggle off (or unreadable)
-    # is not ready, surface or not; no profile supplied keeps
-    # the wiring-only reading.
+    # Kill switch tripped (any spelling the wiring layer
+    # uses): nothing that acts is ready, whatever toggles,
+    # surface or models say.  Only an exact True trips it;
+    # corrupt values are handled by the kill layer itself,
+    # which reports tripped/unknown explicitly.
+    kill_tripped = any(wiring.get(k) is True for k in (
+        "kill_tripped", "killed", "kill_switch_tripped",
+        "kill_switch"))
+    # Toggle-gated capabilities need a profile whose toggle
+    # is proven on: no profile (or an unreadable one) is not
+    # ready, surface or not.  Wiring-only facts (memory local
+    # by design, a keyed model) keep their own reading.
     def _toggle_ready(name):
-        return not profile_supplied or (
-            not toggles_error and toggles.get(name) is True)
+        return profile_supplied and not toggles_error \
+            and toggles.get(name) is True
 
     ready_map = {
         "browser": surface_attached and _toggle_ready("browser"),
@@ -279,11 +288,14 @@ def capability_registry(profile: Any = None,
                 "cli", "gui", "background",
                 "sanctioned CLI handoff")),
         "self_repair": wiring.get("repair") is True,
-        "background": surface_attached,
+        "background": surface_attached and profile_supplied
+        and not toggles_error,
         "realtime": surface_attached
         and _toggle_ready("system_control"),
         "cloud_queue": wiring.get("cloud_configured") is True,
     }
+    if kill_tripped:
+        ready_map = {k: False for k in ready_map}
     capabilities = [{**c, "ready": ready_map.get(c["id"], False)}
                     for c in CAPABILITIES]
     return {
@@ -300,7 +312,10 @@ def capability_registry(profile: Any = None,
         "toggles_error": toggles_error,
         "surface_attached": surface_attached,
         "model_providers_ready": keyed,
+        "kill_tripped": kill_tripped,
         "honest_state": (
+            "kill switch tripped; nothing acts until it is reset"
+            if kill_tripped else
             "desktop surface attached" if surface_attached else
             "no desktop surface attached on this machine yet; "
             "laptop actions queue honestly"),
@@ -310,7 +325,8 @@ def capability_registry(profile: Any = None,
 def decide(text: str, *, profile: Any = None, memory: Any = None,
            router_providers: Optional[List[dict]] = None,
            surface_attached: bool = False,
-           now: Optional[float] = None) -> Decision:
+           now: Optional[float] = None,
+           wiring: Optional[dict] = None) -> Decision:
     """Speak vs act. Answering is the default for questions about
     JARVIS itself, time, greetings and memory; acting is for tasks
     that change or fetch something on the laptop/web."""
@@ -336,6 +352,32 @@ def decide(text: str, *, profile: Any = None, memory: Any = None,
     name = _safe_name(
         getattr(profile, "assistant_name", "Jarvis"), "Jarvis")
     user = _safe_name(getattr(profile, "user_name", ""))
+    # How-to questions ask for instructions, not execution:
+    # "how do I open chrome?" / "how to send an email" must
+    # answer, never act, however many action verbs they name.
+    # An explicit delegation ("do it for me", "just open it")
+    # in the same command is still an order.
+    if re.match(
+            r"^(how (do|can|could|should|to)\b|"
+            r"what(?:'s| is) the way to\b|"
+            r"(explain|tell me|show me) how\b|"
+            r"kaise\b.*\?|kasa\b.*\?)", low) and not re.search(
+            r"\b(for me|do it|just do|go ahead|please do)\b",
+            low):
+        return Decision("answer", "question", "",
+                        "how-to question: answer with "
+                        "instructions, do not act")
+    # "remember ..." is a memory WRITE, not recall: it must
+    # never route to the memory_self answer (or a laptop
+    # task).  Recall shapes ("do you remember", "remember
+    # when...?") stay questions below.
+    if re.match(r"^(remember|yaad rakho|yaad rakhna|"
+                r"lakshat thev)\b", low) and not re.match(
+            r"^remember (when|what|if|whether)\b", low) \
+            and not low.endswith("?"):
+        return Decision("act", "memory_remember", "",
+                        "memory-write intent: store the fact, "
+                        "not recall and not a laptop task")
     # An explicit laptop action wins over a greeting/thanks/identity
     # phrase riding along in the same command ("thanks, open chrome").
     if _ACT_HINTS.search(low):
@@ -346,7 +388,8 @@ def decide(text: str, *, profile: Any = None, memory: Any = None,
             return Decision(
                 "answer", intent,
                 _answer(intent, name, user, profile, memory,
-                        router_providers, surface_attached, now),
+                        router_providers, surface_attached, now,
+                        wiring),
                 "question JARVIS can answer directly; no laptop "
                 "action needed")
     if (low.endswith("?") or _QUESTION_MARKERS.search(low)) \
@@ -362,8 +405,9 @@ def decide(text: str, *, profile: Any = None, memory: Any = None,
 
 
 def _answer(intent, name, user, profile, memory, providers,
-            surface_attached, now) -> str:
-    reg = capability_registry(profile, providers, surface_attached)
+            surface_attached, now, wiring=None) -> str:
+    reg = capability_registry(profile, providers, surface_attached,
+                              wiring=wiring)
     if intent == "greeting":
         return (f"Hello{', ' + user if user and user != 'default' else ''}. "
                 f"I'm {name}. Ask me something, or tell me a task "
@@ -378,6 +422,9 @@ def _answer(intent, name, user, profile, memory, providers,
         # capability as "I can" while its toggle/surface/model
         # is absent fabricates readiness.
         lines = []
+        if reg.get("kill_tripped"):
+            lines.append("Kill switch is tripped: nothing "
+                         "below is ready until it is reset.")
         for c in reg["capabilities"]:
             state = "ready" if c.get("ready") is True \
                 else "not ready yet"

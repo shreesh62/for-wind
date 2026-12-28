@@ -134,12 +134,19 @@ def _strip_secrets(obj: Any, _depth: int = 0) -> Any:
         return "[redacted]"
     if isinstance(obj, dict):
         def _secret_key(k) -> bool:
-            # Shared spelling rules (leet, userPass,
-            # database_url): a second weaker copy here leaked
-            # exactly the keys dependencies.py already knew.
+            # Canonical spelling rules (deep-gaps C): plural/
+            # compound/leet keys (passwords, api_keys,
+            # ssh_key_data, p455w0rd) strip exactly as
+            # redact_obj/payload_has_secret judge them.  The
+            # old dependencies.py route dragged FastAPI into
+            # profile export/backup and, where that import
+            # failed, dropped every key instead of judging.
             try:
-                from friday.api.dependencies import secret_key_name
-                if secret_key_name(k):
+                from friday.secrets_text import (
+                    contains_secret, is_secret_key)
+                if is_secret_key(k):
+                    return True
+                if isinstance(k, str) and contains_secret(k):
                     return True
             except Exception as exc:  # noqa: BLE001
                 # A failed secret check must not export the
@@ -148,10 +155,6 @@ def _strip_secrets(obj: Any, _depth: int = 0) -> Any:
                     "secret-key check failed (%s); "
                     "treating key as secret", exc_note(exc))
                 return True
-            if isinstance(k, str):
-                from friday.secrets_text import contains_secret
-                if contains_secret(k):
-                    return True
             # Tokenised incl. CamelCase/kebab (sessionId,
             # api-key, signingKey, verificationCode): strong
             # tokens and secret pairs, author/pinned innocent.
@@ -208,9 +211,11 @@ def _strip_secrets(obj: Any, _depth: int = 0) -> Any:
                 for v in obj[:512]]
     if isinstance(obj, str):
         try:
+            # Escalation redact delegates to canonical
+            # secrets_text plus email/phone/glued extras;
+            # no FastAPI-bearing dependencies import here.
             from friday.escalation.core import redact
-            from friday.api.dependencies import mask_glued_secrets
-            return mask_glued_secrets(redact(obj))
+            return redact(obj)
         except Exception:
             # Fail closed: an unredactable string never exports
             # verbatim on the hope it was innocent.

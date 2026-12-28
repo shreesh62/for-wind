@@ -287,6 +287,10 @@ def _is_claim_name(name, claims, exempt=()):
                for pair in zip(tokens, tokens[1:]))
 
 
+_PARAM_CLAIM_BUDGET = 20000
+_PARAM_CLAIM_MAX_DEPTH = 100
+
+
 def _param_claim(params, claims, depth=0, exempt=()):
     """Claim key anywhere in nested parameters metadata.
 
@@ -295,24 +299,32 @@ def _param_claim(params, claims, depth=0, exempt=()):
     parameters never release a legacy gate, so they are
     not bricked there; the human lane passes no exemption
     and refuses them.
+
+    Iterative with a node/depth budget: recursion depth was
+    both a crash vector and an evasion (a claim nested past
+    the old depth cap read as no claim).  Overflow refuses
+    as a claim -- metadata too deep/wide to inspect cannot
+    prove it carries no gate claim.
     """
-    if depth > 4:
-        return None
-    if isinstance(params, dict):
-        for key, value in params.items():
-            if isinstance(key, str) and \
-                    _is_claim_name(key, claims, exempt):
-                return key
-            found = _param_claim(
-                value, claims, depth + 1, exempt)
-            if found is not None:
-                return found
-    elif isinstance(params, (list, tuple)):
-        for item in params:
-            found = _param_claim(
-                item, claims, depth + 1, exempt)
-            if found is not None:
-                return found
+    stack = [(params, depth)]
+    seen = 0
+    while stack:
+        node, node_depth = stack.pop()
+        seen += 1
+        if seen > _PARAM_CLAIM_BUDGET \
+                or node_depth > _PARAM_CLAIM_MAX_DEPTH:
+            return "__claim_walk_overflow__"
+        if isinstance(node, dict):
+            for key, value in node.items():
+                if isinstance(key, str) and \
+                        _is_claim_name(key, claims, exempt):
+                    return key
+                if isinstance(value, (dict, list, tuple)):
+                    stack.append((value, node_depth + 1))
+        elif isinstance(node, (list, tuple)):
+            for item in node:
+                if isinstance(item, (dict, list, tuple)):
+                    stack.append((item, node_depth + 1))
     return None
 
 
@@ -432,7 +444,7 @@ def validate_capability_steps(steps, source="planner",
     submitted it -- including an already-finished step, matching
     the human lane; the caller must strip the claim, not replay it.
     """
-    if source not in STEP_SOURCES:
+    if not isinstance(source, str) or source not in STEP_SOURCES:
         return None, "unknown step source refused"
     if isinstance(max_steps, bool) or \
             not isinstance(max_steps, int) or max_steps < 0:
@@ -458,7 +470,7 @@ def validate_plan(steps, source="planner"):
     contract fences: known source, no bypass attributes, boolean
     flags exactly bool (a mutated ``exact='false'`` is truthy and
     must not silently become an identity claim)."""
-    if source not in STEP_SOURCES:
+    if not isinstance(source, str) or source not in STEP_SOURCES:
         return None, "unknown step source refused"
     if steps is None:
         return None, ""
@@ -529,7 +541,7 @@ def validate_planner_output(steps, lane, max_steps=None):
     the executors keep their historical tolerance for foreign
     callers. Repeated equal-but-distinct steps stay legal.
     """
-    if lane not in PLANNER_LANES:
+    if not isinstance(lane, str) or lane not in PLANNER_LANES:
         return None, "unknown planner lane refused"
     if max_steps is None:
         max_steps = PLANNER_LANES[lane]
@@ -651,9 +663,14 @@ class EvidenceVerdict:
 
     @property
     def ok(self) -> bool:
-        if self.action not in ACTIONS:
+        if not isinstance(self.action, str) \
+                or self.action not in ACTIONS:
             return False
         if self.effect != "confirmed":
+            return False
+        if not isinstance(self.escalation, str) \
+                or not isinstance(self.evidence, str) \
+                or not isinstance(self.status, str):
             return False
         if self.escalation.strip():
             return False
@@ -755,10 +772,13 @@ class EvidenceVerdict:
             escalation=getattr(result, "escalation", "") or "")
 
     def to_dict(self) -> dict:
-        return {"action": self.action, "ok": self.ok,
-                "effect": self.effect, "status": self.status,
-                "escalation": self.escalation,
-                "evidence": self.evidence[:2000]}
+        def _t(v, cap):
+            return v[:cap] if isinstance(v, str) else ""
+        return {"action": _t(self.action, 128), "ok": self.ok,
+                "effect": _t(self.effect, 128),
+                "status": _t(self.status, 128),
+                "escalation": _t(self.escalation, 128),
+                "evidence": _t(self.evidence, 2000)}
 
 
 def verdict_timing_ok(value) -> bool:
@@ -1061,22 +1081,61 @@ _GOAL_COND_STOP_RE = _re_core.compile(
     r"stop|wait|ruk|ruko|pause)\b")
 
 
-def _goal_word_live(hay: str, word: str) -> bool:
-    """Goal word as a live instruction for this screen.
+_TOPIC_NOUNS = frozenset((
+    "history", "page", "pages", "settings", "setting", "info",
+    "information", "details", "detail", "status", "report",
+    "list", "guide", "tutorial", "help", "screen", "form",
+    "activity", "attempts", "attempt", "logs", "log",
+    "records", "record", "news", "article", "articles",
+    "policy", "button", "link", "tab", "section", "menu",
+    "dialog", "popup", "banner", "message", "messages",
+    "email", "emails", "photo", "photos", "video", "videos"))
+_INTENT_BEFORE = frozenset((
+    "to", "please", "lets", "let", "want", "need", "click",
+    "tap", "press", "choose", "select", "solve", "complete",
+    "enter", "fill", "enable", "disable", "allow", "grant",
+    "reject", "accept", "open", "go", "start", "do", "did",
+    "will", "can", "should", "must", "kar", "karo", "kara",
+    "turn", "switch", "check", "verify", "confirm"))
+_INTENT_AFTER = frozenset((
+    "to", "into", "now", "karo", "kara", "kar", "dalo",
+    "taka", "bhara", "for", "it", "them", "and", "then",
+    "please", "karaycha", "kelyashivay"))
+_VERB_WORDS = frozenset((
+    "update", "restart", "install", "unlock", "subscribe",
+    "pay", "buy", "purchase", "discard", "leave", "save",
+    "reconnect", "upgrade", "login", "signin"))
 
-    Beyond the prefix inertness of _phrase_live, Marathi/
-    Hinglish negation is postposed ("login karu nako",
-    "cookie nakara"), informational clauses ask about the
-    screen ("read about how to log in", "login kasa
-    karaycha mahiti sang") and conditional-stop clauses
-    order the opposite ("captcha aala tar thamb"): none of
-    those asked for the wall, so none binds it (crazy359).
+
+def _goal_word_live(hay: str, word: str) -> bool:
+    """Goal word as a live verb-phrase instruction for this
+    screen.
+
+    Word-boundary only ("pay" in "paypal", "update" in
+    "updated" bind nothing), and a topic noun phrase never
+    disarms a wall: "login history page", "payment history",
+    "update settings", "cookie policy" name a subject, not
+    an instruction to log in / pay / update / consent.  The
+    word binds only in verb position -- clause-initial
+    imperative ("update the app", "login karo"), a multiword
+    verb phrase ("log in", "save changes"), after an intent
+    verb/modal ("want to subscribe", "click login"), or
+    before an intent particle/object ("pay for it").
+
+    Beyond that, Marathi/Hinglish negation is postposed
+    ("login karu nako"), informational clauses ask about the
+    screen ("read about how to log in") and conditional-stop
+    clauses order the opposite ("captcha aala tar thamb"):
+    none of those asked for the wall (crazy359).
     """
-    start = 0
-    while True:
-        idx = hay.find(word, start)
-        if idx < 0:
-            return False
+    if not isinstance(hay, str) or not isinstance(word, str) \
+            or not word:
+        return False
+    pattern = _re_core.compile(
+        r"(?<![a-z0-9])" + _re_core.escape(word)
+        + r"(?:e?s)?(?![a-z0-9])")
+    for match in pattern.finditer(hay):
+        idx, end = match.start(), match.end()
         clause_start = max(hay.rfind(c, 0, idx)
                            for c in ",;.!?\n") + 1
         clause_end = len(hay)
@@ -1086,14 +1145,46 @@ def _goal_word_live(hay: str, word: str) -> bool:
                 clause_end = pos
         clause = hay[clause_start:clause_end]
         prefix = hay[max(0, idx - 60):idx]
-        suffix = hay[idx + len(word):clause_end]
+        suffix = hay[end:clause_end]
         if _INERT_PREFIX_RE.search(prefix) \
                 or _GOAL_NEGATION_RE.search(suffix[:40]) \
                 or _GOAL_INFO_RE.search(clause) \
                 or _GOAL_COND_STOP_RE.search(clause):
-            start = idx + len(word)
             continue
-        return True
+        before_words = _re_core.findall(
+            r"[a-z0-9]+", hay[clause_start:idx])
+        after_words = _re_core.findall(r"[a-z0-9]+", suffix)
+        # Topic noun phrase: subject, not instruction.
+        if after_words and after_words[0] in _TOPIC_NOUNS:
+            continue
+        if before_words and before_words[-1] in _TOPIC_NOUNS:
+            continue
+        if " " in word:
+            return True
+        if not before_words or all(
+                w in ("please", "just", "jarvis")
+                for w in before_words):
+            return True
+        if before_words[-1] in _INTENT_BEFORE:
+            return True
+        if after_words and after_words[0] in _INTENT_AFTER:
+            return True
+        if word in _VERB_WORDS and after_words and \
+                after_words[0] in ("the", "my", "a", "an",
+                                   "this", "that"):
+            return True
+        if word in _VERB_WORDS and after_words and \
+                before_words[-1] not in (
+                    "the", "a", "an", "my", "this", "that"):
+            # Verb + object ("update chrome", "pay rent")
+            # outside a determiner noun phrase.
+            return True
+        if not after_words and before_words[-1] not in (
+                "the", "a", "an", "my", "this", "that"):
+            # Trailing target word ("... subscribe") is an
+            # instruction/target, not a topic mention.
+            return True
+    return False
 
 
 def _goal_bound(kind: str, goal_text: str) -> bool:
@@ -1227,7 +1318,8 @@ def validate_snapshot_refs(refs, cli="agent-desktop"):
     is AMBIGUOUS_TARGET: never guess which twin was meant),
     and argv-safe.  An empty snapshot proves nothing and
     refuses as NO_REFS rather than passing vacuously."""
-    pattern = _REF_PATTERNS.get(cli)
+    pattern = _REF_PATTERNS.get(cli) \
+        if isinstance(cli, str) else None
     if pattern is None:
         return None, "UNKNOWN_SUBSTRATE"
     if not isinstance(refs, (list, tuple)):

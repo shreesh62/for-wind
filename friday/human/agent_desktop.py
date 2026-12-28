@@ -340,6 +340,12 @@ class AgentDesktopSurface:
         # Refs from the latest successful agent-desktop observe
         # only; a fallback/unexpected screen invalidates them.
         self._live_refs = frozenset()
+        # Refs belonging to the uniquely focused window (or
+        # the sole window) from the latest observe: the only
+        # refs a targetless scroll may use.  Scrolling an
+        # arbitrary sorted ref scrolls whichever window sorts
+        # first, focused or not.
+        self._scroll_refs = frozenset()
         self._clock = clock
         # (expires_at, raw window rows) for the sole-window
         # list cache above; None = list fresh next observe.
@@ -360,6 +366,7 @@ class AgentDesktopSurface:
 
     def _invalidate_refs(self):
         self._live_refs = frozenset()
+        self._scroll_refs = frozenset()
         # Anything that invalidates refs may have changed the
         # window set too; the sole-window list cache dies with
         # them (mutation/fallback/unexpected screen).
@@ -403,6 +410,7 @@ class AgentDesktopSurface:
         """
         if not self._enabled():
             self._live_refs = frozenset()
+            self._scroll_refs = frozenset()
             self.substrate = "pywinauto"
             if self._mode == "agent-desktop":
                 raise AgentDesktopError(
@@ -590,6 +598,15 @@ class AgentDesktopSurface:
             self.substrate = "agent-desktop"
             self.last_substrate_error = ""
             self._live_refs = frozenset(e.ref for e in elements)
+            # Target window for a targetless scroll: the
+            # uniquely focused window, or the sole window.
+            # Ambiguous/absent focus among many windows leaves
+            # no scroll target -- refuse, never guess a window.
+            self._scroll_refs = frozenset(
+                e.ref for e in elements
+                if named is not None and isinstance(e.attrs, dict)
+                and e.attrs.get("window_id")
+                == str(named.get("id"))[:128])
             win = primary
             if win is None:
                 self._window_id = ""
@@ -608,6 +625,7 @@ class AgentDesktopSurface:
                 exc, limit=400)
             self.substrate = "pywinauto"
             self._live_refs = frozenset()
+            self._scroll_refs = frozenset()
             self._drop_window_cache()
             if self._mode == "agent-desktop":
                 raise
@@ -694,16 +712,38 @@ class AgentDesktopSurface:
         finally:
             self._invalidate_refs()
 
-    def scroll(self, direction="down", amount=3):
+    def scroll(self, direction="down", amount=3, element=None):
         # Ref-based scroll is headless (no wheel over the user's
-        # cursor): use a live ref from the latest observation.
-        # No live ref = unknown target, fallback decides.  Any
-        # scroll mutates the screen, so refs invalidate either way.
+        # cursor): use a live ref from the focused/target
+        # window of the latest observation.  An explicit target
+        # element must carry a live ref; a targetless scroll
+        # needs a uniquely focused (or sole) window.  Ambiguous
+        # or absent focus refuses -- falling back to a wheel
+        # scroll would steal the user's cursor, and scrolling
+        # an arbitrary window is acting on the wrong screen.
+        # Any scroll mutates the screen, so refs invalidate.
         try:
-            if self.substrate == "agent-desktop" and self._enabled() \
-                    and self._live_refs:
-                ref = sorted(self._live_refs)[0]
-                return self._client.scroll(ref, direction, amount)
+            if self.substrate == "agent-desktop" \
+                    and self._enabled():
+                if element is not None:
+                    ref = self._live_ref(element)
+                    if not ref:
+                        raise AgentDesktopError(
+                            "AMBIGUOUS_TARGET",
+                            "scroll target has no live "
+                            "agent-desktop ref; refusing to "
+                            "guess a window", retry="safe")
+                    return self._client.scroll(
+                        ref, direction, amount)
+                refs = self._scroll_refs & self._live_refs
+                if not refs:
+                    raise AgentDesktopError(
+                        "AMBIGUOUS_TARGET",
+                        "no uniquely focused window to scroll; "
+                        "refusing to guess a window",
+                        retry="safe")
+                return self._client.scroll(
+                    sorted(refs)[0], direction, amount)
             return self._fallback.scroll(direction, amount)
         finally:
             self._invalidate_refs()

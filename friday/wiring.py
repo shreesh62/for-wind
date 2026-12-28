@@ -54,125 +54,45 @@ def _exc_note(exc) -> str:
     return exc_note(exc)
 
 
-_FAILURE_WORDS = frozenset({
-    "false", "0", "failed", "failure", "fail", "error",
-    "refused", "denied", "cancelled", "canceled", "killed",
-    "timeout", "timed_out", "aborted", "no", "off",
-    "not_done", "not_ok", "incomplete", "partial",
-    "skipped", "unknown", "pending", "probing", "blocked",
-    "unverified", "not_verified", "unsuccessful",
-    "rejected", "declined", "errored", "not_approved",
-    "not_accepted", "not_finished", "truncated",
-    "missing", "offline", "not_found", "stale", "expired",
-    "invalid", "crashed", "gone", "absent", "unreachable",
-    "disconnected", "forbidden", "unauthorized", "corrupt",
-    "broken", "dead", "lost", "halted", "malformed",
-    "not_available", "not_present", "not_connected"})
-_SUCCESS_KEYS = (
-    "ok", "success", "done", "complete", "completed",
-    "verified", "approved", "accepted", "connected",
-    "registered", "cleared", "applied", "installed",
-    "deleted", "attached", "saved", "present", "available",
-    "heard", "delivered", "played", "spoken", "finished")
+# Verdict judgement is the shared leaf, not a drifted local
+# copy (deep-gaps C): the copy missed partial-success
+# verdicts, exit_code/completed_with_errors fields and
+# nested/list failure shapes the leaf already judged.
+# Wiring's genuine extras are leaf parameters: streaming
+# absence words + "probing", connected/registered/saved-
+# style success keys, and exactly-True success fields.
+from friday.verdict import WIRING_FAILURE_WORDS as _FAILURE_WORDS_T
+from friday.verdict import WIRING_SUCCESS_KEYS as _SUCCESS_KEYS
+from friday.verdict import explicit_failure as _explicit_failure_leaf
+
+_FAILURE_WORDS = frozenset(_FAILURE_WORDS_T)
 _FAILURE_FLAG_KEYS = (
     "failed", "refused", "denied", "cancelled", "canceled",
     "killed", "timeout", "timed_out", "aborted", "blocked",
     "skipped", "truncated", "partial")
 
 
-def _status_failure(status) -> bool:
-    if isinstance(status, bool):
-        return status is False
-    if isinstance(status, int):
-        return status >= 400
-    if isinstance(status, float):
-        return not math.isfinite(status) or status >= 400
-    if isinstance(status, str):
-        word = re.sub(r"[\s\-]+", "_",
-                      status.strip().lower()).strip("_.!?")
-        return word in _FAILURE_WORDS
-    return status is not None
-
-
 def _explicit_failure(result, _depth=0) -> bool:
     """A result shape that says it failed, whatever else it
     claims. An error beside ok, a corrupt verdict field
     (ok="false"/1/0), a success field saying no, a failure
-    flag, or a failed status is failure. Void None, strict
-    True, clean ok and prose evidence are not."""
-    if result is False:
-        return True
-    if isinstance(result, (int, float)) \
-            and not isinstance(result, bool):
-        return result == 0 or not math.isfinite(result)
-    if isinstance(result, str):
-        word = re.sub(r"[\s\-]+", "_",
-                      result.strip().lower()).strip("_.!?")
-        if word in _FAILURE_WORDS:
-            return True
-        head = re.split(r"[:=]", word, maxsplit=1)[0].strip("_")
-        return head in ("error", "failed", "failure",
-                        "refused", "denied")
-    if _depth > 4:
-        return True  # nesting past audit depth: unknown
-    if isinstance(result, dict):
-        for key in ("error", "errors", "exception",
-                    "failure", "error_kind"):
-            if result.get(key):
-                return True
-        for key in _FAILURE_FLAG_KEYS:
-            if key in result and result[key] is not None \
-                    and result[key] is not False:
-                return True
-        for key in _SUCCESS_KEYS:
-            if key in result and result[key] is not True:
-                return True
-        for key in ("result", "outcome"):
-            nested = result.get(key)
-            if nested is not None and _explicit_failure(
-                    nested, _depth + 1):
-                return True
-        if "status" in result \
-                and _status_failure(result["status"]):
-            return True
+    flag, a failed/partial-success status, a nonzero
+    exit_code, or completed_with_errors is failure. Void
+    None, strict True, clean ok and prose evidence are not.
+    Judged by friday.verdict.explicit_failure."""
+    return _explicit_failure_leaf(
+        result, _depth, failure_words=_FAILURE_WORDS_T,
+        failure_flag_keys=_FAILURE_FLAG_KEYS,
+        success_keys=_SUCCESS_KEYS, strict_success=True)
+
+
+def _status_failure(status) -> bool:
+    """A status field saying failure, judged by the leaf
+    (partial-success and HTTP-error statuses included);
+    absent/None status is not failure evidence."""
+    if status is None:
         return False
-    if result is None or result is True:
-        return False
-    # Result objects: a present verdict attribute saying no
-    # (or corrupt) is failure, exactly as in a dict.
-    for key in ("error", "errors", "exception", "failure",
-                "error_kind"):
-        try:
-            flag = getattr(result, key, None)
-        except Exception:
-            return True
-        if flag and not callable(flag):
-            return True
-    for key in _FAILURE_FLAG_KEYS:
-        if hasattr(result, key):
-            try:
-                flag = getattr(result, key)
-            except Exception:
-                return True
-            if not callable(flag) and flag is not None \
-                    and flag is not False:
-                return True
-    for key in _SUCCESS_KEYS:
-        if hasattr(result, key):
-            try:
-                flag = getattr(result, key)
-            except Exception:
-                return True
-            if not callable(flag) and flag is not True:
-                return True
-    if hasattr(result, "status"):
-        try:
-            status = getattr(result, "status")
-        except Exception:
-            return True
-        if not callable(status) and _status_failure(status):
-            return True
-    return False
+    return _explicit_failure({"status": status})
 
 
 def _raise_if_explicit_failure(result, what: str) -> None:

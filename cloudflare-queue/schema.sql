@@ -13,7 +13,8 @@ CREATE TABLE IF NOT EXISTS tasks (
   created_at      REAL NOT NULL,
   expires_at      REAL NOT NULL,
   version         INTEGER NOT NULL DEFAULT 1,
-  prepared_result TEXT NOT NULL DEFAULT ''
+  prepared_result TEXT NOT NULL DEFAULT '',
+  acked_at        REAL
 );
 CREATE INDEX IF NOT EXISTS idx_tasks_device_status
   ON tasks (device_id, status, created_at);

@@ -45,6 +45,7 @@ _EPOCH_MAX = 4102444800       # 2100-01-01 UTC
 _MAX_INTERVAL = 366 * 86400
 _MAX_ACTIVE_JOBS = 1000
 _MAX_JOBS_PER_TICK = 50
+_MAX_TERMINAL_JOBS = 500  # bounded terminal history retention
 _DAILY_RE = re.compile(r"^([0-9]{1,2}):([0-9]{1,2})$")
 
 
@@ -542,21 +543,21 @@ def _next_yearly(month: int, month_day: int, daily_time: str,
     raise ValueError("no yearly occurrence found")
 
 
+_FINGERPRINT_FULL_CAP = 4 * 1024 * 1024
+_FINGERPRINT_CHUNK = 65536
+# Stat-first cache: path -> (stat tuple incl. ctime, fingerprint).
+# ctime gates re-hashing only; it is never part of the
+# fingerprint, so a metadata touch re-hashes and compares
+# equal (no fire), while a write with mtime restored moves
+# ctime and is re-hashed (change caught). Bounded.
+_fingerprint_cache: Dict[str, tuple] = {}
+_fingerprint_lock = threading.Lock()
+
+
 def _fingerprint(path: str) -> str:
     try:
         p = Path(path)
         stat = p.stat()
-        # Prefix read only: read_bytes()[:n] loads the whole
-        # watched file (could be a multi-GB log) to hash 64 KiB.
-        from friday.bounded_io import read_prefix
-        head = read_prefix(p, 65536)[0] if p.is_file() else b""
-        tail = b""
-        if p.is_file() and stat.st_size > 65536:
-            # Hash the tail too: a same-size change past the
-            # prefix (mtime restored) is content, not ctime.
-            with p.open("rb") as fh:
-                fh.seek(max(0, stat.st_size - 65536))
-                tail = fh.read(65536)
     except FileNotFoundError:
         return "missing"
     except (OSError, ValueError) as exc:
@@ -564,15 +565,78 @@ def _fingerprint(path: str) -> str:
         # fire the watcher on a permission error and then
         # again when access returns, with no honest signal.
         return f"unreadable:{type(exc).__name__}"
-    digest = hashlib.sha256(head + tail).hexdigest()[:16]
-    # mtime_ns + inode + size + head/tail digest.  ctime_ns
-    # is excluded: it settles asynchronously after a write
-    # (and moves on atime/metadata touches), so including
-    # it made unchanged watchers fire on themselves under
-    # load.  Format change fires each watcher once after
-    # upgrade; a missed change is worse.
-    return (f"{stat.st_mtime_ns}:"
-            f"{stat.st_ino}:{stat.st_size}:{digest}")
+    stat_key = (stat.st_mtime_ns, stat.st_ctime_ns,
+                stat.st_ino, stat.st_size)
+    with _fingerprint_lock:
+        cached = _fingerprint_cache.get(path)
+    if cached and cached[0] == stat_key:
+        return cached[1]
+    try:
+        digest = hashlib.sha256()
+        if p.is_file():
+            with p.open("rb") as fh:
+                if stat.st_size <= _FINGERPRINT_FULL_CAP:
+                    # Full hash under the cap: a same-size
+                    # middle change (mtime restored) is
+                    # content, not metadata.
+                    while True:
+                        chunk = fh.read(_FINGERPRINT_CHUNK)
+                        if not chunk:
+                            break
+                        digest.update(chunk)
+                else:
+                    # Bounded sampling for huge files: head,
+                    # quarter/middle/three-quarter and tail
+                    # chunks, offset-tagged so chunk swaps
+                    # cannot collide.
+                    offsets = {
+                        0,
+                        max(0, stat.st_size // 4
+                            - _FINGERPRINT_CHUNK // 2),
+                        max(0, stat.st_size // 2
+                            - _FINGERPRINT_CHUNK // 2),
+                        max(0, (3 * stat.st_size) // 4
+                            - _FINGERPRINT_CHUNK // 2),
+                        max(0, stat.st_size
+                            - _FINGERPRINT_CHUNK)}
+                    for offset in sorted(offsets):
+                        fh.seek(offset)
+                        digest.update(
+                            str(offset).encode() + b":")
+                        digest.update(
+                            fh.read(_FINGERPRINT_CHUNK))
+        after = p.stat()
+    except FileNotFoundError:
+        return "missing"
+    except (OSError, ValueError) as exc:
+        # Permission-only change (chmod moves ctime, so the
+        # stat cache missed): mtime/ino/size unchanged means
+        # no evidence of a content change; keep the cached
+        # fingerprint instead of firing on unreadability.
+        if cached and cached[0][0] == stat.st_mtime_ns \
+                and cached[0][2] == stat.st_ino \
+                and cached[0][3] == stat.st_size:
+            return cached[1]
+        return f"unreadable:{type(exc).__name__}"
+    # mtime_ns + inode + size + content digest. ctime_ns is
+    # excluded from the fingerprint: it settles
+    # asynchronously after a write (and moves on metadata
+    # touches), so including it made unchanged watchers fire
+    # on themselves under load.
+    result = (f"{stat.st_mtime_ns}:"
+              f"{stat.st_ino}:{stat.st_size}:"
+              f"{digest.hexdigest()[:16]}")
+    after_key = (after.st_mtime_ns, after.st_ctime_ns,
+                 after.st_ino, after.st_size)
+    if after_key == stat_key:
+        # Only cache a fingerprint whose stat still matches
+        # the bytes hashed; a mid-read change re-hashes next
+        # tick instead of caching a mixed state.
+        with _fingerprint_lock:
+            if len(_fingerprint_cache) >= 512:
+                _fingerprint_cache.clear()
+            _fingerprint_cache[path] = (stat_key, result)
+    return result
 
 
 _WS_RE = re.compile(r"\s+")
@@ -752,6 +816,45 @@ class Scheduler:
             self.missed_grace = float(value)
         return float(value)
 
+    def _live_lease(self, job_id: str):
+        """Live claim lease expiry for a job, or None. Pause/
+        resume/skip/edit preserve it: clearing it while a run
+        is in flight lets resume+tick fire a concurrent
+        duplicate of the same occurrence."""
+        row = self._conn.execute(
+            "SELECT claim_until FROM jobs WHERE id=?",
+            (job_id,)).fetchone()
+        claim_until = row[0] if row else None
+        if isinstance(claim_until, (int, float)) \
+                and not isinstance(claim_until, bool) \
+                and _is_finite_number(claim_until) \
+                and claim_until > self._now():
+            return float(claim_until)
+        return None
+
+    def _prune_terminal(self) -> int:
+        """Bounded terminal retention: keep the newest
+        _MAX_TERMINAL_JOBS done/cancelled/etc rows; active
+        and paused jobs are never pruned."""
+        with self._lock:
+            count = self._conn.execute(
+                "SELECT COUNT(*) FROM jobs WHERE status NOT IN "
+                "('active','paused')").fetchone()[0]
+            if int(count or 0) <= _MAX_TERMINAL_JOBS:
+                return 0
+            cur = self._conn.execute(
+                "DELETE FROM jobs WHERE status NOT IN "
+                "('active','paused') AND id NOT IN "
+                "(SELECT id FROM jobs WHERE status NOT IN "
+                "('active','paused') ORDER BY "
+                "(typeof(coalesce(last_run, created_at)) "
+                "IN ('integer','real')) DESC, "
+                "coalesce(last_run, created_at) DESC, "
+                "rowid DESC LIMIT ?)",
+                (_MAX_TERMINAL_JOBS,))
+            self._conn.commit()
+            return cur.rowcount
+
     def _schedule_next(self, job: Job, now: float) -> None:
         """Compute next_run/watch_state for create/update."""
         _validate_kind_requirements(job)
@@ -806,7 +909,9 @@ class Scheduler:
                 "job ends before its first occurrence")
         # Dedupe identical active jobs (A-H4 duplicate schedule).
         with self._lock:
-            return self._create_locked(job)
+            created = self._create_locked(job)
+            self._prune_terminal()
+            return created
 
     def _find_duplicate(self, job: Job,
                         exclude_id: Optional[str] = None
@@ -1170,23 +1275,42 @@ class Scheduler:
                 and _is_finite_number(claim_until)
                 and claim_until > self._now()) else None
             tz = getattr(job, "tz_name", "") or self.timezone_name
+            now = self._now()
+            # Skip advances past now: an overdue job skipped
+            # by one occurrence was still overdue and fired
+            # immediately, the opposite of skipping. Ends/
+            # max_runs are re-checked below on the result.
             if job.kind == "once":
                 job.status, job.next_run = "done", None
             elif job.kind == "interval":
-                job.next_run = job.next_run + job.interval_seconds
-            elif job.kind == "daily":
-                job.next_run = _next_daily(
-                    job.daily_time, job.next_run, tz)
-            elif job.kind == "weekly":
-                job.next_run = _next_weekly(
-                    job.weekday, job.daily_time, job.next_run, tz)
-            elif job.kind == "monthly":
-                job.next_run = _next_monthly(
-                    job.month_day, job.daily_time, job.next_run, tz)
-            elif job.kind == "yearly":
-                job.next_run = _next_yearly(
-                    job.month, job.month_day, job.daily_time,
-                    job.next_run, tz)
+                if job.next_run <= now:
+                    steps = int(
+                        (now - job.next_run)
+                        // job.interval_seconds) + 1
+                    job.next_run += steps * job.interval_seconds
+                else:
+                    job.next_run += job.interval_seconds
+            else:
+                def _advance_once(value):
+                    if job.kind == "daily":
+                        return _next_daily(
+                            job.daily_time, value, tz)
+                    if job.kind == "weekly":
+                        return _next_weekly(
+                            job.weekday, job.daily_time,
+                            value, tz)
+                    if job.kind == "monthly":
+                        return _next_monthly(
+                            job.month_day, job.daily_time,
+                            value, tz)
+                    return _next_yearly(
+                        job.month, job.month_day,
+                        job.daily_time, value, tz)
+                job.next_run = _advance_once(job.next_run)
+                for _ in range(10000):
+                    if job.next_run > now:
+                        break
+                    job.next_run = _advance_once(job.next_run)
             if job.next_run is not None and (
                     (getattr(job, "ends_at", None) is not None
                      and job.next_run > job.ends_at)
@@ -1386,6 +1510,8 @@ class Scheduler:
                 " WHERE id=? AND status IN "
                 "('active','paused')", (job_id,))
             self._conn.commit()
+            if cur.rowcount > 0:
+                self._prune_terminal()
             return cur.rowcount > 0
 
     def pause(self, job_id: str) -> Optional[Job]:
@@ -1402,11 +1528,15 @@ class Scheduler:
                     or job.next_run is None:
                 return None
             job.status, job.paused_at = "paused", self._now()
+            # Preserve a live claim lease (token cleared so
+            # the in-flight run's save is superseded, lease
+            # kept so resume cannot refire concurrently).
+            live_lease = self._live_lease(job.id)
             cur = self._conn.execute(
                 "UPDATE jobs SET status='paused',paused_at=?,"
-                "claim_token=NULL,claim_until=NULL "
+                "claim_token=NULL,claim_until=? "
                 "WHERE id=? AND status='active'",
-                (job.paused_at, job.id))
+                (job.paused_at, live_lease, job.id))
             self._conn.commit()
             return job if cur.rowcount else None
 
@@ -1906,6 +2036,7 @@ class Scheduler:
                 continue
             handled += 1
             results.append(self._run_one(job, now, trigger))
+        self._prune_terminal()
         if deferred:
             results.append(
                 {"job": None, "goal": "", "status": "deferred",

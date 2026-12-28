@@ -37,6 +37,8 @@ __all__ = [
     "FAILURE_WORDS",
     "OVERLAY_FAILURE_WORDS",
     "STREAMING_FAILURE_WORDS",
+    "WIRING_FAILURE_WORDS",
+    "WIRING_SUCCESS_KEYS",
     "FAILURE_FLAG_KEYS",
     "OVERLAY_FAILURE_FLAG_KEYS",
     "explicit_failure",
@@ -141,6 +143,11 @@ def record_failure(record, failure_statuses=FAILURE_STATUSES, *,
     """
     if not isinstance(record, dict):
         return True
+    if len(record) > 256:
+        # Past the scan cap the tail is uninspectable: fail
+        # closed instead of silently scanning a prefix and
+        # reading clean (deep-gaps C).
+        return True
     if nested:
         if _seen is None:
             _seen = set()
@@ -159,13 +166,22 @@ def record_failure(record, failure_statuses=FAILURE_STATUSES, *,
                                     "no_failures", "error_none"))
         return flag_set(value)
 
-    for key, value in list(record.items())[:256]:
+    for key, value in record.items():
         name = canon(key)
         if name in ("error", "errors", "failed", "is_failed",
                     "has_failed", "truncated", "is_truncated",
                     "landed_unknown", "needs_approval", "refusal",
-                    "refused", "blocked", "cancelled", "canceled"):
+                    "refused", "blocked", "cancelled", "canceled",
+                    "completed_with_errors", "done_with_errors",
+                    "partial_success", "partially_successful"):
             if _flag(value):
+                return True
+        elif name in ("exit_code", "return_code", "returncode",
+                      "rc", "exit_status"):
+            # A process exit code beside a success claim:
+            # only 0 is clean (200 is an HTTP success, not
+            # an exit code).
+            if _code_failure(value):
                 return True
         elif name in ("error_code", "status_code", "http_status",
                       "code"):
@@ -185,8 +201,30 @@ def record_failure(record, failure_statuses=FAILURE_STATUSES, *,
             elif canon(value) not in ("", "0", "ok", "success",
                                       "none", "error_free"):
                 return True
-        elif name == "status":
-            if value is not None and not isinstance(value, str):
+        elif name in ("status", "state", "outcome", "verdict"):
+            # The same verdict under its other field names
+            # (deep-gaps C): state/outcome/verdict saying
+            # failed or partial-success is failure exactly
+            # like status.  A nested record outcome is
+            # judged as a record, not ignored.
+            if isinstance(value, dict):
+                if record_failure(
+                        value, failure_statuses,
+                        nested=nested, extended=extended,
+                        _depth=_depth + 1, _seen=_seen):
+                    return True
+            elif isinstance(value, (list, tuple)):
+                if len(value) > 64:
+                    return True  # past scan cap: unknown
+                if any(record_failure(
+                        item, failure_statuses, nested=nested,
+                        extended=extended,
+                        _depth=_depth + 1, _seen=_seen)
+                        if isinstance(item, dict) else
+                        _word_failure(canon(item), FAILURE_WORDS)
+                        for item in value):
+                    return True
+            elif value is not None and not isinstance(value, str):
                 if isinstance(value, (int, float)) and not isinstance(
                         value, bool):
                     if value >= 400:
@@ -196,7 +234,8 @@ def record_failure(record, failure_statuses=FAILURE_STATUSES, *,
             elif canon(value) in failure_statuses or (
                     extended and any(
                         tok in failure_statuses
-                        for tok in canon(value).split("_"))):
+                        for tok in canon(value).split("_"))) or \
+                    _word_failure(canon(value), FAILURE_WORDS):
                 return True
         elif name in ("ok", "success", "done", "verified",
                       "completed", "passed", "finished",
@@ -230,13 +269,19 @@ def record_failure(record, failure_statuses=FAILURE_STATUSES, *,
                                 "error", "max_tokens", "refusal",
                                 "incomplete", "failed"):
                 return True
-        if nested and _depth < 4:
-            if isinstance(value, dict) and record_failure(
+        if nested:
+            if _depth >= 4:
+                if isinstance(value, (dict, list, tuple)) \
+                        and value:
+                    return True  # past audit depth: unknown
+            elif isinstance(value, dict) and record_failure(
                     value, failure_statuses, nested=True,
                     _depth=_depth + 1, _seen=_seen):
                 return True
-            if isinstance(value, (list, tuple)):
-                for item in list(value)[:64]:
+            elif isinstance(value, (list, tuple)):
+                if len(value) > 64:
+                    return True  # past scan cap: unknown
+                for item in value:
                     if isinstance(item, dict) and record_failure(
                             item, failure_statuses, nested=True,
                             _depth=_depth + 1, _seen=_seen):
@@ -347,7 +392,13 @@ FAILURE_WORDS = (
     "queued", "running", "in_progress", "not_started", "dropped",
     "partially_complete", "partially_completed", "not_succeeded",
     "not_sent", "not_landed", "not_confirmed", "not_passed",
-    "undelivered", "uncompleted", "notdone", "timedout")
+    "undelivered", "uncompleted", "notdone", "timedout",
+    # Partial-success verdicts are failure, not success
+    # with a qualifier (deep-gaps C).
+    "partial_success", "partially_successful",
+    "completed_with_errors", "done_with_errors",
+    "success_with_errors", "finished_with_errors",
+    "succeeded_with_errors")
 
 # overlay/wiring extras.
 OVERLAY_FAILURE_WORDS = FAILURE_WORDS + (
@@ -362,6 +413,11 @@ STREAMING_FAILURE_WORDS = FAILURE_WORDS + (
     "unreachable", "crashed", "halted", "dead", "lost",
     "broken", "corrupt", "malformed", "not_available",
     "not_present", "not_connected", "not_reachable")
+
+# friday/wiring extras: its drifted copy recognised the
+# streaming absence words plus "probing" (a probe still in
+# flight is not a landed result).
+WIRING_FAILURE_WORDS = STREAMING_FAILURE_WORDS + ("probing",)
 
 _SUCCESS_WORDS = (
     "true", "yes", "1", "on", "ok", "done", "success",
@@ -378,6 +434,14 @@ _SUCCESS_KEYS = (
     "is_done", "is_completed", "was_sent", "was_delivered",
     "has_completed", "has_succeeded")
 
+# friday/wiring additionally judged these present fields as
+# success claims (a connected/registered/saved field saying
+# no is failure beside any ok claim).
+WIRING_SUCCESS_KEYS = _SUCCESS_KEYS + (
+    "connected", "registered", "cleared", "applied",
+    "installed", "deleted", "attached", "saved", "present",
+    "available")
+
 FAILURE_FLAG_KEYS = (
     "failed", "refused", "denied", "cancelled", "canceled",
     "killed", "timeout", "timed_out", "aborted", "blocked",
@@ -385,7 +449,9 @@ FAILURE_FLAG_KEYS = (
     "pending", "unverified", "not_verified", "errored",
     "rejected", "declined", "unsuccessful", "not_ok", "has_error",
     "is_failed", "queued", "running", "error_occurred",
-    "has_failed")
+    "has_failed", "completed_with_errors",
+    "done_with_errors", "partial_success",
+    "partially_successful")
 
 # overlay/wiring extras.
 OVERLAY_FAILURE_FLAG_KEYS = FAILURE_FLAG_KEYS + (
@@ -394,7 +460,7 @@ OVERLAY_FAILURE_FLAG_KEYS = FAILURE_FLAG_KEYS + (
     "is_error")
 
 _ERROR_KEYS = ("error", "errors", "exception", "failure",
-               "error_message", "err", "traceback",
+               "error_message", "error_kind", "err", "traceback",
                "exception_type")
 _COUNT_KEYS = ("failed_count", "failure_count", "error_count",
                "errors_count", "steps_failed", "remaining_steps",
@@ -447,6 +513,22 @@ def _word_failure(word, failure_words) -> bool:
                           "refused", "denied", "rejected",
                           "blocked", "cancelled", "canceled"):
         return False  # negated failure is not failure
+    # Partial-success phrases (deep-gaps C): "partial
+    # success", "partially successful", "completed/done/
+    # finished with errors" are failure verdicts however
+    # success-shaped their head word is.  The negated
+    # forms ("completed without errors", "done with no
+    # errors") stay clean.
+    if any(t in ("partial", "partially") for t in tokens) \
+            and any(t in _SUCCESS_WORDS or t in (
+                "successful", "succeeded") for t in tokens):
+        return True
+    if "with" in tokens and any(
+            t in ("error", "errors", "failure", "failures")
+            for t in tokens) and not any(
+            t in ("without", "no", "zero", "none", "0")
+            for t in tokens):
+        return True
     if tokens[0] == "not" and tokens[1] in _SUCCESS_WORDS:
         return True
     # "never sent" / "no delivery" / "without success" /
@@ -542,7 +624,9 @@ def explicit_failure(value, _depth=0, *,
                      failure_words=FAILURE_WORDS,
                      failure_flag_keys=FAILURE_FLAG_KEYS,
                      error_text_clear=False,
-                     negative_count_failure=False) -> bool:
+                     negative_count_failure=False,
+                     success_keys=_SUCCESS_KEYS,
+                     strict_success=False) -> bool:
     """Explicit refusal values. None/True are the success
     contract (append-style fakes return None); False/0/"no"/
     "partial"/"unknown", error containers, failure-flag fields
@@ -555,19 +639,34 @@ def explicit_failure(value, _depth=0, *,
     extra words/keys), ``error_text_clear`` (overlay treated a
     clear-spelling error text as clean) and
     ``negative_count_failure`` (streaming treated a negative
-    failure count as corrupt).
+    failure count as corrupt), ``success_keys`` (wiring
+    judged connected/registered/saved-style fields as
+    success claims) and ``strict_success`` (wiring required
+    exactly True, not 1/"ok").
     """
+    # Lane extras widen the base judgement, never narrow
+    # it: a caller passing a subset (wiring's flag keys)
+    # must not lose completed_with_errors/partial-success.
+    failure_words = tuple(dict.fromkeys(
+        FAILURE_WORDS + tuple(failure_words)))
+    failure_flag_keys = tuple(dict.fromkeys(
+        FAILURE_FLAG_KEYS + tuple(failure_flag_keys)))
+
     def recurse(v, depth):
         return explicit_failure(
             v, depth, failure_words=failure_words,
             failure_flag_keys=failure_flag_keys,
             error_text_clear=error_text_clear,
-            negative_count_failure=negative_count_failure)
+            negative_count_failure=negative_count_failure,
+            success_keys=success_keys,
+            strict_success=strict_success)
 
     def success_failure(v, depth) -> bool:
         """A present done/heard/approved-style field must say
         yes in a recognised form; corrupt/empty/None is not
         success."""
+        if strict_success:
+            return v is not True
         if v is True:
             return False
         if v is None or v is False:
@@ -608,7 +707,7 @@ def explicit_failure(value, _depth=0, *,
             return bool(v)
         if key in failure_flag_keys:
             return _flag_failure(v)
-        if key in _SUCCESS_KEYS:
+        if key in success_keys:
             return success_failure(v, depth)
         if key in _CODE_KEYS:
             return _code_failure(v)
@@ -659,11 +758,14 @@ def explicit_failure(value, _depth=0, *,
             return True
         if any(entry_failure(_norm_key(k), v, _depth)
                for k, v in fields.items()
-               if v is not None and not callable(v)
+               if (v is not None or (strict_success
+                                     and _norm_key(k)
+                                     in success_keys))
+               and not callable(v)
                and not (isinstance(k, str)
                         and k.startswith("_"))):
             return True
-    for key in (_ERROR_KEYS + failure_flag_keys + _SUCCESS_KEYS
+    for key in (_ERROR_KEYS + failure_flag_keys + success_keys
                 + _CODE_KEYS + _COUNT_KEYS + _STATUS_KEYS):
         if not hasattr(value, key):
             continue
@@ -671,9 +773,8 @@ def explicit_failure(value, _depth=0, *,
             flag = getattr(value, key)
         except Exception:
             return True
-        if callable(flag) or flag is None:
-            continue
-        if key in _SUCCESS_KEYS and flag is None:
+        if callable(flag) or (flag is None and not (
+                strict_success and key in success_keys)):
             continue
         if entry_failure(key, flag, _depth):
             return True

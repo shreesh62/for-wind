@@ -827,6 +827,15 @@ class MemoryBrain:
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS graph_edges_src "
                 "ON graph_edges(source_entity, relation)")
+            # Dedup lookup is by hash (+person/status) on
+            # every remember(); without this it scanned the
+            # whole store as it grew.
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_brain_hash "
+                "ON brain_items(hash, person_id, status)")
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS graph_edges_item "
+                "ON graph_edges(item_id)")
             # An FTS table with the wrong shape cannot be
             # migrated in place; it is a derived index, so
             # rebuild it from the items rather than bricking
@@ -1124,20 +1133,87 @@ class MemoryBrain:
             existing = self._conn.execute(
                 "SELECT id,tier,subject,predicate,text,source,"
                 "provenance,person_id,thread,status,importance,"
-                "confidence,modality FROM brain_items WHERE hash=? AND "
+                "confidence,modality,trigger_at,expires_at,"
+                "valid_from,ttl_class FROM brain_items "
+                "WHERE hash=? AND "
                 "status IN ('active','contested') AND "
                 "COALESCE(person_id,'')=?",
                 (digest, person_id or "")).fetchone()
             if existing:
-                # Re-remembering reconfirms: refresh ts/expiry
-                # and reopen a closed validity interval, or a
-                # duplicate of an expired item stayed excluded
-                # from recall while reporting "duplicate".
+                # Duplicate remember merges/upgrades instead
+                # of discarding the new write's intent: tier
+                # and modality only move up (prospective and
+                # fact are never lost to a weaker restatement),
+                # a new trigger replaces/sets the prospective
+                # trigger, expiry never shortens, importance/
+                # confidence keep the max, and a more trusted
+                # source upgrades provenance.
+                _tier_rank = {"working": 0, "episodic": 1,
+                              "semantic": 2, "people": 3,
+                              "procedural": 3,
+                              "prospective": 4}
+                _mod_rank = {"hypothetical": 0, "plan": 1,
+                             "fact": 2}
+                old_tier = _row_text(existing[1]) or "semantic"
+                merged_tier = tier if _tier_rank.get(
+                    tier, 0) > _tier_rank.get(old_tier, 0) \
+                    else old_tier
+                old_mod = _row_text(existing[12]) or "fact"
+                merged_mod = modality if _mod_rank.get(
+                    modality, 0) >= _mod_rank.get(old_mod, 0) \
+                    else old_mod
+                old_trigger = _row_time(existing[13])
+                merged_trigger = trigger_at \
+                    if trigger_at is not None else old_trigger
+                old_expires = _row_time(existing[14])
+                if old_expires is None or expires is None:
+                    merged_expires = None
+                else:
+                    merged_expires = max(old_expires, expires)
+                old_source = _row_text(existing[5]) or "user"
+                new_trust = SOURCE_TRUST.get(
+                    source.split(":")[0], 0.7)
+                old_trust = SOURCE_TRUST.get(
+                    old_source.split(":")[0], 0.7)
+                merged_source = source \
+                    if new_trust > old_trust else old_source
+                merged_provenance = (
+                    provenance if new_trust > old_trust
+                    and provenance else
+                    _row_text(existing[6]) or provenance)
+                merged_thread = _row_text(existing[8]) or thread
+                merged_importance = min(1.0, max(
+                    _finite01(existing[10], 0.5), importance)
+                    + 0.05)
+                merged_confidence = max(
+                    _finite01(existing[11], 0.9), confidence)
+                old_valid = _row_time(existing[15])
+                merged_valid = min(
+                    [v for v in (old_valid, valid_from)
+                     if v is not None], default=None)
+                merged_ttl_class = (
+                    "stable" if "stable" in (
+                        _row_text(existing[16]), ttl_class)
+                    else ttl_class or _row_text(existing[16])
+                    or None)
                 self._conn.execute(
                     "UPDATE brain_items SET ts=?, expires_at=?, "
-                    "valid_to=NULL, importance="
-                    "min(1.0, coalesce(importance,0.5)+0.05) "
-                    "WHERE id=?", (now, expires, existing[0]))
+                    "valid_to=NULL, tier=?, modality=?, "
+                    "trigger_at=?, importance=?, confidence=?, "
+                    "source=?, provenance=?, thread=?, "
+                    "valid_from=coalesce(?, valid_from), "
+                    "ttl_class=? WHERE id=?",
+                    (now, merged_expires, merged_tier,
+                     merged_mod, merged_trigger,
+                     merged_importance, merged_confidence,
+                     merged_source, merged_provenance,
+                     merged_thread, merged_valid,
+                     merged_ttl_class, existing[0]))
+                if merged_mod != old_mod:
+                    self._conn.execute(
+                        "UPDATE graph_edges SET modality=? "
+                        "WHERE item_id=?",
+                        (merged_mod, existing[0]))
                 self._conn.execute(
                     "INSERT INTO brain_fts(item_id, text) "
                     "SELECT ?,? WHERE NOT EXISTS (SELECT 1 FROM "
@@ -1145,6 +1221,8 @@ class MemoryBrain:
                     (existing[0],
                      f"{subject} {predicate} {text}", existing[0]))
                 self._conn.commit()
+                if merged_tier != "working":
+                    self._working.pop(existing[0], None)
                 if tier == "working" and \
                         (valid_from is None or valid_from <= now):
                     self._working[existing[0]] = MemoryItem(
@@ -1153,19 +1231,22 @@ class MemoryBrain:
                         subject=_row_text(existing[2]),
                         predicate=_row_text(existing[3]),
                         text=_row_text(existing[4]), ts=now,
-                        importance=_finite01(existing[10], 0.5),
-                        confidence=_finite01(existing[11], 0.9),
-                        source=_row_text(existing[5]) or "user",
-                        provenance=_row_text(existing[6]),
+                        importance=merged_importance,
+                        confidence=merged_confidence,
+                        source=merged_source,
+                        provenance=merged_provenance,
                         person_id=_row_text(existing[7]),
-                        thread=_row_text(existing[8]),
+                        thread=merged_thread,
                         status=_row_text(existing[9]) or "active",
-                        expires_at=expires,
-                        modality=_row_text(existing[12]) or "fact")
+                        expires_at=merged_expires,
+                        modality=merged_mod)
                     while len(self._working) > \
                             self.working_capacity:
                         self._working.popitem(last=False)
-                return {"status": "duplicate", "id": existing[0]}
+                return {"status": "duplicate", "id": existing[0],
+                        "tier": merged_tier,
+                        "modality": merged_mod,
+                        "trigger_at": merged_trigger}
             # Contradiction supersession for fact-shaped items.
             superseded = []
             contested = False
@@ -1464,8 +1545,8 @@ class MemoryBrain:
             content = [t for t in expanded
                        if t not in _STOPWORDS][:12]
             clause, params = "", []
+            likes = []
             if content:
-                likes = []
                 for tok in content:
                     likes.append(
                         "lower(coalesce(text,'') || ' ' || "
@@ -1474,29 +1555,68 @@ class MemoryBrain:
                         "ESCAPE '\\'")
                     params.append(_like_pattern(tok))
                 clause = " AND (" + " OR ".join(likes) + ")"
+            base = (
+                f"SELECT {self._COLS} FROM brain_items WHERE "
+                "status IN ('active','contested',"
+                "'superseded','expired','archived') "
+                f"AND domain IN ({marks}) "
+                "AND (valid_from IS NULL OR valid_from<=?) AND "
+                "(valid_to IS NULL OR valid_to>?)")
+            if len(likes) > 1:
+                # All-token channel first: exact needle is
+                # not crowded out by newer partial matches.
+                for row in self._conn.execute(
+                        base + " AND (" + " AND ".join(likes)
+                        + ") ORDER BY CAST(ts AS REAL) DESC "
+                        "LIMIT 300",
+                        (*domains, as_of, as_of, *params)):
+                    rows[row[0]] = row
             for row in self._conn.execute(
-                    f"SELECT {self._COLS} FROM brain_items WHERE "
-                    "status IN ('active','contested',"
-                    "'superseded','expired','archived') "
-                    f"AND domain IN ({marks}) "
-                    "AND (valid_from IS NULL OR valid_from<=?) AND "
-                    "(valid_to IS NULL OR valid_to>?)"
-                    + clause +
+                    base + clause +
                     " ORDER BY CAST(ts AS REAL) DESC LIMIT 2000",
                     (*domains, as_of, as_of, *params)):
-                rows[row[0]] = row
+                rows.setdefault(row[0], row)
             return [r for r in rows.values() if r[2] in domains]
         if expanded:
-            fts_query = " OR ".join(f'"{t}"' for t in expanded)
+            # Candidate channels, best first so an exact
+            # needle cannot be crowded out of the bound by
+            # common-token rows: all-content-token AND, the
+            # rarest content token, then OR ordered by FTS
+            # bm25 (unordered OR returned rowid order).
+            content = list(dict.fromkeys(
+                t for t in expanded if t not in _STOPWORDS))[:12]
+            channels = []
+            if len(content) > 1:
+                channels.append(" AND ".join(
+                    f'"{t}"' for t in content))
+            if content:
+                try:
+                    counts = []
+                    for tok in content:
+                        n = self._conn.execute(
+                            "SELECT count(*) FROM brain_fts "
+                            "WHERE brain_fts MATCH ?",
+                            (f'"{tok}"',)).fetchone()[0]
+                        counts.append((int(n or 0), tok))
+                    rare = min(counts)
+                    if rare[0] > 0:
+                        channels.append(f'"{rare[1]}"')
+                except sqlite3.Error:
+                    pass
+            channels.append(" OR ".join(
+                f'"{t}"' for t in expanded))
             try:
-                for row in self._conn.execute(
-                        f"SELECT i.{',i.'.join(self._COLS.split(','))} "
-                        "FROM brain_fts f JOIN brain_items i "
-                        "ON i.id=f.item_id WHERE brain_fts MATCH ? AND "
-                        "i.status IN ('active','contested') "
-                        f"AND i.domain IN ({marks}) LIMIT ?",
-                        (fts_query, *domains, limit)):
-                    rows[row[0]] = row
+                for fts_query in dict.fromkeys(channels):
+                    for row in self._conn.execute(
+                            f"SELECT i.{',i.'.join(self._COLS.split(','))} "
+                            "FROM brain_fts f JOIN brain_items i "
+                            "ON i.id=f.item_id "
+                            "WHERE brain_fts MATCH ? AND "
+                            "i.status IN ('active','contested') "
+                            f"AND i.domain IN ({marks}) "
+                            "ORDER BY bm25(brain_fts) LIMIT ?",
+                            (fts_query, *domains, limit)):
+                        rows.setdefault(row[0], row)
             except sqlite3.Error as exc:
                 self.last_recall_error = (
                     f"FTS candidate query failed: "
@@ -1692,7 +1812,9 @@ class MemoryBrain:
                 self._enqueue_revalidation(item_id, "ttl_expired")
                 continue
             if contains_secret(
-                    f"{subject} {predicate} {text} {provenance}"):
+                    f"{subject} {predicate} {text} {provenance} "
+                    f"{source} {pid} {thr} {tier} {domain} "
+                    f"{status} {modality}"):
                 continue  # legacy secret row: never recalled
             item_tokens = set(tokenize(f"{subject} {predicate} {text}"))
             item_tokens |= {HINGLISH_ALIASES[t] for t in item_tokens
@@ -1791,7 +1913,11 @@ class MemoryBrain:
         channels = [("lexical", 1.0), ("semantic", 0.9),
                     ("graph", 0.8)]
         for name, _w in channels:
-            ranked = sorted(scored, key=lambda s: -s[name])
+            # Deterministic tie-break by age, not candidate
+            # fetch order (bm25 channel order must not
+            # reshuffle equal-relevance facts).
+            ranked = sorted(
+                scored, key=lambda s: (-s[name], s["ts"]))
             for rank, entry in enumerate(ranked, start=1):
                 entry[f"{name}_rank"] = rank if entry[name] > 0 else 0
         items: List[MemoryItem] = []
@@ -1890,8 +2016,11 @@ class MemoryBrain:
             if as_of is not None and item.ts > as_of:
                 continue
             if contains_secret(
-                    f"{item.subject} {item.text} "
-                    f"{item.provenance}"):
+                    f"{item.subject} {item.predicate} "
+                    f"{item.text} {item.provenance} "
+                    f"{item.source} {item.person_id} "
+                    f"{item.thread} {item.tier} {item.domain} "
+                    f"{item.status} {item.modality}"):
                 continue
             _wtokens = set(tokenize(item.text))
             if _fav_want and not (_fav_want & _wtokens):
@@ -2360,6 +2489,81 @@ class MemoryBrain:
                         (item_id,))
                     dropped_ids.add(item_id)
                     pruned += 1
+            # Bounded history/graph retention: superseded
+            # and other terminal history, invalidated/orphan
+            # graph edges, unreferenced episodes/entities
+            # are capped newest-first so consolidate actually
+            # bounds growth instead of archiving forever.
+            history_cap = 1000
+            old_history = [r[0] for r in self._conn.execute(
+                "SELECT id FROM brain_items WHERE status IN "
+                "('superseded','retracted','archived','expired') "
+                "ORDER BY (typeof(ts) IN ('integer','real')) "
+                "DESC, CAST(ts AS REAL) DESC LIMIT -1 "
+                "OFFSET ?", (history_cap,))]
+            for _start in range(0, len(old_history), 500):
+                chunk = old_history[_start:_start + 500]
+                marks = ",".join("?" * len(chunk))
+                for table, col in (
+                        ("brain_fts", "item_id"),
+                        ("graph_edges", "item_id"),
+                        ("revalidation", "item_id"),
+                        ("brain_items", "id")):
+                    self._conn.execute(
+                        f"DELETE FROM {table} WHERE {col} "
+                        f"IN ({marks})", chunk)
+            dropped_ids.update(old_history)
+            pruned += len(old_history)
+            graph_cap = 2000
+            stale_edges = [r[0] for r in self._conn.execute(
+                "SELECT id FROM graph_edges WHERE "
+                "valid_to IS NOT NULL OR "
+                "invalidated_at IS NOT NULL OR item_id IS NULL "
+                "OR item_id NOT IN (SELECT id FROM brain_items) "
+                "ORDER BY (typeof(learned_at) "
+                "IN ('integer','real')) DESC, "
+                "CAST(learned_at AS REAL) DESC LIMIT -1 "
+                "OFFSET ?", (graph_cap,))]
+            for _start in range(0, len(stale_edges), 500):
+                chunk = stale_edges[_start:_start + 500]
+                marks = ",".join("?" * len(chunk))
+                self._conn.execute(
+                    f"DELETE FROM graph_edges WHERE id "
+                    f"IN ({marks})", chunk)
+            pruned += len(stale_edges)
+            orphan_episodes = [r[0] for r in self._conn.execute(
+                "SELECT id FROM graph_episodes WHERE id NOT IN "
+                "(SELECT episode_id FROM graph_edges "
+                "WHERE episode_id IS NOT NULL) "
+                "ORDER BY (typeof(ingested_at) "
+                "IN ('integer','real')) DESC, "
+                "CAST(ingested_at AS REAL) DESC LIMIT -1 "
+                "OFFSET 1000")]
+            for _start in range(0, len(orphan_episodes), 500):
+                chunk = orphan_episodes[_start:_start + 500]
+                marks = ",".join("?" * len(chunk))
+                self._conn.execute(
+                    f"DELETE FROM graph_episodes WHERE id "
+                    f"IN ({marks})", chunk)
+            pruned += len(orphan_episodes)
+            orphan_entities = [r[0] for r in self._conn.execute(
+                "SELECT id FROM graph_entities WHERE id NOT IN "
+                "(SELECT source_entity FROM graph_edges) AND "
+                "lower(name) NOT IN (SELECT "
+                "lower(source_entity) FROM graph_edges) AND "
+                "id NOT IN (SELECT target_entity "
+                "FROM graph_edges) "
+                "ORDER BY (typeof(created_at) "
+                "IN ('integer','real')) DESC, "
+                "CAST(created_at AS REAL) DESC LIMIT -1 "
+                "OFFSET 1000")]
+            for _start in range(0, len(orphan_entities), 500):
+                chunk = orphan_entities[_start:_start + 500]
+                marks = ",".join("?" * len(chunk))
+                self._conn.execute(
+                    f"DELETE FROM graph_entities WHERE id "
+                    f"IN ({marks})", chunk)
+            pruned += len(orphan_entities)
             self._conn.commit()
             for item_id in dropped_ids:
                 self._working.pop(item_id, None)
@@ -2473,7 +2677,7 @@ class MemoryBrain:
         blocks, used = [], 0
         for name, text, version in rows:
             name, text = _row_text(name), _row_text(text)
-            if contains_secret(text):
+            if contains_secret(f"{name} {text}"):
                 continue  # legacy secret block: never injected
             tokens = _est_tokens(text)
             if used + tokens > token_budget:
@@ -2510,7 +2714,8 @@ class MemoryBrain:
             entry["text"] = _row_text(entry["text"])
             entry["provenance"] = _row_text(entry["provenance"])
             if contains_secret(
-                    f"{entry['text']} {entry['provenance']}"):
+                    f"{entry['text']} {entry['provenance']} "
+                    f"{_row_text(entry['domain'])}"):
                 continue
             out.append(entry)
         return out
@@ -2615,16 +2820,22 @@ class MemoryBrain:
         exact_text = _require_str(exact_text, "exact_text", 2000)
         exact_norm = " ".join(exact_text.split()).lower()
         deleted = 0
+        derived_deleted = 0
         tombstoned = 0
         if not (person_id or domain or subject or contains
                 or exact_norm):
             return {"deleted": 0, "tiers": list(TIERS),
                     "tombstoned": False,
                     "detail": "no forget criteria given"}
+        # exact_text derived cleanup is whole-match only:
+        # a longer core/graph text merely containing the
+        # exact fact is a different fact and survives.
+        exact_only = bool(exact_norm and not contains)
         with self._lock, self._txn():
             rows = self._conn.execute(
                 "SELECT id,hash,person_id,domain,subject,"
                 "predicate,text,tier FROM brain_items").fetchall()
+            deleted_items = []
             for (item_id, digest, pid, dom, subj, pred,
                  text, tier) in rows:
                 pid, dom = _row_text(pid), _row_text(dom)
@@ -2644,6 +2855,8 @@ class MemoryBrain:
                 if exact_norm and " ".join(
                         text.split()).lower() != exact_norm:
                     continue
+                deleted_items.append(
+                    (item_id, pid, dom, subj, text))
                 if not isinstance(digest, str) or not digest:
                     # Corrupt row with no hash: recompute the
                     # remember() digest so the tombstone can
@@ -2676,45 +2889,150 @@ class MemoryBrain:
                             (ep_id,))
                 self._working.pop(item_id, None)
                 deleted += 1
-            needle = (contains or exact_text or subject
-                      or person_id).lower()
+            # Working-ring copies matching the criteria even
+            # if their DB row was already gone.
+            for wid, item in list(self._working.items()):
+                if person_id and item.person_id != person_id:
+                    continue
+                if domain and item.domain != domain:
+                    continue
+                if subject and item.subject.lower() \
+                        != subject.lower():
+                    continue
+                if contains and contains.lower() not in \
+                        item.text.lower():
+                    continue
+                if exact_norm and " ".join(
+                        item.text.split()).lower() != exact_norm:
+                    continue
+                self._working.pop(wid, None)
+            # Derived sweep, including domain-only forget
+            # (no needle): copies of the deleted items in
+            # core/graph/proposals must go too, unless the
+            # same text/name still lives in a remaining item.
+            remaining = self._conn.execute(
+                "SELECT person_id,subject,text FROM brain_items"
+            ).fetchall()
+            remaining_texts = {
+                " ".join(_row_text(r[2]).split()).lower()
+                for r in remaining}
+            remaining_names = {
+                _row_text(r[0]).lower() for r in remaining
+                if _row_text(r[0])} | {
+                _row_text(r[1]).lower() for r in remaining
+                if _row_text(r[1])}
+            sweep_texts = []
+            _seen_texts = set()
+            for _id, _pid, _dom, _subj, text in deleted_items:
+                norm = " ".join(text.split()).lower()
+                if norm and norm not in remaining_texts \
+                        and norm not in _seen_texts:
+                    _seen_texts.add(norm)
+                    sweep_texts.append(norm)
+            # Longest first, bounded substring work; whole
+            # matches below still use the full set.
+            sweep_text_set = set(sweep_texts)
+            substring_texts = sorted(
+                (t for t in sweep_texts if len(t) >= 8),
+                key=len, reverse=True)[:500]
+            sweep_names = set()
+            for _id, pid, _dom, subj, _text in deleted_items:
+                for name in (pid, subj):
+                    if name and name.lower() \
+                            not in remaining_names:
+                        sweep_names.add(name.lower())
+            if person_id:
+                sweep_names.add(person_id.lower())
+            if subject:
+                sweep_names.add(subject.lower())
+            needle = (contains or subject or person_id).lower()
+
+            _sub_patterns = list(substring_texts)
             if needle:
-                # Derived copies not tied to a deleted item id:
-                # orphan graph rows, core blocks/proposals and
-                # edges carrying the forgotten text/name.
-                like = _like_pattern(needle)
-                self._conn.execute(
-                    "DELETE FROM graph_edges WHERE "
-                    "lower(coalesce(fact,'')) LIKE ? ESCAPE '\\' "
-                    "OR lower(coalesce(source_entity,''))=? "
-                    "OR lower(coalesce(target_entity,''))=?",
-                    (like, needle, needle))
-                self._conn.execute(
-                    "DELETE FROM graph_episodes WHERE "
-                    "lower(coalesce(summary,'')) LIKE ? "
-                    "ESCAPE '\\'", (like,))
-                self._conn.execute(
-                    "DELETE FROM graph_entities WHERE "
-                    "lower(coalesce(name,''))=? OR "
-                    "lower(coalesce(aliases,'')) LIKE ? "
-                    "ESCAPE '\\' OR id=?",
-                    (needle, like, person_id or needle))
-                self._conn.execute(
-                    "DELETE FROM brain_edges WHERE "
-                    "lower(coalesce(a,''))=? OR "
-                    "lower(coalesce(b,''))=?", (needle, needle))
-                for table, cols in (
-                        ("core_blocks", ("name", "text")),
-                        ("core_block_proposals",
-                         ("block", "before_text", "after_text"))):
-                    for row in self._conn.execute(
-                            f"SELECT rowid,{','.join(cols)} "
-                            f"FROM {table}").fetchall():
-                        if any(needle in _row_text(v).lower()
-                               for v in row[1:]):
-                            self._conn.execute(
-                                f"DELETE FROM {table} "
-                                "WHERE rowid=?", (row[0],))
+                _sub_patterns.append(needle)
+            _sub_patterns.extend(
+                n for n in sweep_names if len(n) >= 4)
+            _substring_re = re.compile("|".join(
+                re.escape(t) for t in _sub_patterns)) \
+                if _sub_patterns and not exact_only else None
+
+            def _derived_match(value) -> bool:
+                text = _row_text(value)
+                norm = " ".join(text.split()).lower()
+                if norm in sweep_names:
+                    return True
+                if exact_only:
+                    return norm == exact_norm or \
+                        norm in sweep_text_set
+                if norm in sweep_text_set:
+                    return True
+                return bool(_substring_re and _substring_re.search(
+                    text.lower()))
+
+            def _sweep_table(table, cols, key="rowid"):
+                nonlocal derived_deleted
+                for row in self._conn.execute(
+                        f"SELECT {key},{','.join(cols)} "
+                        f"FROM {table}").fetchall():
+                    if any(_derived_match(v) for v in row[1:]):
+                        cur = self._conn.execute(
+                            f"DELETE FROM {table} "
+                            f"WHERE {key}=?", (row[0],))
+                        derived_deleted += cur.rowcount
+
+            _sweep_table("graph_edges",
+                         ("fact", "source_entity",
+                          "target_entity"), key="id")
+            _sweep_table("graph_episodes", ("summary",),
+                         key="id")
+            _sweep_table("core_blocks", ("name", "text"))
+            _sweep_table("core_block_proposals",
+                         ("block", "before_text", "after_text"))
+            _sweep_table("consolidation_diffs", ("diff_json",))
+            # Entities / brain edges by name identity.
+            referenced = set()
+            for a, b in self._conn.execute(
+                    "SELECT source_entity,target_entity "
+                    "FROM graph_edges"):
+                referenced.add(_row_text(a).lower())
+                referenced.add(_row_text(b).lower())
+            for row in self._conn.execute(
+                    "SELECT id,name,aliases FROM graph_entities"
+            ).fetchall():
+                ent_id, name = _row_text(row[0]), _row_text(row[1])
+                aliases = []
+                try:
+                    parsed = json.loads(_row_text(row[2]) or "[]")
+                    if isinstance(parsed, list):
+                        aliases = [str(a).lower()
+                                   for a in parsed]
+                except ValueError:
+                    aliases = []
+                if ent_id.lower() in referenced \
+                        or name.lower() in referenced:
+                    continue
+                if ent_id.lower() in sweep_names \
+                        or name.lower() in sweep_names \
+                        or (needle and name.lower() == needle) \
+                        or any(a in sweep_names
+                               or (exact_only
+                                   and a == exact_norm)
+                               for a in aliases):
+                    cur = self._conn.execute(
+                        "DELETE FROM graph_entities WHERE id=?",
+                        (row[0],))
+                    derived_deleted += cur.rowcount
+            for a, b in self._conn.execute(
+                    "SELECT a,b FROM brain_edges").fetchall():
+                if _row_text(a).lower() in sweep_names \
+                        or _row_text(b).lower() in sweep_names \
+                        or (needle and needle in (
+                            _row_text(a).lower(),
+                            _row_text(b).lower())):
+                    cur = self._conn.execute(
+                        "DELETE FROM brain_edges WHERE a=? "
+                        "AND b=?", (a, b))
+                    derived_deleted += cur.rowcount
             self._conn.commit()
             vacuumed = True
             vacuum_error = ""
@@ -2737,6 +3055,7 @@ class MemoryBrain:
                 logger.warning("memory_brain %s", self.last_error)
         result = {"deleted": deleted, "tiers": list(TIERS),
                   "tombstoned": tombstoned > 0,
+                  "derived_deleted": derived_deleted,
                   "vacuumed": vacuumed}
         if vacuum_error:
             result["detail"] = (
@@ -2927,7 +3246,10 @@ class MemoryBrain:
                 continue
             entry = dict(zip(keys, r[:8]))
             entry["fact"] = _row_text(entry["fact"])
-            if contains_secret(entry["fact"]):
+            if contains_secret(
+                    f"{entry['fact']} {_row_text(entry['source'])} "
+                    f"{_row_text(entry['relation'])} "
+                    f"{_row_text(entry['modality'])}"):
                 continue
             out.append(entry)
         return out

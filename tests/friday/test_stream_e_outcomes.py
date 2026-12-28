@@ -219,8 +219,18 @@ def test_cloud_sync_outcome_claims_ready_task(tmp_path):
     cloud = panel.daemon.maintenance_state["last"]["done"]["cloud"]
     assert cloud["sync"] == {"status": "ok", "pulled": 1}
     assert len(cloud["claimed"]) == 1, cloud
-    # Governed claim path completes the queue row; it is not left
-    # ready/executing for a duplicate wake-sync replay.
+    # Queued/running/waiting panel work is NOT done: the
+    # queue row stays executing with the panel task id
+    # persisted (deep-gaps B), never completed early and
+    # never reclaimed into a duplicate submit.
+    row = panel.cloud_queue.list()[0]
+    assert row.status == "executing"
+    assert row.panel_task_id
+    # When the panel task reaches a terminal state, the
+    # next maintenance tick settles the queue row.
+    panel.tasks[row.panel_task_id].status = "done"
+    panel.tasks[row.panel_task_id].result = "opened, verified"
+    panel.daemon._maintenance_tick()
     assert panel.cloud_queue.list()[0].status == "done"
 
 

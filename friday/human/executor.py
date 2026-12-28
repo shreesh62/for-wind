@@ -4200,16 +4200,72 @@ class HumanOperator:
         return ""
 
     def _surface_is_browser(self) -> bool:
-        """Production surface is a composite (Chrome + desktop);
-        background eligibility depends on which hand is active."""
+        """True only when the browser is the sole hand.
+
+        A composite's last-active hand is stale state from a
+        previous step: it must never classify the next step,
+        whose target may live on the desktop hand (a desktop
+        click riding a stale browser classification into the
+        background lane is foreground input in disguise)."""
         name = getattr(self.surface, "name", "")
         if name == "browser":
             return True
         if name == "composite":
-            browser = getattr(self.surface, "browser", None)
-            active = getattr(self.surface, "_active", None)
-            return browser is not None and active is browser
+            return getattr(self.surface, "browser", None) \
+                is not None and getattr(
+                    self.surface, "desktop", None) is None
         return False
+
+    def _has_browser_hand(self) -> bool:
+        if getattr(self.surface, "name", "") == "browser":
+            return True
+        return getattr(self.surface, "name", "") == "composite" \
+            and getattr(self.surface, "browser", None) is not None
+
+    def _background_kind(self, step) -> str:
+        """Lane kind for a background step, from the step and
+        the hands that exist -- never from stale _active.
+
+        Media/volume/brightness are OS-endpoint actions, not
+        reads: classifying them read_tree executed them in
+        background.  They route foreground.  ``open`` is
+        background only for http(s) navigation on the browser
+        hand; app/file/protocol opens are foreground.  Desktop
+        click/type/scroll is background only via the headless
+        agent-desktop substrate; on a composite with both
+        hands and no DOM selector, the target's hand is
+        unproven, so it routes foreground rather than trusting
+        whichever hand acted last."""
+        action = step.action
+        if action in ("read", "screenshot", "wait"):
+            return "read_tree"
+        if action in ("media", "volume", "brightness"):
+            return "send_input"
+        if action == "open":
+            target = step.target.strip() \
+                if isinstance(step.target, str) else ""
+            if self._has_browser_hand() and target.lower(
+                    ).startswith(("http://", "https://")) \
+                    and not any(c.isspace() for c in target):
+                return "cdp_input"
+            return "send_input"
+        if action in ("click", "type", "scroll"):
+            if self._desktop_substrate() == "agent-desktop":
+                return "uia_pattern"
+            if self._surface_is_browser():
+                return "cdp_input"
+            selector = getattr(step, "selector", "")
+            if action in ("click", "type") \
+                    and self._has_browser_hand() \
+                    and isinstance(selector, str) \
+                    and selector.strip():
+                # A resolved DOM selector is browser-target
+                # evidence from this step itself.
+                return "cdp_input"
+            return "send_input"
+        if action == "key" and self._surface_is_browser():
+            return "cdp_input"
+        return "send_input"
 
 
     def _recover_dialogs(self, step, goal: str):
@@ -4448,19 +4504,7 @@ class HumanOperator:
                     lane: str = "foreground",
                     identity_anchors=None):
         if lane == "background":
-            # Headless UIA-pattern delivery (agent-desktop ref
-            # click/type/scroll) is background-safe on any
-            # window; the pywinauto hand and global keys are
-            # foreground input and stay refused here.
-            _uia = self._desktop_substrate() == "agent-desktop" \
-                and step.action in ("click", "type", "scroll")
-            kind = ("cdp_input" if self._surface_is_browser()
-                    and step.action in ("open", "click", "type", "key")
-                    else "uia_pattern" if _uia
-                    else "read_tree" if step.action in (
-                        "read", "screenshot", "wait",
-                        "media", "volume", "brightness")
-                    else "send_input")
+            kind = self._background_kind(step)
             decision = self.lane_router.route(kind)
             if decision.lane != "background":
                 return StepResult(

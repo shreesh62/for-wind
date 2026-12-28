@@ -95,14 +95,41 @@ def build_router(ctx, auth) -> APIRouter:
                     duration_ms=duration)
             except Exception as exc:
                 ctx.last_record_error = type(exc).__name__
-        await _broadcast(ctx, {"type": "command_completed",
-                               "data": response.model_dump()})
+        # Fire-and-forget (deep-gaps-d): the command already
+        # ran; a hung WebSocket client must not delay its
+        # response by the per-client timeout.  The scheduled
+        # broadcast still drops hung/dead clients.
+        _schedule_broadcast(
+            ctx, {"type": "command_completed",
+                  "data": response.model_dump()})
         return response
 
     return router
 
 
-async def _broadcast(ctx, message: dict) -> None:
+# Strong refs to in-flight broadcasts: asyncio only weakly
+# references tasks, so an unreferenced broadcast could be
+# collected mid-send.  Discarded on completion.
+_BROADCAST_TASKS: set = set()
+
+
+def _schedule_broadcast(ctx, message: dict,
+                        timeout: float = 1.0):
+    """Schedule _broadcast without awaiting it; returns the
+    task (or None outside a running loop, where the caller
+    has no response to unblock anyway)."""
+    try:
+        task = asyncio.get_running_loop().create_task(
+            _broadcast(ctx, message, timeout=timeout))
+    except RuntimeError:
+        return None
+    _BROADCAST_TASKS.add(task)
+    task.add_done_callback(_BROADCAST_TASKS.discard)
+    return task
+
+
+async def _broadcast(ctx, message: dict,
+                     timeout: float = 1.0) -> None:
     """Broadcast to all WebSocket clients, bounded per client.
 
     One hung client previously stalled the command response
@@ -121,7 +148,7 @@ async def _broadcast(ctx, message: dict) -> None:
     async def _send(ws):
         try:
             await asyncio.wait_for(ws.send_json(message),
-                                   timeout=2.0)
+                                   timeout=timeout)
             return None
         except Exception as exc:  # noqa: BLE001 - drop dead client
             logger.warning("websocket broadcast send failed: %s",

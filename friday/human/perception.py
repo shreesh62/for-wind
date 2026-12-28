@@ -202,6 +202,35 @@ def _scope_widened_tokens(q_tokens, *token_sets) -> bool:
                 and extra & _WEAK_SCOPE_TOKENS)
 
 
+# Token-boundary form of the scope/weak vocabularies
+# (deep-gaps-d): a scope word is a _WORD_TOKEN_RE token iff
+# it sits between non-token chars, so one regex search over
+# the normed label/text proves _scope_widened_tokens False
+# without tokenising both strings per candidate.  A hit
+# falls back to the exact token-set judgement.
+_SCOPE_TOKEN_RE = re.compile(
+    r"(?<![^\W\d_])(?<![\u0300-\u036f\u0900-\u0d7f])"
+    r"(?:all|everyone|everybody|everything|everywhere|"
+    r"anyone|anybody|account|permanently|forever|permanent|"
+    r"factory|every|other|others|entire|whole|"
+    r"सर्व|सर्वांना|सगळे|सगळ्या|सगळ्यांना|सभी|सब|सबको|"
+    r"सारे|खाते|खाता|कायमचे|कायम|हमेशा|सर्वत्र|कायमचा|"
+    r"कायमची|संपूर्ण|सारा|सारी|सगळं|सगळी|पूरा|पूरी|पूरे|"
+    r"इतर|अन्य)"
+    r"(?![^\W\d_])(?![\u0300-\u036f\u0900-\u0d7f])")
+
+
+def _scope_widened_normed(q_tokens, label, text="") -> bool:
+    """_scope_widened_tokens over normed label/text, gated."""
+    if not (_SCOPE_TOKEN_RE.search(label)
+            or (text and _SCOPE_TOKEN_RE.search(text))):
+        return False
+    return _scope_widened_tokens(
+        q_tokens,
+        set(_WORD_TOKEN_RE.findall(label)),
+        set(_WORD_TOKEN_RE.findall(text)) if text else set())
+
+
 def scope_widened(query: str, label: str) -> bool:
     """True when ``label`` adds scope words ``query`` lacks."""
     if not isinstance(query, str) or not isinstance(label, str):
@@ -737,6 +766,15 @@ class Element:
     attrs: Dict[str, Any] = field(default_factory=dict)
     label_truncated: bool = False  # name/text hit the cap: the
     # stored label is a prefix, never an exact identity
+    # Post-validation fingerprint (deep-gaps-d): the exact
+    # field/attrs values __post_init__ produced, so snapshot
+    # ref-scoping can clone a still-validated element without
+    # re-running the whole sanitiser per element.  Any later
+    # mutation (object.__setattr__, in-place attrs edit)
+    # breaks the match and the clone falls back to a full
+    # Element construction, which re-sanitises.
+    _validated: tuple = field(default=(), repr=False,
+                              compare=False)
 
     def __post_init__(self):
         object.__setattr__(
@@ -798,6 +836,26 @@ class Element:
                 v if isinstance(v, str) else "")
             and not _SECRET_KEY_MARKER_RE.search(
                 _compact_key(k))})
+        object.__setattr__(self, "_validated", (
+            self.role, self.name, self.text, self.value,
+            self.enabled, self.bounds, self.label_truncated,
+            tuple(self.attrs.items())))
+
+    def _trusted_ref_copy(self, ref: str):
+        """Clone with a snapshot-scoped ref, or None when this
+        element no longer matches its validated state."""
+        if self._validated != (
+                self.role, self.name, self.text, self.value,
+                self.enabled, self.bounds,
+                self.label_truncated,
+                tuple(self.attrs.items())
+                if isinstance(self.attrs, dict) else None):
+            return None
+        clone = object.__new__(Element)
+        clone.__dict__.update(self.__dict__)
+        object.__setattr__(clone, "ref", ref[:256])
+        object.__setattr__(clone, "attrs", dict(self.attrs))
+        return clone
 
     @property
     def label(self) -> str:
@@ -1001,11 +1059,17 @@ class Observation:
                 else e.ref
             ref = f"@{self.snap_id}:{bare}"
             if ref != e.ref:
-                e = Element(ref=ref, role=e.role, name=e.name,
-                            text=e.text, value=e.value,
-                            enabled=e.enabled, bounds=e.bounds,
-                            attrs=e.attrs,
-                            label_truncated=e.label_truncated)
+                # Trusted copy (deep-gaps-d): re-running
+                # Element.__post_init__ (hidden/secret scans
+                # per attr) for every element of every
+                # snapshot doubled its cost; the fingerprint
+                # proves nothing changed since validation.
+                e = e._trusted_ref_copy(ref) or Element(
+                    ref=ref, role=e.role, name=e.name,
+                    text=e.text, value=e.value,
+                    enabled=e.enabled, bounds=e.bounds,
+                    attrs=e.attrs,
+                    label_truncated=e.label_truncated)
             scoped.append(e)
         object.__setattr__(self, "elements", tuple(scoped))
 
@@ -1054,7 +1118,26 @@ class Observation:
              str(e.role or "").strip().lower())
             for e in self.elements)
         self._hash_cache["norm_rows"] = (self.elements, rows)
+        # Folded (homoglyph-translated) labels ride along
+        # (deep-gaps-d): find() re-translated every label on
+        # every pass.  Parallel tuple, same identity key, so
+        # the 4-tuple row shape other lanes unpack is kept.
+        self._hash_cache["folded_labels"] = (
+            self.elements,
+            tuple(label.translate(_CONFUSABLES)
+                  for _e, label, _t, _r in rows))
         return rows
+
+    def _folded_labels(self) -> tuple:
+        """Homoglyph-folded label per element, aligned with
+        _norm_rows(), computed once per snapshot."""
+        self._norm_rows()
+        cached = self._hash_cache.get("folded_labels")
+        if cached is not None and cached[0] is self.elements:
+            return cached[1]
+        return tuple(label.translate(_CONFUSABLES)
+                     for _e, label, _t, _r
+                     in self._norm_rows())
 
     def age_s(self, now: float = None) -> float:
         try:
@@ -1115,6 +1198,16 @@ class Observation:
 
         _q_sponsored = bool(_q_tokens & _SPONSORED_TOKENS)
 
+        _obs_reading = reading_source({}, self.source)
+
+        def _reading(attrs):
+            # No source attr: the observation's own reading
+            # judgement is the whole answer (reading_source
+            # tokenised both strings per candidate).
+            if "source" not in attrs:
+                return _obs_reading
+            return reading_source(attrs, self.source)
+
         def _adjusted(e, label, text, score):
             # Scope-widened neighbour (crazy88): fuzzy at
             # best, never a substring-identity score.  The
@@ -1122,14 +1215,11 @@ class Observation:
             # aria name "Delete" over visible "Delete
             # account" is the wider action wearing a narrow
             # name.  Token form of scope_widened on each side.
-            if _scope_widened_tokens(
-                    _q_tokens,
-                    set(_WORD_TOKEN_RE.findall(label)),
-                    set(_WORD_TOKEN_RE.findall(text))):
+            if _scope_widened_normed(_q_tokens, label, text):
                 score = min(score, 0.6)
             attrs = e.attrs if isinstance(e.attrs, dict) \
                 else {}
-            if reading_source(attrs, self.source):
+            if _reading(attrs):
                 # OCR/vision read (crazy88): the label is a
                 # reading, not identity -- confidence caps
                 # the score, unknown confidence never claims
@@ -1141,7 +1231,7 @@ class Observation:
         def _candidate(e, label, score):
             attrs = e.attrs if isinstance(e.attrs, dict) \
                 else {}
-            source = reading_source(attrs, self.source)
+            source = _reading(attrs)
             _b = e.bounds if isinstance(
                 getattr(e, "bounds", None), (list, tuple)) \
                 and len(e.bounds) == 4 else ()
@@ -1220,23 +1310,35 @@ class Observation:
                 if score >= 0.4:
                     scored.append((round(_adjusted(
                         e, label, text, score), 3), e, label))
-        if len(scored) > limit:
-            _buckets = {}
-            for _row in scored:
-                _buckets.setdefault(_row[0], []).append(_row)
-            _keep, _seen = [], 0
-            for _score in sorted(_buckets, reverse=True):
-                _keep.extend(_buckets[_score])
-                _seen += len(_buckets[_score])
-                if _seen >= limit:
-                    break
-            scored = _keep
+        # Sort before building (deep-gaps-d): the old bucket
+        # keep retained every element sharing the cutoff
+        # score (300 prefix matches at 0.9), then built and
+        # redacted all 300 labels to return 5 -- redaction
+        # of secret-suspect labels dominated (~30ms).  The
+        # pre-sort mirrors the final order (score, label,
+        # bounds y/x, stable for ties) on the raw label, so
+        # only the returned slice is built/redacted; the
+        # built slice then gets the exact final sort on its
+        # redacted labels below.
+        def _pre_key(row):
+            _score, _e, _label = row
+            _b = _e.bounds if isinstance(
+                getattr(_e, "bounds", None), (list, tuple)) \
+                and len(_e.bounds) == 4 else ()
+            try:
+                _y = round(float(_b[1]), 1) if _b else 0
+                _x = round(float(_b[0]), 1) if _b else 0
+            except (TypeError, ValueError, OverflowError):
+                _y = _x = 0
+            return (-_score, _e.label[:1000], _y, _x)
+
+        scored.sort(key=_pre_key)
         # Bounds ride along (browser29): duplicate labels
         # are indistinguishable candidates without them,
         # and a later exact-identity re-verify needs the
         # geometry the user was shown.
         built = [_candidate(e, label, score)
-                 for score, e, label in scored]
+                 for score, e, label in scored[:limit]]
         # Deterministic duplicate order: top-to-bottom, then
         # left-to-right, so "the second one" names the same
         # candidate the list showed.
@@ -1244,7 +1346,7 @@ class Observation:
             -c["score"], c["label"],
             c["bounds"][1] if len(c["bounds"]) == 4 else 0,
             c["bounds"][0] if len(c["bounds"]) == 4 else 0))
-        return built[:limit]
+        return built
 
     @property
     def layout_hash(self) -> str:
@@ -1320,22 +1422,21 @@ class Observation:
         _folded_q = q.translate(_CONFUSABLES)
         _q_tokens = set(_WORD_TOKEN_RE.findall(q))
         _identity = _identity_query(q)
-        rows = [(e, label, text)
-                for e, label, text, role_norm
-                in self._norm_rows()
+        rows = [(e, label, text, folded)
+                for (e, label, text, role_norm), folded
+                in zip(self._norm_rows(), self._folded_labels())
                 if getattr(e, "enabled", False) is True
                 and (not role or role_norm == role)]
-        pool = [e for e, _l, _t in rows]
+        pool = [e for e, _l, _t, _f in rows]
         exact_rows = [(e, label, text)
-                      for e, label, text in rows
+                      for e, label, text, _f in rows
                       if label == q
                       and getattr(e, "label_truncated", False)
                       is False]
         exact = [e for e, _l, _t in exact_rows]
         if exact and any(
-                label != q
-                and label.translate(_CONFUSABLES) == _folded_q
-                for _e, label, _t in rows):
+                label != q and folded == _folded_q
+                for _e, label, _t, folded in rows):
             raise LookupError(
                 f"ambiguous: homoglyph twin of {query!r} "
                 "present; refusing to guess")
@@ -1407,7 +1508,7 @@ class Observation:
             in self._norm_rows())
         if exact_only:
             return None
-        sub_rows = [(e, label, text) for e, label, text in rows
+        sub_rows = [(e, label, text) for e, label, text, _f in rows
                     if (q in label or q in text)
                     and not (label == q
                              and getattr(e, "label_truncated",
@@ -1491,11 +1592,9 @@ class Observation:
             # A homoglyph twin or a truncated prefix is not
             # fuzzy identity evidence for the target.
             _fuzzy_rows = [
-                (e, label) for e, label, text in rows
+                (e, label) for e, label, text, folded in rows
                 if getattr(e, "label_truncated", False) is False
-                and not (label != q
-                         and label.translate(_CONFUSABLES)
-                         == _folded_q)
+                and not (label != q and folded == _folded_q)
                 # Fuzzy never resurrects a variant neighbour
                 # the boundary rule just refused.
                 and not (_identity and not
@@ -1540,6 +1639,23 @@ class Observation:
         if t in _norm(self.text) or t in _norm(self.title):
             return True
         for e, label, text, _rn in self._norm_rows():
+            # Hidden/offscreen/occluded elements are not
+            # presence evidence: a display:none "Sent" node
+            # must not verify a send.  Disabled-but-visible
+            # text stays present (it is on screen); only
+            # visibility evidence excludes.
+            _attrs = e.attrs if isinstance(
+                getattr(e, "attrs", None), dict) else {}
+            _vis = {
+                k: v for k, v in _attrs.items()
+                if _compact_key(k) not in (
+                    "disabled", "isdisabled", "ariadisabled",
+                    "isariadisabled", "enabled", "isenabled",
+                    "clickable", "isclickable", "pointerevents",
+                    "stale", "isstale", "detached", "isdetached",
+                    "inert", "isinert")}
+            if _hidden_indicated(_vis):
+                continue
             if t in label or t in text:
                 return True
             # A password field's value is never a presence

@@ -20,6 +20,7 @@ import hashlib
 import math
 import hmac
 import json
+import re
 import secrets as _secrets
 import sqlite3
 import threading
@@ -37,6 +38,11 @@ MAX_TTL_SECONDS = 30 * 86400
 MAX_ACTIVE_TASKS = 1000       # queued/executing rows; enqueue refuses beyond
 MAX_TERMINAL_KEPT = 500       # done/failed/expired history retained
 MAX_CLAIM_BATCH = 50          # GUI claims per wake pass
+MAX_TOMBSTONES = 5000         # pruned terminal keys remembered
+# Worker idempotency-key charset (cloudflare-queue/worker.js):
+# a local key outside it can never sync and must be refused at
+# enqueue, not poison the push queue forever.
+IDEMPOTENCY_KEY_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
 TERMINAL_STATUSES = ("done", "expired", "conflict", "failed")
 KINDS = ("prepare", "research", "gui")
 # kinds the cloud may finish by itself; gui is prepare-only there
@@ -200,6 +206,8 @@ class QueueTask:
     # Lease proof for the claiming executor; never serialised
     # into status views (to_dict omits it).
     claim_token: str = ""
+    panel_task_id: str = ""
+    acked_at: Optional[float] = None
 
     def to_dict(self) -> dict:
         # Re-typed vs mutation: a payload mutated to carry a
@@ -233,7 +241,8 @@ class QueueTask:
             "result": _text(self.result, 8000),
             "attempts": max(0, min(
                 int(_finite_number(self.attempts) or 0), 10 ** 9)),
-            "duplicate": self.duplicate is True}
+            "duplicate": self.duplicate is True,
+            "panel_task_id": _text(self.panel_task_id, 128)}
 
 
 def _bounded_result(value: Any) -> str:
@@ -293,9 +302,21 @@ class LocalQueue:
                 "claim_token TEXT DEFAULT '', claimed_at REAL)")
             cols = {r[1] for r in conn.execute(
                 "PRAGMA table_info(tasks)")}
-            if "claimed_at" not in cols:
-                conn.execute(
-                    "ALTER TABLE tasks ADD COLUMN claimed_at REAL")
+            for col, decl in (("claimed_at", "REAL"),
+                              ("panel_task_id",
+                               "TEXT DEFAULT ''"),
+                              ("acked_at", "REAL")):
+                if col not in cols:
+                    conn.execute(
+                        f"ALTER TABLE tasks ADD COLUMN "
+                        f"{col} {decl}")
+            # Tombstones outlive terminal-row pruning: a
+            # completed key the cloud still lists (ack lost)
+            # must never be re-adopted and re-executed.
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS tombstones ("
+                "key TEXT PRIMARY KEY, payload_hash TEXT, "
+                "status TEXT, acked_at REAL, created_at REAL)")
             conn.execute("SELECT count(*) FROM tasks").fetchone()
             conn.commit()
 
@@ -364,11 +385,11 @@ class LocalQueue:
         generated_key = idempotency_key is None
         key = idempotency_key if idempotency_key is not None \
             else uuid.uuid4().hex
-        if not isinstance(key, str) or len(key) > 128 \
-                or not key.strip() or any(
-                    ord(c) < 32 or ord(c) == 127
-                    or 0xD800 <= ord(c) <= 0xDFFF for c in key):
-            raise QueueError("bad idempotency key")
+        if not isinstance(key, str) \
+                or not IDEMPOTENCY_KEY_RE.fullmatch(key):
+            raise QueueError(
+                "bad idempotency key (worker charset is "
+                "A-Za-z0-9._-, 1-128 chars)")
         self.expire_due()
         now = self._now()
         ph = payload_hash(goal, kind, payload)
@@ -412,6 +433,29 @@ class LocalQueue:
             self._conn.commit()
             task.duplicate = True
             return task
+        if not generated_key:
+            tomb = self._conn.execute(
+                "SELECT payload_hash,status,created_at,acked_at "
+                "FROM tombstones WHERE key=?", (key,)).fetchone()
+            if tomb:
+                if tomb[0] not in (ph, _legacy_payload_hash(
+                        goal, kind, payload)):
+                    raise ConflictError(
+                        "idempotency key already used with a "
+                        "different payload")
+                # Same key+work already reached a terminal
+                # state and was pruned: idempotent duplicate,
+                # never a second execution.
+                self._conn.commit()
+                return QueueTask(
+                    idempotency_key=key, goal=goal, kind=kind,
+                    payload=payload,
+                    status=tomb[1] if tomb[1] in
+                    TERMINAL_STATUSES else "done",
+                    created_at=_finite_number(tomb[2]) or now,
+                    expires_at=now + ttl_seconds,
+                    duplicate=True,
+                    acked_at=_finite_number(tomb[3]))
         if generated_key:
             # No caller idempotency key (panel double-click):
             # an identical still-active task is the same work
@@ -506,10 +550,16 @@ class LocalQueue:
             if isinstance(row[9], str) else "",
             result=redact(row[10])[:8000]
             if isinstance(row[10], str) else "",
-            attempts=max(0, _int(row[11], 0)))
+            attempts=max(0, _int(row[11], 0)),
+            panel_task_id=row[12][:128]
+            if len(row) > 12 and isinstance(row[12], str)
+            else "",
+            acked_at=_num(row[13], None)
+            if len(row) > 13 else None)
 
     _COLS = ("key,goal,kind,payload,payload_hash,status,created_at,"
-             "expires_at,version,prepared_result,result,attempts")
+             "expires_at,version,prepared_result,result,attempts,"
+             "panel_task_id,acked_at")
 
     def _get_locked(self, key: str) -> Optional[QueueTask]:
         row = self._conn.execute(
@@ -526,7 +576,24 @@ class LocalQueue:
 
     def _prune_terminal_locked(self, *, commit: bool = True) -> int:
         """Keep only the newest terminal rows (idempotency history
-        is bounded; active work is never pruned)."""
+        is bounded; active work is never pruned). Pruned keys
+        become tombstones (bounded, larger) so a cloud replay
+        of completed work is recognised, not re-executed."""
+        self._conn.execute(
+            "INSERT INTO tombstones (key,payload_hash,status,"
+            "acked_at,created_at) SELECT key,payload_hash,status,"
+            "acked_at,created_at FROM tasks WHERE status IN "
+            "('done','expired','conflict','failed') AND key NOT IN "
+            "(SELECT key FROM tasks WHERE status IN "
+            "('done','expired','conflict','failed') "
+            "ORDER BY (typeof(created_at) "
+            "IN ('integer','real')) DESC, created_at DESC "
+            "LIMIT ?) ON CONFLICT(key) DO UPDATE SET "
+            "payload_hash=excluded.payload_hash, "
+            "status=excluded.status, "
+            "acked_at=coalesce(tombstones.acked_at, "
+            "excluded.acked_at)",
+            (MAX_TERMINAL_KEPT,))
         cur = self._conn.execute(
             "DELETE FROM tasks WHERE status IN "
             "('done','expired','conflict','failed') AND key NOT IN "
@@ -540,9 +607,83 @@ class LocalQueue:
             "IN ('integer','real')) DESC, created_at DESC "
             "LIMIT ?)",
             (MAX_TERMINAL_KEPT,))
+        pruned = cur.rowcount
+        count = self._conn.execute(
+            "SELECT count(*) FROM tombstones").fetchone()[0]
+        if count > MAX_TOMBSTONES:
+            # Acked tombstones go first; unacked ones are the
+            # belt against re-execution and are kept longest.
+            self._conn.execute(
+                "DELETE FROM tombstones WHERE key IN "
+                "(SELECT key FROM tombstones ORDER BY "
+                "(acked_at IS NULL) ASC, "
+                "(typeof(created_at) IN ('integer','real')) ASC, "
+                "created_at ASC LIMIT ?)",
+                (count - MAX_TOMBSTONES,))
         if commit:
             self._conn.commit()
-        return cur.rowcount
+        return pruned
+
+    def tombstone(self, key: str) -> Optional[dict]:
+        if not isinstance(key, str) or len(key) > 128:
+            return None
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT payload_hash,status,acked_at,created_at "
+                "FROM tombstones WHERE key=?", (key,)).fetchone()
+        if not row:
+            return None
+        return {"idempotency_key": key, "payload_hash": row[0],
+                "status": row[1], "acked_at": row[2],
+                "created_at": row[3]}
+
+    def pending_acks(self, limit: int = 100) -> List[dict]:
+        """Terminal work the cloud has not acknowledged yet:
+        live terminal rows plus unacked tombstones."""
+        limit = max(1, min(int(limit), 500))
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT key,status FROM tasks WHERE status IN "
+                "('done','expired','conflict','failed') AND "
+                "acked_at IS NULL ORDER BY created_at LIMIT ?",
+                (limit,)).fetchall()
+            out = [{"idempotency_key": r[0], "status": r[1]}
+                   for r in rows
+                   if isinstance(r[0], str)
+                   and IDEMPOTENCY_KEY_RE.fullmatch(r[0])]
+            if len(out) < limit:
+                rows = self._conn.execute(
+                    "SELECT key,status FROM tombstones WHERE "
+                    "acked_at IS NULL ORDER BY created_at "
+                    "LIMIT ?", (limit - len(out),)).fetchall()
+                seen = {o["idempotency_key"] for o in out}
+                out.extend(
+                    {"idempotency_key": r[0], "status": r[1]}
+                    for r in rows
+                    if isinstance(r[0], str)
+                    and IDEMPOTENCY_KEY_RE.fullmatch(r[0])
+                    and r[0] not in seen)
+            return out
+
+    def mark_acked(self, keys) -> int:
+        keys = [k for k in keys if isinstance(k, str)
+                and IDEMPOTENCY_KEY_RE.fullmatch(k)][:500]
+        if not keys:
+            return 0
+        now = self._now()
+        marks = ",".join("?" * len(keys))
+        with self._lock:
+            cur = self._conn.execute(
+                f"UPDATE tasks SET acked_at=? WHERE acked_at "
+                f"IS NULL AND status IN "
+                f"('done','expired','conflict','failed') "
+                f"AND key IN ({marks})", (now, *keys))
+            cur2 = self._conn.execute(
+                f"UPDATE tombstones SET acked_at=? WHERE "
+                f"acked_at IS NULL AND key IN ({marks})",
+                (now, *keys))
+            self._conn.commit()
+            return cur.rowcount + cur2.rowcount
 
     def list(self, status: Optional[str] = None,
              limit: int = MAX_ACTIVE_TASKS + MAX_TERMINAL_KEPT
@@ -571,7 +712,8 @@ class LocalQueue:
 
     _SETTABLE = {"status", "payload_hash", "prepared_result",
                  "result", "attempts", "version", "claim_token",
-                 "claimed_at", "expires_at"}
+                 "claimed_at", "expires_at", "panel_task_id",
+                 "acked_at"}
 
     def _set(self, key: str, _expected=None,
              _expected_token=None, **fields: Any) -> bool:
@@ -609,7 +751,9 @@ class LocalQueue:
             # a future claimed_at would never reclaim its lease.
             self._conn.execute(
                 "UPDATE tasks SET status='ready_gui', claim_token='' "
-                "WHERE status='executing' AND (claimed_at IS NULL "
+                "WHERE status='executing' AND "
+                "coalesce(panel_task_id,'')='' AND "
+                "(claimed_at IS NULL "
                 "OR typeof(claimed_at) NOT IN ('integer','real') "
                 "OR claimed_at<? OR claimed_at>?) "
                 "AND typeof(expires_at) "
@@ -728,8 +872,48 @@ class LocalQueue:
             # not complete/fail the new execution.
             raise QueueError("stale claim token")
 
+    def renew_claim(self, key: str,
+                    claim_token: Optional[str] = None,
+                    panel_task_id: Optional[str] = None) -> bool:
+        """Renew an executing lease (queued/running/waiting
+        approval on the panel) and persist the panel task id,
+        so the lease never reclaims into a duplicate submit.
+        Only the lease holder may renew."""
+        if not isinstance(key, str) or len(key) > 128:
+            return False
+        if panel_task_id is not None and (
+                not isinstance(panel_task_id, str)
+                or len(panel_task_id) > 128
+                or any(ord(c) < 32 or ord(c) == 127
+                       for c in panel_task_id)):
+            raise QueueError("bad panel task id")
+        self._check_claim_token(key, claim_token)
+        fields = {"claimed_at": self._now()}
+        if panel_task_id:
+            fields["panel_task_id"] = panel_task_id
+        return self._set(key, _expected=("executing",),
+                         _expected_token=claim_token, **fields)
+
+    def executing_claims(self, limit: int = 100) -> List[QueueTask]:
+        """Executing rows with lease proof, for the daemon to
+        poll the persisted panel task and settle/renew."""
+        limit = max(1, min(int(limit), 500))
+        with self._lock:
+            rows = self._conn.execute(
+                f"SELECT {self._COLS},claim_token FROM tasks "
+                "WHERE status='executing' ORDER BY created_at "
+                "LIMIT ?", (limit,)).fetchall()
+            out = []
+            for row in rows:
+                task = self._row_task(row)
+                task.claim_token = row[14] \
+                    if isinstance(row[14], str) else ""
+                out.append(task)
+            return out
+
     def complete(self, key: str, result: str,
-                 claim_token: Optional[str] = None) -> QueueTask:
+                 claim_token: Optional[str] = None,
+                 panel_task_id: Optional[str] = None) -> QueueTask:
         if not isinstance(key, str):
             raise QueueError("no such task")
         self._check_claim_token(key, claim_token)
@@ -743,11 +927,15 @@ class LocalQueue:
                                "queued_cloud"):
             raise QueueError(
                 f"cannot complete task in status {task.status}")
+        _fields = {"status": "done",
+                   "result": _bounded_result(result)}
+        if isinstance(panel_task_id, str) and panel_task_id \
+                and len(panel_task_id) <= 128:
+            _fields["panel_task_id"] = panel_task_id
         if not self._set(
                 key, _expected=("executing", "ready_gui",
                                 "prepared", "queued_cloud"),
-                _expected_token=claim_token,
-                status="done", result=_bounded_result(result)):
+                _expected_token=claim_token, **_fields):
             task = self.get(key)
             if task is not None and task.status == "done":
                 task.duplicate = True
@@ -757,7 +945,8 @@ class LocalQueue:
         return self.get(key)
 
     def fail(self, key: str, detail: str,
-             claim_token: Optional[str] = None) -> QueueTask:
+             claim_token: Optional[str] = None,
+             panel_task_id: Optional[str] = None) -> QueueTask:
         if not isinstance(key, str):
             raise QueueError("no such task")
         self._check_claim_token(key, claim_token)
@@ -767,12 +956,16 @@ class LocalQueue:
         if task.status in TERMINAL_STATUSES:
             task.duplicate = True  # terminal state is immutable
             return task
+        _fields = {"status": "failed",
+                   "result": _bounded_result(detail)}
+        if isinstance(panel_task_id, str) and panel_task_id \
+                and len(panel_task_id) <= 128:
+            _fields["panel_task_id"] = panel_task_id
         if not self._set(
                 key, _expected=tuple(
                     s for s in STATUSES
                     if s not in TERMINAL_STATUSES),
-                _expected_token=claim_token,
-                status="failed", result=_bounded_result(detail)):
+                _expected_token=claim_token, **_fields):
             task = self.get(key)
             if task is not None and \
                     task.status in TERMINAL_STATUSES:
@@ -865,6 +1058,64 @@ class CloudQueueClient:
         headers["Content-Type"] = "application/json"
         return self.transport(method, path, body, headers)
 
+    def ack_terminal(self) -> dict:
+        """Ack terminal work to the cloud so its list stops
+        returning completed tasks. Best-effort: failure keeps
+        local terminal rows/tombstones as the belt and is
+        reported, never raised into the settle path."""
+        if self.enabled is not True:
+            return {"acked": 0, "detail": "disabled"}
+        total = 0
+        for _batch in range(10):
+            pending = self.queue.pending_acks(100)
+            if not pending:
+                break
+            try:
+                status, resp = self._call(
+                    "POST", "/v1/tasks/ack", {"acks": [
+                        {"idempotency_key":
+                         a["idempotency_key"],
+                         "outcome": a["status"]
+                         if a["status"] in TERMINAL_STATUSES
+                         else "done"} for a in pending]})
+            except Exception as exc:
+                return {"acked": total,
+                        "detail": f"ack offline: {exc_note(exc)}"}
+            acked = resp.get("acked") if isinstance(
+                resp, dict) else None
+            if status != 200 or not isinstance(acked, list) \
+                    or _resp_failed(resp):
+                return {"acked": total,
+                        "detail": f"ack refused ({status})"}
+            wanted = {a["idempotency_key"] for a in pending}
+            keys = [k for k in acked if k in wanted]
+            if not keys:
+                return {"acked": total,
+                        "detail": "ack acknowledged nothing"}
+            self.queue.mark_acked(keys)
+            total += len(keys)
+            if len(keys) < len(pending):
+                break
+        return {"acked": total}
+
+    def complete(self, key: str, result: str,
+                 claim_token: Optional[str] = None,
+                 panel_task_id: Optional[str] = None) -> QueueTask:
+        task = self.queue.complete(
+            key, result, claim_token=claim_token,
+            panel_task_id=panel_task_id)
+        self.ack_terminal()
+        return task
+
+    def fail(self, key: str, detail: str,
+             claim_token: Optional[str] = None,
+             panel_task_id: Optional[str] = None) -> QueueTask:
+        task = self.queue.fail(
+            key, detail, claim_token=claim_token,
+            panel_task_id=panel_task_id)
+        self.ack_terminal()
+        return task
+
     def sync(self) -> dict:
         if self.enabled is not True:
             return {"status": "disabled", "pushed": 0, "pulled": 0,
@@ -873,13 +1124,35 @@ class CloudQueueClient:
         pushed = pulled = conflicts = 0
         # push local -> cloud (idempotent on the Worker)
         for task in self.queue.list("queued_local"):
+            # Poison quarantine: a legacy/corrupt row the
+            # Worker can never accept (key charset, goal,
+            # payload) is conflicted and skipped, never
+            # head-of-line blocking every later task.
+            try:
+                if not IDEMPOTENCY_KEY_RE.fullmatch(
+                        task.idempotency_key or ""):
+                    raise QueueError("bad idempotency key")
+                _hash = payload_hash(
+                    task.goal, task.kind, task.payload)
+                if not task.goal.strip() or \
+                        len(task.goal) > MAX_GOAL_CHARS:
+                    raise QueueError("bad goal")
+            except Exception as exc:
+                if self.queue._set(
+                        task.idempotency_key,
+                        _expected=("queued_local",),
+                        status="conflict",
+                        result=_bounded_result(
+                            f"quarantined poison task: "
+                            f"{exc_note(exc)}")):
+                    conflicts += 1
+                continue
             try:
                 status, resp = self._call("POST", "/v1/tasks", {
                     "idempotency_key": task.idempotency_key,
                     "goal": task.goal, "kind": task.kind,
                     "payload": task.payload,
-                    "payload_hash": payload_hash(
-                        task.goal, task.kind, task.payload),
+                    "payload_hash": _hash,
                     "expires_at": task.expires_at,
                     "version": task.version})
             except Exception as exc:
@@ -930,6 +1203,20 @@ class CloudQueueClient:
                         _expected=("queued_local",),
                         status="queued_cloud"):
                     pushed += 1
+            elif status in (413, 422):
+                # Task-specific validation refusal: this row
+                # can never sync as-is. Quarantine it and
+                # keep pushing the rest (auth/endpoint 4xx
+                # below still stops the whole sync).
+                if self.queue._set(
+                        task.idempotency_key,
+                        _expected=("queued_local",),
+                        status="conflict",
+                        attempts=task.attempts + 1,
+                        result=_bounded_result(
+                            f"cloud rejected task ({status}); "
+                            "quarantined")):
+                    conflicts += 1
             else:
                 self.queue._set(task.idempotency_key,
                                 attempts=task.attempts + 1)
@@ -944,6 +1231,11 @@ class CloudQueueClient:
                         "pulled": pulled,
                         "detail": f"cloud refused push ({status}); "
                                   "remaining tasks kept local"}
+        # Ack terminal work before pulling, so completed
+        # tasks leave the cloud list instead of replaying.
+        _ack = self.ack_terminal()
+        acked = _ack.get("acked", 0)
+        ack_error = _ack.get("detail", "")
         # pull cloud state (prepared research / ready GUI),
         # cursor-paginated: one oldest-100 page permanently
         # wedged sync once terminal rows filled it.
@@ -1023,9 +1315,8 @@ class CloudQueueClient:
                 conflicts += 1
                 continue
             key = remote.get("idempotency_key", "")
-            if not isinstance(key, str) or not key \
-                    or len(key) > 128 or any(
-                        ord(c) < 32 or ord(c) == 127 for c in key):
+            if not isinstance(key, str) \
+                    or not IDEMPOTENCY_KEY_RE.fullmatch(key):
                 conflicts += 1
                 continue
             # Remote numeric fields are untrusted: malformed
@@ -1042,6 +1333,10 @@ class CloudQueueClient:
                 conflicts += 1
                 continue
             local = self.queue.get(key)
+            if local is None and self.queue.tombstone(key):
+                # Completed here, pruned, ack lost: the cloud
+                # replay is not new work. Next sync re-acks.
+                continue
             if local is None:
                 # task created while laptop off (e.g. from phone):
                 # adopt it locally, GUI still executes here on wake
@@ -1127,5 +1422,10 @@ class CloudQueueClient:
             elif new_status != local.status:
                 conflicts += 1
         self.queue.expire_due()
-        return {"status": "ok", "pushed": pushed, "pulled": pulled,
-                "conflicts": conflicts}
+        out = {"status": "ok", "pushed": pushed, "pulled": pulled,
+               "conflicts": conflicts}
+        if acked:
+            out["acked"] = acked
+        if ack_error:
+            out["ack_error"] = ack_error
+        return out

@@ -8278,8 +8278,41 @@ class ConversationEngine:
         return self._out("help", self._capabilities_answer())
 
     def _capabilities_answer(self):
-        from friday.self_awareness import CAPABILITIES
-        lines = [f"- {c['can']}" for c in CAPABILITIES]
+        # Help lists the registry's ready state, not a bare
+        # capability catalogue: claiming "I can" for a
+        # capability whose toggle/surface/model is absent (or
+        # while the kill switch is tripped) fabricates
+        # readiness.
+        from friday.self_awareness import capability_registry
+        try:
+            _keyed = self.panel.router_adapter.keyed_providers()
+        except Exception:  # noqa: BLE001 - unknown, not none
+            _keyed = None
+        try:
+            _killed = self._killed()
+        except Exception:  # noqa: BLE001
+            _killed = True
+        reg = capability_registry(
+            getattr(self.panel, "profile", None),
+            router_providers=(
+                [{"id": k, "chat_available": True,
+                  "local_present": True
+                  if k.startswith("local-") else None,
+                  "key": {"saved": True}} for k in _keyed]
+                if _keyed is not None else None),
+            surface_attached=getattr(
+                self.panel, "operator", None) is not None,
+            wiring={"kill_tripped": _killed is True})
+        lines = []
+        if reg.get("kill_tripped"):
+            lines.append("Kill switch is tripped: nothing "
+                         "below is ready until it is reset.")
+        for c in reg["capabilities"]:
+            state = "ready" if c.get("ready") is True \
+                else "not ready yet"
+            lines.append(
+                f"- [{state}] {c['can']} "
+                f"(needs: {c['needs']})")
         return ("Just talk to me, app rarely needed. Examples: "
                 "'kal shaam 5 baje remind karna gym', 'email band "
                 "karo', 'approve the payment one', 'nvidia key "
@@ -14205,7 +14238,8 @@ class ConversationEngine:
                   "key": {"saved": True}} for k in _keyed]
                 if _keyed is not None else None),
             surface_attached=self.panel.operator is not None,
-            now=self.clock())
+            now=self.clock(),
+            wiring={"kill_tripped": self._killed() is True})
         if decision.answer:
             if _keyed is None and any(
                     w in decision.answer.lower() for w in

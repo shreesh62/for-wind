@@ -255,11 +255,23 @@ def _kill_blocked(panel) -> bool:
 def _execution_block_reason(panel) -> str:
     """Why an execution-bearing route must not run, or "".
 
-    Canonical (friday.kill_control): tripped kill blocks;
-    unreadable kill/paused state blocks exactly like tripped
-    (unknown is not clear)."""
+    Canonical (friday.kill_control): tripped kill blocks,
+    paused blocks, and unreadable kill/paused state blocks
+    exactly like tripped (unknown is not clear).  Read-only
+    routes do not consult this gate."""
     from friday.kill_control import execution_block_reason
     return execution_block_reason(panel)
+
+
+def _queue_block_reason(panel) -> str:
+    """Why even queueing (approval-card creation) must not
+    happen: kill tripped/unknown or pause state unknown.
+    A known pause only holds execution; a card queued
+    under pause stays pending and decidable after resume,
+    exactly like a task queued until resume."""
+    if _kill_blocked(panel) or _paused_unknown(panel):
+        return _execution_block_reason(panel)
+    return ""
 
 
 def _prune_repair_pending(panel) -> None:
@@ -6445,6 +6457,17 @@ def _decide_approval_locked(panel: PanelState, ctx,
                      "approval left pending and nothing "
                      "executed (deny clears the card, or "
                      "switch the toggle back on first)")
+    if decision != "deny" and _paused(panel) \
+            and not _kill_blocked(panel):
+        # Known pause holds every execution-bearing decision
+        # (not just terminal/repair) in its established
+        # shape: ok=False, card left pending, no standing
+        # rule minted.  Deny still clears under pause.
+        return {"ok": False,
+                "persisted": panel.persist_inbox(),
+                "approval": approval.to_dict(),
+                "detail": "daemon is paused; not executed, "
+                          "approval left pending"}
     if decision != "deny" and _execution_block_reason(panel):
         # Kill (or unreadable kill state) wins over every
         # execution-bearing decision
@@ -6513,6 +6536,14 @@ def _decide_approval_locked(panel: PanelState, ctx,
     _prior_rule_ids = set()
 
     def _race_block():
+        # Kill wins; a pause landing mid-decide keeps its
+        # honest 200 ok=False shape (approval left pending)
+        # now that execution_block_reason includes paused
+        # for every action, not just terminal/repair.
+        if _kill_blocked(panel):
+            return ("kill", _execution_block_reason(panel))
+        if _paused(panel) or _paused_unknown(panel):
+            return ("pause", "daemon is paused")
         blocked = _execution_block_reason(panel)
         if blocked:
             return ("kill", blocked)
@@ -6523,10 +6554,6 @@ def _decide_approval_locked(panel: PanelState, ctx,
         except Exception:  # noqa: BLE001 - unknown is off
             return ("toggle",
                     "approval toggle is unknown or corrupt")
-        if approval.action.startswith(
-                ("terminal:", "repair:")) and (
-                _paused(panel) or _paused_unknown(panel)):
-            return ("pause", "daemon is paused")
         return None
 
     def _rollback_race():
@@ -6987,12 +7014,13 @@ def build_router(ctx, auth) -> APIRouter:
         """Gate-check first: if already allowed, no inbox entry needed."""
         if req.toggle not in TOGGLES:
             raise HTTPException(404, "unknown toggle")
-        _blocked = _execution_block_reason(panel)
+        _blocked = _queue_block_reason(panel)
         if _blocked:
             # A card queued while killed would become
             # decidable after reset for an action requested
             # under the kill: refuse creation, ask again
-            # after reset.
+            # after reset.  A known pause still queues the
+            # card pending; only execution is held.
             raise HTTPException(
                 409, _blocked + "; approval not created")
         from friday.secrets_text import contains_secret
@@ -7011,10 +7039,17 @@ def build_router(ctx, auth) -> APIRouter:
         # Kill landing mid-gate (crazy195): neither an
         # allowed-by-rule verdict nor a fresh card may be
         # handed out for an action requested under the kill.
-        _blocked = _execution_block_reason(panel)
+        _blocked = _queue_block_reason(panel)
         if _blocked:
             raise HTTPException(
                 409, _blocked + "; approval not created")
+        if decision.allowed and _paused(panel):
+            # An allowed verdict is a licence to execute
+            # now; under pause that licence must not be
+            # handed out.  Needs-approval cards still queue.
+            raise HTTPException(
+                409, "daemon is paused; not executing, "
+                     "approval not created")
         if decision.allowed:
             return {"decision": decision.to_dict(), "approval": None}
         if not decision.needs_approval:
@@ -8473,33 +8508,63 @@ def build_router(ctx, auth) -> APIRouter:
             # event loop (health stalled 2.7s behind a 3s sync).
             sync = panel.cloud_client.sync()
             claimed = []
+
+            def _queue_call(method, queued, value=None,
+                            panel_task_id=None):
+                # Signature-aware (daemon settle parity):
+                # real queue gets claim token + panel id;
+                # minimal fakes keep working.
+                import inspect as _inspect
+                fn = getattr(panel.cloud_queue, method, None)
+                if fn is None:
+                    return None
+                kwargs = {}
+                try:
+                    params = _inspect.signature(fn).parameters
+                except (TypeError, ValueError):
+                    params = {}
+                variadic = any(
+                    q.kind is _inspect.Parameter.VAR_KEYWORD
+                    for q in params.values())
+                token = getattr(queued, "claim_token", "") or None
+                if variadic or "claim_token" in params:
+                    kwargs["claim_token"] = token
+                if panel_task_id and (variadic
+                                      or "panel_task_id" in params):
+                    kwargs["panel_task_id"] = panel_task_id
+                if value is None:
+                    return fn(queued.idempotency_key, **kwargs)
+                return fn(queued.idempotency_key, value, **kwargs)
+
             for queued in panel.cloud_queue.claim_ready_gui(
                     allow_local=False):
                 try:
                     task = _submit_task(panel, ctx, queued.goal)
                 except Exception as exc:
-                    panel.cloud_queue.fail(
-                        queued.idempotency_key,
-                        _typed_error(exc))
+                    _queue_call("fail", queued,
+                                _typed_error(exc))
                     continue
                 claimed.append(task.to_dict())
                 if task.status in ("denied", "killed", "error",
                                    "unverified"):
-                    panel.cloud_queue.fail(
-                        queued.idempotency_key,
-                        task.result or task.status)
+                    _queue_call("fail", queued,
+                                task.result or task.status,
+                                panel_task_id=task.id)
                 elif task.status == "done":
-                    panel.cloud_queue.complete(
-                        queued.idempotency_key,
+                    _queue_call(
+                        "complete", queued,
                         {"task_id": task.id,
                          "status": task.status,
-                         "result": task.result})
+                         "result": task.result},
+                        panel_task_id=task.id)
                 else:
                     # queued/running/waiting_approval: not
-                    # done yet.  Completing now would lose
-                    # the work if this process dies; the
-                    # lease reclaims it instead.
-                    pass
+                    # done yet.  Persist the panel task id
+                    # and renew the lease (deep-gaps B) so
+                    # the daemon reconciles the terminal
+                    # outcome instead of reclaim-resubmitting.
+                    _queue_call("renew_claim", queued,
+                                panel_task_id=task.id)
             return {"sync": sync, "claimed_gui_tasks": claimed}
 
         from starlette.concurrency import run_in_threadpool

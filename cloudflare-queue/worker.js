@@ -63,8 +63,19 @@ function canonicalJson(value, depth = 0) {
   ).join(",") + "}";
 }
 
+// Goal normalisation mirrored from friday/cloudqueue/core.py
+// payload_hash: collapse whitespace, casefold (approximated
+// by lowercase; e.g. ß does not expand to ss here), strip
+// trailing .!? -- in that order. Hashing the raw goal made
+// every case/whitespace variant a payload_hash mismatch.
+function normalizeGoal(goal) {
+  return goal.split(/\s+/u).filter(Boolean).join(" ")
+    .toLowerCase().replace(/[.?!]+$/u, "");
+}
+
 async function payloadHash(goal, kind, payload) {
-  return sha256Hex(canonicalJson({ goal, kind, payload }));
+  return sha256Hex(canonicalJson(
+    { goal: normalizeGoal(goal), kind, payload }));
 }
 
 async function verifySignature(request, env, bodyText, url) {
@@ -192,8 +203,8 @@ async function createTask(request, env, device, bodyText) {
   }
   const payload = JSON.stringify(payloadObj);
   const existing = await env.DB.prepare(
-    "SELECT device_id, payload_hash, status FROM tasks " +
-    "WHERE idempotency_key = ?").bind(key).first();
+    "SELECT device_id, payload_hash, status, acked_at " +
+    "FROM tasks WHERE idempotency_key = ?").bind(key).first();
   if (existing) {
     if (existing.device_id !== device ||
         existing.payload_hash !== hash) {
@@ -204,8 +215,9 @@ async function createTask(request, env, device, bodyText) {
     const known = ["queued_cloud", "prepared", "ready_gui",
       "done", "expired", "failed", "conflict"]
       .includes(existing.status);
-    const terminal = !known || ["done", "expired", "failed",
-      "conflict"].includes(existing.status);
+    const terminal = !known || existing.acked_at != null ||
+      ["done", "expired", "failed",
+       "conflict"].includes(existing.status);
     return json({ task: { idempotency_key: key,
       status: existing.status }, duplicate: true,
       terminal }, terminal ? 409 : 200);
@@ -226,12 +238,13 @@ async function createTask(request, env, device, bodyText) {
     // Concurrent duplicate insert: resolve as duplicate/conflict,
     // not an unhandled 500.
     const raced = await env.DB.prepare(
-      "SELECT device_id, payload_hash, status FROM tasks " +
-      "WHERE idempotency_key = ?").bind(key).first();
+      "SELECT device_id, payload_hash, status, acked_at " +
+      "FROM tasks WHERE idempotency_key = ?").bind(key).first();
     if (raced && raced.device_id === device &&
         raced.payload_hash === hash) {
-      const racedTerminal = !["queued_cloud", "prepared",
-        "ready_gui"].includes(raced.status);
+      const racedTerminal = raced.acked_at != null ||
+        !["queued_cloud", "prepared",
+          "ready_gui"].includes(raced.status);
       return json({ task: { idempotency_key: key,
         status: raced.status }, duplicate: true,
         terminal: racedTerminal }, racedTerminal ? 409 : 200);
@@ -246,6 +259,7 @@ async function listTasks(env, device, url) {
   const now = Date.now() / 1000;
   await env.DB.prepare(
     "UPDATE tasks SET status = 'expired' WHERE expires_at < ? " +
+    "AND acked_at IS NULL " +
     "AND status IN ('queued_cloud', 'prepared', 'ready_gui')")
     .bind(now).run();
   // Cursor: "<created_at>|<idempotency_key>" of the last row of
@@ -270,8 +284,9 @@ async function listTasks(env, device, url) {
   const listed = await env.DB.prepare(
     "SELECT idempotency_key, goal, kind, payload, payload_hash, " +
     "status, created_at, expires_at, version, prepared_result " +
-    "FROM tasks WHERE device_id = ? AND status IN " +
-    "('queued_cloud', 'prepared', 'ready_gui') AND " +
+    "FROM tasks WHERE device_id = ? AND acked_at IS NULL " +
+    "AND status IN ('queued_cloud', 'prepared', 'ready_gui') " +
+    "AND " +
     "(created_at > ? OR (created_at = ? AND idempotency_key > ?)) " +
     "ORDER BY created_at, idempotency_key LIMIT ?")
     .bind(device, afterCreated, afterCreated, afterKey,
@@ -307,6 +322,58 @@ async function listTasks(env, device, url) {
     nextCursor = candidate;
   }
   return json({ tasks, next_cursor: nextCursor });
+}
+
+// Completion ack: the desktop reports terminal outcomes so
+// finished work leaves the actionable list instead of
+// replaying on every sync. Device-scoped and idempotent;
+// unknown/other-device keys are simply not acknowledged
+// (no row existence leak). An actionable row takes the
+// reported terminal outcome; an already-terminal row keeps
+// its original status.
+async function ackTasks(env, device, bodyText) {
+  let body;
+  try {
+    body = JSON.parse(bodyText);
+  } catch {
+    return json({ error: "invalid json" }, 400);
+  }
+  if (!body || typeof body !== "object" || Array.isArray(body)) {
+    return json({ error: "bad ack" }, 422);
+  }
+  const raw = Array.isArray(body.acks) ? body.acks
+    : [{ idempotency_key: body.idempotency_key,
+         outcome: body.outcome }];
+  if (!raw.length || raw.length > 100) {
+    return json({ error: "bad ack" }, 422);
+  }
+  const outcomes = ["done", "expired", "failed", "conflict"];
+  const seen = new Set();
+  const acked = [];
+  for (const entry of raw) {
+    if (!entry || typeof entry !== "object" ||
+        typeof entry.idempotency_key !== "string" ||
+        !/^[A-Za-z0-9._-]{1,128}$/.test(entry.idempotency_key) ||
+        (entry.outcome !== undefined &&
+         !outcomes.includes(entry.outcome))) {
+      return json({ error: "bad ack" }, 422);
+    }
+    const key = entry.idempotency_key;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const updated = await env.DB.prepare(
+      "UPDATE tasks SET acked_at = coalesce(acked_at, ?), " +
+      "status = CASE WHEN status IN " +
+      "('queued_cloud', 'prepared', 'ready_gui') " +
+      "THEN ? ELSE status END " +
+      "WHERE idempotency_key = ? AND device_id = ?")
+      .bind(Math.floor(Date.now() / 1000),
+        entry.outcome || "done", key, device).run();
+    if (updated && updated.meta && updated.meta.changes === 1) {
+      acked.push(key);
+    }
+  }
+  return json({ acked, count: acked.length });
 }
 
 async function readBodyBounded(request) {
@@ -354,6 +421,10 @@ export default {
     if (request.method === "POST" && url.pathname === "/v1/tasks") {
       return createTask(request, env, device, bodyText);
     }
+    if (request.method === "POST" &&
+        url.pathname === "/v1/tasks/ack") {
+      return ackTasks(env, device, bodyText);
+    }
     if (request.method === "GET" && url.pathname === "/v1/tasks") {
       const asked = url.searchParams.get("device") || "";
       if (asked && asked !== device) {
@@ -372,6 +443,7 @@ export default {
     const now = Date.now() / 1000;
     await env.DB.prepare(
       "UPDATE tasks SET status = 'expired' WHERE expires_at < ? " +
+      "AND acked_at IS NULL " +
       "AND status IN ('queued_cloud', 'prepared', 'ready_gui')")
       .bind(now).run();
     await env.DB.prepare(
@@ -380,17 +452,19 @@ export default {
     // Prune long-terminal rows so the table (and any list scan)
     // stays bounded; 30 days past creation is beyond every TTL.
     await env.DB.prepare(
-      "DELETE FROM tasks WHERE status IN " +
-      "('done', 'expired', 'failed', 'conflict') AND created_at < ?")
+      "DELETE FROM tasks WHERE (status IN " +
+      "('done', 'expired', 'failed', 'conflict') " +
+      "OR acked_at IS NOT NULL) AND created_at < ?")
       .bind(now - 30 * 86400).run();
     await env.DB.prepare(
       "UPDATE tasks SET status = 'ready_gui', prepared_result = " +
       "'queued while laptop was off; desktop will execute on wake' " +
-      "WHERE kind = 'gui' AND status = 'queued_cloud'").run();
+      "WHERE kind = 'gui' AND acked_at IS NULL " +
+      "AND status = 'queued_cloud'").run();
     await env.DB.prepare(
       "UPDATE tasks SET status = 'prepared', prepared_result = " +
       "'queued for desktop review; no cloud preparation was performed' " +
       "WHERE kind IN ('prepare', 'research') " +
-      "AND status = 'queued_cloud'").run();
+      "AND acked_at IS NULL AND status = 'queued_cloud'").run();
   },
 };

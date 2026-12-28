@@ -11436,7 +11436,32 @@ def _scoped_adjust_gate(raw_low):
         r"(?:vadhav|kami)\b", raw_low or ""))
 
 
+# Single-entry memo for long scans (deep-gaps-d): one parse
+# of a >4000-char paste probes the consequential scan
+# repeatedly with the identical text, and each probe paid
+# the span-gate evaluation again (~2-17ms measured).  A
+# windowed/bounded scan was rejected: an instruction in
+# the middle of a paste, or a $-anchored alternative at a
+# window edge, would change the verdict -- a missed gate
+# is unsafe and an invented one is a semantics change.
+# Exact-repeat memoisation cannot change any verdict:
+# same input string, same bool.  Short commands (<=512,
+# the direct-search lane) never touch the memo.
+_CONSEQUENTIAL_MEMO = [None, None]
+
+
 def _consequential_search(low):
+    if isinstance(low, str) and len(low) > 512:
+        if _CONSEQUENTIAL_MEMO[0] == low:
+            return _CONSEQUENTIAL_MEMO[1]
+        verdict = _consequential_search_uncached(low)
+        _CONSEQUENTIAL_MEMO[0] = low
+        _CONSEQUENTIAL_MEMO[1] = True if verdict else None
+        return verdict
+    return _consequential_search_uncached(low)
+
+
+def _consequential_search_uncached(low):
     """bool(_CONSEQUENTIAL.search(low)), gated (see
     above).  Callers only test truthiness, so a span
     chain proof returns True rather than paying for a

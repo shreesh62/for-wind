@@ -223,6 +223,38 @@ def _finite(v, default=0.0):
         else default
 
 
+# Perception is untrusted-shaped: a velocity/size claim orders
+# of magnitude past any screen must not fling the pointer or
+# inflate a click radius into "always inside".  Bounds are
+# generous (fast motion, large windows) but finite.
+_MAX_VELOCITY = 20000.0
+_MAX_SIZE = 20000.0
+
+
+def _bounded(v, default=0.0, limit=_MAX_VELOCITY):
+    return max(-limit, min(limit, _finite(v, default)))
+
+
+def _size(v, default=10.0):
+    return max(0.0, min(_MAX_SIZE, _finite(v, default)))
+
+
+def _typed_number(value, name):
+    """Finite numeric or a typed refusal (never a bare
+    comparison/float() crash, never a silent default for a
+    corrupt rate the caller actually supplied)."""
+    if isinstance(value, bool) or not isinstance(
+            value, (int, float)):
+        raise TypeError(f"{name} must be a finite number")
+    try:
+        number = float(value)
+    except (OverflowError, ValueError):
+        raise ValueError(f"{name} must be a finite number") from None
+    if not math.isfinite(number):
+        raise ValueError(f"{name} must be a finite number")
+    return number
+
+
 @dataclass(frozen=True)
 class Intent:
     keys: FrozenSet[str] = frozenset()
@@ -276,8 +308,13 @@ class GoalPolicy:
         self.timing = timing if isinstance(timing, dict) \
             and timing.get("marker") and timing.get("zone") \
             else None
-        self.frame_dt = frame_dt if 0 < frame_dt <= 1 else 1 / 30
+        frame_dt = _typed_number(frame_dt, "frame_dt")
+        if not 0 < frame_dt <= 1:
+            raise ValueError("frame_dt must be in (0, 1] seconds")
+        self.frame_dt = frame_dt
         self._press_cooldown = 0.0
+        self._click_cooldown = 0.0
+        self._last_click_t = None
 
     # -- classification -------------------------------------------------
     def _matches(self, ent, tokens) -> bool:
@@ -299,9 +336,10 @@ class GoalPolicy:
     def _is_target(self, ent) -> bool:
         if self._is_hazard(ent):
             return False
-        if self.target_tokens:
-            return self._matches(ent, self.target_tokens)
-        return True
+        # No target tokens = the goal named nothing to act on;
+        # every entity is not a target by default.
+        return bool(self.target_tokens) and self._matches(
+            ent, self.target_tokens)
 
     # -- decision -------------------------------------------------------
     def decide(self, frame: dict) -> Intent:
@@ -315,6 +353,8 @@ class GoalPolicy:
             if isinstance(frame.get("controls"), dict) else {}
         self._press_cooldown = max(
             0.0, self._press_cooldown - self.frame_dt)
+        self._click_cooldown = max(
+            0.0, self._click_cooldown - self.frame_dt)
 
         # Timing press: a moving marker and a static zone.
         # Labels come from the spec when the planner derived
@@ -343,17 +383,17 @@ class GoalPolicy:
             # Predict where the marker will be when the press
             # lands (one frame of latency), press only inside.
             px = _finite(marker.get("x")) \
-                + _finite(marker.get("vx")) * self.frame_dt
+                + _bounded(marker.get("vx")) * self.frame_dt
             py = _finite(marker.get("y")) \
-                + _finite(marker.get("vy")) * self.frame_dt
-            zw = max(1.0, _finite(zone.get("w"), 10)) / 2
-            zh = max(1.0, _finite(zone.get("h"), 10)) / 2
+                + _bounded(marker.get("vy")) * self.frame_dt
+            zw = max(1.0, _size(zone.get("w"))) / 2
+            zh = max(1.0, _size(zone.get("h"))) / 2
             # Aim at the zone centre, not its edge: pressing at
             # first entry spends the cooldown before the marker
             # is actually in the zone when the press lands.
-            _cx = min(zw, abs(_finite(marker.get("vx")))
+            _cx = min(zw, abs(_bounded(marker.get("vx")))
                       * self.frame_dt + 0.5)
-            _cy = min(zh, abs(_finite(marker.get("vy")))
+            _cy = min(zh, abs(_bounded(marker.get("vy")))
                       * self.frame_dt + 0.5)
             if abs(px - _finite(zone.get("x"))) <= _cx \
                     and abs(py - _finite(zone.get("y"))) <= _cy \
@@ -365,6 +405,8 @@ class GoalPolicy:
                     return Intent(keys=frozenset({key.strip()}))
             return Intent()
 
+        if not self.target_tokens:
+            return Intent()
         targets = [e for e in entities if self._is_target(e)]
         hazards = [e for e in entities if self._is_hazard(e)]
         body = frame.get("self") \
@@ -376,7 +418,7 @@ class GoalPolicy:
 
     def _intercept_x(self, body, ent) -> Tuple[float, float]:
         """(x where ent crosses body's row, seconds until then)."""
-        vy = _finite(ent.get("vy"))
+        vy = _bounded(ent.get("vy"))
         dy = _finite(body.get("y")) - _finite(ent.get("y"))
         if vy > 1 and dy > 0:
             t = dy / vy
@@ -384,11 +426,15 @@ class GoalPolicy:
             t = dy / vy
         else:
             t = 0.0
-        return _finite(ent.get("x")) + _finite(ent.get("vx")) * t, t
+        # A far-future intercept is not a steering target now;
+        # bounding t also bounds the predicted x.
+        t = max(0.0, min(10.0, t))
+        return _finite(ent.get("x")) + _bounded(
+            ent.get("vx")) * t, t
 
     def _steer(self, body, targets, hazards, controls) -> Intent:
         bx, by = _finite(body.get("x")), _finite(body.get("y"))
-        bw = max(4.0, _finite(body.get("w"), 10))
+        bw = max(4.0, _size(body.get("w")))
         # Dodge first: a hazard arriving at the body row soon
         # and aligned with the body overrides chasing a target.
         dodge_to = None
@@ -437,7 +483,7 @@ class GoalPolicy:
         # the body row (free-moving body, e.g. a cursor avatar).
         if targets and dodge_to is None:
             ty = _finite(targets[0].get("y"))
-            if abs(_finite(targets[0].get("vy"))) <= 1 \
+            if abs(_bounded(targets[0].get("vy"))) <= 1 \
                     and abs(ty - by) > dead * 2:
                 keys.add(up if ty < by else down)
         return Intent(keys=frozenset(
@@ -458,19 +504,38 @@ class GoalPolicy:
             ex, ey = _finite(ent.get("x")), _finite(ent.get("y"))
             dist = math.hypot(ex - cx, ey - cy)
             lead = min(0.5, dist / 400.0) + self.frame_dt
-            px = ex + _finite(ent.get("vx")) * lead
-            py = ey + _finite(ent.get("vy")) * lead
+            px = ex + _bounded(ent.get("vx")) * lead
+            py = ey + _bounded(ent.get("vy")) * lead
             if best is None or dist < best[0]:
                 best = (dist, px, py, ent)
         _dist, px, py, ent = best
-        radius = max(3.0, _finite(ent.get("w"), 10) / 2)
+        radius = max(3.0, _size(ent.get("w")) / 2)
         # Click timing: only when the pointer, once moved to the
         # intercept, will be inside the target next frame.
         nx = _finite(ent.get("x")) \
-            + _finite(ent.get("vx")) * self.frame_dt
+            + _bounded(ent.get("vx")) * self.frame_dt
         ny = _finite(ent.get("y")) \
-            + _finite(ent.get("vy")) * self.frame_dt
+            + _bounded(ent.get("vy")) * self.frame_dt
         click = math.hypot(nx - px, ny - py) <= radius
+        if click:
+            # No spray: a click needs both the cooldown elapsed
+            # and a frame that advanced since the last click.
+            # Repeated decide() on one frozen frame (or a burst
+            # of frames inside the cooldown) moves the pointer
+            # only.
+            ft = frame.get("t")
+            ft = float(ft) if isinstance(ft, (int, float)) \
+                and not isinstance(ft, bool) \
+                and math.isfinite(float(ft)) else None
+            if self._click_cooldown > 0 or (
+                    ft is not None
+                    and self._last_click_t is not None
+                    and ft <= self._last_click_t):
+                click = False
+            else:
+                self._click_cooldown = 0.25
+                if ft is not None:
+                    self._last_click_t = ft
         return Intent(mouse=(px, py), click=click)
 
 
@@ -527,8 +592,31 @@ class RealtimeResult:
     score: float = 0.0
     p95_latency_ms: float = 0.0
     yielded: bool = False
+    release_errors: Tuple[str, ...] = ()
+
+    def __post_init__(self):
+        # A failed release (possibly-stuck key/button) voids
+        # any goal claim, however the result was constructed.
+        errors = tuple(str(e)[:300] for e in self.release_errors
+                       if isinstance(e, str) and e.strip()) \
+            if isinstance(self.release_errors,
+                          (list, tuple)) else ()
+        self.release_errors = errors
+        if errors:
+            self.ok = False
+            note = "release failed: " + "; ".join(errors)
+            if note not in self.detail:
+                self.detail = (f"{self.detail}; {note}"
+                               if self.detail else note)
 
     def evidence(self) -> str:
+        if self.release_errors:
+            note = "release failed: " + "; ".join(
+                str(e) for e in self.release_errors)
+            return ("realtime goal not reached: "
+                    + self.detail
+                    + ("" if note in self.detail
+                       else "; " + note))
         if self.ok:
             return (f"evidence: realtime goal reached "
                     f"frames={self.frames} "
@@ -556,8 +644,12 @@ class RealtimeLoop:
         self.perceive = perceive
         self.backend = backend
         self.policy = policy
-        self.fps = min(120.0, max(1.0, float(fps)))
-        self.deadline_s = min(3600.0, max(0.1, float(deadline_s)))
+        fps = _typed_number(fps, "fps")
+        if fps <= 0:
+            raise ValueError("fps must be a positive finite number")
+        self.fps = min(120.0, max(1.0, fps))
+        deadline_s = _typed_number(deadline_s, "deadline_s")
+        self.deadline_s = min(3600.0, max(0.1, deadline_s))
         self.clock = clock
         self.sleep = sleep
         self.user_active = user_active
@@ -565,6 +657,7 @@ class RealtimeLoop:
         self.max_frames = max(1, int(max_frames))
         self.stale_after = max(3, int(stale_after))
         if hasattr(policy, "frame_dt"):
+            _typed_number(policy.frame_dt, "frame_dt")
             policy.frame_dt = 1.0 / self.fps
 
     def _release_all(self, held, buttons):
@@ -622,18 +715,24 @@ class RealtimeLoop:
                     break
                 score = _finite(frame.get("score"), score)
                 ft = frame.get("t")
+                # Missing / non-numeric / non-finite /
+                # non-advancing timestamps are all stale: a
+                # frame with no trustworthy clock cannot prove
+                # the screen is live, so acting on it forever
+                # is acting blind.
                 if isinstance(ft, (int, float)) \
-                        and not isinstance(ft, bool):
-                    if last_t is not None and ft <= last_t:
-                        stale += 1
-                        if stale >= self.stale_after:
-                            detail = ("screen stopped changing "
-                                      "(stale frame); refusing "
-                                      "to act blind")
-                            break
-                    else:
-                        stale = 0
-                    last_t = ft
+                        and not isinstance(ft, bool) \
+                        and math.isfinite(float(ft)) \
+                        and (last_t is None or ft > last_t):
+                    stale = 0
+                    last_t = float(ft)
+                else:
+                    stale += 1
+                    if stale >= self.stale_after:
+                        detail = ("screen stopped changing "
+                                  "(stale frame); refusing "
+                                  "to act blind")
+                        break
                 if frame.get("won") is True or \
                         frame.get("goal_reached") is True:
                     ok = True
@@ -651,14 +750,17 @@ class RealtimeLoop:
                     self.backend.key_up(key)
                     held.discard(key)
                 for key in sorted(set(intent.keys) - held):
-                    self.backend.key_down(key)
+                    # Track BEFORE delivery: a press-then-raise
+                    # backend may have the key physically down,
+                    # and finally-release must still attempt it.
                     held.add(key)
+                    self.backend.key_down(key)
                 if intent.mouse is not None:
                     self.backend.move(intent.mouse[0],
                                       intent.mouse[1])
                     if intent.click:
-                        self.backend.button_down(intent.button)
                         buttons.add(intent.button)
+                        self.backend.button_down(intent.button)
                         self.backend.button_up(intent.button)
                         buttons.discard(intent.button)
                 latencies.append(
@@ -681,7 +783,8 @@ class RealtimeLoop:
         p95 = latencies[min(len(latencies) - 1,
                             int(len(latencies) * 0.95))] \
             if latencies else 0.0
-        return RealtimeResult(ok=ok, detail=detail,
-                              frames=frames, score=score,
-                              p95_latency_ms=p95,
-                              yielded=yielded)
+        return RealtimeResult(
+            ok=ok, detail=detail, frames=frames, score=score,
+            p95_latency_ms=p95, yielded=yielded,
+            release_errors=tuple(
+                getattr(self, "release_errors", ()) or ()))

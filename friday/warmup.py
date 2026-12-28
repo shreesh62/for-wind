@@ -84,6 +84,15 @@ _PLANNER_SHAPES = _ROUTE_SHAPES + (
     "send email to bob",
     "set a timer for 10 minutes",
 )
+# OperatorPlanner shapes (deep-gaps-d): the operator lane's
+# first plan paid its own GoalParser/capability compile
+# (~120ms measured) even after GoalPlanner warmup; plan()
+# with no model router is pure matching, executes nothing.
+_OPERATOR_SHAPES = _PLANNER_SHAPES + (
+    "research laptops and create a report",
+    "schedule a meeting tomorrow at 10am",
+    "play despacito on youtube",
+)
 
 _lock = threading.Lock()
 _started = False
@@ -156,6 +165,16 @@ def _warm_deterministic_lanes(
                      shape, timeout_s=10.0))
     except Exception as exc:  # noqa: BLE001 - counted, typed
         failed.append(f"planner:{type(exc).__name__}")
+    try:
+        from friday.planner.operator_planner import \
+            OperatorPlanner
+        operator = OperatorPlanner()
+        for shape in _OPERATOR_SHAPES:
+            _run("operator_planner",
+                 lambda shape=shape: operator.plan(shape))
+    except Exception as exc:  # noqa: BLE001 - counted, typed
+        failed.append(
+            f"operator_planner:{type(exc).__name__}")
     try:
         from friday.human.desktop_routines import \
             match_desktop_command

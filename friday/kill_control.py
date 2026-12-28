@@ -177,19 +177,29 @@ def kill_switch_blocked(switch,
 
 
 def execution_block_reason(panel) -> str:
-    """Why an execution-bearing route must not run, or ""."""
+    """Why an execution-bearing route must not run, or "".
+
+    Paused is a block, not just unknown pause state
+    (deep-gaps C): routes that relied on this gate alone
+    (direct terminal, approvals, sign-in, escalation, ...)
+    executed under a global pause while repair/terminal
+    approval lanes special-cased it.  Read-only/status
+    routes do not consult this gate and keep working
+    paused; every execution-bearing route refuses.
+    """
     state = kill_state(panel)
     if state is True:
         return "kill switch is tripped"
     if state is None:
         return "kill switch state is unknown; not executing"
     try:
-        paused_unknown = type(
-            getattr(panel, "paused", None)) is not bool
+        paused = getattr(panel, "paused", None)
     except Exception:
-        paused_unknown = True
-    if paused_unknown:
+        paused = None
+    if type(paused) is not bool:
         return "pause state is unknown; not executing"
+    if paused is True:
+        return "daemon is paused; not executing"
     return ""
 
 

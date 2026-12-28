@@ -593,6 +593,28 @@ class LaneRouter:
         normalised = re.sub(r"[^a-z0-9]+", "_",
                             normalised.lower()
                             ).strip("_")
+        # A caller read_only assertion can never authorise
+        # synthetic input / foregrounding in background, under
+        # any respelling (sendinput, setForeground, type,
+        # press...).  Checked on the raw normalised kind,
+        # before the operator-action mapping can relabel type
+        # as a CDP candidate: the assertion is the caller's
+        # claim, not evidence about the delivery mechanism.
+        _compact = normalised.replace("_", "")
+        _input_kinds = {
+            "sendinput", "setforeground", "setforegroundwindow",
+            "bringtotop", "uiasetfocus", "pagebringtofront",
+            "clipboardwrite", "desktopswitch", "switchdesktop",
+            "pinwindow", "type", "typetext", "press",
+            "presskey", "keypress", "keystroke"}
+        if _compact in _input_kinds and (
+                read_only is True or _compact not in (
+                    "type", "typetext")):
+            return LaneDecision(
+                "foreground", "background_unavailable",
+                f"{normalised} is synthetic input/foregrounding "
+                "and is never background; a read_only assertion "
+                "cannot authorise it there")
         action_kind = self._OPERATOR_ACTIONS.get(
             normalised, normalised)
         presence = presence.strip().lower() \
