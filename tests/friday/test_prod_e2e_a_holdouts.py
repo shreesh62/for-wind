@@ -457,7 +457,15 @@ def test_restart_same_port_persistence_and_corruption(tmp_path):
     srv2.stop(hard=True)
     srv3 = Server(tmp_path)
     health = srv3.start()
-    assert health["status"] == "ok", health
+    if health["status"] != "ok":
+        # Name the degraded reason in the failure (run33:
+        # health alone could not say whether the daemon
+        # lock, a quarantine notice or a tick error did it).
+        _s, daemon_body, _h = req(
+            srv3.port, "GET", "/api/panel/daemon",
+            headers=AUTH)
+        raise AssertionError(
+            f"restart health {health}; daemon {daemon_body}")
     srv3.stop()
 
     # Corrupt profile + corrupt memory db: boot degraded and

@@ -45,10 +45,13 @@ def _surface_with_ocr(elements):
 ])
 def test_ocr_bounds_converted_from_image_to_region_coords(
         tmp_path, scale, img, secret, send, want):
-    # Path with spaces and a literal backslash segment: the
-    # frame must still be opened as the file it names.
+    # Path with spaces and a backslash segment: on Windows
+    # the backslash is a separator (nested "my frames\dpi",
+    # run33 WinError 3 when only the leaf was created), on
+    # POSIX it is one literal name. Either way the frame
+    # must be opened as the file it names.
     folder = tmp_path / "my frames\\dpi"
-    folder.mkdir()
+    folder.mkdir(parents=True)
     path = folder / "crop shot.png"
     Image.new("RGB", img, (245, 245, 245)).save(path)
     surf = _surface_with_ocr([

@@ -156,6 +156,18 @@ third blind handler in preference_memory; fixed instead of
 pinned by narrowing both key-decode handlers to ValueError
 (fromhex/base64/decode failures), so that count shrinks
 2 -> 1 (only the fail-masked _redact_text remains).
+Run33 audit (2026-12-29) of the run32-fix drift, each handler
+read in context: the shared hard-kill lane retired the
+terminal/runner poll pass and both escalation reap handlers
+(escalation 2 -> 1 blind, 3 -> 2 pass-only; runner pass-only
+entry retired), and the vision coordinate parser rewrite
+retired its ValueError pass (entry removed). Two additions
+were fixed instead of pinned: the lifespan warmup spawn
+probe now prints its typed failure instead of passing
+silently, and process_kill's own-process-group guard now
+fails closed to the direct kill with a named error instead
+of passing into a group kill it could not prove was not
+ours. No new remainder entries.
 """
 from __future__ import annotations
 
@@ -175,6 +187,9 @@ ROOT = pathlib.Path(__file__).resolve().parents[2]
 
 
 # ---------------------------------------------------------------- AST pin
+# Run33 re-derivation: run32 lanes removed blind handlers in
+# escalation/vision/terminal (counts drop below); app warmup
+# and process_kill getpgrp now record/refuse instead of pass.
 _LEGIT_REMAINDER = {
     ('friday/abilities/adapters.py', 'AbilityUnavailable', False, True): 3,
     ('friday/abilities/adapters.py', 'Exception', True, False): 4,
@@ -344,7 +359,6 @@ _LEGIT_REMAINDER = {
     ('friday/perception/screen.py', 'Exception', True, False): 1,
     ('friday/perception/types.py', 'Exception', True, False): 2,
     ('friday/perception/vision.py', 'Exception', True, False): 3,
-    ('friday/perception/vision.py', 'ValueError', False, True): 1,
     ('friday/perception/world_state.py', 'Exception', True, False): 4,
     ('friday/planner/_constraints.py', 'Exception', True, False): 2,
     ('friday/planner/operator_planner.py', 'ValueError', False, True): 1,
@@ -380,7 +394,6 @@ _LEGIT_REMAINDER = {
     ('friday/shell/validate.py', 'Exception', True, False): 4,
     ('friday/toast.py', 'Exception', True, False): 4,
     ('friday/terminal/runner.py', 'Exception', True, False): 1,
-    ('friday/terminal/runner.py', 'Exception', True, True): 1,
     ('friday/verdict.py', 'Exception', True, False): 2,
     ('friday/verification/evidence.py', 'Exception', True, False): 3,
     ('friday/verification/evidence_law.py', 'Exception', True, False): 2,
@@ -410,8 +423,7 @@ _LEGIT_REMAINDER = {
     # passes (installed/already-present verdict stands),
     # screenshot chmod/unlink cleanup passes (capture verdict
     # carries the typed error).
-    ('friday/escalation/core.py', 'Exception', True, False): 2,
-    ('friday/escalation/core.py', 'Exception', True, True): 3,
+    ('friday/escalation/core.py', 'Exception', True, False): 1,
     ('friday/human/arithmetic.py', 'Exception', True, False): 1,
     ('friday/onboarding/models.py', 'OSError', False, True): 3,
     ('friday/verification/screenshot_evidence.py', 'OSError', False, True): 1,

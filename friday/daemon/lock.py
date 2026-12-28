@@ -95,11 +95,37 @@ def _pid_alive(pid: int) -> bool:
             import ctypes
             kernel32 = ctypes.WinDLL("kernel32",
                                      use_last_error=True)
+            kernel32.OpenProcess.restype = ctypes.c_void_p
+            kernel32.OpenProcess.argtypes = [
+                ctypes.c_ulong, ctypes.c_int, ctypes.c_ulong]
+            kernel32.WaitForSingleObject.restype = \
+                ctypes.c_ulong
+            kernel32.WaitForSingleObject.argtypes = [
+                ctypes.c_void_p, ctypes.c_ulong]
+            kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+            # SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION:
+            # OpenProcess alone proves only that the process
+            # OBJECT exists. A terminated daemon whose parent
+            # (supervisor, test harness, shell) still holds a
+            # handle to it keeps its pid openable long after
+            # death, so the holder record read "live" and a
+            # restart after a hard kill refused the lock as
+            # AlreadyRunning until the heartbeat went stale
+            # (run33 degraded restart). The wait state is the
+            # proof: signalled = exited, timeout = running.
             handle = kernel32.OpenProcess(
-                0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+                0x00100000 | 0x1000, False, pid)
             if handle:
-                kernel32.CloseHandle(handle)
-                return True
+                try:
+                    waited = kernel32.WaitForSingleObject(
+                        handle, 0)
+                    if waited == 0:  # WAIT_OBJECT_0: exited
+                        return False
+                    # WAIT_TIMEOUT (0x102) is running; any
+                    # other result is unknown = alive.
+                    return True
+                finally:
+                    kernel32.CloseHandle(handle)
             # Access denied means the process exists but is
             # protected; only invalid-parameter proves the
             # pid is gone. Anything else is unknown = alive.

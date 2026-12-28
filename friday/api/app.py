@@ -177,8 +177,12 @@ def create_jarvis_api(
             start_warmup = getattr(panel, "start_warmup", None)
             if callable(start_warmup):
                 start_warmup()
-        except Exception:  # noqa: BLE001 - never block boot;
-            pass  # start_warmup already logs its own failure
+        except Exception as exc:  # noqa: BLE001 - never block
+            # boot, but never hide it either: a warmup that
+            # failed to start must be visible on panel state
+            # (start_warmup logs failures inside its thread;
+            # this covers getattr/call raising before that).
+            panel.warmup_start_error = exc_note(exc)
         try:
             yield
         finally:

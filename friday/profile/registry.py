@@ -555,6 +555,14 @@ def core_registry() -> SettingsRegistry:
         SettingSpec("perception.ocr_fallback", "bool", True,
                     "Local OCR fallback for surfaces with little "
                     "accessibility structure"),
+        SettingSpec("perception.vision_grounding", "bool", True,
+                    "When structure and OCR cannot find a click "
+                    "target, JARVIS looks at the target window "
+                    "crop (secret rows blacked out locally "
+                    "first) and locates it by sight with the "
+                    "free/local vision model; needs the OCR "
+                    "privacy scan, so it withholds when OCR "
+                    "fallback is off"),
         SettingSpec("perception.vision_max_calls", "int", 2,
                     "Maximum vision-model calls per consequential "
                     "action (before + after verification)",

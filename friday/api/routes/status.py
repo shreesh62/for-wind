@@ -101,7 +101,8 @@ def _status(ctx):
                             "reason": exc_note(exc)}
         panel = ctx.panel
         degraded = bool(getattr(panel, "degraded_notices", None)
-                        or getattr(panel, "daemon_lock_error",
+                        or getattr(panel, "daemon_lock_error", "")
+                        or getattr(panel, "warmup_start_error",
                                    ""))
         online = not degraded
         # Canonical strict reading (friday.kill_control):
@@ -154,6 +155,7 @@ def _status(ctx):
         elif mode == "idle" and (
                 getattr(panel, "degraded_notices", None)
                 or getattr(panel, "daemon_lock_error", "")
+                or getattr(panel, "warmup_start_error", "")
                 or getattr(panel, "_pause_persist_error", "")):
             # Offline beside "idle" contradicted itself.
             mode, online = "degraded", False
@@ -188,6 +190,7 @@ def _health(ctx):
     degraded = bool(
         getattr(panel, "degraded_notices", None)
         or getattr(panel, "daemon_lock_error", "")
+        or getattr(panel, "warmup_start_error", "")
         or getattr(panel, "_pause_persist_error", ""))
     daemon = getattr(panel, "daemon", None)
     if daemon is not None:

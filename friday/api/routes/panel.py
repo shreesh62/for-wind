@@ -2281,9 +2281,18 @@ class PanelState:
             from friday.wiring import RouterVisionProvider
             _attach = getattr(self.surface,
                               "attach_vision_provider", None)
-            if _attach is not None and _setting_bool(
-                    self.profile.settings or {},
-                    "perception.vision_closed_loop", default=True):
+            # Attach when either vision consumer is on: the
+            # provider powers closed-loop verification and
+            # vision grounding alike.
+            if _attach is not None and (
+                    _setting_bool(
+                        self.profile.settings or {},
+                        "perception.vision_closed_loop",
+                        default=True)
+                    or _setting_bool(
+                        self.profile.settings or {},
+                        "perception.vision_grounding",
+                        default=True)):
                 _attach(RouterVisionProvider(
                     lambda: getattr(self, "router_adapter",
                                     None)))

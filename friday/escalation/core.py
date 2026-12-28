@@ -683,7 +683,8 @@ def build_packet(req: EscalationRequest, service: str, *,
 @dataclass
 class AdapterResult:
     status: str            # ok | sign_in_needed | down | timeout |
-    #                        bad_result | background_unavailable | killed
+    #                        bad_result | background_unavailable |
+    #                        killed | kill_failed (reap unproven)
     text: str = ""
     artifacts: List[dict] = field(default_factory=list)
     conversation_ref: str = ""
@@ -752,7 +753,12 @@ class CliDelegationAdapter:
         and never polls the kill switch, so a CLI that spawned
         helpers kept working (and spending quota) after a
         kill/deadline. Here the whole group is reaped.
-        Returns (text, returncode) or ("", "killed"|"timeout").
+        Returns (text, returncode) or
+        ("", "killed"|"timeout"|"kill_failed"): the first two
+        only over a child provably dead afterwards, never
+        over a reap that delivered nothing (run33: a failed
+        Windows direct kill was reported "killed" while the
+        CLI kept running and spending quota).
         """
         import os
         import subprocess
@@ -767,15 +773,33 @@ class CliDelegationAdapter:
             stderr=subprocess.PIPE, text=True,
             encoding="utf-8", errors="replace", **kwargs)
 
-        def _reap():
-            # Shared hard-kill semantics (friday.process_kill):
-            # Windows has no signal.SIGKILL/os.killpg, and a
-            # taskkill that exits non-zero delivered nothing,
-            # so it must fall back to the direct kill -- the
-            # old code read it as success and reported
-            # "killed" while the CLI kept running (run32).
+        def _reap() -> bool:
+            """Hard-kill the tree; True only when death proven.
+
+            Shared hard-kill semantics (friday.process_kill):
+            Windows has no signal.SIGKILL/os.killpg, and a
+            taskkill that exits non-zero delivered nothing,
+            so it must fall back to the direct kill -- the
+            old code read it as success and reported
+            "killed" while the CLI kept running (run32).
+            The outcome is not taken on faith either: the
+            child must be provably dead (poll) after the
+            kill, with one retry, or the caller reports
+            kill_failed instead of a clean kill (run33).
+            """
+            import contextlib
             from friday.process_kill import hard_kill_tree
-            hard_kill_tree(proc)
+            for _attempt in range(2):
+                hard_kill_tree(proc)
+                # Drain/wait bounded; poll is the death proof
+                # (a grandchild holding the pipes can keep
+                # communicate waiting past the child's death).
+                with contextlib.suppress(
+                        subprocess.TimeoutExpired):
+                    proc.communicate(timeout=5)
+                if proc.poll() is not None:
+                    return True
+            return False
 
         deadline = time.monotonic() + max(
             0.05, _num(deadline_s, 60, 0, 3600))
@@ -787,20 +811,12 @@ class CliDelegationAdapter:
                 except Exception:  # noqa: BLE001
                     tripped = True
                 if tripped:
-                    _reap()
-                    try:
-                        proc.communicate(timeout=5)
-                    except Exception:  # noqa: BLE001
-                        pass
-                    return "", "killed"
+                    return "", ("killed" if _reap()
+                                else "kill_failed")
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                _reap()
-                try:
-                    proc.communicate(timeout=5)
-                except Exception:  # noqa: BLE001
-                    pass
-                return "", "timeout"
+                return "", ("timeout" if _reap()
+                            else "kill_failed")
             try:
                 out, err = proc.communicate(
                     input=data, timeout=min(0.05, remaining))
@@ -840,12 +856,18 @@ class CliDelegationAdapter:
                 text, code = self._run_cli(
                     cmd, packet.prompt, deadline_s, kill)
                 if isinstance(code, str):
-                    # "killed"/"timeout" sentinel from _run_cli.
+                    # "killed"/"timeout"/"kill_failed" sentinel
+                    # from _run_cli; kill_failed means the CLI
+                    # could not be proven dead and may still
+                    # be running, never a clean kill.
                     return AdapterResult(
                         code,
-                        detail=("kill switch tripped"
-                                if code == "killed" else
-                                "CLI exceeded deadline"),
+                        detail={
+                            "killed": "kill switch tripped",
+                            "kill_failed": (
+                                "CLI could not be reaped and "
+                                "may still be running"),
+                        }.get(code, "CLI exceeded deadline"),
                         elapsed_s=time.monotonic() - started)
         except Exception as exc:
             return AdapterResult(
@@ -1499,10 +1521,17 @@ class Escalator:
                 self.bridge.record(service, req.kind, req.goal,
                                    packet.packet_hash, result.status,
                                    result.conversation_ref, result.detail)
-            if result.status == "killed":
+            if result.status in ("killed", "kill_failed"):
+                # kill_failed stops too: the previous CLI may
+                # still be running, so starting another
+                # service would compound it (and a tripped
+                # kill switch must never be routed around).
                 return EscalationOutcome(
                     "killed", decision, attempts=attempts, sign_in=sign_in,
-                    detail="kill switch tripped mid-escalation")
+                    detail=("kill switch tripped mid-escalation"
+                            if result.status == "killed" else
+                            "CLI could not be reaped and may "
+                            "still be running; escalation stopped"))
             if result.status == "sign_in_needed":
                 svc = SERVICES[service]
                 sign_in.append({

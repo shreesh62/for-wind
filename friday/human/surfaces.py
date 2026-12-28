@@ -1221,6 +1221,191 @@ def is_save_changes_dialog(title: str, texts, buttons) -> bool:
             and any("don" in b or "discard" in b for b in btns))
 
 
+class VisionGrounder:
+    """Vision-model grounding for a named control UIA+OCR missed.
+
+    Wraps the same free/local router vision provider the closed
+    loop uses -- callable (prompt, image_path) -> model text --
+    so production needs no second model lane: panel wiring
+    attaches the provider once and both verification and
+    grounding light up.  The frame it receives is already the
+    target-window crop with OCR-detected secret rows blacked
+    out (DesktopSurface.ground_vision owns capture + privacy);
+    this class owns the prompt and, critically, refusing any
+    answer that is not a strict, in-frame, label-matching box.
+    Coordinates are requested normalised 0-1000 relative to the
+    image: pixel-space answers are refused rather than guessed
+    at, because a wrong-space box is a click on the wrong
+    control.  Normalised coords also make the mapping immune
+    to DPI scaling between the logical window rect and the
+    captured frame's pixel size.
+    """
+
+    accepts_region = True
+
+    def __init__(self, provider, *, min_confidence: float = 0.5):
+        self._provider = provider
+        try:
+            confidence = float(min_confidence)
+        except (TypeError, ValueError):
+            confidence = 0.5
+        import math
+        if not math.isfinite(confidence):
+            confidence = 0.5
+        self._min_confidence = max(0.0, min(1.0, confidence))
+        self.last_grounding_evidence = ""
+
+    def ground(self, image_path: str, description: str, *,
+               region=None):
+        if not callable(self._provider):
+            raise SurfaceUnavailable(
+                "vision grounder has no provider attached")
+        if not isinstance(description, str) \
+                or not description.strip():
+            raise SurfaceUnavailable(
+                "vision grounding needs a target description")
+        description = " ".join(description.split())[:200]
+        region = self._valid_region(region)
+        prompt = (
+            "You are locating one UI control in a screenshot of "
+            "a single application window. Find the control "
+            f"labelled or described as: {description!r}. "
+            "Reply with ONLY a JSON object, no prose, no code "
+            "fence: {\"found\": true, \"label\": \"<exact visible "
+            "label>\", \"x\": <left>, \"y\": <top>, \"w\": "
+            "<width>, \"h\": <height>, \"confidence\": <0..1>}. "
+            "Coordinates are integers normalised to 0-1000 "
+            "relative to the image width/height (x,y = top-left "
+            "corner of the control, w,h = its size). If the "
+            "control is absent, not clearly visible, or more "
+            "than one control matches equally, reply "
+            "{\"found\": false}. Never guess a location.")
+        raw = self._provider(prompt, image_path)
+        parsed = self._parse(raw)
+        if parsed.get("found") is not True:
+            raise SurfaceUnavailable(
+                "vision model did not locate "
+                f"{description!r} in the window crop "
+                "(absent or ambiguous); not guessing")
+        label = parsed.get("label")
+        if not isinstance(label, str) or not label.strip() \
+                or len(label) > 200:
+            raise SurfaceUnavailable(
+                "vision grounding returned no usable label; "
+                "refusing an unidentified box")
+        label = " ".join(label.split())
+        from friday.human.perception import scope_widened
+        want = " ".join(description.lower().split())
+        got = " ".join(label.lower().split())
+        if want not in got and got not in want:
+            raise SurfaceUnavailable(
+                f"vision grounding located {label!r}, not "
+                f"{description!r}; refusing the wrong control")
+        if scope_widened(description, label):
+            raise SurfaceUnavailable(
+                f"vision grounding located scope-widened "
+                f"{label!r} for {description!r}; refusing")
+        confidence = self._number(parsed.get("confidence"))
+        if confidence is None or not 0.0 <= confidence <= 1.0:
+            raise SurfaceUnavailable(
+                "vision grounding returned no valid confidence; "
+                "refusing an unverified box")
+        if confidence < self._min_confidence:
+            raise SurfaceUnavailable(
+                f"vision grounding confidence {confidence:.2f} "
+                f"below {self._min_confidence:.2f} for "
+                f"{description!r}; refusing a guess")
+        box = [self._number(parsed.get(key))
+               for key in ("x", "y", "w", "h")]
+        if any(v is None for v in box):
+            raise SurfaceUnavailable(
+                "vision grounding returned non-numeric "
+                "coordinates; refusing")
+        x, y, w, h = box
+        if not (0 <= x <= 1000 and 0 <= y <= 1000
+                and 2 <= w <= 1000 and 2 <= h <= 1000
+                and x + w <= 1001 and y + h <= 1001):
+            raise SurfaceUnavailable(
+                "vision grounding box outside the normalised "
+                f"0-1000 frame ({x:g},{y:g},{w:g},{h:g}); "
+                "refusing wrong-space coordinates")
+        if w >= 950 and h >= 950:
+            raise SurfaceUnavailable(
+                "vision grounding box covers the whole window; "
+                "no click centre means the label, refusing")
+        rx, ry, rw, rh = region
+        bounds = (rx + x / 1000.0 * rw, ry + y / 1000.0 * rh,
+                  w / 1000.0 * rw, h / 1000.0 * rh)
+        self.last_grounding_evidence = (
+            f"vision grounded {label!r} at "
+            f"({bounds[0]:.0f},{bounds[1]:.0f},"
+            f"{bounds[2]:.0f}x{bounds[3]:.0f}) "
+            f"confidence {confidence:.2f}")
+        return Element(
+            ref="vision-1", role="", name=label, text=label,
+            enabled=True, bounds=bounds,
+            attrs={"source": "vision",
+                   "confidence": confidence})
+
+    @staticmethod
+    def _number(value):
+        import math
+        if isinstance(value, bool) \
+                or not isinstance(value, (int, float)):
+            return None
+        number = float(value)
+        return number if math.isfinite(number) else None
+
+    @staticmethod
+    def _valid_region(region):
+        values = None
+        if isinstance(region, (list, tuple)) \
+                and len(region) == 4:
+            values = [VisionGrounder._number(v) for v in region]
+        if not values or any(v is None for v in values) \
+                or values[2] <= 0 or values[3] <= 0:
+            raise SurfaceUnavailable(
+                "vision grounding has no proven window region "
+                "to map coordinates into; refusing")
+        return tuple(values)
+
+    @staticmethod
+    def _parse(raw):
+        if isinstance(raw, dict):
+            return raw
+        if not isinstance(raw, str) or not raw.strip():
+            raise SurfaceUnavailable(
+                "vision grounding returned empty output; "
+                "refusing")
+        import json
+        text = raw.strip()
+        if text.startswith("```"):
+            text = text.strip("`").strip()
+            if text.lower().startswith("json"):
+                text = text[4:].strip()
+        start = text.find("{")
+        if start < 0:
+            raise SurfaceUnavailable(
+                "vision grounding returned prose, not the JSON "
+                "schema; refusing")
+        try:
+            parsed, end = json.JSONDecoder().raw_decode(
+                text[start:])
+        except ValueError as exc:
+            raise SurfaceUnavailable(
+                "vision grounding returned unparseable JSON; "
+                "refusing") from exc
+        if text[start + end:].strip().strip("`").strip():
+            raise SurfaceUnavailable(
+                "vision grounding returned trailing content "
+                "after the JSON object; refusing")
+        if not isinstance(parsed, dict):
+            raise SurfaceUnavailable(
+                "vision grounding JSON is not an object; "
+                "refusing")
+        return parsed
+
+
 class DesktopSurface:
     """Windows desktop hand: UIA (pywinauto) + resolved app
     launching + GSMTC/WASAPI media.
@@ -1414,8 +1599,21 @@ class DesktopSurface:
         # OCR/vision fallback (structure first, pixels last):
         # only consulted when UIA yields almost no named controls.
         # Injected in production wiring; None = honestly absent.
+        # Vision grounding rides the same provider as the closed
+        # loop: an explicit vision_provider at construction, or
+        # the panel's late attach_vision_provider, builds the
+        # grounder -- an explicitly injected vision_fallback
+        # (tests / alternate grounder) always wins and is never
+        # replaced by a later provider attach.
         self._ocr_fallback = ocr_fallback
         self._vision_fallback = vision_fallback
+        self._vision_fallback_injected = vision_fallback is not None
+        self._vision_grounding_enabled = True
+        self._vision_ground_calls = 0
+        self.last_grounding_evidence = ""
+        if self._vision_fallback is None \
+                and vision_provider is not None:
+            self._vision_fallback = VisionGrounder(vision_provider)
         self._screenshot_fn = screenshot_fn
         # Vision closed loop: JARVIS itself sees the target crop
         # before/after consequential activation whenever the
@@ -2169,19 +2367,189 @@ class DesktopSurface:
 
     def ground_vision(self, description: str):
         """Vision grounding fallback for a named target UIA+OCR
-        could not find. Returns an Element with bounds or raises
-        SurfaceUnavailable honestly (no grounder configured)."""
-        if self._vision_fallback is None:
+        could not find. Returns an Element with screen bounds
+        or raises SurfaceUnavailable honestly.
+
+        Production path: capture ONLY the target window (never
+        the full desktop -- unrelated windows/tabs must not
+        reach a vision model), run local OCR first and black
+        out secret-shaped rows, then ask the grounder.  With
+        no OCR privacy scan available the frame is withheld:
+        an unscanned window crop is exactly how a password
+        field next door would leak.  A window that moved or
+        resized while the model was thinking makes the box
+        stale, so it is refused rather than clicked."""
+        grounder = getattr(self, "_vision_fallback", None)
+        if grounder is None:
             raise SurfaceUnavailable(
-                "no vision grounder configured; structure/OCR first")
-        shot = (self._screenshot_fn()
-                if self._screenshot_fn else self.screenshot())
+                "no vision grounder configured; structure/OCR "
+                "first (vision provider not attached yet)")
+        if getattr(self, "_vision_grounding_enabled",
+                   True) is False:
+            raise SurfaceUnavailable(
+                "vision grounding disabled in settings "
+                "(perception.vision_grounding)")
+        if not isinstance(description, str) \
+                or not description.strip():
+            raise SurfaceUnavailable(
+                "vision grounding needs a target description")
+        description = " ".join(description.split())[:200]
+        from friday.human.vision_loop import is_sensitive_label
+        if is_sensitive_label(description):
+            raise SurfaceUnavailable(
+                "vision grounding withheld for a secret-bearing "
+                "target; its crop never reaches a vision model")
+        loop = getattr(self, "_vision_loop", None)
+        if loop is not None \
+                and getattr(loop, "max_vision_calls", 2) == 0:
+            raise SurfaceUnavailable(
+                "vision call budget is zero in settings "
+                "(perception.vision_max_calls); grounding off")
+        region_before = self._window_rect_tuple()
+        # The production grounder (VisionGrounder) accepts a
+        # region and gets the strict path below.  A legacy
+        # injected grounder (ground(path, description) only)
+        # keeps its old capture contract; production wiring
+        # never injects one.
+        strict = bool(getattr(grounder, "accepts_region", False))
+        shot = None
+        owned = False
+        send_path = None
+        send_owned = False
         try:
-            return self._vision_fallback.ground(
-                shot, description)
+            screenshot_fn = getattr(self, "_screenshot_fn", None)
+            if screenshot_fn is not None:
+                shot = screenshot_fn()
+            elif region_before is not None:
+                frame = self._capture_region_crop(region_before)
+                shot = frame.path
+                owned = True
+            elif not strict:
+                shot = self.screenshot()
+                owned = True
+            else:
+                raise SurfaceUnavailable(
+                    "no proven target-window region to crop; "
+                    "refusing a full-desktop frame for vision "
+                    "grounding")
+            if not shot:
+                raise SurfaceUnavailable(
+                    "vision grounding capture empty")
+            region = region_before
+            if strict and region is None:
+                region = self._image_region(shot)
+            if strict or getattr(self, "_ocr_fallback",
+                                 None) is not None:
+                send_path, send_owned = \
+                    self._privacy_scan_frame(
+                        shot, region or self._image_region(shot),
+                        description, copy_needed=not owned)
+            else:
+                send_path = shot
+            self._vision_ground_calls = getattr(
+                self, "_vision_ground_calls", 0) + 1
+            if getattr(grounder, "accepts_region", False):
+                element = grounder.ground(
+                    send_path, description, region=region)
+            else:
+                element = grounder.ground(send_path, description)
+            region_after = self._window_rect_tuple()
+            if region_before is not None \
+                    and region_after is not None and any(
+                        abs(a - b) > 2 for a, b in zip(
+                            region_before, region_after)):
+                raise SurfaceUnavailable(
+                    "target window moved/resized during vision "
+                    "grounding; box is stale, re-observe "
+                    "instead of clicking it")
+            self.last_grounding_evidence = getattr(
+                grounder, "last_grounding_evidence", "") or (
+                    f"vision grounded {description!r}")
+            return element
         finally:
-            if not self._screenshot_fn:
+            if send_owned and send_path and send_path != shot:
+                _discard_capture(send_path)
+            if owned and shot:
                 _discard_capture(shot)
+
+    @staticmethod
+    def _image_region(path):
+        """(0,0,w,h) of an injected/simulated frame, or raise:
+        without a proven frame size normalised coordinates
+        cannot be mapped to a click point."""
+        try:
+            from PIL import Image
+            with Image.open(path) as img:
+                width, height = img.size
+        except Exception as exc:
+            raise SurfaceUnavailable(
+                "vision grounding frame unreadable; cannot map "
+                "coordinates") from exc
+        if width <= 0 or height <= 0:
+            raise SurfaceUnavailable(
+                "vision grounding frame has no size")
+        return (0, 0, int(width), int(height))
+
+    def _privacy_scan_frame(self, path, region, description,
+                            *, copy_needed):
+        """Local-OCR secret scan + blackout before any pixel
+        reaches the grounder.  Returns (path_to_send, owned).
+        Fail-closed: no OCR, OCR failure, an unlocatable secret
+        row, or a failed blackout all withhold the frame."""
+        ocr = getattr(self, "_ocr_fallback", None)
+        if ocr is None:
+            raise SurfaceUnavailable(
+                "vision grounding withheld: local OCR privacy "
+                "scan unavailable (perception.ocr_fallback "
+                "off or no backend); an unscanned window crop "
+                "must not reach a vision model")
+        from friday.human.vision_loop import (
+            _sensitive_ocr_regions, assess_blank,
+            black_out_boxes)
+        if assess_blank(str(path)) is True:
+            raise SurfaceUnavailable(
+                "target window crop is blank/black (not "
+                "painted, protected content, or wrong "
+                "foreground); re-observe before grounding")
+        try:
+            rows = self._ocr_for_vision(path, region)
+        except Exception as exc:
+            if isinstance(exc, TaskCancelled):
+                raise
+            raise SurfaceUnavailable(
+                "vision grounding withheld: OCR privacy scan "
+                f"failed ({_exc_note(exc)})") from exc
+        boxes, band, unlocatable = _sensitive_ocr_regions(
+            rows, target_label=description,
+            crop_w=int(region[2]), crop_h=int(region[3]))
+        if unlocatable:
+            raise SurfaceUnavailable(
+                "vision grounding withheld: a secret-shaped "
+                "OCR row could not be located for blackout")
+        if not boxes and not band:
+            return path, False
+        send_path = path
+        owned = False
+        if copy_needed:
+            # Never mutate the injected frame owner's file to
+            # redact it; redact a private copy instead.
+            from pathlib import Path
+            from friday.bounded_io import read_bytes_capped
+            data = read_bytes_capped(str(path), 20_000_000)
+            send_path = _private_capture_path("jarvis-ground-")
+            Path(send_path).write_bytes(data)
+            owned = True
+        try:
+            if not black_out_boxes(send_path, tuple(region),
+                                   boxes, band):
+                raise SurfaceUnavailable(
+                    "vision grounding withheld: secret rows "
+                    "could not be blacked out")
+        except Exception:
+            if owned:
+                _discard_capture(send_path)
+            raise
+        return send_path, owned
 
     def apply_settings(self, settings) -> dict:
         """Live-apply profile settings (preferred apps, vision
@@ -2224,11 +2592,18 @@ class DesktopSurface:
                 loop.attach_ocr(self._ocr_for_vision)
         self._desktop_awareness_enabled = settings.get(
             "desktop.awareness_enabled") is not False
+        self._vision_grounding_enabled = settings.get(
+            "perception.vision_grounding") is not False
         return {"preferred_apps": dict(self.preferred_apps),
                 "desktop_awareness_enabled":
                     self._desktop_awareness_enabled,
                 "vision_enabled": bool(
                     getattr(loop, "enabled", False)),
+                "vision_grounding":
+                    self._vision_grounding_enabled,
+                "vision_grounder_attached":
+                    getattr(self, "_vision_fallback",
+                            None) is not None,
                 "vision_max_calls": getattr(
                     loop, "max_vision_calls", None),
                 "ocr_fallback": self._ocr_fallback is not None}
@@ -2236,12 +2611,22 @@ class DesktopSurface:
     # -- vision closed loop ------------------------------------------
     def attach_vision_provider(self, provider) -> None:
         """Panel wiring attaches the free/local router-backed
-        vision provider once the model router exists."""
+        vision provider once the model router exists.  The
+        same provider powers closed-loop verification AND
+        vision grounding: attaching it builds the grounder
+        (unless one was explicitly injected), so a click
+        target UIA+OCR missed can still be located by sight
+        instead of failing with 'no grounder configured'."""
         loop = getattr(self, "_vision_loop", None)
         if loop is not None:
             loop.attach_vision(provider)
-            if self._ocr_fallback is not None:
+            if getattr(self, "_ocr_fallback", None) is not None:
                 loop.attach_ocr(self._ocr_for_vision)
+        if getattr(self, "_vision_fallback_injected", False):
+            return
+        self._vision_fallback = (
+            VisionGrounder(provider)
+            if provider is not None else None)
 
     def _capture_region_crop(self, region):
         """Capture ONLY the requested target region.  An injected
@@ -2285,6 +2670,19 @@ class DesktopSurface:
         fail-closed) rather than wrong-space coordinates.
         The region origin (negative on a left/top monitor)
         does not enter: crop coords are region-relative."""
+        # One path spelling for both readers: a PathLike
+        # (WindowsPath with spaces/backslash separators, or
+        # a POSIX path whose name literally contains a
+        # backslash) is opened exactly as it names, never
+        # re-split or rewritten per platform (run33).
+        try:
+            import os as _os
+            image_path = _os.fspath(image_path)
+        except TypeError as exc:
+            # Corrupt path type: named, then backend/PIL
+            # surface it as their own typed failure.
+            _record_error(self, "last_vision_error",
+                          "_ocr_for_vision path", exc)
         obs = self._ocr_fallback.read(image_path)
         rows = [(e.label, e.bounds) for e in obs.elements
                 if e.label and e.label.strip()]
@@ -2333,7 +2731,16 @@ class DesktopSurface:
                             and y + h <= img_h + 1:
                         converted = (x * sx, y * sy,
                                      w * sx, h * sy)
-            except Exception:
+            except Exception as exc:
+                # Unlocatable row (fail-closed None), never
+                # silent: a hostile bounds value that raises
+                # on conversion is named like the scale
+                # failure above (run33 surf12 inventory).
+                if isinstance(exc, TaskCancelled):
+                    raise
+                _record_error(
+                    self, "last_vision_error",
+                    "_ocr_for_vision bounds", exc)
                 converted = None
             out.append((label, converted))
         return out
@@ -2382,7 +2789,14 @@ class DesktopSurface:
         for entry in ranked or []:
             try:
                 _score, _neg, ctrl, _is_play, name, _key = entry
-            except (TypeError, ValueError):
+            except (TypeError, ValueError) as exc:
+                # Malformed ranked row: skipped fail-closed,
+                # named instead of silent (run33 surf12;
+                # the _media_uncertainty twin stays the one
+                # pinned typed-parse remainder).
+                _record_error(
+                    self, "last_vision_error",
+                    "_media_vision_candidates row", exc)
                 continue
             # One unreadable element degrades its own
             # highlighted flag; it must never abort

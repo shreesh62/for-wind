@@ -210,6 +210,8 @@ def test_escalation_reap_actually_kills_when_taskkill_fails(
 
     pidfile = tmp_path / "child.pid"
     real_popen, real_run = subprocess.Popen, subprocess.run
+    real_os_name = os.name
+    spawned = []
 
     def fake_run(argv, **kwargs):
         if argv and argv[0] == "taskkill":
@@ -219,11 +221,16 @@ def test_escalation_reap_actually_kills_when_taskkill_fails(
     def fake_popen(argv, **kwargs):
         kwargs.pop("creationflags", None)  # POSIX rejects it
         proc = real_popen(argv, **kwargs)
-        # Windows Popen.kill() is TerminateProcess and never
-        # names SIGKILL; POSIX Popen.kill() does, and SIGKILL
-        # is deleted below, so emulate the Windows leg with
-        # the numeric hard kill.
-        proc.kill = lambda: os.kill(proc.pid, 9)
+        spawned.append(proc)
+        if real_os_name == "posix":
+            # Windows Popen.kill() is TerminateProcess and
+            # never names SIGKILL; POSIX Popen.kill() does,
+            # and SIGKILL is deleted below, so emulate the
+            # Windows leg with the numeric hard kill. On
+            # real Windows os.kill(pid, 9) is NOT
+            # TerminateProcess and raises, so the genuine
+            # Popen.kill must stay (run33).
+            proc.kill = lambda: os.kill(proc.pid, 9)
         return proc
 
     monkeypatch.setattr(os, "name", "nt")
@@ -244,17 +251,19 @@ def test_escalation_reap_actually_kills_when_taskkill_fails(
         pid = int(pidfile.read_text(encoding="utf-8"))
     finally:
         monkeypatch.undo()
-    # Independent end state after simulation is torn down.
-    deadline = time.time() + 5
-    while time.time() < deadline:
-        try:
-            os.kill(pid, 0)
-        except ProcessLookupError:
-            break
-        time.sleep(0.05)
-    else:
-        os.kill(pid, signal.SIGKILL)
+    # Independent end state after simulation is torn down,
+    # proven through the Popen handle: os.kill(pid, 0) is
+    # not a liveness probe on Windows and signal.SIGKILL
+    # does not exist there (run33 AttributeError).
+    assert spawned and spawned[0].pid == pid
+    proc = spawned[0]
+    try:
+        proc.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait(timeout=5)
         raise AssertionError(f"child {pid} survived 'killed'")
+    assert proc.returncode is not None
 
 
 # ------------------------------------------------------------------

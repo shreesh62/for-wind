@@ -146,8 +146,10 @@ def _kill_tree_step(pid: int, proc, timeout: float):
         try:
             if pgid == getpgrp():
                 return "refusing to kill own process group"
-        except Exception:  # noqa: BLE001 - guard is best-effort
-            pass
+        except Exception as exc:  # noqa: BLE001 - fail closed:
+            # if we cannot prove the target group is not our
+            # own, refusing is the only safe outcome.
+            return "getpgrp: " + exc_note(exc)
     try:
         killpg(pgid, sigkill)
     except ProcessLookupError:
