@@ -235,25 +235,47 @@ def test_global_pause_holds_due_jobs_after_restart(tmp_path):
 def test_broadcast_hung_clients_do_not_serialise():
     from friday.api.routes.commands import _broadcast
 
+    # Structural parallelism proof, not wall time: under shard
+    # load the 2s per-client timeout timers themselves fire
+    # late (suite15: 7.55s elapsed), so an elapsed bound
+    # flakes without saying anything about serialisation.
+    # What must hold at any load: every send is in flight at
+    # once, and the fast client is served while all hung
+    # sends are still pending. A serial broadcast would show
+    # max in-flight 1 and serve fast last.
+    state = {"in_flight": 0, "max_in_flight": 0}
+
     class Hung:
         async def send_json(self, message):
-            await asyncio.sleep(30)
+            state["in_flight"] += 1
+            state["max_in_flight"] = max(
+                state["max_in_flight"], state["in_flight"])
+            try:
+                await asyncio.sleep(30)
+            finally:
+                state["in_flight"] -= 1
 
     class Fast:
         def __init__(self):
             self.got = []
+            self.in_flight_at_delivery = None
 
         async def send_json(self, message):
-            self.got.append(message)
+            state["in_flight"] += 1
+            state["max_in_flight"] = max(
+                state["max_in_flight"], state["in_flight"])
+            try:
+                self.in_flight_at_delivery = state["in_flight"]
+                self.got.append(message)
+            finally:
+                state["in_flight"] -= 1
 
     fast = Fast()
     clients = [Hung() for _ in range(8)] + [fast]
     ctx = NS(ws_clients=clients)
-    started = time.monotonic()
     asyncio.run(_broadcast(ctx, {"type": "x"}))
-    elapsed = time.monotonic() - started
-    # Parallel bounded sends: ~one timeout, not eight.
-    assert elapsed < 5.0
+    assert state["max_in_flight"] == 9
+    assert fast.in_flight_at_delivery >= 8
     assert fast.got == [{"type": "x"}]
     assert ctx.ws_clients == [fast]
 
