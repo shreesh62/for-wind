@@ -140,12 +140,26 @@ def extract_search_query(goal_text: str) -> str:
         # The placeholder is benign to contains_secret
         # (idempotence), but it is not a search topic:
         # strip every placeholder spelling a redaction
-        # left behind. A benign bracketed query with no
-        # secret keeps its brackets.
+        # left behind, plus a dangling "label=" the
+        # redaction orphaned. A benign bracketed query
+        # with no secret keeps its brackets.
         q = re.sub(
-            r"(?:\[redacted(?:-[a-z]+)?\]|<redacted>)",
+            r"\S*=(?:\[redacted(?:-[a-z]+)?\]|<redacted>)"
+            r"|(?:\[redacted(?:-[a-z]+)?\]|<redacted>)"
+            r"|\S+=",
             " ", q, flags=re.IGNORECASE)
         q = " ".join(q.split()).strip(" ,;:")
+    else:
+        # A labelled placeholder token ("api_key=<redacted>")
+        # is never a search topic either, even when the
+        # goal arrived already redacted; a bare benign
+        # bracketed term keeps its brackets.
+        q2 = re.sub(
+            r"\S*=(?:\[redacted(?:-[a-z]+)?\]|<redacted>)",
+            " ", q, flags=re.IGNORECASE)
+        if q2 != q:
+            _had_secret = True
+            q = " ".join(q2.split()).strip(" ,;:")
     if q:
         return q
     original = _full[:1000]
