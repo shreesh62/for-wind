@@ -30,6 +30,8 @@ from friday.human.perception import (
 from friday.human.routines import RoutineStep, RoutineStore
 from friday.human.surfaces import (
     Surface, filename_in_text, ssrf_refusal)
+from friday.planner._constraints import (
+    positive_text as _positive_text)
 from friday.profile.autonomy import ProfileGate
 from friday.exc_note import exc_note
 from friday.kill_control import kill_switch_blocked
@@ -3665,12 +3667,11 @@ class HumanOperator:
         # Gate on the goal's positive clauses; the steps
         # themselves are still scanned whole, so a plan
         # that pays despite the prohibition still gates.
-        try:
-            from friday.planner._constraints import \
-                positive_text as _positive_text
-            _goal_positive = _positive_text(goal)
-        except Exception:
-            _goal_positive = goal
+        # positive_text is pure string logic (no I/O); a
+        # non-str goal keeps the fail-safe whole-goal scan
+        # instead of positive_text's empty-string answer.
+        _goal_positive = (_positive_text(goal)
+                          if isinstance(goal, str) else goal)
         if _payment_search(_goal_positive) or \
                 _payment_search(_steps_text):
             pay = self.gate.check(

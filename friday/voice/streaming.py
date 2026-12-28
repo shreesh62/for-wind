@@ -195,12 +195,30 @@ class InterruptibleSpeaker:
         self._heard: List[str] = []
         # Queue entries carry a unique token: identical sentences
         # are distinct items, never removed/cleared by equality.
-        self._pending: list = []          # [(token, item)]
-        self._current = None              # (token, item) or None
+        self._pending: list = []          # [(token, item, tag)]
+        self._current = None              # (token, item, tag) or None
+        # Play callbacks may accept the item tag (preview lane
+        # in the loop); plain (audio, stop) callbacks keep the
+        # old contract.  Decided once from the signature, never
+        # by catching a TypeError the callback itself raised.
+        import inspect as _inspect
+        try:
+            _params = list(
+                _inspect.signature(play).parameters.values())
+            self._play_accepts_tag = any(
+                q.kind == _inspect.Parameter.VAR_POSITIONAL
+                for q in _params) or len([
+                    q for q in _params
+                    if q.kind in (
+                        _inspect.Parameter.POSITIONAL_ONLY,
+                        _inspect.Parameter.POSITIONAL_OR_KEYWORD)]) >= 3
+        except (TypeError, ValueError):
+            self._play_accepts_tag = False
         self._next_token = 0
         self.last_stream_truncated = False
         self._interrupted_at: Optional[float] = None
         self._interrupted_rest: List[str] = []
+        self._interrupted_tags: list = []
         self._thread: Optional[threading.Thread] = None
         self._generation = 0  # interrupt fencing
         self.errors: List[str] = []
@@ -255,10 +273,15 @@ class InterruptibleSpeaker:
             limit=1000)
 
     # -- input ---------------------------------------------------------
-    def say(self, text) -> bool:
+    def say(self, text, tag=None) -> bool:
         """Enqueue one sentence (non-blocking). Bytes are accepted
         as pre-synthesized audio chunks (pipeline play() path).
-        Returns False when the hard pending cap drops excess."""
+        Returns False when the hard pending cap drops excess.
+        ``tag`` is an opaque lane label carried to a tag-aware
+        play callback (explicit preview vs pipeline speech);
+        a corrupt tag is dropped, never a lane of its own."""
+        if not isinstance(tag, str) or not tag or len(tag) > 32:
+            tag = None
         if isinstance(text, str):
             if not text.strip() or len(text) > 2000:
                 return False
@@ -276,8 +299,9 @@ class InterruptibleSpeaker:
                 return False
             self._next_token += 1
             token = self._next_token
-            self._pending.append((token, text))
+            self._pending.append((token, text, tag))
             self._interrupted_rest = []
+            self._interrupted_tags = []
             self._interrupted_at = None
             generation = self._generation
             # Enqueue under the same lock that shutdown() and
@@ -290,7 +314,8 @@ class InterruptibleSpeaker:
             # Generation-tagged: an item dequeued just before an
             # interrupt must not play after it.
             try:
-                self._queue.put_nowait((generation, token, text))
+                self._queue.put_nowait(
+                    (generation, token, text, tag))
             except queue.Full:
                 self._pending = [entry for entry in self._pending
                                  if entry[0] != token]
@@ -339,7 +364,13 @@ class InterruptibleSpeaker:
         resume); heard_text keeps only completed sentences."""
         with self._lock:
             rest = ([self._current[1]] if self._current else []) \
-                + [item for _token, item in self._pending]
+                + [item for _token, item, _tag in self._pending]
+            # Tags ride along for resume: a preview chunk cut by
+            # a false interruption must resume as preview, not
+            # fall into the toggle-gated pipeline lane.
+            self._interrupted_tags = (
+                [self._current[2]] if self._current else []) \
+                + [tag for _token, _item, tag in self._pending]
             self._pending = []
             self._interrupted_rest = list(rest)
             try:
@@ -392,7 +423,10 @@ class InterruptibleSpeaker:
             rest, self._interrupted_rest = \
                 self._interrupted_rest, []
             self._interrupted_at = None
-        if all(self.say(sentence) for sentence in rest):
+        _tags = list(getattr(self, "_interrupted_tags", []))
+        if all(self.say(sentence, tag=(
+                _tags[i] if i < len(_tags) else None))
+               for i, sentence in enumerate(rest)):
             return True
         # A concurrent shutdown/cap race must not leave a partial
         # resume sounding: flush it and retain the full remainder.
@@ -424,13 +458,13 @@ class InterruptibleSpeaker:
             item = self._queue.get()
             if item is None:
                 return
-            generation, token, text = item
+            generation, token, text, tag = item
             with self._lock:
                 if generation != self._generation:
                     continue  # interrupted before dequeue: never play
                 self._pending = [entry for entry in self._pending
                                  if entry[0] != token]
-                self._current = (token, text)
+                self._current = (token, text, tag)
             stop = threading.Event()
             self._stop_current = stop
             with self._lock:
@@ -450,7 +484,10 @@ class InterruptibleSpeaker:
                     if len(audio) > 2_000_000:
                         raise ValueError(
                             "synthesis returned oversized audio")
-                    result = self._play(bytes(audio), stop)
+                    result = self._play(
+                        bytes(audio), stop, tag) \
+                        if self._play_accepts_tag else \
+                        self._play(bytes(audio), stop)
                     if _explicit_failure(result):
                         raise ValueError("playback refused audio")
                     played = True

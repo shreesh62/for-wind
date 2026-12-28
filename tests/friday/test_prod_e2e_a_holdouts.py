@@ -13,7 +13,16 @@ Defects these pin (reproduced before the fix):
   SO_REUSEADDR, unlike uvicorn);
 - installer dry-run passed with .env/db/log planted in the
   dist tree NSIS ships wholesale, and the build manifest
-  carried no hashes to verify inputs/shipped files against.
+  carried no hashes to verify inputs/shipped files against;
+- the server subprocess inherited JARVIS_*/FRIDAY_* from
+  the pytest process, so a JARVIS_PROFILE_DIR pin leaked
+  by an earlier full-suite test silently redirected the
+  dry-run server to a temp store (suite26);
+- the crash-recovery leg named signal.SIGKILL at the call
+  site, which does not exist on Windows, so the restart
+  test died with AttributeError before stopping anything
+  (run32).  Hard kill is proc.kill(): SIGKILL on POSIX,
+  TerminateProcess on Windows, same uncatchable death.
 """
 
 from __future__ import annotations
@@ -24,7 +33,6 @@ import http.client
 import json
 import os
 import shutil
-import signal
 import socket
 import subprocess
 import sys
@@ -69,26 +77,53 @@ def req(port, method, path, body=None, headers=None, raw=None,
             errors="replace"), dict(exc.headers)
 
 
+def _isolated_env(**overrides):
+    """Child env with no inherited JARVIS_*/FRIDAY_* config.
+
+    Production semantics stay untouched: an explicit
+    JARVIS_PROFILE_DIR pin beats JARVIS_PROFILES_ROOT, and
+    dry-run + pin boots a throwaway temp store. That is
+    correct for a daemon launch and fatal for this harness
+    when the pin leaks into the pytest process (an earlier
+    daemon-CLI test sets it in os.environ directly, where
+    monkeypatch cannot undo it): the server then persists
+    profile/kill/approval state in a temp store, never
+    under tmp/profiles/default, and restart loses it. The
+    same leak class covers JARVIS_ALLOW_UNAUTHENTICATED_
+    LOCAL (auth negatives would pass open), CORS origins,
+    CHROME_*/DESKTOP_AWARENESS/WARMUP/OVERLAY (real surface
+    in a dry-run test) and every future JARVIS_* knob, so
+    strip the whole namespaces and let only the explicit
+    overrides below reach the child.
+    """
+    env = {k: v for k, v in os.environ.items()
+           if not k.upper().startswith(("JARVIS_", "FRIDAY_"))
+           and not any(tag in k.upper() for tag in (
+               "API_KEY", "TOKEN", "SECRET", "GROQ",
+               "NVIDIA", "OPENROUTER"))}
+    env.update(overrides)
+    return env
+
+
 class Server:
     """One real server subprocess over an isolated profile."""
 
     def __init__(self, tmp: Path, port: int | None = None):
         self.tmp = tmp
         self.port = port or _free_port()
-        env = {k: v for k, v in os.environ.items()
-               if not any(tag in k.upper() for tag in (
-                   "API_KEY", "TOKEN", "SECRET", "GROQ",
-                   "NVIDIA", "OPENROUTER"))}
-        env.update(
+        env = _isolated_env(
             HOME=str(tmp / "home"),
             JARVIS_PROFILES_ROOT=str(tmp / "profiles"),
             JARVIS_DRY_RUN="1", FRIDAY_DRY_RUN="1",
             JARVIS_NO_SURFACE="1",
+            JARVIS_DISABLE_VOICE_AUTOSTART="1",
             JARVIS_ENV_FILE=str(tmp / "nonexistent.env"),
             REMOTE_API_KEY=KEY,
             JARVIS_HOST="127.0.0.1",
             JARVIS_PORT=str(self.port),
             PYTHONDONTWRITEBYTECODE="1",
+            FRIDAY_STATE_DIR=str(tmp / "friday-state"),
+            FRIDAY_REQUIRE_REAL_CHROME="0",
             XDG_DATA_HOME=str(tmp / "xdg-data"),
             XDG_CONFIG_HOME=str(tmp / "xdg-config"),
             XDG_CACHE_HOME=str(tmp / "xdg-cache"))
@@ -103,7 +138,7 @@ class Server:
             [sys.executable, "-m", "friday.api.server"],
             cwd=str(ROOT), env=self.env,
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-            text=True)
+            text=True, encoding="utf-8", errors="replace")
         while time.time() - started < timeout:
             if self.proc.poll() is not None:
                 break
@@ -121,12 +156,15 @@ class Server:
             f"server did not become healthy on {self.port}: "
             f"{out[-2000:]}")
 
-    def stop(self, sig=None):
+    def stop(self, hard=False):
+        # hard=True is the crash leg: proc.kill() is SIGKILL
+        # on POSIX and TerminateProcess on Windows.  Naming
+        # signal.SIGKILL here (or at the call site) raises
+        # AttributeError on Windows before anything stops.
         if self.proc is None:
             return None, ""
         if self.proc.poll() is None:
-            if sig is not None and hasattr(signal, "SIGKILL") \
-                    and sig == signal.SIGKILL:
+            if hard:
                 self.proc.kill()
             else:
                 self.proc.terminate()
@@ -294,7 +332,7 @@ def test_toggles_and_concurrent_requests(server):
         assert toggles[name] == 2
     # Persisted on disk, not just in memory.
     profile_toml = (server.profile_dir()
-                    / "profile.toml").read_text()
+                    / "profile.toml").read_text(encoding="utf-8")
     assert "browser" in profile_toml
 
 
@@ -368,7 +406,7 @@ def test_port_collision_live_listener(server):
         [sys.executable, "-m", "friday.api.server"],
         cwd=str(ROOT), env=other.env,
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-        text=True)
+        text=True, encoding="utf-8", errors="replace")
     out, _ = proc.communicate(timeout=60)
     assert proc.returncode == 2, out[-1000:]
     assert "already in use" in out
@@ -413,9 +451,10 @@ def test_restart_same_port_persistence_and_corruption(tmp_path):
     status, _, _ = req(port, "POST", "/api/panel/kill/reset",
                        {}, AUTH)
     assert status == 200
-    # SIGKILL mid-flight: process dies, next boot recovers
-    # the stale daemon lock instead of wedging.
-    srv2.stop(sig=signal.SIGKILL)
+    # Hard kill mid-flight (SIGKILL/TerminateProcess):
+    # process dies, next boot recovers the stale daemon
+    # lock instead of wedging.
+    srv2.stop(hard=True)
     srv3 = Server(tmp_path)
     health = srv3.start()
     assert health["status"] == "ok", health
@@ -424,7 +463,8 @@ def test_restart_same_port_persistence_and_corruption(tmp_path):
     # Corrupt profile + corrupt memory db: boot degraded and
     # honest, quarantine the evidence, never claim ok.
     profile_dir = tmp_path / "profiles" / "default"
-    (profile_dir / "profile.toml").write_text("this is [not toml")
+    (profile_dir / "profile.toml").write_text(
+        "this is [not toml", encoding="utf-8")
     db = profile_dir / "memory" / "memory.db"
     if db.exists():
         db.write_bytes(b"GARBAGE" * 1000)
@@ -442,23 +482,72 @@ def test_restart_same_port_persistence_and_corruption(tmp_path):
     srv4.stop()
 
 
+def test_server_env_isolated_from_leaked_profile_pin(
+        tmp_path, monkeypatch):
+    # Suite26: a pin leaked into the pytest process (daemon
+    # CLI sets JARVIS_PROFILE_DIR in os.environ directly)
+    # reached this harness's subprocess, where dry-run + pin
+    # boots a temp store: profile.toml/kill-switch.state
+    # never landed under tmp/profiles/default and a same-
+    # port restart came back "ok" instead of "killed".
+    # Production pin-wins semantics are unchanged; the
+    # harness must simply never inherit the pin (or the
+    # unauthenticated-local opt-in) from its parent env.
+    leaked = tmp_path / "leaked" / "default"
+    leaked.mkdir(parents=True)
+    (leaked / "profile.toml").write_text(
+        'user_name = "Leaked"\n', encoding="utf-8")
+    monkeypatch.setenv("JARVIS_PROFILE_DIR", str(leaked))
+    monkeypatch.setenv("FRIDAY_PROFILE_DIR", str(leaked))
+    monkeypatch.setenv("JARVIS_PROFILES_ROOT",
+                       str(tmp_path / "leaked"))
+    monkeypatch.setenv("JARVIS_ALLOW_UNAUTHENTICATED_LOCAL",
+                       "1")
+    srv = Server(tmp_path / "srv")
+    assert "JARVIS_PROFILE_DIR" not in srv.env
+    assert "FRIDAY_PROFILE_DIR" not in srv.env
+    assert "JARVIS_ALLOW_UNAUTHENTICATED_LOCAL" not in srv.env
+    assert srv.env["JARVIS_PROFILES_ROOT"] == str(
+        tmp_path / "srv" / "profiles")
+    health = srv.start()
+    try:
+        assert health["status"] == "ok", health
+        # Unauth opt-in did not leak: auth still enforced.
+        status, _, _ = req(srv.port, "GET", "/api/status")
+        assert status == 401
+        status, _, _ = req(srv.port, "POST",
+                           "/api/panel/toggles/files",
+                           {"level": 2}, AUTH)
+        assert status == 200
+        # Persisted under THIS harness's profile root, not
+        # the leaked pin and not a throwaway temp store.
+        profile_toml = (srv.profile_dir()
+                        / "profile.toml").read_text(encoding="utf-8")
+        assert "files" in profile_toml
+        assert "Leaked" not in profile_toml
+    finally:
+        srv.stop()
+
+
 def test_installer_dry_run_manifest_and_dist_gate():
     dist = ROOT / "dist"
     if dist.exists():
         pytest.skip("dist/ exists in this tree; not clobbering")
-    env = dict(os.environ, FRIDAY_DRY_RUN="1", JARVIS_DRY_RUN="1")
+    env = _isolated_env(FRIDAY_DRY_RUN="1", JARVIS_DRY_RUN="1")
 
     def dry_run(*extra):
         return subprocess.run(
             [sys.executable, "scripts/build_installer.py",
              "--dry-run", *extra],
             cwd=str(ROOT), env=env, capture_output=True,
-            text=True, timeout=300)
+            text=True, timeout=300, encoding="utf-8",
+            errors="replace")
 
     result = dry_run()
     assert result.returncode == 0, result.stdout[-2000:]
     manifest = json.loads(
-        (ROOT / "packaging" / "build-manifest.json").read_text())
+        (ROOT / "packaging" / "build-manifest.json")
+        .read_text(encoding="utf-8"))
     assert manifest["ok"] is True
     # Honest not-ready warnings, never silent passes.
     warnings = " ".join(manifest["warnings"]).lower()
@@ -481,9 +570,11 @@ def test_installer_dry_run_manifest_and_dist_gate():
     sidecar = dist / "jarvis-daemon"
     (sidecar / "sub").mkdir(parents=True)
     (sidecar / ".env").write_text(
-        "REMOTE_API_KEY=fake-planted-value\n")
+        "REMOTE_API_KEY=fake-planted-value\n",
+        encoding="utf-8")
     (sidecar / "memory.db").write_bytes(b"db")
-    (sidecar / "sub" / "daemon.log").write_text("log")
+    (sidecar / "sub" / "daemon.log").write_text(
+        "log", encoding="utf-8")
     (sidecar / "jarvis-daemon.exe").write_bytes(b"MZ-fake")
     try:
         result = dry_run()
@@ -491,7 +582,7 @@ def test_installer_dry_run_manifest_and_dist_gate():
         assert "fake-planted-value" not in result.stdout
         manifest = json.loads(
             (ROOT / "packaging"
-             / "build-manifest.json").read_text())
+             / "build-manifest.json").read_text(encoding="utf-8"))
         assert manifest["ok"] is False
         failed = [c for c in manifest["checks"] if not c["ok"]]
         assert any("dist" in c["check"] for c in failed), failed

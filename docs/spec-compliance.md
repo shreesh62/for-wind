@@ -82,10 +82,9 @@ instance lock before PanelState side effects, second instance
 degraded without surface/voice/scheduler). Legacy API routes
 execute through conversation/profile memory in production.
 Module matrix + quarantine enforcement: docs/legacy-quarantine.md
-(325 modules, 311 reachable, 14 explicit CLI/packaging-only,
+(327 modules, 312 reachable, 15 explicit CLI/packaging-only,
 zero quarantined — counts re-derived from the tree
-2026-12-26 by suite20261226 shard2 after the verdict/live_info/
-forms/window_state/live_lookup/send_lane/protected_roots lanes landed past the 307
-memtiers-retirement count; the guard test
+2026-12-29 by run32-fix after friday.process_kill
+landed past the 326 suite26 count; the guard test
 `tests/friday/test_nonvoice_wiring_guard.py` is the live source;
 legacy top-level tree deleted).

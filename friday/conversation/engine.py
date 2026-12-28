@@ -14025,10 +14025,17 @@ class ConversationEngine:
                 or "Samajh sakta hu, thoda rest kar lo.",
                 answer_intent="feeling", status="done")
         if intent0 in ("ack", "greeting", "thanks"):
+            # Fallback matches the social act: a greeting with
+            # no ack_text (speak-vs-act lane) answered "note
+            # kar liya" to good evening/suprabhat (run32).
+            _fallback = {
+                "greeting": "Hello! Aaj kya karna hai?",
+                "thanks": "Khushi hui madad karke. "
+                          "Aur kuch chahiye to bolo.",
+            }.get(intent0, "Theek hai, note kar liya.")
             return self._out(
                 "answer",
-                parsed.slots.get("ack_text")
-                or "Theek hai, note kar liya.",
+                parsed.slots.get("ack_text") or _fallback,
                 answer_intent=intent0, status="done")
         if intent0 == "scam_warning":
             return self._out(

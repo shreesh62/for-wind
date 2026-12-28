@@ -77,7 +77,8 @@ def test_repair_format_retry_recovers_and_bypass_never_retries(tmp_path):
     import json as _json
     from friday.repair.model_lane import propose_model_patch
     (tmp_path / "calc.py").write_text(
-        "def clamp(pct):\n    return max(60, min(0, pct))\n")
+        "def clamp(pct):\n    return max(60, min(0, pct))\n",
+        encoding="utf-8")
     good = ("--- a/calc.py\n+++ b/calc.py\n@@ -1,2 +1,2 @@\n"
             " def clamp(pct):\n-    return max(60, min(0, pct))\n"
             "+    return max(0, min(60, pct))\n")

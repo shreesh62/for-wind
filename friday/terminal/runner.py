@@ -33,7 +33,6 @@ import platform
 import re
 import shlex
 import shutil
-import signal
 import subprocess
 import sys
 import threading
@@ -5556,39 +5555,20 @@ class TerminalRunner:
     @staticmethod
     def _kill_tree(proc) -> str:
         """Kill the tree; "" only when death is proven or
-        the kill call succeeded, else a typed error note."""
-        try:
-            if proc.poll() is not None:
-                return ""
-        except Exception:
-            pass  # poll failure: still attempt the kill
-        errors = []
-        try:
-            if os.name == "nt":
-                done = subprocess.run(
-                    ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
-                    capture_output=True, timeout=10)
-                if done.returncode not in (0, 128):
-                    errors.append(
-                        f"taskkill exit {done.returncode}")
-                else:
-                    return ""
-            else:
-                os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
-                return ""
-        except Exception as exc:
-            errors.append(_exc_note(exc))
-        try:
-            proc.kill()
-            return "; ".join(errors)
-        except Exception as exc:
-            errors.append("proc.kill: " + _exc_note(exc))
-        try:
-            if proc.poll() is not None:
-                return ""
-        except Exception as exc:
-            errors.append("poll: " + _exc_note(exc))
-        return "; ".join(errors) or "kill unproven"
+        the tree kill succeeded, else a typed error note.
+
+        Shared hard-kill semantics (friday.process_kill):
+        Windows has no signal.SIGKILL/os.killpg, a failed
+        taskkill falls back to the direct kill but stays a
+        named error here (helpers may survive a direct-only
+        kill, so the result must not read clean), and
+        taskkill 128 counts only for a provably dead child.
+        """
+        from friday.process_kill import hard_kill_tree
+        outcome = hard_kill_tree(proc)
+        if outcome.tree:
+            return ""
+        return "; ".join(outcome.errors) or "kill unproven"
 
     def run_string(self, text: str, **kwargs) -> CommandResult:
         try:

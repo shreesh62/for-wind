@@ -53,6 +53,13 @@ def _local_auth(monkeypatch):
     monkeypatch.setenv("JARVIS_DRY_RUN", "1")
     monkeypatch.setenv("JARVIS_DISABLE_VOICE_AUTOSTART", "1")
     monkeypatch.delenv("REMOTE_API_KEY", raising=False)
+    # Suite26 leak class: panels here use an explicit store,
+    # so a leaked pin is already inert; drop it (and a stale
+    # profiles root) anyway so no rootless construction in
+    # this file can ever honour parent-process config.
+    monkeypatch.delenv("JARVIS_PROFILE_DIR", raising=False)
+    monkeypatch.delenv("FRIDAY_PROFILE_DIR", raising=False)
+    monkeypatch.delenv("JARVIS_PROFILES_ROOT", raising=False)
 
 
 def make_panel(tmp_path):
@@ -341,6 +348,11 @@ def test_concurrent_deterministic_commands_and_no_leak(tmp_path):
 
 
 def test_cold_boot_panel_ready_voice_off(tmp_path):
+    # Threads that existed before boot (leftovers from
+    # earlier tests in the shard, slow to die on a loaded
+    # Windows box) are not boot's doing; only a voice
+    # thread born during this boot fails the assertion.
+    before = {t.ident for t in threading.enumerate()}
     panel = make_panel(tmp_path)
     try:
         app = create_jarvis_api(panel=panel)
@@ -352,9 +364,10 @@ def test_cold_boot_panel_ready_voice_off(tmp_path):
             assert r.status_code == 200
         # No voice thread is started by boot in tests/dry-run.
         names = [t.name.lower()
-                 for t in threading.enumerate()]
+                 for t in threading.enumerate()
+                 if t.ident not in before]
         assert not any("voice" in n and "preview" not in n
-                       for n in names)
+                       for n in names), names
         out = panel.handle_command_text(
             "what is 12 plus 30", session="first")
         assert out["status"] == "done"

@@ -166,6 +166,19 @@ def create_jarvis_api(
             # Another daemon owns this profile: panel still
             # serves, scheduler runs in exactly one process.
             panel.daemon_lock_error = exc_note(exc)
+        # Warmup spawns here, not in create_app (run32
+        # coldboot): lifespan startup runs after the server
+        # socket is bound, so warmup's imports/compiles can
+        # no longer starve bind + first health on a slow
+        # Windows boot.  Standalone panels already spawned
+        # at construction end; start_warmup is idempotent
+        # and a no-op when warmup was never wanted.
+        try:
+            start_warmup = getattr(panel, "start_warmup", None)
+            if callable(start_warmup):
+                start_warmup()
+        except Exception:  # noqa: BLE001 - never block boot;
+            pass  # start_warmup already logs its own failure
         try:
             yield
         finally:

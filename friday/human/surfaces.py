@@ -2271,9 +2271,72 @@ class DesktopSurface:
             _owned=True)
 
     def _ocr_for_vision(self, image_path, region):
+        """OCR rows in REGION (crop) coordinates.
+
+        The OCR backends report bounds in captured-image
+        pixels.  At 125%/150% display scaling the frame is
+        that much larger than the logical region, so passing
+        image pixels through as crop coords both hid secret
+        rows past the region edge (vision withheld: a VLM
+        miss) and double-scaled the black-out boxes in
+        vision_loop (secret left visible beside the box).
+        Convert with the actual image size; when the size or
+        region cannot be proven, bounds are None (unlocatable,
+        fail-closed) rather than wrong-space coordinates.
+        The region origin (negative on a left/top monitor)
+        does not enter: crop coords are region-relative."""
         obs = self._ocr_fallback.read(image_path)
-        return [(e.label, e.bounds) for e in obs.elements
+        rows = [(e.label, e.bounds) for e in obs.elements
                 if e.label and e.label.strip()]
+        scale = None
+        try:
+            import math
+            if isinstance(region, (list, tuple)) \
+                    and len(region) == 4 and all(
+                        isinstance(v, (int, float))
+                        and not isinstance(v, bool)
+                        and math.isfinite(float(v))
+                        for v in region) \
+                    and region[2] > 0 and region[3] > 0:
+                from PIL import Image
+                with Image.open(image_path) as img:
+                    img_w, img_h = img.size
+                if img_w > 0 and img_h > 0:
+                    scale = (float(region[2]) / img_w,
+                             float(region[3]) / img_h,
+                             img_w, img_h)
+        except Exception as exc:
+            if isinstance(exc, TaskCancelled):
+                raise
+            _record_error(self, "last_vision_error",
+                          "_ocr_for_vision scale", exc)
+            scale = None
+        if scale is None:
+            return [(label, None) for label, _b in rows]
+        sx, sy, img_w, img_h = scale
+        out = []
+        for label, bounds in rows:
+            converted = None
+            try:
+                import math
+                if isinstance(bounds, (list, tuple)) \
+                        and len(bounds) == 4 and all(
+                            isinstance(v, (int, float))
+                            and not isinstance(v, bool)
+                            and math.isfinite(float(v))
+                            for v in bounds):
+                    x, y, w, h = (float(v) for v in bounds)
+                    # A box outside the captured image is not
+                    # a location in this frame at any scale.
+                    if w > 0 and h > 0 and x >= 0 and y >= 0 \
+                            and x + w <= img_w + 1 \
+                            and y + h <= img_h + 1:
+                        converted = (x * sx, y * sy,
+                                     w * sx, h * sy)
+            except Exception:
+                converted = None
+            out.append((label, converted))
+        return out
 
     def _window_rect_tuple(self, window=None):
         try:

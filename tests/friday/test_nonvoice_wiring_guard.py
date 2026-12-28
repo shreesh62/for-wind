@@ -40,6 +40,10 @@ CLI_ONLY = {
     "friday.benchmarks.retrieval",
     "friday.benchmarks.skill_evolution",
     "friday.benchmarks.speed",
+    # python -m friday.benchmarks first-action (also
+    # scripts/first_action_latency.py): timed intake ->
+    # first decision/action on the dry-run panel route.
+    "friday.benchmarks.first_action",
     "friday.shell",
     "friday.shell.validate",
     # python -m friday.overlay.harness (excessive cursor/progress

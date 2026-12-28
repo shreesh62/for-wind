@@ -2,7 +2,8 @@
 
 These benchmarks measure production subsystems (retrieval routing,
 reflection, skill evolution, failure recovery, capability suites,
-speed) hermetically. They are an opt-in developer/owner entrypoint,
+speed, first-action latency) hermetically. They are an opt-in
+developer/owner entrypoint,
 never imported by the production daemon: running one is a deliberate
 act, and capability scores are reported as unmeasured unless real
 execution evidence exists (scripts/kernel_validation/
@@ -12,11 +13,12 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import tempfile
 from pathlib import Path
 
 NAMES = ("retrieval", "reflection", "skill-evolution", "recovery",
-         "capability", "speed")
+         "capability", "speed", "first-action")
 
 
 def _retrieval() -> dict:
@@ -95,6 +97,40 @@ def _speed(reps: int) -> dict:
     return run_benchmarks(reps=max(4, reps))
 
 
+# The first-action harness drives the real panel command route;
+# it is only hermetic under forced dry-run / voice-off / no-env
+# -file, exactly as scripts/first_action_latency.py forces them.
+# Force (never setdefault: a caller-exported FRIDAY_DRY_RUN=0
+# must not turn a benchmark into live execution) before the
+# lazy import, and restore the caller's env afterwards so an
+# in-process run() leaves no mutated global state behind.
+_FIRST_ACTION_ENV = {
+    "FRIDAY_DRY_RUN": "1",
+    "JARVIS_DRY_RUN": "1",
+    "JARVIS_DISABLE_VOICE_AUTOSTART": "1",
+    "JARVIS_WARMUP": "1",
+    "JARVIS_ENV_FILE": "/nonexistent/jarvis-bench.env",
+}
+
+
+def _first_action(reps: int) -> dict:
+    saved = {k: os.environ.get(k) for k in _FIRST_ACTION_ENV}
+    os.environ.update(_FIRST_ACTION_ENV)
+    try:
+        from friday.benchmarks.first_action import (
+            run_first_action)
+        # Panel reps are whole command round-trips, not stage
+        # timings: cap at the harness default so the CLI-wide
+        # --reps (tuned for speed stages) cannot balloon it.
+        return run_first_action(reps=max(3, min(reps, 16)))
+    finally:
+        for key, value in saved.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+
+
 _RUNNERS = {
     "retrieval": lambda reps: _retrieval(),
     "reflection": lambda reps: _reflection(),
@@ -103,6 +139,7 @@ _RUNNERS = {
     "capability": lambda reps, baseline_path=None:
         _capability(baseline_path),
     "speed": _speed,
+    "first-action": _first_action,
 }
 
 
@@ -133,7 +170,8 @@ def main(argv=None) -> int:
     parser.add_argument("name", nargs="?", default="all",
                         choices=NAMES + ("all",))
     parser.add_argument("--reps", type=int, default=40,
-                        help="speed benchmark repetitions")
+                        help="benchmark repetitions (first-action "
+                             "panel reps capped at 16)")
     parser.add_argument("--baseline", default=None,
                         help="capability baseline seed path "
                              "(default: committed baseline.json)")

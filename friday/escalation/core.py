@@ -755,7 +755,6 @@ class CliDelegationAdapter:
         Returns (text, returncode) or ("", "killed"|"timeout").
         """
         import os
-        import signal
         import subprocess
         kwargs = {}
         if os.name == "nt":
@@ -769,20 +768,14 @@ class CliDelegationAdapter:
             encoding="utf-8", errors="replace", **kwargs)
 
         def _reap():
-            try:
-                if os.name == "nt":
-                    subprocess.run(
-                        ["taskkill", "/PID", str(proc.pid),
-                         "/T", "/F"], capture_output=True,
-                        timeout=10)
-                else:
-                    os.killpg(os.getpgid(proc.pid),
-                              signal.SIGKILL)
-            except Exception:  # noqa: BLE001 - already gone
-                try:
-                    proc.kill()
-                except Exception:  # noqa: BLE001
-                    pass
+            # Shared hard-kill semantics (friday.process_kill):
+            # Windows has no signal.SIGKILL/os.killpg, and a
+            # taskkill that exits non-zero delivered nothing,
+            # so it must fall back to the direct kill -- the
+            # old code read it as success and reported
+            # "killed" while the CLI kept running (run32).
+            from friday.process_kill import hard_kill_tree
+            hard_kill_tree(proc)
 
         deadline = time.monotonic() + max(
             0.05, _num(deadline_s, 60, 0, 3600))

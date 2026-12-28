@@ -315,13 +315,33 @@ class ScreenCapture:
             if region:
                 left, top, width, height = region
                 bbox = (left, top, left + width, top + height)
-                image = ImageGrab.grab(bbox=bbox)
+                # all_screens: without it PIL clips to the
+                # primary monitor, so a region on a left/top
+                # monitor (negative origin) silently returns
+                # primary-monitor pixels as that region.
+                try:
+                    image = ImageGrab.grab(
+                        bbox=bbox, all_screens=True)
+                except TypeError:
+                    image = ImageGrab.grab(bbox=bbox)
             else:
-                image = ImageGrab.grab()
+                try:
+                    image = ImageGrab.grab(all_screens=True)
+                except TypeError:
+                    image = ImageGrab.grab()
 
             if not getattr(image, "width", 0) or \
                     not getattr(image, "height", 0):
                 self.last_error = "capture returned empty frame"
+                return None
+            if region and (image.width != region[2]
+                           or image.height != region[3]):
+                # Same fence as the MSS lane: a different-
+                # sized frame is clipped/wrong-monitor
+                # evidence, never the requested capture.
+                self.last_error = (
+                    "capture frame size does not match "
+                    "requested area")
                 return None
             capture_ms = (time.perf_counter() - start) * 1000
 

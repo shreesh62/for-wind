@@ -7,17 +7,23 @@ corrupt-store recovery), offline queue + the real
 cloudflare-queue/worker.js under node with a mock D1 backed by a
 real SQLite database (enqueue/ack/retry/idempotency, acked_at
 migration on the old schema, auth negatives), profile toggles.
-Failure/recovery: crash mid-write (SIGKILL), duplicate delivery,
-clock skew.  Final states are verified independently (fresh
-process / raw DB rows / files), not from return values alone.
-No network, no real secret, voice untouched.
+Failure/recovery: crash mid-write (hard kill), duplicate
+delivery, clock skew.  Final states are verified independently
+(fresh process / raw DB rows / files), not from return values
+alone.  No network, no real secret, voice untouched.
+
+Windows notes (run32): signal.SIGKILL does not exist there, so
+the crash leg is proc.kill() (SIGKILL/TerminateProcess), and
+paths spliced into the node harness are JSON-encoded JS string
+literals -- a raw Windows path inside JS double quotes loses
+its backslashes to escape parsing (C:\\Users -> C:Users).
 """
 from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
-import signal
 import sqlite3
 import subprocess
 import sys
@@ -48,14 +54,53 @@ def make_scheduler(profile_dir, profile=None, runner=None, clock=None):
                      runner=runner, clock=clock or time.time)
 
 
+def _child_env() -> dict:
+    """Fresh-process env with no inherited JARVIS_*/FRIDAY_*.
+
+    Same leak class as prod_e2e_a (suite26): a
+    JARVIS_PROFILE_DIR pin set directly in os.environ by an
+    earlier full-suite test must not reach children here,
+    where a rootless ProfileStore/PanelState would honour
+    it over the explicit tmp paths these tests verify.
+    Only the dry-run/hermetic knobs are re-added.
+    """
+    env = {k: v for k, v in os.environ.items()
+           if not k.upper().startswith(("JARVIS_", "FRIDAY_"))}
+    env.update(
+        JARVIS_DRY_RUN="1", FRIDAY_DRY_RUN="1",
+        JARVIS_ENV_FILE="/nonexistent/jarvis-test.env",
+        FRIDAY_REQUIRE_REAL_CHROME="0")
+    return env
+
+
 def run_child(code: str, timeout=60) -> dict:
     """Run code in a fresh interpreter; it prints one JSON line."""
     proc = subprocess.run(
         [sys.executable, "-c", code], capture_output=True,
         text=True, encoding="utf-8", timeout=timeout,
-        cwd=str(ROOT))
+        cwd=str(ROOT), env=_child_env())
     assert proc.returncode == 0, proc.stderr[-2000:]
     return json.loads(proc.stdout.strip().splitlines()[-1])
+
+
+def test_child_env_isolated_from_leaked_profile_pin(
+        tmp_path, monkeypatch):
+    # Suite26 leak class: pin/unauth config present in the
+    # pytest process must not reach fresh-process children.
+    monkeypatch.setenv("JARVIS_PROFILE_DIR",
+                       str(tmp_path / "leaked"))
+    monkeypatch.setenv(
+        "JARVIS_ALLOW_UNAUTHENTICATED_LOCAL", "1")
+    out = run_child("""
+import json, os
+print(json.dumps({
+    "pin": os.environ.get("JARVIS_PROFILE_DIR"),
+    "unauth": os.environ.get(
+        "JARVIS_ALLOW_UNAUTHENTICATED_LOCAL"),
+    "dry_run": os.environ.get("JARVIS_DRY_RUN")}))
+""")
+    assert out == {"pin": None, "unauth": None,
+                   "dry_run": "1"}
 
 
 # ------------------------------------------------------------------
@@ -428,7 +473,10 @@ def test_corrupt_stores_quarantine_and_recover(tmp_path):
 
 
 def test_crash_mid_write_recovers_committed_state(tmp_path):
-    # SIGKILL a writer mid-stream; reopened store must be intact
+    # Hard-kill a writer mid-stream (proc.kill() is SIGKILL
+    # on POSIX, TerminateProcess on Windows, where naming
+    # signal.SIGKILL raises AttributeError); reopened store
+    # must be intact
     # and hold a prefix of the writes (no torn/corrupt rows).
     folder = tmp_path / "crash"
     code = f"""
@@ -444,9 +492,11 @@ for i in range(100000):
 """
     proc = subprocess.Popen(
         [sys.executable, "-c", code], stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE, text=True, cwd=str(ROOT))
+        stderr=subprocess.PIPE, text=True, cwd=str(ROOT),
+        encoding="utf-8", errors="replace",
+        env=_child_env())
     time.sleep(1.0)
-    proc.send_signal(signal.SIGKILL)
+    proc.kill()
     proc.communicate(timeout=30)
     db = folder / "memory_brain.db"
     conn = sqlite3.connect(db)
@@ -587,13 +637,18 @@ def test_queue_expiry_skew_422_is_not_quarantined(tmp_path):
 # Real worker.js under node, mock D1 = real SQLite
 # ------------------------------------------------------------------
 
+# Placeholders below are whole JS string literals, filled by
+# _render_node_harness with json.dumps: a raw Windows path
+# spliced inside JS double quotes loses backslashes to escape
+# parsing (C:\Users\runner -> C:Users<CR>unner) and a quote or
+# newline in a path/secret breaks the literal outright.
 NODE_HARNESS = r"""
-import worker from "__WORKER__";
+import worker from __WORKER__;
 import { DatabaseSync } from "node:sqlite";
 import { createHmac, createHash } from "node:crypto";
 import fs from "node:fs";
 
-const SECRET = "__SECRET__";
+const SECRET = __SECRET__;
 const input = JSON.parse(fs.readFileSync(0, "utf8"));
 
 function mockDB(oldSchema) {
@@ -612,7 +667,7 @@ function mockDB(oldSchema) {
       CREATE TABLE nonces (
         nonce TEXT PRIMARY KEY, seen_at REAL NOT NULL);`);
   } else {
-    db.exec(fs.readFileSync("__SCHEMA__", "utf8"));
+    db.exec(fs.readFileSync(__SCHEMA__, "utf8"));
   }
   const prepare = (sql) => {
     let params = [];
@@ -762,6 +817,28 @@ console.log(JSON.stringify(out));
 """
 
 
+def _render_node_harness(worker_uri: str, schema_path: str,
+                         secret: str) -> str:
+    """Fill NODE_HARNESS placeholders as JS string literals.
+
+    json.dumps is a valid JS double-quoted literal for any
+    path/secret (backslashes, quotes, spaces, unicode, UNC),
+    and the single regex pass never rescans inserted text, so
+    a path literally containing __SECRET__ cannot be rewritten
+    by a later replacement.  The worker stays a file URI
+    (as_uri percent-encodes spaces/#/unicode and renders UNC
+    as file://server/share); the schema stays a plain path,
+    which fs.readFileSync accepts on every platform once the
+    backslashes survive.
+    """
+    values = {"WORKER": worker_uri, "SCHEMA": schema_path,
+              "SECRET": secret}
+    return re.sub(
+        r"__(WORKER|SCHEMA|SECRET)__",
+        lambda m: json.dumps(values[m.group(1)]),
+        NODE_HARNESS)
+
+
 @pytest.mark.skipif(shutil.which("node") is None,
                     reason="node not available")
 def test_worker_js_enqueue_ack_idempotency_migration_auth(tmp_path):
@@ -795,12 +872,10 @@ def test_worker_js_enqueue_ack_idempotency_migration_auth(tmp_path):
                    "version": 1}
     harness = tmp_path / "harness.mjs"
     harness.write_text(
-        NODE_HARNESS
-        .replace("__WORKER__",
-                 (ROOT / "cloudflare-queue" / "worker.js").as_uri())
-        .replace("__SCHEMA__",
-                 str(ROOT / "cloudflare-queue" / "schema.sql"))
-        .replace("__SECRET__", SECRET),
+        _render_node_harness(
+            (ROOT / "cloudflare-queue" / "worker.js").as_uri(),
+            str(ROOT / "cloudflare-queue" / "schema.sql"),
+            SECRET),
         encoding="utf-8")
     proc = subprocess.run(
         ["node", str(harness)],
@@ -808,7 +883,7 @@ def test_worker_js_enqueue_ack_idempotency_migration_auth(tmp_path):
                           "gui": gui, "research": research,
                           "expiry_task": expiry_task}),
         capture_output=True, text=True, encoding="utf-8",
-        timeout=60)
+        timeout=60, env=_child_env())
     assert proc.returncode == 0, proc.stderr[-2000:]
     out = json.loads(proc.stdout.strip().splitlines()[-1])
     for tag in ("new", "old"):      # old = pre-acked_at schema

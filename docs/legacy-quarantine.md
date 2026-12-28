@@ -10,16 +10,17 @@ global cwd-relative FridayMemory, no env-key kernel operator,
 and no legacy Playwright/automation resurrection path in
 production wiring.
 
-## Module matrix (stream B 2026-12-20; counts re-derived 2026-12-26)
+## Module matrix (stream B 2026-12-20; counts re-derived 2026-12-29)
 
 Entrypoints: main.py, start_jarvis.py, python -m friday.api.server,
 python -m jarvis.api.server, python -m friday.daemon.
-325 production modules (friday/ + jarvis/) **as of 2026-12-26
-(hygiene93 re-derivation; the memtiers retirement had taken
-the 309 count to 307, then verdict/live_info/
-forms/window_state/live_lookup/send_lane/protected_roots lanes landed)**:
-311 reachable from production entrypoints, 14
-explicit-CLI/packaging-only (benchmarks, shell validation,
+327 production modules (friday/ + jarvis/) **as of 2026-12-29
+(run32-fix re-derivation; friday.process_kill, the shared
+hard-kill tree semantics, landed after the suite26
+count of 326)**:
+312 reachable from production entrypoints, 15
+explicit CLI/packaging-only (benchmarks including
+first-action latency, shell validation,
 overlay/motor evidence harnesses), **zero
 quarantined-unreachable**. (The 2026-12-20 matrix was
 288 / 276 / 12; the 2026-12-23 audit counted 326 before
@@ -33,7 +34,9 @@ Explicit entrypoints (justified, never daemon wiring):
 
 - `python -m friday.benchmarks [name|all]`: opt-in hermetic
   measurement of production subsystems (retrieval, reflection,
-  skill evolution, recovery, capability suites, speed).
+  skill evolution, recovery, capability suites, speed,
+  first-action latency; scripts/first_action_latency.py is
+  the same harness with its own flags).
   Capability scores stay honest-unmeasured without real-machine
   evidence; scripts/kernel_validation/run_capability_benchmarks.py
   is the real-machine driver.

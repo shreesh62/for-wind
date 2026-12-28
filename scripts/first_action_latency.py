@@ -23,7 +23,14 @@ os.environ["JARVIS_DISABLE_VOICE_AUTOSTART"] = "1"
 os.environ["JARVIS_WARMUP"] = "1"
 os.environ["JARVIS_ENV_FILE"] = "/nonexistent/jarvis-bench.env"
 
-from friday.benchmarks.first_action import main
+
+def _main() -> int:
+    # Imported only after the forced hermetic env above, and
+    # only when actually run: importing this script (or running
+    # it where friday cannot import) must not pull friday in.
+    from friday.benchmarks.first_action import main
+    return main()
+
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(_main())

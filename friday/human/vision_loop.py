@@ -3346,6 +3346,18 @@ class VisionClosedLoop:
                 self.last_capture_error = (
                     "capture returned no frame path")
                 return None
+            if raw.region and _rect(raw.region) != region:
+                # A frame declaring a different region than
+                # requested is a stale/wrong-monitor capture
+                # (e.g. origin shifted across a negative-
+                # coordinate monitor): judging it would
+                # verify pixels the click will not land on.
+                # Refuse and let the caller re-observe.
+                raw.cleanup()
+                self.last_capture_error = (
+                    "capture frame region does not match "
+                    "requested region (stale frame)")
+                return None
             try:
                 raw_size = os.path.getsize(raw.path) \
                     if isinstance(raw.path, str) else -1

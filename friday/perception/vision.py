@@ -324,9 +324,29 @@ class VisionPerception:
         """
         if not isinstance(description, str) \
                 or not description.strip() \
-                or len(description) > 500:
+                or len(description) > 500 \
+                or any(ord(c) < 32 for c in description):
+            # Control characters/newlines in the quoted
+            # description could break out of the prompt's
+            # quoting and steer the grounding answer.
             self.last_error = "vision locate description unknown"
             return None
+        # A stale frame grounds a click on where the element
+        # WAS: a plausibly-timestamped screenshot older than
+        # the grounding budget (or from the future) is
+        # re-observed by the caller, never clicked through.
+        # Timestamp 0/absent is the legacy unknown shape.
+        stamp = getattr(screenshot, "timestamp", None)
+        if isinstance(stamp, (int, float)) \
+                and not isinstance(stamp, bool) \
+                and stamp > 1_000_000_000:
+            import time as _time
+            age = _time.time() - float(stamp)
+            if age > 45.0 or age < -10.0:
+                self.last_error = (
+                    "vision locate screenshot stale; "
+                    "re-observe before grounding")
+                return None
         if not self.available:
             return None
         image_url = self._screenshot_to_data_url(screenshot)
@@ -362,36 +382,32 @@ class VisionPerception:
             return None
 
     def _parse_coords(self, text: str) -> Optional[tuple]:
-        """Parse 'x=<float> y=<float>' into a normalized (x, y) tuple."""
+        """Parse 'x=<float> y=<float>' into a normalized (x, y) tuple.
+
+        The prompt demands ONLY that exact form, so the whole
+        reply must be that form: coordinates buried in prose
+        ("cannot see it clearly, maybe x=0.5 y=0.5") are a
+        guess, and a guessed point must never become a click.
+        Signed/scientific/percent/0..1000-scale forms are not
+        the schema either -- converting them would be guessing
+        which scale the model meant.  A centre exactly on the
+        0/1 boundary is the model-failure sentinel shape, not
+        a visible element's centre (near-edge values pass)."""
         import re
         if not isinstance(text, str) or len(text) > 1000:
             return None
-        if "not_found" in text.lower():
+        match = re.fullmatch(
+            r"\s*x\s*=\s*([0-9]*\.?[0-9]+)\s*[,;]?\s*"
+            r"y\s*=\s*([0-9]*\.?[0-9]+)\s*",
+            text, re.IGNORECASE)
+        if match is None:
             return None
-        # Signed/scientific/percent forms are not the schema:
-        # x=-0.5 must not parse as +0.5, x=1e-1 not as 1.
-        if re.search(r"[xy]\s*=\s*[-+]", text) or \
-                re.search(r"[xy]\s*=\s*[0-9.]+[eE%]", text):
-            return None
-        if re.search(r"(?<![A-Za-z])[xy]\s*=\s*[0-9]+,[0-9]",
-                     text) or re.search(
-                r"(?<![A-Za-z])[xy]\s*=\s*[0-9]*\.[0-9]*\.",
-                text):
-            return None
-        xs = re.findall(r"(?<![A-Za-z])x\s*=\s*([0-9]*\.?[0-9]+)",
-                        text)
-        ys = re.findall(r"(?<![A-Za-z])y\s*=\s*([0-9]*\.?[0-9]+)",
-                        text)
-        if len(xs) != 1 or len(ys) != 1:
-            return None
-        xs, ys = xs[0], ys[0]
         try:
-            x, y = float(xs), float(ys)
-            # Clamp to [0,1]; reject obviously out-of-range
-            if 0.0 <= x <= 1.0 and 0.0 <= y <= 1.0:
-                return (x, y)
+            x, y = float(match.group(1)), float(match.group(2))
         except ValueError:
-            pass
+            return None
+        if 0.0 < x < 1.0 and 0.0 < y < 1.0:
+            return (x, y)
         return None
 
     def _screenshot_to_data_url(self, screenshot: Screenshot) -> Optional[str]:

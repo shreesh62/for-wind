@@ -859,6 +859,31 @@ class WebAgent:
         if not hasattr(self._browser, "screenshot_image"):
             result.history.append("click_vision: browser cannot screenshot")
             return "not clicked: browser cannot screenshot"
+
+        def _measure_viewport():
+            """(width, height, error) from a measured viewport."""
+            if not hasattr(self._browser, "viewport_size"):
+                return None, None, (
+                    "viewport unknown (controller has no "
+                    "viewport_size(); refusing to scale by a "
+                    "fabricated size)")
+            try:
+                vp = self._browser.viewport_size()
+            except Exception as exc:  # noqa: BLE001
+                return None, None, \
+                    f"viewport unknown ({typed(exc)})"
+            return measured_viewport(vp)
+
+        # Measure BEFORE the screenshot/locate as well as
+        # after: the VLM round-trip takes seconds, and a
+        # window resized/moved to another monitor meanwhile
+        # makes the grounded point stale.  Scaling the old
+        # frame by the new viewport is a blind near-miss.
+        width_before, height_before, vp_err = _measure_viewport()
+        if vp_err or width_before is None or height_before is None:
+            status = f"not clicked: {vp_err}"
+            result.history.append(f"click_vision: {status}")
+            return status
         try:
             shot = self._browser.screenshot_image()
         except Exception as exc:  # noqa: BLE001
@@ -912,23 +937,50 @@ class WebAgent:
             result.history.append(f"click_vision: {status}")
             return status
 
-        if not hasattr(self._browser, "viewport_size"):
-            status = ("not clicked: viewport unknown "
-                      "(controller has no viewport_size(); refusing "
-                      "to scale by a fabricated size)")
-            result.history.append(f"click_vision: {status}")
-            return status
-        try:
-            vp = self._browser.viewport_size()
-        except Exception as exc:  # noqa: BLE001
-            status = f"not clicked: viewport unknown ({typed(exc)})"
-            result.history.append(f"click_vision: {status}")
-            return status
-        width, height, vp_err = measured_viewport(vp)
+        width, height, vp_err = _measure_viewport()
         if vp_err or width is None or height is None:
             status = f"not clicked: {vp_err}"
             result.history.append(f"click_vision: {status}")
             return status
+        if (width, height) != (width_before, height_before):
+            status = (
+                "not clicked: viewport changed during vision "
+                f"locate ({width_before}x{height_before} -> "
+                f"{width}x{height}); frame is stale, "
+                "re-observe before clicking")
+            result.history.append(f"click_vision: {status}")
+            return status
+        # The frame must be a uniform (DPI) scaling of the
+        # viewport: an anisotropic frame is a different
+        # window/region than the viewport being clicked, and
+        # normalized coords would land displaced.
+        shot_w = getattr(shot, "width", None)
+        shot_h = getattr(shot, "height", None)
+        if not (isinstance(shot_w, int)
+                and not isinstance(shot_w, bool) and shot_w > 0
+                and isinstance(shot_h, int)
+                and not isinstance(shot_h, bool) and shot_h > 0):
+            size = getattr(getattr(shot, "image", None),
+                           "size", None)
+            if isinstance(size, (list, tuple)) and len(size) >= 2 \
+                    and all(isinstance(v, int)
+                            and not isinstance(v, bool) and v > 0
+                            for v in size[:2]):
+                shot_w, shot_h = size[0], size[1]
+            else:
+                shot_w = shot_h = None
+        if shot_w and shot_h:
+            scale_x = shot_w / width
+            scale_y = shot_h / height
+            if abs(scale_x - scale_y) > 0.02 * max(
+                    scale_x, scale_y):
+                status = (
+                    "not clicked: screenshot "
+                    f"{shot_w}x{shot_h} is not a uniform "
+                    f"scaling of viewport {width}x{height}; "
+                    "frame/viewport mismatch, re-observe")
+                result.history.append(f"click_vision: {status}")
+                return status
         px = min(int(cx * width), width - 1)
         py = min(int(cy * height), height - 1)
         if not hasattr(self._browser, "click_xy"):

@@ -3141,27 +3141,24 @@ def _close_windows_job(job) -> None:
 
 
 def _kill_tree(proc) -> bool:
-    """Kill the runner tree; True only when a kill was delivered."""
-    try:
-        if os.name == "posix":
-            import signal
-            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
-        else:
-            subprocess.run(
-                ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
-                capture_output=True, timeout=10, check=True)
-        return True
-    except Exception as exc:  # noqa: BLE001
-        logger.warning("repair kill-tree failed (%s); trying "
-                       "direct kill", type(exc).__name__)
-        try:
-            proc.kill()
-            return True
-        except Exception as exc2:  # noqa: BLE001
-            logger.warning("repair direct kill failed (%s); "
-                           "runner may still be alive",
-                           type(exc2).__name__)
-            return False
+    """Kill the runner tree; True only when a kill was delivered.
+
+    Shared hard-kill semantics (friday.process_kill): Windows
+    has no signal.SIGKILL/os.killpg, a failed taskkill falls
+    back to the direct TerminateProcess-equivalent kill, and
+    an already-dead runner is never killed by a reused pid.
+    """
+    from friday.process_kill import hard_kill_tree
+    outcome = hard_kill_tree(proc)
+    if outcome.errors:
+        logger.warning(
+            "repair kill-tree steps failed (%s); delivered=%s "
+            "tree=%s", "; ".join(outcome.errors),
+            outcome.delivered, outcome.tree)
+    if not outcome.delivered:
+        logger.warning("repair kill failed; runner may "
+                       "still be alive")
+    return outcome.delivered
 
 
 def _read_tail(path: Path, limit: int) -> str:

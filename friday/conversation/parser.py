@@ -33822,6 +33822,9 @@ def _parse_impl(text: str, *, now: Optional[float] = None, tz=None) -> Parsed:
     _filler = r"(?:matlab|basically|actually|toh)"
     _addr_prefix = (
         r"(good\s+(?:morning|afternoon|evening|night)|"
+        r"shubh\s+(?:sakal|prabhat|sandhya|dupar)|suprabhat|"
+        r"ram\s+ram|jai\s+shri\s+ram|jai\s+shree\s+ram|"
+        r"नमस्कार|नमस्ते|राम\s+राम|शुभ\s+(?:सकाळ|संध्या|दुपार|प्रभात)|"
         r"hi\s+there|hello|hi|hey|namaskar|namaste|"
         r"thank\s+you|thanks|shukriya|dhanyavaad|dhanyavad|"
         r"great|perfect|mast|badhiya|badiya|chan|wah|"
@@ -36975,13 +36978,63 @@ def _parse_impl(text: str, *, now: Optional[float] = None, tz=None) -> Parsed:
     # "hello there" clarified and "my bad" queued as work
     # while "hi jarvis"/"sorry" answered.  Fullmatch only,
     # so "hello jarvis open chrome" stays a task.
-    if re.fullmatch(
-            r"(hello|hi|hey|namaste|namaskar|yo|hola)"
-            r"( there| jarvis| everyone)?", low):
+    # Run32: the shape is vocative? + greeting + vocative?
+    # in every owner language -- "hi there jarvis", Marathi
+    # "shubh sakal"/"ram ram"/"नमस्कार" clarified and time
+    # greetings fell through to a no-ack lane that answered
+    # "note kar liya".  The reply echoes the greeting kind;
+    # how-are-you shapes are the same social act in
+    # Hindi/Marathi, never a status dump or clarification.
+    _voc32 = r"(?:\s+(?:jarvis|friday|जार्विस|everyone|dost|bhai|yaar))?"
+    _greet32 = re.fullmatch(
+        r"(?:jarvis\s+|friday\s+)?"
+        r"(hello|hi|hey|namaste|namaskar|yo|hola|ram\s+ram|"
+        r"jai\s+shri\s+ram|jai\s+shree\s+ram|"
+        r"नमस्कार|नमस्ते|राम\s+राम)"
+        r"(?:\s+there)?" + _voc32, low)
+    _time32 = re.fullmatch(
+        r"(?:jarvis\s+|friday\s+)?"
+        r"(good\s+(morning|afternoon|evening)|"
+        r"shubh\s+(sakal|prabhat|sandhya|dupar)|suprabhat|"
+        r"शुभ\s+(सकाळ|संध्या|दुपार|प्रभात))" + _voc32, low)
+    _how32 = re.fullmatch(
+        r"(?:jarvis\s+|friday\s+)?"
+        r"(kaise\s+ho|tum\s+kaise\s+ho|aap\s+kaise\s+hain|"
+        r"kasa\s+ahes|kase\s+aahat|tumhi\s+kase\s+aahat|"
+        r"kasa\s+kay|कसा\s+आहेस|कसे\s+आहात|kase\s+आहात|"
+        r"तुम्ही\s+कसे\s+आहात|तुम्ही\s+kase\s+आहात|कैसे\s+हो|आप\s+कैसे\s+हैं)"
+        + _voc32, low)
+    if _greet32 or _time32 or _how32:
         p.intent, p.confidence = "answer", 0.95
-        p.slots["answer_intent"] = "greeting"
-        p.slots["ack_text"] = "Hello! Aaj kya karna hai?"
         p.consequential = False
+        if _how32:
+            p.slots["answer_intent"] = "ack"
+            p.slots["ack_text"] = \
+                "Sab badia, tum batao kya karna hai?"
+        elif _time32:
+            p.slots["answer_intent"] = "greeting"
+            _when32 = (_time32.group(2) or _time32.group(3)
+                       or _time32.group(4) or "")
+            p.slots["ack_text"] = {
+                "morning": "Good morning! Aaj kya karna hai?",
+                "afternoon":
+                    "Good afternoon! Aaj kya karna hai?",
+                "evening": "Good evening! Aaj kya karna hai?",
+                "sakal": "Shubh sakal! Aaj kay karaycha aahe?",
+                "prabhat":
+                    "Shubh prabhat! Aaj kay karaycha aahe?",
+                "sandhya":
+                    "Shubh sandhya! Aaj kay karaycha aahe?",
+                "dupar": "Shubh dupar! Aaj kay karaycha aahe?",
+                "सकाळ": "शुभ सकाळ! आज काय करायचं आहे?",
+                "संध्या": "शुभ संध्या! आज काय करायचं आहे?",
+                "दुपार": "शुभ दुपार! आज काय करायचं आहे?",
+                "प्रभात": "शुभ प्रभात! आज काय करायचं आहे?",
+            }.get(_when32,
+                  "Suprabhat! Aaj kay karaycha aahe?")
+        else:
+            p.slots["answer_intent"] = "greeting"
+            p.slots["ack_text"] = "Hello! Aaj kya karna hai?"
         return p
     if re.fullmatch(r"(my bad|my mistake|oops|oops sorry|"
                     r"sorry oops)( yaar| bhai| jarvis)?", low):

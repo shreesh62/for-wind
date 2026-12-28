@@ -36,6 +36,28 @@ def _enforce_dry_run(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _no_inherited_profile_pin(monkeypatch):
+    """No test starts with a JARVIS_PROFILE_DIR pin.
+
+    The pin is production launch config (daemon
+    --profile-dir): it beats JARVIS_PROFILES_ROOT, and with
+    dry-run it redirects PanelState to a temp store. Code
+    under test sets it directly in os.environ (daemon CLI),
+    where monkeypatch in that test cannot undo it, so one
+    test leaked it into every later test in the session
+    (suite26 prod_e2e_a failures). Tests that exercise the
+    pin set it themselves inside the test; monkeypatch
+    teardown here also removes a pin written directly to
+    os.environ during the test. Subprocess harnesses strip
+    it from child envs as well, since module-scoped
+    fixtures are built before this function-scoped one.
+    """
+    monkeypatch.delenv("JARVIS_PROFILE_DIR", raising=False)
+    monkeypatch.delenv("FRIDAY_PROFILE_DIR", raising=False)
+    yield
+
+
+@pytest.fixture(autouse=True)
 def _restore_auth_env():
     """Undo auth-env leaks from launcher/.env code under test."""
     before = os.environ.get("REMOTE_API_KEY")

@@ -30,6 +30,27 @@ DEFAULT_PORT = 8801
 _LOOPBACK = ("127.0.0.1", "localhost", "::1")
 
 
+def _line_buffer_stdio() -> None:
+    """Boot lines must be observable as they happen.
+
+    When stdout is a pipe/file (supervisor, service, test
+    harness -- the normal Windows launch), Python block-
+    buffers it: the panel URL and "[✓] API: ready" sat in
+    an 8 KB buffer past healthy and were lost entirely on
+    terminate, so anything waiting on a READY line hung
+    and boot diagnostics vanished (run32 coldboot).
+    Line-buffer both streams; utf-8 so the ✓/⚠ markers
+    survive a cp1252 Windows console/pipe.
+    """
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8",
+                               errors="replace",
+                               line_buffering=True)
+        except Exception:  # noqa: BLE001 - not all streams can
+            pass
+
+
 def load_env() -> None:
     """Load .env from a cwd-independent location.
 
@@ -377,10 +398,7 @@ def _build_kernel(panel, singular_memory):
 
 def create_app():
     """Create the JARVIS API app with singular wiring."""
-    try:
-        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-    except Exception:  # noqa: BLE001 - not all streams support it
-        pass
+    _line_buffer_stdio()
 
     load_env()
 
@@ -431,7 +449,8 @@ def create_app():
         os.environ["JARVIS_NO_SURFACE"] = "1"
         try:
             panel = PanelState(model_router=legacy_router,
-                               production=False)
+                               production=False,
+                               defer_warmup=True)
         finally:
             if previous is None:
                 os.environ.pop("JARVIS_NO_SURFACE", None)
@@ -444,7 +463,8 @@ def create_app():
     else:
         try:
             panel = PanelState(model_router=legacy_router,
-                               production=True)
+                               production=True,
+                               defer_warmup=True)
         except Exception:
             if instance_lock is not None:
                 instance_lock.release()
@@ -507,6 +527,10 @@ def create_app():
         model_router=panel.router_adapter,
         panel=panel,
         api_key=api_key)
+    # Warmup spawns in the app lifespan (after the server
+    # socket binds), not here: spawning at create_app
+    # return still starved uvicorn bind + first health on
+    # slow Windows boots (run32 coldboot).
     app.state.instance_lock = instance_lock
     if api_key:
         print("[✓] API: ready (auth=enabled)")
@@ -519,9 +543,35 @@ def create_app():
     return app
 
 
+def _port_refusal_message(host, port, exc) -> str:
+    """Honest bind-refusal guidance.
+
+    EADDRINUSE means a live listener (maybe JARVIS itself).
+    EACCES on Windows usually means the port sits in a
+    reserved/excluded range (Hyper-V/WSL dynamic ranges
+    swallow whole blocks) or needs privilege -- telling
+    the user to close the other app sends them hunting
+    for a process that does not exist (run32 coldboot).
+    """
+    import errno
+    alternative = (f"JARVIS_PORT={port + 1}." if port < 65535
+                   else "a different JARVIS_PORT.")
+    if getattr(exc, "errno", None) == errno.EACCES:
+        return (f"JARVIS could not start: port {port} on "
+                f"{host} was refused by the OS (on Windows "
+                "it may be in a reserved/excluded port "
+                "range). Start with " + alternative)
+    return (f"JARVIS could not start: port {port} on {host} "
+            f"is already in use. JARVIS may already be "
+            f"running: open http://{host}:{port}/panel first. "
+            "Otherwise close the other app or start with "
+            + alternative)
+
+
 def start_server(host: str = None, port: int = None):
     """Start the JARVIS API server (validated host/port)."""
     import uvicorn
+    _line_buffer_stdio()
     load_env()
     host, port = resolve_host_port(host, port)
     # Fail closed on exposure: never bind beyond localhost
@@ -564,6 +614,7 @@ def start_server(host: str = None, port: int = None):
 
 def main(argv=None) -> int:
     """Single entrypoint behaviour for every launcher."""
+    _line_buffer_stdio()
     if sys.version_info < (3, 11):
         print(f"JARVIS could not start: Python "
               f"{sys.version_info.major}.{sys.version_info.minor} "
@@ -594,13 +645,8 @@ def main(argv=None) -> int:
                          socket.SO_REUSEADDR, 1)
     try:
         probe.bind((host, port))
-    except OSError:
-        print(f"JARVIS could not start: port {port} on {host} "
-              f"is already in use. JARVIS may already be "
-              f"running: open http://{host}:{port}/panel first. "
-              "Otherwise close the other app or start with "
-              + (f"JARVIS_PORT={port + 1}." if port < 65535
-                 else "a different JARVIS_PORT."))
+    except OSError as exc:
+        print(_port_refusal_message(host, port, exc))
         return 2
     finally:
         probe.close()
@@ -630,12 +676,7 @@ def main(argv=None) -> int:
         if exc.errno not in (errno.EADDRINUSE,
                              errno.EACCES):
             raise
-        print(f"JARVIS could not start: port {port} on {host} "
-              f"is already in use. JARVIS may already be "
-              f"running: open http://{host}:{port}/panel first. "
-              "Otherwise close the other app or start with "
-              + (f"JARVIS_PORT={port + 1}." if port < 65535
-                 else "a different JARVIS_PORT."))
+        print(_port_refusal_message(host, port, exc))
         return 2
     return 0
 

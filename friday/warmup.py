@@ -26,16 +26,21 @@ from typing import Callable, Dict, List, Tuple
 # forms, not test phrases): operator, schedule, status/control,
 # toggle, memory, answer, arithmetic, scoped negation,
 # Hinglish schedule, media/search.
+# Order matters (run32 coldboot): warmup now spawns at
+# lifespan startup, so the first real command can land
+# mid-warmup.  The lanes a first command most plausibly
+# hits (status/time, arithmetic, greeting, open, weather)
+# compile first; heavy planner alternations run last.
 _PARSE_SHAPES = (
-    "open chrome",
-    "remind me at 5pm to call mom",
     "status",
+    "what is 12 plus 7",
+    "hello jarvis",
+    "open chrome",
+    "what is the weather today",
     "pause",
+    "remind me at 5pm to call mom",
     "turn off voice",
     "remember that my favourite colour is blue",
-    "hello jarvis",
-    "what is the weather today",
-    "what is 12 plus 7",
     "draft the email, do not send it",
     "kal subah 7 baje mujhe uthana",
     "play yellow on spotify",
@@ -98,26 +103,54 @@ _lock = threading.Lock()
 _started = False
 _result: Dict[str, object] = {"state": "not_started"}
 
+# Foreground preemption (boot-contention round): warmup is
+# background work and must never compete with boot or a real
+# command for the GIL/import locks.  Measured: spawning at
+# PanelState construction start made create_app pay ~13s of
+# lock-acquire waiting on the warmup thread's imports/regex
+# compiles (boot-to-healthy 16-40s on the shared VM).
+# Production therefore defers the spawn until the app is
+# built, and any foreground command notes activity here so
+# warmup yields between shapes while real work is recent.
+_foreground_at = 0.0
+_FOREGROUND_QUIET_S = 0.25
+_FOREGROUND_MAX_YIELD_S = 2.0
+
+
+def note_foreground_activity() -> None:
+    """Mark real foreground work; warmup yields around it."""
+    global _foreground_at
+    _foreground_at = time.monotonic()
+
+
+def _yield_to_foreground(
+        sleep: Callable[[float], None]) -> None:
+    deadline = time.monotonic() + _FOREGROUND_MAX_YIELD_S
+    while time.monotonic() - _foreground_at < _FOREGROUND_QUIET_S:
+        if time.monotonic() >= deadline:
+            return  # bounded: warmup still finishes under soak
+        sleep(0.01)
+
 
 def warm_deterministic_lanes(
         sleep: Callable[[float], None] = time.sleep) -> dict:
     """Run the pure matchers once. Returns a typed summary.
 
-    GC is suspended for the warmup window (run13 shard6):
-    the warmup thread's regex-compile allocations triggered
-    a collection that access-violated on a native object
-    while the main thread was importing pywinauto/comtypes.
-    Deferring collection until warmup ends removes that
-    trigger; the prior GC state is restored exactly.
+    GC is suspended only while a shape executes (run13
+    shard6): the warmup thread's regex-compile allocations
+    triggered a collection that access-violated on a native
+    object while the main thread was importing
+    pywinauto/comtypes, so the warmup thread must never be
+    the thread that triggers collection.  Holding GC off
+    across the foreground yields instead (run32 coldboot)
+    left it disabled for up to the per-shape yield cap
+    times every shape under continuous foreground work --
+    the first real command then allocated with no
+    collection at all.  Yields therefore run with the prior
+    GC state restored; the warmup thread sleeps there and
+    allocates nothing that could trigger a collection.
     """
-    was_enabled = gc.isenabled()
-    if was_enabled:
-        gc.disable()
-    try:
-        return _warm_deterministic_lanes(sleep)
-    finally:
-        if was_enabled:
-            gc.enable()
+    return _warm_deterministic_lanes(sleep)
 
 
 def _warm_deterministic_lanes(
@@ -127,15 +160,23 @@ def _warm_deterministic_lanes(
     failed: List[str] = []
 
     def _run(label: str, fn: Callable[[], object]) -> None:
+        gc_was_enabled = gc.isenabled()
+        if gc_was_enabled:
+            gc.disable()
         try:
             fn()
             done.append(label)
         except Exception as exc:  # noqa: BLE001 - counted, typed
             failed.append(f"{label}:{type(exc).__name__}")
+        finally:
+            if gc_was_enabled:
+                gc.enable()
         # Yield the GIL between shapes: warmup must never make
         # a real first command slower than the cold compile it
-        # exists to pre-pay.
+        # exists to pre-pay.  While foreground work is recent,
+        # stay out of its way entirely (bounded per shape).
         try:
+            _yield_to_foreground(sleep)
             sleep(0.001)
         except Exception as exc:  # noqa: BLE001 - pacing only
             note = f"pacing:{type(exc).__name__}"
@@ -153,28 +194,6 @@ def _warm_deterministic_lanes(
                  lambda shape=shape: router.route(shape))
     except Exception as exc:  # noqa: BLE001 - counted, typed
         failed.append(f"fastpath:{type(exc).__name__}")
-    try:
-        # Planner fastpath/heuristic lanes: plan only, the
-        # same pure matching the first scheduled/command
-        # goal would otherwise compile inline.
-        from friday.brain.planner import GoalPlanner
-        planner = GoalPlanner()
-        for shape in _PLANNER_SHAPES:
-            _run("planner",
-                 lambda shape=shape: planner.plan_sync(
-                     shape, timeout_s=10.0))
-    except Exception as exc:  # noqa: BLE001 - counted, typed
-        failed.append(f"planner:{type(exc).__name__}")
-    try:
-        from friday.planner.operator_planner import \
-            OperatorPlanner
-        operator = OperatorPlanner()
-        for shape in _OPERATOR_SHAPES:
-            _run("operator_planner",
-                 lambda shape=shape: operator.plan(shape))
-    except Exception as exc:  # noqa: BLE001 - counted, typed
-        failed.append(
-            f"operator_planner:{type(exc).__name__}")
     try:
         from friday.human.desktop_routines import \
             match_desktop_command
@@ -225,6 +244,30 @@ def _warm_deterministic_lanes(
             "Clicking Compose", limit=72))
     except Exception as exc:  # noqa: BLE001 - counted, typed
         failed.append(f"secret_scan:{type(exc).__name__}")
+    # Heavy planner/operator alternations last (run32
+    # coldboot ordering, see _PARSE_SHAPES).
+    try:
+        # Planner fastpath/heuristic lanes: plan only, the
+        # same pure matching the first scheduled/command
+        # goal would otherwise compile inline.
+        from friday.brain.planner import GoalPlanner
+        planner = GoalPlanner()
+        for shape in _PLANNER_SHAPES:
+            _run("planner",
+                 lambda shape=shape: planner.plan_sync(
+                     shape, timeout_s=10.0))
+    except Exception as exc:  # noqa: BLE001 - counted, typed
+        failed.append(f"planner:{type(exc).__name__}")
+    try:
+        from friday.planner.operator_planner import \
+            OperatorPlanner
+        operator = OperatorPlanner()
+        for shape in _OPERATOR_SHAPES:
+            _run("operator_planner",
+                 lambda shape=shape: operator.plan(shape))
+    except Exception as exc:  # noqa: BLE001 - counted, typed
+        failed.append(
+            f"operator_planner:{type(exc).__name__}")
     return {
         "state": "done" if not failed else "partial",
         "warmed": len(done),
@@ -249,7 +292,19 @@ def start_warmup_once() -> bool:
         _result.update({"state": "running"})
 
     def _target() -> None:
-        outcome = warm_deterministic_lanes()
+        # A crash outside the per-shape guards (e.g. the
+        # parser import itself failing on a slow/broken
+        # Windows install) must land as an honest failed
+        # state, never "running" forever: boot diagnostics
+        # and the cold-latency harness wait on this state.
+        try:
+            outcome = warm_deterministic_lanes()
+        except Exception as exc:  # noqa: BLE001 - typed, counted
+            outcome = {
+                "state": "failed",
+                "warmed": 0,
+                "failed": [f"warmup:{type(exc).__name__}"],
+            }
         with _lock:
             _result.clear()
             _result.update(outcome)

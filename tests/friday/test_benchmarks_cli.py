@@ -79,3 +79,40 @@ def test_benchmark_module_entrypoint(tmp_path):
         cwd=ROOT, capture_output=True, text=True, timeout=120, encoding="utf-8", errors="replace")
     assert proc.returncode == 0, proc.stderr
     assert json.loads(proc.stdout)["capability"]["domains"]
+
+
+def test_benchmark_cli_first_action_forces_hermetic_env(monkeypatch):
+    # first-action drives the real panel route: the CLI must
+    # force dry-run/voice-off even if the caller exported the
+    # opposite, cap panel reps, and restore the caller env.
+    import os
+    import sys
+    import types
+
+    from friday.benchmarks.__main__ import NAMES, run
+
+    assert "first-action" in NAMES
+    seen = {}
+
+    def fake_run_first_action(*, reps):
+        seen["reps"] = reps
+        seen["env"] = {k: os.environ.get(k) for k in (
+            "FRIDAY_DRY_RUN", "JARVIS_DRY_RUN",
+            "JARVIS_DISABLE_VOICE_AUTOSTART", "JARVIS_ENV_FILE")}
+        return {"all_budgets_ok": True}
+
+    stub = types.ModuleType("friday.benchmarks.first_action")
+    stub.run_first_action = fake_run_first_action
+    monkeypatch.setitem(
+        sys.modules, "friday.benchmarks.first_action", stub)
+    monkeypatch.setenv("FRIDAY_DRY_RUN", "0")
+    monkeypatch.delenv("JARVIS_ENV_FILE", raising=False)
+    out = run("first-action", reps=40)["first-action"]
+    assert out == {"all_budgets_ok": True}
+    assert seen["reps"] == 16
+    assert seen["env"] == {
+        "FRIDAY_DRY_RUN": "1", "JARVIS_DRY_RUN": "1",
+        "JARVIS_DISABLE_VOICE_AUTOSTART": "1",
+        "JARVIS_ENV_FILE": "/nonexistent/jarvis-bench.env"}
+    assert os.environ["FRIDAY_DRY_RUN"] == "0"
+    assert "JARVIS_ENV_FILE" not in os.environ

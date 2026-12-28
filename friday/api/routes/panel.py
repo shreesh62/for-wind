@@ -1814,7 +1814,8 @@ class PanelState:
                  model_router: Any = None,
                  router_transport: Any = None,
                  production: bool = False,
-                 surface_status: str = "") -> None:
+                 surface_status: str = "",
+                 defer_warmup: bool = False) -> None:
         production = production is True
         self.production = production
         self.surface_status = surface_status
@@ -1830,12 +1831,19 @@ class PanelState:
         # friday.warmup.warmup_status(); nothing here claims
         # warm before the thread reports done.
         self.warmup_started = False
-        if production or os.getenv("JARVIS_WARMUP") == "1":
-            try:
-                from friday.warmup import start_warmup_once
-                self.warmup_started = start_warmup_once()
-            except Exception as exc:  # noqa: BLE001
-                _log_swallowed("warmup spawn", exc)
+        self._warmup_wanted = bool(
+            production or os.getenv("JARVIS_WARMUP") == "1")
+        # Boot-contention round: spawning here made the rest
+        # of construction + kernel/app wiring queue behind
+        # warmup's imports/regex compiles on the GIL/import
+        # locks (boot-to-healthy 16-40s measured).  The
+        # production server defers the spawn until the app
+        # is built (start_warmup below); standalone
+        # construction spawns at the end of __init__.
+        if self._warmup_wanted and not defer_warmup:
+            self._warmup_deferred_to_init_end = True
+        else:
+            self._warmup_deferred_to_init_end = False
         # An explicit JARVIS_PROFILE_DIR pin (daemon
         # --profile-dir / autostart) beats a stale profiles
         # root: pass root=None so ProfileStore resolves the
@@ -2564,13 +2572,37 @@ class PanelState:
             private_terms_provider=lambda: (
                 getattr(self.profile, "user_name", ""),))
         self.conversation.live_lookup = self.live_lookup
-        # Warmup thread was spawned at the top of __init__
-        # (gaps-speed) so it compiles in parallel with
-        # construction; self.warmup_started is set there.
+        # Warmup spawns only now (standalone) or after the
+        # app is built (production server, defer_warmup):
+        # never during construction, where it starved boot.
+        if self._warmup_deferred_to_init_end:
+            self.start_warmup()
         # Every store is constructed by now: any DB a store
         # quarantined on open becomes a visible degraded
         # notice, never a silently-empty store.
         self._collect_quarantine_notices()
+
+    def start_warmup(self) -> bool:
+        """Spawn first-action warmup once construction/boot
+        wiring is done. Idempotent; honest warmup_started."""
+        if not getattr(self, "_warmup_wanted", False):
+            return False
+        if self.warmup_started:
+            return True
+        try:
+            from friday.warmup import (
+                start_warmup_once, warmup_status)
+            # start_warmup_once is one-shot per process: a
+            # False here can mean an earlier panel already
+            # spawned (or finished) warmup, which is still
+            # "started" for this panel's honest reporting.
+            self.warmup_started = bool(
+                start_warmup_once()
+                or warmup_status().get("state")
+                != "not_started")
+        except Exception as exc:  # noqa: BLE001
+            _log_swallowed("warmup spawn", exc)
+        return self.warmup_started
 
     def _start_desktop_awareness(self) -> None:
         method = getattr(self.surface,
@@ -7259,6 +7291,12 @@ def build_router(ctx, auth) -> APIRouter:
 
     @router.post("/command", dependencies=[Depends(auth)])
     async def submit_command(req: CommandSubmit) -> dict:
+        # Real command preempts background warmup compiles.
+        try:
+            from friday.warmup import note_foreground_activity
+            note_foreground_activity()
+        except Exception as exc:  # noqa: BLE001
+            _log_swallowed("warmup foreground note", exc)
         # Bounded by the shared legacy command slots (excess
         # is an honest busy/409, never an unbounded queue);
         # kill/pause control intents bypass the bound.
@@ -9700,6 +9738,19 @@ def build_router(ctx, auth) -> APIRouter:
                 # playing, and an unwired speaker is a refusal,
                 # not a 500.
                 _play = getattr(panel.voice, "play", None)
+                # Production sink is the loop's toggle-gated
+                # enqueue: preview through it was refused
+                # whenever listening was off, so the greeting
+                # could never be heard before enabling voice
+                # (run32).  The loop's explicit preview lane
+                # sounds with listening off and still obeys
+                # kill; an injected custom sink is used as-is.
+                _loop = getattr(panel, "voice_loop", None)
+                if _loop is not None and getattr(
+                        _play, "__self__", None) is _loop and \
+                        callable(getattr(
+                            _loop, "play_preview", None)):
+                    _play = _loop.play_preview
                 if not callable(_play):
                     raise HTTPException(
                         409, "speaker is not wired; nothing is playing")

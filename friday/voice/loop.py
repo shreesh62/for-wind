@@ -97,13 +97,39 @@ class VoiceLoop:
                         "bytes=%d", len(audio))
         return accepted
 
-    def _play_chunked(self, audio, stop_event) -> None:
+    def play_preview(self, audio: bytes) -> bool:
+        """Explicit panel preview playback (the greeting).
+
+        Preview is the user tapping Play to hear the voice
+        before enabling listening: it must sound with the
+        voice_listening toggle OFF, and must not enable
+        listening/autostart to do so.  The kill switch still
+        wins, at enqueue and again at play time (tag lane).
+        Pipeline speech keeps the toggle gate in
+        _enqueue_audio/_play_chunked."""
+        if not isinstance(audio, (bytes, bytearray, memoryview)) \
+                or not audio or len(audio) > 2_000_000:
+            return False
+        if self._kill_tripped():
+            return False
+        accepted = self.speaker.say(
+            bytes(audio), tag="preview") is True
+        if not accepted:
+            log.warning("voice preview dropped by speaker cap "
+                        "bytes=%d", len(audio))
+        return accepted
+
+    def _play_chunked(self, audio, stop_event, tag=None) -> None:
         if not isinstance(audio, (bytes, bytearray, memoryview)) \
                 or not audio or len(audio) > 2_000_000:
             raise ValueError("no usable audio to play")
         # Kill/opt-in are re-checked at play time, not only at
         # enqueue: a chunk queued before the kill must not sound.
-        if self._kill_tripped() or not self._enabled():
+        # The explicit preview lane is the one exception to the
+        # opt-in check (never to kill): hearing the greeting
+        # must not require turning listening on first.
+        if self._kill_tripped() or (
+                tag != "preview" and not self._enabled()):
             raise ValueError("voice killed/off; chunk not played")
         if stop_event is not None:
             _stopped = stop_event.is_set()
