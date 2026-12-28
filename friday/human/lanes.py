@@ -607,9 +607,14 @@ class LaneRouter:
             "clipboardwrite", "desktopswitch", "switchdesktop",
             "pinwindow", "type", "typetext", "press",
             "presskey", "keypress", "keystroke"}
-        if _compact in _input_kinds and (
-                read_only is True or _compact not in (
-                    "type", "typetext")):
+        # Only the assertion itself is refused here: without
+        # it, the classification below owns the verdict (and
+        # its established queued-for-foreground wording for
+        # send_input, CDP-candidate lane for type, unknown
+        # refusal for press).  Refusing every input kind here
+        # rewrote those reasons even when nobody asserted
+        # read_only.
+        if _compact in _input_kinds and read_only is True:
             return LaneDecision(
                 "foreground", "background_unavailable",
                 f"{normalised} is synthetic input/foregrounding "

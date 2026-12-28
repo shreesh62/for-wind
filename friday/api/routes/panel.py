@@ -6457,18 +6457,36 @@ def _decide_approval_locked(panel: PanelState, ctx,
                      "approval left pending and nothing "
                      "executed (deny clears the card, or "
                      "switch the toggle back on first)")
+    # A once approval for a linked task is queueable under
+    # a known pause: the approval is consumed, the task
+    # queues with paused wording, resume re-drives it, and
+    # nothing executes while paused (_execute_task owns
+    # that shape).  Every other execution-bearing decision
+    # (always standing rule, non-task, terminal, repair)
+    # is held pending under pause; kill/unknown still
+    # blocks even the queueable lane.
+    _queueable_under_pause = (
+        decision == "once" and task is not None
+        and not approval.action.startswith(
+            ("terminal:", "repair:")))
+    _known_pause_only = (
+        _paused(panel) and not _paused_unknown(panel)
+        and not _kill_blocked(panel))
     if decision != "deny" and _paused(panel) \
-            and not _kill_blocked(panel):
-        # Known pause holds every execution-bearing decision
-        # (not just terminal/repair) in its established
-        # shape: ok=False, card left pending, no standing
-        # rule minted.  Deny still clears under pause.
+            and not _kill_blocked(panel) \
+            and not _queueable_under_pause:
+        # Known pause holds every other execution-bearing
+        # decision in its established shape: ok=False, card
+        # left pending, no standing rule minted.  Deny
+        # still clears under pause.
         return {"ok": False,
                 "persisted": panel.persist_inbox(),
                 "approval": approval.to_dict(),
                 "detail": "daemon is paused; not executed, "
                           "approval left pending"}
-    if decision != "deny" and _execution_block_reason(panel):
+    if decision != "deny" and _execution_block_reason(panel) \
+            and not (_queueable_under_pause
+                     and _known_pause_only):
         # Kill (or unreadable kill state) wins over every
         # execution-bearing decision
         # (task, terminal, repair, standing rule): refuse
@@ -6542,10 +6560,18 @@ def _decide_approval_locked(panel: PanelState, ctx,
         # for every action, not just terminal/repair.
         if _kill_blocked(panel):
             return ("kill", _execution_block_reason(panel))
-        if _paused(panel) or _paused_unknown(panel):
+        if (_paused(panel) or _paused_unknown(panel)) \
+                and not (_queueable_under_pause
+                         and _paused(panel)
+                         and not _paused_unknown(panel)):
+            # Pause landing mid-decide rolls back, except a
+            # once/linked-task approval, which queues under
+            # the pause exactly as at preflight.
             return ("pause", "daemon is paused")
         blocked = _execution_block_reason(panel)
-        if blocked:
+        if blocked and not (_queueable_under_pause
+                            and _paused(panel)
+                            and not _paused_unknown(panel)):
             return ("kill", blocked)
         try:
             if int(panel.profile.level(approval.toggle)) == 0:

@@ -135,7 +135,11 @@ _METADATA_SEGMENTS = {
     "reset", "required", "status", "settings", "enabled",
     "disabled", "rotation", "management", "generation", "type",
     "name", "expiry", "expires", "attempts", "budget", "usage",
-    "window", "age", "days"}
+    "window", "age", "days",
+    # Document tails (pin_guide/otp_tutorial) name a guide
+    # about the label, not its value.
+    "guide", "tutorial", "help", "manual", "documentation",
+    "tips"}
 _SECRET_LABELS = (
     "password", "passwd", "passphrase", "secret", "token",
     "authorization", "credential", "cookie", "session",

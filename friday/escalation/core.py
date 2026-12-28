@@ -395,8 +395,6 @@ _EXTRA_PATTERNS = [
     (re.compile(r"(?i)\b\d{6}\b(?=\s*(?:is your|otp|code))"),
      "[redacted-code]"),
 ]
-# Back-compat name: the extra (non-canonical) patterns only.
-_SECRET_PATTERNS = _EXTRA_PATTERNS
 _FORBIDDEN_WORDS = ()  # redacted forms are safe to send
 
 
@@ -427,6 +425,15 @@ def redact(text: str) -> str:
     for pattern, repl in _EXTRA_PATTERNS:
         out = pattern.sub(repl, out)
     out = _canonical_redact(out)
+    # Established packet spelling for a labelled credential
+    # is label=[redacted], whatever separator the goal used
+    # ("password is hunter2secret" -> "password=[redacted]").
+    out = re.sub(
+        r"(?i)\b(?P<label>[A-Za-z0-9_-]*"
+        r"(?:password|passwd|passcode|passphrase|secret|"
+        r"token|otp|pin|cvv|cvc|api[_-]?key|credential)"
+        r"[A-Za-z0-9_-]*)\s*(?:is|hai|:|=)\s*\[redacted\]",
+        r"\g<label>=[redacted]", out)
     out = out[:200000]
     if len(text) > 200000 and out and not out[-1].isspace():
         tail = out.rsplit(None, 1)[-1]

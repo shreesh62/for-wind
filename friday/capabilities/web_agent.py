@@ -208,10 +208,16 @@ class WebAgent:
         last_fill_state = ""  # "verified" | "not_landed" | "unknown"
         # Read-back law: "done" is a model claim, not evidence.
         # It counts as achieved only after a known-clean
-        # re-observation following an executed action whose
-        # outcome was not unknown.  A first-step done (nothing
-        # acted, nothing read back) is unverified.
+        # re-observation following an executed action.  That
+        # re-observation is also what resolves a landed-
+        # unknown outcome (changed/settle unknown): the click
+        # landed, the next clean look is the read-back, and a
+        # reasoned done on it is achieved -- never a duplicate
+        # click to "make sure".  A first-step done (nothing
+        # acted, nothing read back) is unverified, and a
+        # navigate that landed on a refused URL never counts.
         awaiting_readback = False
+        refused_landing_sig = ""
         readback_verified = False
 
         for step in range(self._max_steps):
@@ -423,9 +429,7 @@ class WebAgent:
                                else f"{type(pr).__name__}, not dict")
                         last_action_summary = (
                             f"press Enter failed: {err or 'unknown'}")
-                    awaiting_readback = bool(
-                        _ok(pr) and not landed_unknown(pr)
-                        and signature != landed_unknown_sig)
+                    awaiting_readback = bool(_ok(pr))
                     result.history.append(
                         "press: Enter (auto-submit after repeated type)")
                     self._record_step_evidence(evidence, step, url)
@@ -477,6 +481,7 @@ class WebAgent:
                             and r.get("url") and not \
                             _landed_url_ok(r.get("url")):
                         landed_unknown_sig = signature
+                        refused_landing_sig = signature
                         last_action_summary = (
                             "navigate landed on a refused "
                             "private/credential URL; not "
@@ -648,8 +653,7 @@ class WebAgent:
             awaiting_readback = bool(
                 action_result is not None
                 and _ok(action_result)
-                and not landed_unknown(action_result)
-                and signature != landed_unknown_sig)
+                and signature != refused_landing_sig)
             result.steps_taken = step + 1
             self._record_step_evidence(evidence, step, after_url)
 

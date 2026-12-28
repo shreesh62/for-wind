@@ -597,7 +597,7 @@ class RealtimeResult:
     def __post_init__(self):
         # A failed release (possibly-stuck key/button) voids
         # any goal claim, however the result was constructed.
-        errors = tuple(str(e)[:300] for e in self.release_errors
+        errors = tuple(e[:300] for e in self.release_errors
                        if isinstance(e, str) and e.strip()) \
             if isinstance(self.release_errors,
                           (list, tuple)) else ()
@@ -612,7 +612,8 @@ class RealtimeResult:
     def evidence(self) -> str:
         if self.release_errors:
             note = "release failed: " + "; ".join(
-                str(e) for e in self.release_errors)
+                e for e in self.release_errors
+                if isinstance(e, str) and e.strip())
             return ("realtime goal not reached: "
                     + self.detail
                     + ("" if note in self.detail

@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import os
 import re
 import sqlite3
 import threading
@@ -550,8 +551,18 @@ _FINGERPRINT_CHUNK = 65536
 # fingerprint, so a metadata touch re-hashes and compares
 # equal (no fire), while a write with mtime restored moves
 # ctime and is re-hashed (change caught). Bounded.
+# Windows exception: there st_ctime is creation time, not
+# change time, so it never moves on a write; trusting the
+# stat key there returned the cached fingerprint for a
+# same-size middle change with mtime restored.  On Windows
+# the content is re-hashed (bounded: full under the cap,
+# sampled above) on every tick instead.
 _fingerprint_cache: Dict[str, tuple] = {}
 _fingerprint_lock = threading.Lock()
+
+
+def _ctime_is_change_time() -> bool:
+    return os.name != "nt"
 
 
 def _fingerprint(path: str) -> str:
@@ -569,7 +580,8 @@ def _fingerprint(path: str) -> str:
                 stat.st_ino, stat.st_size)
     with _fingerprint_lock:
         cached = _fingerprint_cache.get(path)
-    if cached and cached[0] == stat_key:
+    if cached and cached[0] == stat_key \
+            and _ctime_is_change_time():
         return cached[1]
     try:
         digest = hashlib.sha256()

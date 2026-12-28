@@ -321,6 +321,33 @@ _BENIGN_VALUES = {
     "gujarati", "tamil", "bengali", "kannada",
     "malayalam", "telugu", "punjabi", "odia", "assamese",
     "reversed"}
+# Already-redacted placeholders are not secret values:
+# contains_secret(redact(x)) must be False or every
+# leak-scan of a redacted packet refuses itself.  The
+# placeholder alone is benign in every lane; a
+# credential-shaped token trailing it in the same frame
+# ("password is [redacted] hunter2secret") is still a
+# stated value and still masks (see _redact_raw).
+_REDACTED_PLACEHOLDER_RE = re.compile(
+    r"(?:\[redacted(?:-[a-z]+)?\]|<redacted>)",
+    re.IGNORECASE)
+
+
+def _is_redacted_placeholder(token: Any) -> bool:
+    if not isinstance(token, str):
+        return False
+    return _REDACTED_PLACEHOLDER_RE.fullmatch(
+        token.strip(" \t,.;:'\"")) is not None
+
+
+def _credential_shaped_token(token: str) -> bool:
+    token = token.strip(",.;:)]}>`#@'\"")
+    return bool(token) and (
+        any(c.isdigit() for c in token)
+        or len(token) >= 10
+        or any(c in token for c in "._-+/="))
+
+
 # Bare credential shapes regardless of label.
 _BARE = [
     # Case-insensitive: an uppercased key (SK-OR-V1-...) is
@@ -772,6 +799,16 @@ def _match_is_benign(m: re.Match) -> bool:
         # Metadata assignment (token_count=5,
         # password_length=12) names a count, not a value.
         return True
+    # The angle spelling splits across groups
+    # (password=<redacted>: sep2="<", val="redacted>").
+    _candidate = "".join(
+        part for part in (m.group("sep2"), val) if part)
+    if _is_redacted_placeholder(val) or \
+            _is_redacted_placeholder(_candidate):
+        # Already redacted: benign unless a credential-
+        # shaped token trails it in the same frame.
+        _next = m.string[m.end():].strip().split()
+        return not (_next and _credential_shaped_token(_next[0]))
     # "password length: 12": the value token carries the
     # colon that belongs to the metadata noun after it.
     clean = val.lower().strip(",.;:)]}>`#@")
@@ -1110,7 +1147,12 @@ def _glued_password_match(text: str):
 
 
 def _phrase_match_is_secret(m: re.Match) -> bool:
-    first = m.group("val").split()[0].lower().strip(",.;")
+    words = m.group("val").split()
+    first = words[0].lower().strip(",.;")
+    if _is_redacted_placeholder(words[0]):
+        # Placeholder alone is already redacted; words
+        # trailing it are still phrase material.
+        return len(words) > 1
     return first not in _PHRASE_BENIGN
 
 
@@ -1348,9 +1390,11 @@ def _quoted_label_spans(text: str):
         return []
     spans = []
     for m in _QUOTED_LABEL_VALUE.finditer(text):
-        first = m.group("val").split()[0].lower().strip(",.;")
-        if first in _BENIGN_VALUES and \
-                len(m.group("val").split()) == 1:
+        words = m.group("val").split()
+        first = words[0].lower().strip(",.;")
+        if (first in _BENIGN_VALUES
+                or _is_redacted_placeholder(words[0])) and \
+                len(words) == 1:
             continue
         spans.append((m.start("val"), m.end("val")))
     return spans
@@ -1378,7 +1422,9 @@ _GLUED_METADATA_SEGMENTS = {
     "required", "status", "settings", "enabled", "disabled",
     "rotation", "management", "generation", "type", "name",
     "expiry", "expires", "attempts", "limit", "budget",
-    "usage", "window", "age", "days"}
+    "usage", "window", "age", "days",
+    "guide", "tutorial", "help", "manual", "documentation",
+    "tips"}
 
 
 def _glued_label_value_spans(text: str):
@@ -1398,7 +1444,8 @@ def _glued_label_value_spans(text: str):
                    for seg in segments):
             continue
         if m.group("val").lower().strip(",.;:") in \
-                _BENIGN_VALUES:
+                _BENIGN_VALUES or _is_redacted_placeholder(
+                    m.group("val")):
             continue
         spans.append((m.start("val"), m.end("val")))
     return spans
@@ -1508,7 +1555,8 @@ def _spaced_and_underscore_value_spans(text: str):
         # label (api_key_count), not a stated value.
         if m.group("val").lower().strip("_-.,;:") in \
                 _BENIGN_VALUES or m.group("val").lower() \
-                .strip("_-.,;:") in _ASSIGN_METADATA:
+                .strip("_-.,;:") in _ASSIGN_METADATA or \
+                _is_redacted_placeholder(m.group("val")):
             continue
         spans.append((m.start("val"), m.end("val")))
     return spans
@@ -1531,7 +1579,13 @@ _ASSIGN_METADATA = {
     "type", "name", "expiry", "expires", "attempts",
     "budget", "usage", "window", "age", "days",
     "verified", "unverified", "valid", "present",
-    "configured", "active", "inactive"}
+    "configured", "active", "inactive",
+    # Document tails name a guide about the label, not its
+    # value (pin_guide/otp_guide/cvv_tutorial stay usable
+    # exactly like password_guide/token_guide already did;
+    # the code-segment lane must not disagree).
+    "guide", "tutorial", "help", "manual", "documentation",
+    "tips"}
 _ASSIGN_LABELS = (
     "password", "passwd", "passphrase", "secret", "token",
     "authorization", "credential", "cookie", "session",
@@ -1644,7 +1698,7 @@ def _assignment_spans(text: str):
                     r"awareness|economics|tutorial|manual)"
                     r"(?:\.\w+)?[,.;:]?",
                     val.lower()) \
-                or val == "[redacted]":
+                or _is_redacted_placeholder(val):
             # Benign compound filename ("password-reset-
             # guide.pdf", "token-economics.pdf") names a
             # document about the label, not its value.
@@ -1885,12 +1939,16 @@ def _exfil_spans(text: str, depth: int = 0):
     low = text.lower()
     if " " in text or "." in text:
         spans += [(m.start("val"), m.end("val"))
-                  for m in _SPACED_LABEL_REAL.finditer(text)]
+                  for m in _SPACED_LABEL_REAL.finditer(text)
+                  if not _is_redacted_placeholder(
+                      m.group("val"))]
         for m in _SPLIT_LABEL_BARE.finditer(text):
             if _is_hostname_label(text, m.start(),
                                   m.group("val")):
                 continue
             val = m.group("val").strip(",.;:)]}>([{<")
+            if _is_redacted_placeholder(m.group("val")):
+                continue
             if val.lower() in _BENIGN_VALUES or val.lower() in (
                     "wala", "wali", "game", "code", "page",
                     "guide", "manager", "field", "kya"):
@@ -1983,7 +2041,8 @@ def _exfil_spans(text: str, depth: int = 0):
                     and all(part.isalpha()
                             for part in _parts if part):
                 continue
-            if val.lower().strip(",.;:)]}>([{<") in _BENIGN_VALUES:
+            if val.lower().strip(",.;:)]}>([{<") in _BENIGN_VALUES \
+                    or _is_redacted_placeholder(val):
                 continue
             if any(c.isdigit() for c in val) or len(val) >= 8:
                 spans.append((m.start("val"), m.end("val")))
@@ -2509,6 +2568,20 @@ def _mask_spans(s: str, spans) -> str:
 
 def _redact_raw(text: Any) -> str:
     s = str(text or "")
+    if "redacted" in s.lower():
+        # A placeholder trailing a real credential-shaped
+        # token ("password is [redacted] hunter2secret")
+        # must not shield it: drop the placeholder so the
+        # label lanes judge (and mask) the follower itself.
+        # A plain-word follower stays prose, placeholder
+        # intact.
+        def _drop_placeholder(m: re.Match) -> str:
+            return "" if _credential_shaped_token(
+                m.group("next")) else m.group(0)
+        s = re.sub(
+            r"(?:\[redacted(?:-[a-z]+)?\]|<redacted>)[ \t]+"
+            r"(?=(?P<next>[A-Za-z0-9][A-Za-z0-9._\-+/=]{3,}))",
+            _drop_placeholder, s, flags=re.IGNORECASE)
     # PEM blocks first: label lanes would otherwise mask the
     # header dashes as a "value" and leave the key body.
     s = _PEM_BLOCK.sub("[redacted]", s)
