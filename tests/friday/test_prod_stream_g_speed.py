@@ -355,4 +355,7 @@ def test_benchmark_harness_smoke_and_targets():
         assert stages[name]["p95_ms"] >= stages[name]["p50_ms"] >= 0
     assert stages["vad_endpoint_hangover"]["p50_ms"] == 640.0
     assert report["stt_tiers"]["tiers"]["laptop_7520u"]
-    assert report["all_targets_ok"] is True, report["targets"]
+    # Only the failing targets: the full dict truncates
+    # in the assertion repr and hides which stage failed.
+    assert report["all_targets_ok"] is True, {
+        k: v for k, v in report["targets"].items() if not v["ok"]}
