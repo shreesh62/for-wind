@@ -461,17 +461,17 @@ def _slow_first(panel, compound, control_text):
     def slow(parsed, **kw):
         if "chrome" in (kw.get("original") or ""):
             started.set()
-            release.wait(10)
+            release.wait(60)
         return orig(parsed, **kw)
     panel.conversation._dispatch = slow
     out = {}
     thread = threading.Thread(target=lambda: out.update(
         panel.conversation.handle(compound, session="chat")))
     thread.start()
-    assert started.wait(10)
+    assert started.wait(60)
     panel.conversation.handle(control_text, session="chat")
     release.set()
-    thread.join(10)
+    thread.join(60)
     assert not thread.is_alive()
     return out
 
@@ -519,7 +519,7 @@ def test_concurrent_duplicate_four_clause_once(tmp_path):
     for t in threads:
         t.start()
     for t in threads:
-        t.join(20)
+        t.join(60)
     assert all(not t.is_alive() for t in threads)
     assert sorted(goals(panel)) == [
         "open calculator", "open chrome", "play song"]

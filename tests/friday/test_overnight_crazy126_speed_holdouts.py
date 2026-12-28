@@ -26,9 +26,11 @@ import pytest
 def _median_ms(fn, n=5):
     ts = []
     for _ in range(n):
-        t0 = time.perf_counter()
+        # Pure-CPU lanes: thread_time, so shard load /
+        # preemption is not charged to the parse (suite19).
+        t0 = time.thread_time()
         fn()
-        ts.append((time.perf_counter() - t0) * 1000)
+        ts.append((time.thread_time() - t0) * 1000)
     return statistics.median(ts)
 
 

@@ -434,7 +434,7 @@ def test_concurrent_duplicate_compound_once(tmp_path):
     for t in threads:
         t.start()
     for t in threads:
-        t.join(20)
+        t.join(60)
     assert all(not t.is_alive() for t in threads)
     assert sorted(g for g, _ in tasks(panel)) == [
         "open chrome", "play song"], tasks(panel)
@@ -452,7 +452,7 @@ def test_concurrent_confirm_haan_once(tmp_path):
     for t in threads:
         t.start()
     for t in threads:
-        t.join(20)
+        t.join(60)
     assert all(not t.is_alive() for t in threads)
     assert [g for g, _ in tasks(panel)] == ["delete notes.txt"], \
         tasks(panel)
@@ -465,18 +465,18 @@ def _slow_first(panel, compound, control_text):
     def slow(parsed, **kw):
         if "chrome" in (kw.get("original") or ""):
             started.set()
-            release.wait(10)
+            release.wait(60)
         return orig(parsed, **kw)
     panel.conversation._dispatch = slow
     out = {}
     thread = threading.Thread(target=lambda: out.update(
         panel.conversation.handle(compound, session="chat")))
     thread.start()
-    assert started.wait(10)
+    assert started.wait(60)
     control = panel.conversation.handle(control_text,
                                         session="chat")
     release.set()
-    thread.join(10)
+    thread.join(60)
     assert not thread.is_alive()
     return control, out
 

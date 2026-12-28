@@ -638,9 +638,13 @@ def _fingerprint(path: str) -> str:
     result = (f"{stat.st_mtime_ns}:"
               f"{stat.st_ino}:{stat.st_size}:"
               f"{digest.hexdigest()[:16]}")
-    after_key = (after.st_mtime_ns, after.st_ctime_ns,
-                 after.st_ino, after.st_size)
-    if after_key == stat_key:
+    # ctime-only drift during the read (async settle) does
+    # not change the bytes hashed; requiring exact ctime
+    # left the fingerprint uncached, so a later chmod
+    # (permission-only) had no cached fallback and fired
+    # the watcher on unreadability (suite19).
+    if (after.st_mtime_ns, after.st_ino, after.st_size) == \
+            (stat.st_mtime_ns, stat.st_ino, stat.st_size):
         # Only cache a fingerprint whose stat still matches
         # the bytes hashed; a mid-read change re-hashes next
         # tick instead of caching a mixed state.

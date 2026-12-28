@@ -273,6 +273,9 @@ _BENIGN_VALUES = {
     # field name after a list separator is not a value
     # ("password / username dono chahiye").
     "important", "missing", "galat", "sahi", "zaroori", "said",
+    # Already-redacted placeholders state no value, bare
+    # spelling included ("password is redacted", suite19).
+    "redacted", "masked", "[redacted]", "[masked]",
     "game", "games",
     # Conjunctions name the next clause, never a value:
     # "password and paste it", "otp aur pin", "secret ani
@@ -329,7 +332,8 @@ _BENIGN_VALUES = {
 # ("password is [redacted] hunter2secret") is still a
 # stated value and still masks (see _redact_raw).
 _REDACTED_PLACEHOLDER_RE = re.compile(
-    r"(?:\[redacted(?:-[a-z]+)?\]|<redacted>)",
+    r"(?:\[?(?:redacted|masked)(?:-[a-z]+)?\]?"
+    r"|<redacted>)",
     re.IGNORECASE)
 
 
@@ -1424,7 +1428,7 @@ _GLUED_METADATA_SEGMENTS = {
     "expiry", "expires", "attempts", "limit", "budget",
     "usage", "window", "age", "days",
     "guide", "tutorial", "help", "manual", "documentation",
-    "tips"}
+    "tips", "redacted", "masked"}
 
 
 def _glued_label_value_spans(text: str):
@@ -2037,7 +2041,8 @@ def _exfil_spans(text: str, depth: int = 0):
                     "cushion", "appreciation", "of", "in",
                     "hygiene", "management", "keeper",
                     "code", "santa", "ring", "handshake",
-                    "design", "funding") \
+                    "design", "funding", "redacted",
+                    "masked") \
                     and all(part.isalpha()
                             for part in _parts if part):
                 continue
@@ -2568,7 +2573,7 @@ def _mask_spans(s: str, spans) -> str:
 
 def _redact_raw(text: Any) -> str:
     s = str(text or "")
-    if "redacted" in s.lower():
+    if "redacted" in s.lower() or "masked" in s.lower():
         # A placeholder trailing a real credential-shaped
         # token ("password is [redacted] hunter2secret")
         # must not shield it: drop the placeholder so the
@@ -2579,7 +2584,7 @@ def _redact_raw(text: Any) -> str:
             return "" if _credential_shaped_token(
                 m.group("next")) else m.group(0)
         s = re.sub(
-            r"(?:\[redacted(?:-[a-z]+)?\]|<redacted>)[ \t]+"
+            r"(?:\[(?:redacted|masked)(?:-[a-z]+)?\]|<(?:redacted|masked)>)[ \t]+"
             r"(?=(?P<next>[A-Za-z0-9][A-Za-z0-9._\-+/=]{3,}))",
             _drop_placeholder, s, flags=re.IGNORECASE)
     # PEM blocks first: label lanes would otherwise mask the

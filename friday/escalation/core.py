@@ -434,6 +434,13 @@ def redact(text: str) -> str:
         r"token|otp|pin|cvv|cvc|api[_-]?key|credential)"
         r"[A-Za-z0-9_-]*)\s*(?:is|hai|:|=)\s*\[redacted\]",
         r"\g<label>=[redacted]", out)
+    # Spaced/cookie/session label frames the compound lane
+    # above cannot spell (suite19); only fires once the
+    # value is already [redacted], so benign frames stay.
+    out = re.sub(
+        r"(?i)\b(api key|session id|cookie)\b"
+        r"\s*(?:is|hai|[:=])\s*\[redacted\]",
+        r"\1=[redacted]", out)
     out = out[:200000]
     if len(text) > 200000 and out and not out[-1].isspace():
         tail = out.rsplit(None, 1)[-1]

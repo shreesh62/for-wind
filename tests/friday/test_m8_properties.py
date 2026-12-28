@@ -18,7 +18,7 @@ os.environ.setdefault("FRIDAY_DRY_RUN", "1")
 
 from typing import List
 
-from hypothesis import given, settings
+from hypothesis import assume, given, settings
 from hypothesis import strategies as st
 
 from friday.cognition import ReflectionEngine, ReflectionScale
@@ -251,6 +251,11 @@ def test_property_5_recovery_preserves_goal_id(
 
     Validates: Requirements 4.1
     """
+    # Secret-shaped ids (incl. leet labels, T0KEN:000) are
+    # hashed by design, never preserved verbatim into a
+    # payload; the property covers ordinary ids.
+    from friday.secrets_text import redact as _redact
+    assume(_redact(goal_id) == goal_id)
     engine = RecoveryEngine()
     plan = engine.recover(
         goal_id=goal_id,

@@ -17,6 +17,7 @@ Design:
 
 from __future__ import annotations
 
+import re as _re
 import time
 from collections import OrderedDict
 from dataclasses import dataclass
@@ -40,6 +41,11 @@ def _safe_text(value) -> str:
     return ""
 
 
+_PLACEHOLDER = _re.compile(
+    r"(?:\[redacted(?:-[a-z]+)?\]|<redacted>)",
+    _re.IGNORECASE)
+
+
 def _redact_field(text: str, cap: int) -> str:
     """Redact with a lookahead window, then truncate.
 
@@ -50,6 +56,24 @@ def _redact_field(text: str, cap: int) -> str:
     """
     window = cap + 8192
     return redact_bounded(text[:window], window)[:cap]
+
+
+def _collapse_secret_field(text: str, cap: int) -> str:
+    """Redact, collapsing secret-bearing fields wholesale.
+
+    The canonical redactor leaves a benign placeholder
+    ("password=[redacted]") that contains_secret no
+    longer flags (placeholder idempotence), but a
+    failure record must not persist even the labelled
+    shape. Detect the original secret or any
+    placeholder spelling.
+    """
+    redacted = _redact_field(text, cap)
+    from friday.secrets_text import contains_secret
+    if contains_secret(text[:cap + 8192]) or \
+            _PLACEHOLDER.search(redacted):
+        return "[redacted]"
+    return redacted
 
 
 @dataclass
@@ -81,13 +105,7 @@ class FailureRecord:
                 text = str(value)
             else:
                 return ""
-            redacted = _redact_field(text, cap)
-            # "password=[redacted]" is still secret-shaped to
-            # the store screen; wholesale-redact such fields.
-            from friday.secrets_text import contains_secret
-            if contains_secret(redacted):
-                return "[redacted]"
-            return redacted
+            return _collapse_secret_field(text, cap)
         self.requirement = _field(self.requirement, 4000)
         self.message = _field(self.message, 4000)
         for _name in ("domain", "category", "capability",
@@ -304,12 +322,10 @@ class FailureMemory:
             meta = entry.metadata if isinstance(
                 entry.metadata, dict) else {}
             if meta.get("goal_id") == goal_id:
-                _rc = _redact_field(
-                    recovery_class if isinstance(
-                        recovery_class, str) else "", 500)
-                from friday.secrets_text import contains_secret
-                entry.metadata["recovery_class"] = (
-                    "[redacted]" if contains_secret(_rc) else _rc)
+                entry.metadata["recovery_class"] = \
+                    _collapse_secret_field(
+                        recovery_class if isinstance(
+                            recovery_class, str) else "", 500)
                 entry.metadata["recovery_actionable"] = (
                     actionable is True)
                 return self._store.update(entry) is True
@@ -356,13 +372,9 @@ class FailureMemory:
         # Stored requirements are redacted; redact the query
         # the same way or a secret-bearing requirement could
         # never match its own record.
-        req = _redact_field(
+        req = _collapse_secret_field(
             requirement if isinstance(requirement, str) else "",
-            4000)
-        from friday.secrets_text import contains_secret
-        if contains_secret(req):
-            req = "[redacted]"
-        req = req.strip().lower()
+            4000).strip().lower()
         if not req:
             return False
         # A 500-row window answered "never failed" for older

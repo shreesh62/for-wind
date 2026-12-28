@@ -1556,7 +1556,7 @@ class MemoryBrain:
                     params.append(_like_pattern(tok))
                 clause = " AND (" + " OR ".join(likes) + ")"
             base = (
-                f"SELECT {self._COLS} FROM brain_items WHERE "
+                f"SELECT {self._COLS},rowid FROM brain_items WHERE "
                 "status IN ('active','contested',"
                 "'superseded','expired','archived') "
                 f"AND domain IN ({marks}) "
@@ -1608,7 +1608,7 @@ class MemoryBrain:
             try:
                 for fts_query in dict.fromkeys(channels):
                     for row in self._conn.execute(
-                            f"SELECT i.{',i.'.join(self._COLS.split(','))} "
+                            f"SELECT i.{',i.'.join(self._COLS.split(','))},i.rowid "
                             "FROM brain_fts f JOIN brain_items i "
                             "ON i.id=f.item_id "
                             "WHERE brain_fts MATCH ? AND "
@@ -1626,7 +1626,7 @@ class MemoryBrain:
         # Vector/graph channel candidates: recent+important union so
         # semantic neighbours without lexical overlap still surface.
         for row in self._conn.execute(
-                f"SELECT {self._COLS} FROM brain_items WHERE status "
+                f"SELECT {self._COLS},rowid FROM brain_items WHERE status "
                 f"IN ('active','contested') AND domain IN ({marks}) "
                 "ORDER BY CAST(importance AS REAL) DESC, "
                 "CAST(ts AS REAL) DESC LIMIT ?",
@@ -1778,7 +1778,14 @@ class MemoryBrain:
              importance, confidence, source, provenance, pid, thr,
              status, expires, _hash, vector, _emb, valid_from,
              valid_to, learned_at, _inv, _sup, ttl_class,
-             _trigger, modality) = row
+             _trigger, modality) = row[:26]
+            # Insertion sequence (rowid): timestamps can tie
+            # at coarse clock granularity (Windows), and
+            # candidate fetch order (bm25) must not decide
+            # equal-relevance ordering.
+            _seq = row[26] if len(row) > 26 and \
+                isinstance(row[26], int) and \
+                not isinstance(row[26], bool) else 1 << 62
             # Corrupt/legacy row: coerce, never crash recall
             # for every other item in the store.
             tier, domain = _row_text(tier), _row_text(domain)
@@ -1908,7 +1915,8 @@ class MemoryBrain:
                 status=status, modality=modality or "fact",
                 item_tokens=item_tokens, text=text,
                 valid_from=valid_from, valid_to=valid_to,
-                learned_at=learned_at, ttl_class=ttl_class))
+                learned_at=learned_at, ttl_class=ttl_class,
+                seq=_seq))
         # Channel ranks -> weighted RRF k=60.
         channels = [("lexical", 1.0), ("semantic", 0.9),
                     ("graph", 0.8)]
@@ -1917,10 +1925,11 @@ class MemoryBrain:
             # fetch order (bm25 channel order must not
             # reshuffle equal-relevance facts).
             ranked = sorted(
-                scored, key=lambda s: (-s[name], s["ts"]))
+                scored,
+                key=lambda s: (-s[name], s["ts"], s["seq"]))
             for rank, entry in enumerate(ranked, start=1):
                 entry[f"{name}_rank"] = rank if entry[name] > 0 else 0
-        items: List[MemoryItem] = []
+        items: List[tuple] = []  # (item, ts, seq)
         for entry in scored:
             row = entry["row"]
             rrf = sum(w / (60 + entry[f"{name}_rank"])
@@ -1994,7 +2003,7 @@ class MemoryBrain:
                          "modality": entry["modality"],
                          "provenance": _row_text(row[10])
                          or _row_text(row[9])})
-            items.append(item)
+            items.append((item, entry["ts"], entry["seq"]))
         # Working memory participates, bounded and fresh.
         for item in list(self._working.values()):
             if item.domain not in allowed:
@@ -2042,15 +2051,17 @@ class MemoryBrain:
                                                   "provenance":
                                                   item.provenance
                                                   or item.source}})
-                items.append(clone)
-        items.sort(key=lambda i: -i.score)
+                items.append((clone, item.ts, 1 << 62))
+        # Equal scores keep age/insertion order, never
+        # candidate fetch order.
+        items.sort(key=lambda t: (-t[0].score, t[1], t[2]))
         # Dedupe working/persistent copies of the same item
         # BEFORE reranking: the reranker must never see (or be
         # charged for) the same item twice, and its indices
         # address unique items only. Sorted order means the
         # highest-scored copy wins.
         seen, unique = set(), []
-        for item in items:
+        for item, _ts, _seq in items:
             if item.id in seen:
                 continue
             seen.add(item.id)

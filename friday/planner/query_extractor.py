@@ -83,7 +83,8 @@ def extract_search_query(goal_text: str) -> str:
     from friday.secrets_text import contains_secret as _has_secret
     from friday.secrets_text import redact as _redact_full
     _full = goal_text.strip()
-    if _has_secret(_full):
+    _had_secret = _has_secret(_full)
+    if _had_secret:
         _full = _redact_full(_full)
     q = _full[:1000]
     lowered = q.lower()
@@ -134,9 +135,19 @@ def extract_search_query(goal_text: str) -> str:
     from friday.secrets_text import contains_secret, redact
     if contains_secret(q):
         q = redact(q)
-        q = re.sub(r"\[[^\]]*\]", " ", q)
+        _had_secret = True
+    if _had_secret:
+        # The placeholder is benign to contains_secret
+        # (idempotence), but it is not a search topic:
+        # strip every placeholder spelling a redaction
+        # left behind. A benign bracketed query with no
+        # secret keeps its brackets.
+        q = re.sub(
+            r"(?:\[redacted(?:-[a-z]+)?\]|<redacted>)",
+            " ", q, flags=re.IGNORECASE)
         q = " ".join(q.split()).strip(" ,;:")
     if q:
         return q
     original = _full[:1000]
-    return "" if contains_secret(original) else original
+    return "" if _had_secret or \
+        contains_secret(original) else original
