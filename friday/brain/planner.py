@@ -247,6 +247,76 @@ class Plan:
                 or steps_invalid}
 
 
+_PRONOUN_GOAL_RE = re.compile(
+    r"^(?:please\s+)?(?:"
+    r"(?:open|click|delete|remove|send)\s+"
+    r"(?:it|that|this|them|him|her)|"
+    r"(?:usko|isko|use|ise|woh|yeh|tyala|tila)\s+"
+    r"(?:kholo|khol\s+do|ughad|ughda|delete\s+karo|"
+    r"bhej\s+do|pathav)|"
+    r"(?:click|press)\s+(?:the\s+)?(?:button|link)|"
+    r"button\s+(?:dabao|dabava|press\s+karo)|"
+    r"(?:उसे|इसे|त्याला|तिला)\s+(?:खोलो|उघड|उघडा)|"
+    r"(?:बटन|बटण)\s+(?:दबाओ|दाबा)"
+    r")(?:\s+please)?[.!]?$",
+    re.IGNORECASE)
+_PRONOUN_TARGETS = frozenset((
+    "it", "that", "this", "them", "him", "her", "usko",
+    "isko", "woh", "yeh", "button", "the button", "link",
+    "the link", "app", "the app"))
+# Instruction words that must never be typed/searched as
+# content: a correction ("no wait"), a trailing "instead",
+# a postposed prohibition ("bhejo mat") or a compound tail
+# (", then pause after") inside a step's text means the
+# grammar swallowed an instruction clause as literal
+# content and dropped the action it ordered. Quoted
+# dictation is exempt: the user asked for those words.
+_POLLUTED_TEXT_RE = re.compile(
+    r"\bno\s+wait\b|\bsorry\s*,?\s+(?:type|open|click)\b|"
+    r"\binstead\s*$|"
+    r"\b(?:bhejo|bhej|send|delete|kholo|open|band)\s+mat\b|"
+    r"\bmat\s+(?:karo|karna|kara)\b|"
+    r"\bnako\s+(?:karo|kara|kar)\b|"
+    r",\s*then\s+(?:pause|play|open|close|send|delete|"
+    r"save|click|press)\b|"
+    r"\s+(?:aur|phir|mag|nantar)\s+(?:\w+\s+){0,3}?"
+    r"(?:karo|kara|kholo|chalao|bajao|dabao)\s*$",
+    re.IGNORECASE)
+
+
+def _polluted_step_reason(goal: str, steps) -> str:
+    """Reason a deterministic plan must decline to the
+    model/human lane instead of acting, or "".
+
+    General end-state guard (prod-e2e-b): a pronoun/generic
+    target has no identity to act on, and instruction
+    clauses swallowed as typed/searched content both
+    corrupt the end state and silently drop the ordered
+    action. Declining whole is honest; trimming the
+    polluted step and running the rest would execute half
+    a compound goal as if it were the whole."""
+    quoted = re.findall(r'"([^"\n]{1,500})"|\'([^\'\n]{1,500})\'',
+                        goal or "")
+    quoted_texts = {a or b for a, b in quoted}
+    for step in steps or ():
+        action = str(getattr(step, "action", "") or "")
+        target = str(getattr(step, "target", "") or "") \
+            .strip().lower()
+        if action in ("open", "click") and \
+                target in _PRONOUN_TARGETS:
+            return (f"ambiguous {action} target {target!r} "
+                    "has no identity; not acting on a guess")
+        if action in ("type", "media"):
+            text = str(getattr(step, "text", "") or "")
+            if text.strip() in quoted_texts:
+                continue
+            if _POLLUTED_TEXT_RE.search(text):
+                return ("instruction clause swallowed as "
+                        f"{action} content; not acting on "
+                        "a polluted plan")
+    return ""
+
+
 class GoalPlanner:
     def __init__(self, *, fastpath: Optional[FastPathRouter] = None,
                  routines: Optional[RoutineStore] = None,
@@ -291,7 +361,8 @@ class GoalPlanner:
         fast = self.fastpath.route(goal)
         if getattr(fast, "handled", None) is True:
             mapped = self._fast_steps(fast.routine, fast.args)
-            if mapped and mapped[1]:
+            if mapped and mapped[1] and not \
+                    _polluted_step_reason(goal, mapped[1]):
                 fast_toggle, steps = mapped
                 return Plan(goal, fast_toggle, steps, "fastpath",
                             privacy,
@@ -862,6 +933,16 @@ class GoalPlanner:
                       flags=re.IGNORECASE)
         if not text:
             return None
+        # Pronoun/generic-only goal ("open it", "usko
+        # kholo", "click the button"): no antecedent or
+        # identity on this lane. The grammar otherwise
+        # invents an app named "usko" or presses Enter;
+        # reference resolution is the model/human lane.
+        if _PRONOUN_GOAL_RE.match(text):
+            return Plan(goal, toggle, [], "none", privacy,
+                        "ambiguous target with no identity; "
+                        "not acting on a guess",
+                        needs_model=True)
         # Continuous dynamic-screen goals compile to one
         # realtime step (foreground, bounded, won-only ok);
         # ambiguous ones decline to the model instead of
@@ -949,6 +1030,10 @@ class GoalPlanner:
                     getattr(step, "action", "") in (
                         "open", "write_file", "close_reopen_file"):
                 return None
+        _polluted = _polluted_step_reason(goal, steps)
+        if _polluted:
+            return Plan(goal, plan_toggle, [], "none",
+                        privacy, _polluted, needs_model=True)
         return Plan(goal, plan_toggle, steps, "heuristic", privacy,
                     rationale)
 
@@ -1199,6 +1284,17 @@ class GoalPlanner:
             "the first step must open a Google search for it. "
             "Respect every prohibition in the goal (for example "
             "'do not email' or 'do not pay') as a hard constraint. "
+            "Goals may be English, Hinglish, Hindi or Marathi: "
+            "grammar words (par/pe/mein/var, karo/kholo/ughad/"
+            "bhejo, aur/ani/phir/mag, mat/nako) are instructions, "
+            "never search-query or typed content. Plan every "
+            "positive clause of a compound goal, a correction "
+            "('no wait', 'instead', 'nahi ... kholo') replaces "
+            "the corrected clause, and a prohibition clause is "
+            "a constraint, never content to type or search. "
+            "An ordered action (open/click/type/send) needs a "
+            "step that performs it; a read step never "
+            "substitutes for acting. "
             "Media steps use target pause/play/next/previous; "
             "volume/brightness targets are levels from 0 to 1; "
             "settings_toggle target is wifi/bluetooth/"
@@ -1333,6 +1429,14 @@ class GoalPlanner:
                 continue
             if action == "click" and not target.strip():
                 continue    # a click needs a label to ground on
+            if action in ("click", "type") and re.search(
+                    r"^\s*\(?//|\[@|::[a-z-]+\[", target):
+                # Selector-shaped target (real free-model
+                # output, prod-e2e-b): Step IR grounds on
+                # visible labels, an XPath is ungroundable
+                # and dropping the step would execute the
+                # rest as if it were the whole goal.
+                return [], ""
             if action == "scroll" and target.strip().lower() \
                     not in ("down", "up", "left", "right",
                             "top", "bottom"):

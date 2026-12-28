@@ -51753,7 +51753,7 @@ def _parse_shard3(text: str, *, now: Optional[float] = None, tz=None) -> Parsed:
 _parse_monolith = _parse_shard3
 
 
-def parse(text: str, *, now=None, tz=None) -> Parsed:
+def _parse_uncached(text: str, *, now=None, tz=None) -> Parsed:
     _raw_low = " ".join((text or "").strip().lower()
                         .strip(".!?").split())
     if re.fullmatch(
@@ -51979,3 +51979,49 @@ def parse(text: str, *, now=None, tz=None) -> Parsed:
                 for c in _clauses359):
             _p.slots["texts"] = _clauses359
     return _p
+
+
+# Short-TTL exact-text memo (first-action latency harness,
+# 2026-12-28): one panel command re-parses the identical text
+# ~5 times (panel route, conversation engine, multi-intent
+# probes) at 1-8ms each, so repeat parses were most of the
+# deterministic decision time.  Parse is a pure function of
+# (text, now, tz); caching inside a 2-second time bucket keeps
+# time-derived slots (reminder run_at) within the same skew
+# the separate call sites already had, and deepcopy both ways
+# keeps caller mutation of Parsed/slots out of the cache.
+# Secret-shaped text is never cached.  Long pastes keep the
+# uncached path (their lanes are already gated/memoised).
+import threading as _parse_memo_threading
+
+_PARSE_MEMO = {"bucket": None, "entries": {}}
+_PARSE_MEMO_LOCK = _parse_memo_threading.Lock()
+
+
+def parse(text: str, *, now=None, tz=None) -> Parsed:
+    if not isinstance(text, str) or not text or len(text) > 600:
+        return _parse_uncached(text, now=now, tz=tz)
+    import copy as _copy
+    import time as _time
+    effective_now = now if isinstance(now, (int, float)) \
+        and not isinstance(now, bool) else _time.time()
+    try:
+        bucket = int(effective_now // 2)
+    except (OverflowError, ValueError):
+        return _parse_uncached(text, now=now, tz=tz)
+    if contains_secret_shape(text):
+        return _parse_uncached(text, now=now, tz=tz)
+    key = (text, tz if isinstance(tz, str) else str(tz))
+    with _PARSE_MEMO_LOCK:
+        if _PARSE_MEMO["bucket"] != bucket:
+            _PARSE_MEMO["bucket"] = bucket
+            _PARSE_MEMO["entries"] = {}
+        hit = _PARSE_MEMO["entries"].get(key)
+    if hit is not None:
+        return _copy.deepcopy(hit)
+    result = _parse_uncached(text, now=now, tz=tz)
+    with _PARSE_MEMO_LOCK:
+        if _PARSE_MEMO["bucket"] == bucket \
+                and len(_PARSE_MEMO["entries"]) < 128:
+            _PARSE_MEMO["entries"][key] = _copy.deepcopy(result)
+    return result

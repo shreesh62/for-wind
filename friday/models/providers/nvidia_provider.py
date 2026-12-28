@@ -7,7 +7,8 @@ content via a separate reasoning channel. Representative verified models:
 - Primary general/planner/classifier: nvidia/nemotron-3.5-lightning-30b-a3b
 - Coder/planner failover: qwen/qwen4-35b-a3b
 - Vision/answer (Hinglish/Marathi): nvidia/nemotron-3.5-super-vl-120b-a12b
-- Embedding: nvidia/nemotron-3.5-embed-1b
+- Embedding: none live (embed-1b/8b DEGRADED, embed-qa-4/
+  arctic-embed-l 404 on this account, probed 2026-12-28)
 Live re-verified 2026-12-28 with a real free key: the previous
 registry (qwen3.5-397b, mistral-medium, gpt-oss, llama-guard,
 nemotron-mini, nv-embed-v1) is absent from the current NIM
@@ -210,10 +211,17 @@ class NvidiaProvider:
                 ModelCapability.CONVERSATION: 13,
             },
         ),
+        # No EMBEDDING capability: live 2026-12-28 rerun,
+        # embed-1b and embed-8b return 400 DEGRADED and
+        # embed-qa-4/arctic-embed-l 404 for this account, so
+        # claiming the capability only burns a call before
+        # failing. Row kept (catalogue-present) with no
+        # capability until a live canary proves otherwise;
+        # embed() then refuses honestly at the registry.
         ModelInfo(
             provider="nvidia",
             model_id="nvidia/nemotron-3.5-embed-1b",
-            capabilities=[ModelCapability.EMBEDDING],
+            capabilities=[],
             max_tokens=512, supports_streaming=False,
             cost_per_1k_tokens=0.0, priority=10, rate_limit_rpm=40,
         ),

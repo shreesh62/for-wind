@@ -86,10 +86,12 @@ class TestNvidiaProvider:
             "qwen/qwen4-35b-a3b"]
 
     def test_models_include_embedding(self):
-        """Provider exposes embedding model."""
+        """No live NVIDIA embedding route (2026-12-28 rerun:
+        embed-1b/8b DEGRADED, embed-qa-4/arctic 404), so no
+        model claims EMBEDDING until a canary proves one."""
         models = NvidiaProvider.AVAILABLE_MODELS
         embed_models = [m for m in models if ModelCapability.EMBEDDING in m.capabilities]
-        assert [m.model_id for m in embed_models] == ["nvidia/nemotron-3.5-embed-1b"]
+        assert embed_models == []
 
     @patch("friday.models.providers.nvidia_provider._post_capped")
     def test_complete_success(self, mock_post):

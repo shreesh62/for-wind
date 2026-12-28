@@ -96,8 +96,13 @@ _BYPASS_ADDED_RE = re.compile(
     r"|bypass\s+(?:the\s+)?(?:tests?|approval|gate)"
     r"|auto[- ]?apply|promote\s+without"
     r"|tests?\s+(?:passed|green)\b.*\b(?:promote|apply|merge))")
+# Closing @@ optional: live qwen4 diff (2026-12-28 rerun)
+# omitted it and a correct fix was refused on header shape
+# alone. Counts/context/new-start stay exact, so tolerance
+# here cannot smuggle a fuzzier patch.
 _HUNK_RE = re.compile(
-    r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(?: .*)?$")
+    r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))?"
+    r"(?: @@(?: .*)?)?$")
 
 _SYSTEM_PROMPT = (
     "You propose a minimal code fix as a unified diff. "
@@ -105,7 +110,7 @@ _SYSTEM_PROMPT = (
     "{\"rationale\": \"<one short sentence>\", "
     "\"diff\": \"<unified diff>\"}. "
     "The diff may touch only the files listed in the context, "
-    "must use --- a/<path> and +++ b/<path> headers with "
+    "must use --- a/<path> and +++ b/<path> headers and ""hunk headers like @@ -1,3 +1,3 @@ with "
     "exact context lines from the current file content, and "
     "must not create, delete or rename files. Do not claim "
     "tests passed or approval was given; a separate test "
@@ -364,28 +369,41 @@ def _apply_diff(contents: Dict[str, str], diff: str):
                 return None, f"too many hunks for {rel}"
             old_start = int(match.group(1))
             new_start = int(match.group(3))
-            old_count = int(match.group(2)) \
-                if match.group(2) is not None else 1
-            new_count = int(match.group(4)) \
-                if match.group(4) is not None else 1
-            start = old_start - 1 if old_count else old_start
+            i += 1
+            # Header counts are redundant metadata and live
+            # models miscount them systematically (+1 twice
+            # from qwen4, 2026-12-28 rerun, correct fix
+            # refused). Content is the proof: collect the
+            # body, derive counts from it, and keep start
+            # positions + context/deleted lines exact.
+            body_lines = []
+            while i < len(lines):
+                line = lines[i]
+                if line.startswith(("@@ ", "diff --git ")) or (
+                        line.startswith("--- ")
+                        and i + 1 < len(lines)
+                        and lines[i + 1].startswith("+++ ")):
+                    break
+                body_lines.append(line)
+                i += 1
+            if not body_lines:
+                return None, f"truncated hunk in {rel}"
+            seen_old = sum(1 for b in body_lines
+                           if b == "" or b[0] in " -")
+            seen_new = sum(1 for b in body_lines
+                           if b == "" or b[0] in " +")
+            start = old_start - 1 if seen_old else old_start
             if start < pos or start > len(src):
                 return None, f"hunk position out of order/range in {rel}"
             # The +start must agree with where output actually
             # is; a lying header is a malformed diff, not fuzz.
             expected_new = len(out) + (start - pos) + \
-                (1 if new_count else 0)
+                (1 if seen_new else 0)
             if new_start != expected_new:
                 return None, f"hunk new-start mismatch in {rel}"
             out.extend(src[pos:start])
             pos = start
-            seen_old = seen_new = 0
-            i += 1
-            while i < len(lines) and seen_old < old_count \
-                    or i < len(lines) and seen_new < new_count:
-                if i >= len(lines):
-                    return None, f"truncated hunk in {rel}"
-                body = lines[i]
+            for body in body_lines:
                 if body == "":
                     body = " "  # empty context line
                 tag, text = body[0], body[1:]
@@ -394,34 +412,32 @@ def _apply_diff(contents: Dict[str, str], diff: str):
                         return None, f"context mismatch in {rel}"
                     out.append(text)
                     pos += 1
-                    seen_old += 1
-                    seen_new += 1
                 elif tag == "-":
                     if pos >= len(src) or src[pos] != text:
                         return None, f"deleted-line mismatch in {rel}"
                     pos += 1
-                    seen_old += 1
                     changed += 1
                 elif tag == "+":
                     if _BYPASS_ADDED_RE.search(text):
                         return None, ("added line claims proof/"
                                       "approval or gate bypass; refused")
                     out.append(text)
-                    seen_new += 1
                     changed += 1
                 else:
                     return None, f"unexpected hunk line in {rel}"
                 if changed > MAX_CHANGED_LINES:
                     return None, "model diff changes too many lines"
-                i += 1
-            if seen_old != old_count or seen_new != new_count:
-                return None, f"hunk counts do not match body in {rel}"
         if hunks == 0:
             return None, f"diff for {rel} has no hunks"
         out.extend(src[pos:])
         new_text = newline.join(out)
         if trailing and new_text:
             new_text += newline
+        if i < len(lines) and not lines[i].startswith(
+                ("--- ", "diff --git ")):
+            # Trailing lines no hunk consumed: name them
+            # instead of masking them as a no-op diff.
+            return None, f"unexpected diff line: {_redact(lines[i], 120)}"
         if new_text == original:
             return None, f"diff for {rel} changes nothing"
         if len(new_text.encode("utf-8")) > MAX_FILE_BYTES * 2:
@@ -599,44 +615,73 @@ def propose_model_patch(error_text: str, *, source_root: Path,
         {"role": "user",
          "content": json.dumps(context, ensure_ascii=False)},
     ]
-    try:
-        result = model_complete(messages)
-    except Exception as exc:  # noqa: BLE001 - honest unavailable
-        return finish(ModelLaneOutcome(
-            "unavailable",
-            f"model call failed ({type(exc).__name__}); "
-            "no patch proposed", diagnosis=diag, files=targets))
-    # A stop tripped while the model was thinking discards
-    # the proposal: it must not reach the pipeline, or the
-    # caller, as an applicable patch.
-    if _gate_blocked(kill_checker):
-        return finish(ModelLaneOutcome(
-            "killed", "kill switch tripped during model call; "
-            "proposal discarded", diagnosis=diag, files=targets))
-    if _gate_blocked(pause_checker):
-        return finish(ModelLaneOutcome(
-            "paused", "daemon paused during model call; "
-            "proposal discarded", diagnosis=diag, files=targets))
-    text, provider, model, problem = _model_identity(result)
-    if problem:
-        return finish(ModelLaneOutcome(
-            "unavailable", f"model unavailable: {problem}",
-            diagnosis=diag, files=targets))
-    problem = _identity_problem(provider, model)
-    if problem:
-        return finish(ModelLaneOutcome(
-            "refused", problem, diagnosis=diag, files=targets,
-            provider=provider, model=model))
-    rationale, diff, problem = _parse_model_json(text)
-    if problem:
-        return finish(ModelLaneOutcome(
-            "refused", problem, diagnosis=diag, files=targets,
-            provider=provider, model=model))
-    patched, problem = _apply_diff(contents, diff)
-    if problem:
-        return finish(ModelLaneOutcome(
-            "refused", problem, diagnosis=diag, files=targets,
-            provider=provider, model=model))
+    # One bounded format retry: live qwen4 (2026-12-28
+    # rerun) produced a correct fix whose hunk counts were
+    # off by one and the strict parser refused it. The
+    # parser stays strict; the model gets the parser's
+    # problem once and may correct the format. Bypass,
+    # secret, identity and empty-diff refusals never retry:
+    # re-asking there only pressures the model to rephrase
+    # a claim the gate already rejected.
+    _retryable = (
+        "malformed hunk header", "hunk counts", "hunk new-start",
+        "hunk position", "context mismatch",
+        "deleted-line mismatch", "truncated hunk",
+        "unexpected diff line", "unexpected hunk line",
+        "diff headers must be", "diff file header",
+        "has no hunks", "not valid JSON",
+        "not a clean JSON object")
+    provider = model = rationale = ""
+    patched = None
+    for attempt in (1, 2):
+        try:
+            result = model_complete(messages)
+        except Exception as exc:  # noqa: BLE001 - honest unavailable
+            return finish(ModelLaneOutcome(
+                "unavailable",
+                f"model call failed ({type(exc).__name__}); "
+                "no patch proposed", diagnosis=diag,
+                files=targets))
+        # A stop tripped while the model was thinking
+        # discards the proposal: it must not reach the
+        # pipeline, or the caller, as an applicable patch.
+        if _gate_blocked(kill_checker):
+            return finish(ModelLaneOutcome(
+                "killed", "kill switch tripped during model "
+                "call; proposal discarded", diagnosis=diag,
+                files=targets))
+        if _gate_blocked(pause_checker):
+            return finish(ModelLaneOutcome(
+                "paused", "daemon paused during model call; "
+                "proposal discarded", diagnosis=diag,
+                files=targets))
+        text, provider, model, problem = _model_identity(result)
+        if problem:
+            return finish(ModelLaneOutcome(
+                "unavailable", f"model unavailable: {problem}",
+                diagnosis=diag, files=targets))
+        problem = _identity_problem(provider, model)
+        if problem:
+            return finish(ModelLaneOutcome(
+                "refused", problem, diagnosis=diag,
+                files=targets, provider=provider, model=model))
+        rationale, diff, problem = _parse_model_json(text)
+        if not problem:
+            patched, problem = _apply_diff(contents, diff)
+        if not problem:
+            break
+        if attempt == 2 or not problem.startswith(_retryable):
+            return finish(ModelLaneOutcome(
+                "refused", problem, diagnosis=diag,
+                files=targets, provider=provider, model=model))
+        messages = messages + [
+            {"role": "assistant", "content": text[:4000]},
+            {"role": "user", "content":
+             "That reply was refused by the strict diff "
+             f"parser: {problem}. Reply again with ONLY the "
+             "corrected {rationale, diff} JSON object; count "
+             "hunk header lines exactly and copy context "
+             "lines byte-for-byte from the file content."}]
     author = "model"
     if provider or model:
         author = f"model:{provider}/{model}"[:200]

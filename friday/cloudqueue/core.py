@@ -1283,6 +1283,22 @@ class CloudQueueClient:
                         _expected=("queued_local",),
                         status="queued_cloud"):
                     pushed += 1
+            elif status == 422 and isinstance(resp, dict) \
+                    and resp.get("error") == "bad expiry":
+                # Expiry-only refusal of a locally-live task
+                # (expire_due already ran) is clock skew at the
+                # boundary, not poison: a client a few minutes
+                # behind the Worker sends a short-TTL expiry
+                # already past by the Worker clock.  Quarantining
+                # it as conflict lost the work permanently; keep
+                # it queued and back off like a transient refusal.
+                self.queue._set(task.idempotency_key,
+                                attempts=task.attempts + 1)
+                return {"status": "backoff", "pushed": pushed,
+                        "pulled": pulled,
+                        "detail": "cloud refused expiry "
+                                  "(clock skew?); task kept "
+                                  "local for retry"}
             elif status in (413, 422):
                 # Task-specific validation refusal: this row
                 # can never sync as-is. Quarantine it and

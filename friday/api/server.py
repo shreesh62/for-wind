@@ -580,6 +580,18 @@ def main(argv=None) -> int:
         return 2
     family = socket.AF_INET6 if ":" in host else socket.AF_INET
     probe = socket.socket(family)
+    if sys.platform != "win32":
+        # Match uvicorn's bind semantics: without SO_REUSEADDR
+        # a restart right after shutdown (update, crash
+        # supervisor) refused its own port while the previous
+        # connections sat in TIME_WAIT, even though the real
+        # server would have bound fine. On POSIX reuse still
+        # refuses a live listener, so a genuinely occupied
+        # port is still caught. Windows reuse semantics
+        # differ (it can shadow a live bind), so keep the
+        # strict probe there.
+        probe.setsockopt(socket.SOL_SOCKET,
+                         socket.SO_REUSEADDR, 1)
     try:
         probe.bind((host, port))
     except OSError:
@@ -607,7 +619,24 @@ def main(argv=None) -> int:
           "chat model needs no key; otherwise paste a free "
           "NVIDIA or OpenRouter key in the Model providers "
           "section and press Test (saved is not green).")
-    start_server(host=host, port=port)
+    try:
+        start_server(host=host, port=port)
+    except OSError as exc:
+        # The probe above cannot reserve the port: another
+        # process can take it during the (seconds-long) app
+        # build. That is the same "already in use" outcome,
+        # not a traceback after PanelState side effects.
+        import errno
+        if exc.errno not in (errno.EADDRINUSE,
+                             errno.EACCES):
+            raise
+        print(f"JARVIS could not start: port {port} on {host} "
+              f"is already in use. JARVIS may already be "
+              f"running: open http://{host}:{port}/panel first. "
+              "Otherwise close the other app or start with "
+              + (f"JARVIS_PORT={port + 1}." if port < 65535
+                 else "a different JARVIS_PORT."))
+        return 2
     return 0
 
 

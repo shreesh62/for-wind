@@ -288,6 +288,11 @@ _FAVOURITE_DROP = {"my", "mera", "meri", "mere", "मेरा", "मेरी",
                    # out of its own recall).
                    "maza", "mazi", "maze", "majha", "majhi",
                    "majhe", "माझा", "माझी", "माझे",
+                   # Third-person self ("User favourite...", as
+                   # consolidation/imports phrase it) is the same
+                   # owner as "my favourite...".
+                   "user", "users", "user's", "user’s",
+                   "i", "me", "main", "self",
                    "ka", "ki", "ke", "the", "a", "an", "s",
                    # Intensifiers are not owners: "mera sabse
                    # pasandeeda rang" is still my favourite.

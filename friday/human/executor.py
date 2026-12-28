@@ -3659,7 +3659,19 @@ class HumanOperator:
         # action/target only, never send step.text to the gate.
         _steps_text = " ".join(
             f"{st.action} {st.target}" for st in _gate_steps)
-        if _payment_search(goal) or \
+        # A prohibition is not a payment instruction:
+        # "search flights, do not book/pay" gated as a
+        # payment and the search never ran (prod-e2e-b).
+        # Gate on the goal's positive clauses; the steps
+        # themselves are still scanned whole, so a plan
+        # that pays despite the prohibition still gates.
+        try:
+            from friday.planner._constraints import \
+                positive_text as _positive_text
+            _goal_positive = _positive_text(goal)
+        except Exception:
+            _goal_positive = goal
+        if _payment_search(_goal_positive) or \
                 _payment_search(_steps_text):
             pay = self.gate.check(
                 "shopping_payments",

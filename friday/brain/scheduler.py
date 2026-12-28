@@ -2151,7 +2151,8 @@ class Scheduler:
                 # allowed: fail closed with backoff.
                 return self._retry_result(
                     job, now, trigger, "error",
-                    f"gate check failed: {type(exc).__name__}")
+                    f"gate check failed: {type(exc).__name__}",
+                    stored_status="gate_error")
             if not allowed or needs_approval:
                 # allowed+needs_approval is contradictory:
                 # the approval need wins, never silent action.
@@ -2193,7 +2194,8 @@ class Scheduler:
         _landed = next(
             (v for k, v in outcome.items()
              if _canon(k) == "landed_unknown"), None)
-        if _flag_set(_landed):
+        _landed_unknown = _flag_set(_landed)
+        if _landed_unknown:
             detail = ("runner outcome landed-unknown; not "
                       "retrying to avoid a duplicate; " + detail)
             status = "error"
@@ -2222,6 +2224,15 @@ class Scheduler:
             detail = (f"unknown runner status {status!r}; "
                       + detail).strip()
             status = "error"
+        if not _landed_unknown and job.last_status != "error":
+            # The 5-attempt budget counts consecutive runner
+            # errors.  retry_count also grows on gate-denied /
+            # needs-approval / queued / gate-error backoff,
+            # where the runner never ran: after proactive was
+            # off for a while, the first transient runner error
+            # read as attempt 7 and gave up immediately, losing
+            # a once-job without its attempts.
+            job.retry_count = 0
         if job.retry_count >= 4:
             if not self._advance(job, now, "error (gave up)"):
                 return {"job": job.id, "goal": goal,
@@ -2238,14 +2249,18 @@ class Scheduler:
 
     def _retry_result(self, job: Job, now: float, trigger: str,
                       status: str, detail: str,
-                      notify_body: Optional[str] = None) -> dict:
+                      notify_body: Optional[str] = None,
+                      stored_status: Optional[str] = None) -> dict:
         """Backoff path: job stays due, visibly, with a bounded
         retry delay. Killed/paused/denied/queued mid-run must
-        not advance the schedule as if done."""
+        not advance the schedule as if done.  stored_status
+        distinguishes a gate failure (runner never ran) from a
+        runner error in last_status, which the error-attempt
+        budget keys on."""
         goal = _safe_text(job.goal, 500)
         first = self._backoff(job, now, status)
         job.last_run = now
-        job.last_status = status
+        job.last_status = stored_status or status
         if not self._save(job):
             return {"job": job.id, "goal": goal,
                     "status": "superseded", "detail": detail,

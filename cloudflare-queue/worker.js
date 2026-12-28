@@ -170,7 +170,7 @@ function ensureSchema(env) {
   if (!pending) {
     pending = (async () => {
       const listed = await db.prepare(
-        "PRAGMA table_info(tasks)").all();
+        "PRAGMA table_info(tasks)").bind().all();
       const rows = listed && Array.isArray(listed.results)
         ? listed.results : [];
       const names = rows.map((r) => r && r.name)
@@ -178,12 +178,12 @@ function ensureSchema(env) {
       if (!names.length || names.includes("acked_at")) return;
       try {
         await db.prepare(
-          "ALTER TABLE tasks ADD COLUMN acked_at REAL").run();
+          "ALTER TABLE tasks ADD COLUMN acked_at REAL").bind().run();
       } catch (err) {
         // A concurrent isolate may have added it first; that
         // is success, anything else still fails the request.
         const again = await db.prepare(
-          "PRAGMA table_info(tasks)").all();
+          "PRAGMA table_info(tasks)").bind().all();
         const now = again && Array.isArray(again.results)
           ? again.results.map((r) => r && r.name) : [];
         if (!now.includes("acked_at")) throw err;
@@ -237,12 +237,21 @@ async function createTask(request, env, device, bodyText) {
       [...goal].length > MAX_GOAL_CHARS || !KINDS.includes(kind)) {
     return json({ error: "bad task" }, 422);
   }
-  const expiresAt = body.expires_at;
   const now = Date.now() / 1000;
-  if (!Number.isFinite(expiresAt) || !expiresAt ||
-      expiresAt < now || expiresAt > now + 30 * 86400) {
+  // Expiry bounds tolerate the same clock skew auth does
+  // (WINDOW_SECONDS): a client a few minutes behind sends a
+  // short-TTL expiry already past by this clock, and one a
+  // few minutes ahead sends a 30d expiry just past the cap.
+  // Refusing those lost locally-live work; clamp the stored
+  // expiry into [now, now+30d] instead.  Far past/future is
+  // still refused.
+  if (!Number.isFinite(body.expires_at) || !body.expires_at ||
+      body.expires_at < now - WINDOW_SECONDS ||
+      body.expires_at > now + 30 * 86400 + WINDOW_SECONDS) {
     return json({ error: "bad expiry" }, 422);
   }
+  const expiresAt = Math.min(
+    Math.max(body.expires_at, now + 60), now + 30 * 86400);
   // Recompute, never trust: a supplied hash that disagrees with
   // the actual goal/kind/payload is a client bug or tampering.
   let hash;
@@ -516,11 +525,11 @@ export default {
       "UPDATE tasks SET status = 'ready_gui', prepared_result = " +
       "'queued while laptop was off; desktop will execute on wake' " +
       "WHERE kind = 'gui' AND acked_at IS NULL " +
-      "AND status = 'queued_cloud'").run();
+      "AND status = 'queued_cloud'").bind().run();
     await env.DB.prepare(
       "UPDATE tasks SET status = 'prepared', prepared_result = " +
       "'queued for desktop review; no cloud preparation was performed' " +
       "WHERE kind IN ('prepare', 'research') " +
-      "AND acked_at IS NULL AND status = 'queued_cloud'").run();
+      "AND acked_at IS NULL AND status = 'queued_cloud'").bind().run();
   },
 };

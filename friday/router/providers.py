@@ -1034,8 +1034,14 @@ SEED_PROVIDERS: List[ProviderSpec] = [
                [], 65536, quality=0.1),
             _m("poolside/laguna-xs-2.1", [Role.CODER], 262144,
                quality=0.7),
-            _m("nvidia/nemotron-3.5-embed-1b", [Role.EMBEDDINGS],
-               10240, ("text", "image"), 0.3, tools=False),  # DEGRADED live
+            # No EMBEDDINGS role: live 2026-12-28 rerun,
+            # embed-1b/8b 400 DEGRADED, embed-qa-4 and
+            # arctic-embed-l 404 for this account. Seeding
+            # the role made public-embeddings select a dead
+            # function; local/Cloudflare embeddings carry
+            # until a live canary proves an NVIDIA route.
+            _m("nvidia/nemotron-3.5-embed-1b", [],
+               10240, ("text", "image"), 0.1, tools=False),
         ]),
     ProviderSpec(
         id="gemini", name="Google Gemini (free tier)",

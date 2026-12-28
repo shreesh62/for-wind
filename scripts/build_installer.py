@@ -543,6 +543,79 @@ def _licence_problems(licence: str) -> list:
     return problems
 
 
+def _sha256_file(path: Path) -> str:
+    import hashlib
+    digest = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+# Runtime state / secrets must never ship. NSIS installs the
+# whole dist/jarvis-daemon tree (File /r), so whatever a stale
+# or polluted dist contains is what users get: a .env, memory
+# database or daemon log left there by a local run would be
+# packaged verbatim. The dry run is the gate before makensis,
+# so it scans that exact tree by NAME only (never reads the
+# contents of a forbidden file, not even to hash it).
+_FORBIDDEN_SHIPPED_NAMES = {
+    "profile.toml", "approvals-tasks.json",
+    "pending-conversation.json", "kill-switch.state",
+    "pause.state", "daemon.lock", "credentials-index.json",
+    ".agent-identity", "heartbeat.json",
+}
+_FORBIDDEN_SHIPPED_SUFFIXES = (
+    ".db", ".db-wal", ".db-shm", ".sqlite", ".sqlite3",
+    ".sqlite-wal", ".sqlite-shm", ".log", ".pem", ".key",
+    ".p12", ".pfx", ".corrupt",
+)
+_FORBIDDEN_SHIPPED_TOP_DIRS = {"memory", "kernel-memory",
+                               "profiles", "daemon"}
+
+
+def _forbidden_shipped(rel_parts) -> bool:
+    name = rel_parts[-1].lower()
+    if name == ".env" or name.startswith(".env.") \
+            or name in _FORBIDDEN_SHIPPED_NAMES \
+            or name.startswith(("id_rsa", "id_ed25519")) \
+            or ".secret" in name \
+            or name.endswith(_FORBIDDEN_SHIPPED_SUFFIXES) \
+            or ".corrupt-" in name:
+        return True
+    return len(rel_parts) > 1 and \
+        rel_parts[0].lower() in _FORBIDDEN_SHIPPED_TOP_DIRS
+
+
+def _dist_inventory():
+    """(hashes, forbidden, symlinks) for dist/jarvis-daemon.
+
+    Absent dist is the normal pre-build state: empty
+    inventory, no failure. Present dist is exactly what NSIS
+    would ship, so every regular file is hashed for the
+    manifest and every forbidden/symlinked entry is named.
+    """
+    dist = ROOT / "dist" / "jarvis-daemon"
+    hashes, forbidden, symlinks = {}, [], []
+    if not dist.is_dir() or dist.is_symlink():
+        if dist.is_symlink():
+            symlinks.append("dist/jarvis-daemon")
+        return hashes, forbidden, symlinks
+    for path in sorted(dist.rglob("*")):
+        rel = path.relative_to(dist)
+        rel_posix = rel.as_posix()
+        if path.is_symlink():
+            symlinks.append(rel_posix)
+            continue
+        if not path.is_file():
+            continue
+        if _forbidden_shipped(rel.parts):
+            forbidden.append(rel_posix)
+            continue
+        hashes[rel_posix] = _sha256_file(path)
+    return hashes, forbidden, symlinks
+
+
 def dry_run(for_distribution: bool = False,
             strict_release: bool = False) -> dict:
     _strict_bool("for_distribution", for_distribution)
@@ -555,7 +628,7 @@ def dry_run(for_distribution: bool = False,
             raise TypeError(f"check {name} verdict must be bool")
         checks.append({"check": name, "ok": ok, "detail": detail})
 
-    for rel in ("main.py", "packaging/jarvis-daemon.spec",
+    _input_rels = ("main.py", "packaging/jarvis-daemon.spec",
                 "packaging/installer.nsi",
                 "shell/src-tauri/tauri.conf.json",
                 "shell/src-tauri/Cargo.toml",
@@ -569,7 +642,8 @@ def dry_run(for_distribution: bool = False,
                 "requirements-lock-windows.txt",
                 "requirements-lock-linux.txt",
                 "docs/release-signing.md", "SECURITY.md",
-                "friday/ui/panel.html", "LICENSE", "NOTICE.md"):
+                "friday/ui/panel.html", "LICENSE", "NOTICE.md")
+    for rel in _input_rels:
         # A symlinked input is not the committed file: the
         # real build would package whatever it points at,
         # outside the single reviewed tree. A symlinked
@@ -995,6 +1069,31 @@ def dry_run(for_distribution: bool = False,
             "LICENSE is a placeholder: owner decision required "
             "before release")
     all_warnings = warnings + shell_warnings + _lock_warnings
+    # Shipped-tree gate + manifest hashes: the manifest must
+    # let a verifier prove WHICH inputs were checked and
+    # WHAT the installer would ship, not just that checks
+    # ran. Forbidden runtime/secret files in dist fail the
+    # dry run (names only; contents are never read).
+    _dist_hashes, _dist_forbidden, _dist_symlinks = \
+        _dist_inventory()
+    check("dist-no-runtime-or-secret-files",
+          not _dist_forbidden and not _dist_symlinks,
+          "dist/jarvis-daemon is shipped wholesale by NSIS; "
+          "remove runtime/secret files before building: "
+          + ", ".join(sorted(_dist_forbidden)[:20])
+          + (("; symlinked entries ship their target: "
+              + ", ".join(sorted(_dist_symlinks)[:20]))
+             if _dist_symlinks else "")
+          if (_dist_forbidden or _dist_symlinks) else
+          "no .env/db/log/secret/state files in the "
+          "shipped dist tree"
+          + (f" ({len(_dist_hashes)} files hashed)"
+             if _dist_hashes else " (no dist tree yet)"))
+    _input_hashes = {}
+    for rel in _input_rels:
+        _path = ROOT / rel
+        if _path.is_file() and not _path.is_symlink():
+            _input_hashes[rel] = _sha256_file(_path)
     # Distribution is a stronger claim than a local owner build:
     # unsigned, placeholder updater key, missing Cargo.lock and
     # GPL components are warnings locally, failures to publish.
@@ -1011,6 +1110,8 @@ def dry_run(for_distribution: bool = False,
                     c["ok"] for c in checks),
                 "strict_release": strict_release,
                 "canonical_installer": "packaging/installer.nsi",
+                "input_sha256": _input_hashes,
+                "dist_sha256": _dist_hashes,
                 # Strict release gate: every honest warning
                 # (placeholder pubkey, missing Cargo.lock,
                 # unsigned, GPL) fails.

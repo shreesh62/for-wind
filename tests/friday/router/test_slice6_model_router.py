@@ -108,7 +108,9 @@ def test_registry_providers_and_privacy_defaults():
     nvidia = reg.get("nvidia")
     assert nvidia.models_for(Role.PLANNER)
     assert nvidia.models_for(Role.VISION)
-    assert nvidia.models_for(Role.EMBEDDINGS)
+    # No NVIDIA embeddings role: embed-1b/8b DEGRADED and
+    # embed-qa-4/arctic 404 live 2026-12-28 rerun.
+    assert nvidia.models_for(Role.EMBEDDINGS) == []
     assert nvidia.trains_on_data
 
 

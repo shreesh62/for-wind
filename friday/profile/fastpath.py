@@ -452,6 +452,18 @@ class FastPathRouter:
                         "," in app or " and " in app
                         or " then " in app):
                     return FastResult(False)
+                # A pronoun/generic is not an app identity:
+                # "open it/that" has no antecedent on this
+                # lane, so opening an app literally named
+                # "it" is acting on a guess. The planner /
+                # model lane owns reference resolution.
+                if rule.routine == "open_app" and app.strip() \
+                        .lower() in (
+                            "it", "that", "this", "them", "him",
+                            "her", "usko", "isko", "woh", "yeh",
+                            "the app", "app", "the file", "file",
+                            "the button", "button"):
+                    return FastResult(False)
                 query = args.get("query", "")
                 if query.startswith(("and ", "then ")) or re.search(
                         r"\s+(?:and|then)\s+(?:open|play|pause|"
@@ -462,6 +474,40 @@ class FastPathRouter:
                         r"call|transfer|checkout|download|install|"
                         r"run|execute|kill|restart|shutdown)\b",
                         query):
+                    return FastResult(False)
+                # Prohibition and non-English compound tails
+                # are instructions constraining/continuing
+                # the task, never search text: "search
+                # flights but do not book", "hotels, do not
+                # pay", "monsoon search karo aur pehla
+                # result kholo" swallowed whole here made
+                # the prohibition/compound clause the query
+                # and dropped the second action. Decline so
+                # the clause planner (which strips trailing
+                # prohibitions and splits compounds) owns it.
+                if query and (
+                        re.search(
+                            r"(?:^|[\s,]+)(?:but\s+)?"
+                            r"(?:do\s+not|don't|dont|never)\s+"
+                            r"(?:\w+\s+){0,3}?(?:book|pay|buy|"
+                            r"order|send|click|open|delete|"
+                            r"submit|anything|it|that)\b",
+                            query)
+                        or re.search(
+                            r"\s+(?:aur|ani|aani|phir|mag|"
+                            r"nantar|but)\s+(?:\w+\s+){0,4}?"
+                            r"(?:kholo|khol|ughad|ughda|karo|"
+                            r"kara|bhejo|bhej|pathav|dabao|"
+                            r"chalao|bajao|likho|open|play|"
+                            r"pause|click|send|book|pay)\b",
+                            query)
+                        or re.search(
+                            r"\b(?:mat|nako|naka)\s+"
+                            r"(?:karo|karna|kar|kara)\b", query)
+                        or re.search(
+                            r"^(?:par|pe|mein|me|var)\s+"
+                            r".*\b(?:search|kholo|karo|kara)\b",
+                            query)):
                     return FastResult(False)
                 if rule.handler is None:
                     return FastResult(True, rule.routine, args, None)

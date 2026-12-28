@@ -662,6 +662,14 @@ def run_wizard(interactive: bool = True) -> bool:
         return False
     import socket as _socket
     _probe = _socket.socket()
+    if sys.platform != "win32":
+        # Same bind semantics as the server probe/uvicorn:
+        # TIME_WAIT from a just-stopped JARVIS is not "port
+        # in use" (POSIX reuse still refuses a live
+        # listener). Windows reuse can shadow a live bind,
+        # so the strict probe stays there.
+        _probe.setsockopt(_socket.SOL_SOCKET,
+                          _socket.SO_REUSEADDR, 1)
     port_free = False
     try:
         _probe.bind(("127.0.0.1", port))

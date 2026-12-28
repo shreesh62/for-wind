@@ -550,6 +550,17 @@ def _parse_correction(text: str):
 _FAVOURITE_WORDS = ("favourite", "favorite", "pasandeeda",
                     "pasandida", "pasandeda")
 _FAVOURITE_DROP = {"my", "mera", "meri", "mere", "मेरा", "मेरी",
+                   # Marathi self-possessives + third-person
+                   # self ("User favourite...", as consolidation
+                   # and imports phrase it) are the same owner
+                   # as "my favourite..."; without these the
+                   # stored fact owner-mismatched its own recall
+                   # query and never superseded.  Mirrors
+                   # ProfileMemory's drop set.
+                   "maza", "mazi", "maze", "majha", "majhi",
+                   "majhe", "माझा", "माझी", "माझे",
+                   "user", "users", "user's", "user’s",
+                   "i", "me", "main", "self",
                    "ka", "ki", "ke", "the", "a", "an", "s",
                    # Intensifiers are not owners: "mera sabse
                    # pasandeeda rang" is still my favourite.

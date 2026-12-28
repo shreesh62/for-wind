@@ -1644,19 +1644,89 @@ def _compound_control_clause(text: str) -> bool:
     existing lane.
     """
     try:
+        raw = str(text or "")
+        # Over the conversation limit the message is refused
+        # whole; a control clause buried in a huge paste must
+        # not hijack routing, and clause-parsing the paste
+        # cost seconds before that refusal (prod-e2e-d:
+        # 20k paste = 580 full parses, ~11s).
+        if len(raw.strip()) > 4000:
+            return False
         from friday.conversation.parser import parse as _p
         clauses = [c.strip(" ,;.!?") for c in re.split(
             r"[,;]\s*(?:and\s+|aur\s+|phir\s+|then\s+|"
             r"ani\s+|mag\s+)?|\.\s+|\s+(?:aur|and|ani|"
             r"aani|phir|then|mag|nantar)\s+|और|आणि|फिर|मग|"
-            r"नंतर", str(text or ""), flags=re.IGNORECASE)
+            r"नंतर", raw, flags=re.IGNORECASE)
             if len(c.split()) >= 1]
         clauses = [c for c in clauses if c]
         if len(clauses) < 2:
             return False
-        return any(_p(c).intent in (
-            "pause", "resume", "kill", "kill_reset",
-            "status") for c in clauses)
+        # Hot-path bound (prod-e2e-d): a long paste splits
+        # into dozens of clauses and full-parsing every one
+        # cost ~2.9s even under the 4000-char limit.  A
+        # clause can only parse as pause/resume/kill/status
+        # if it carries control vocabulary (any language the
+        # parser accepts) or is short enough to be a fuzzy
+        # typo form ("paus jarvis"); long clauses with no
+        # control stem cannot be a whole-clause control
+        # intent, so they are not parsed.  Identical clauses
+        # (repeated paste) parse once: any() over duplicates
+        # is the same verdict.
+        _stems = (
+            "paus", "resum", "kill", "status", "stop", "halt",
+            "freez", "reset", "wake", "band", "ruk", "rok",
+            "thamb", "thambav", "chalu", "shuru", "suru",
+            "haal", "kasa", "kaisa", "uth", "so ja",
+            "hold", "wait", "tight", "thah", "aaram",
+            "rest ghe", "hang on", "break le", "chill",
+            "पॉज", "बंद", "रुक", "थांब", "चालू", "शुरू",
+            "सुरू", "स्टेटस", "स्थिति", "हाल", "कसा", "उठ")
+        _fold = str.maketrans({
+            "а": "a", "е": "e", "о": "o", "р": "p", "с": "c",
+            "у": "y", "х": "x", "і": "i", "ѕ": "s", "һ": "h",
+            "​": "", "‌": "", "‍": "", "﻿": ""})
+
+        _prefixes = (
+            "pa", "re", "ki", "st", "ha", "ba", "ru", "ro",
+            "th", "ch", "sh", "su", "wa", "fr", "ut")
+
+        def _plausible(clause: str) -> bool:
+            folded = clause.lower().translate(_fold)
+            if any(stem in folded for stem in _stems):
+                return True
+            words = folded.split()
+            if len(words) > 4:
+                return False
+            # Short fuzzy form ("paus jarvis", homoglyph
+            # spellings folded above, Devanagari control):
+            # a token starting like a control word, or any
+            # non-ASCII letter, keeps the full parse.  Short
+            # filler clauses ("budget 12") do not.
+            if any(not ch.isascii() and ch.isalpha()
+                   for ch in clause):
+                return True
+            return any(word.strip(" ,;.!?").startswith(
+                _prefixes) for word in words)
+
+        seen = set()
+        parsed = 0
+        for clause in clauses:
+            if clause in seen or not _plausible(clause):
+                continue
+            # Hard bound: a genuine compound command has a
+            # handful of clauses; dozens of plausible ones
+            # is a paste, and parsing all of them is the
+            # blowup this guard exists to stop.
+            if parsed >= 32:
+                break
+            seen.add(clause)
+            parsed += 1
+            if _p(clause).intent in (
+                    "pause", "resume", "kill", "kill_reset",
+                    "status"):
+                return True
+        return False
     except Exception:
         return False
 
@@ -4075,12 +4145,26 @@ class PanelState:
         # parse goes straight to the conversational layer;
         # media objects ("pause music") parse as operator
         # work and keep the desktop lane.
+        # Over-limit paste (prod-e2e-d): the conversation
+        # lane refuses >4000 chars whole, so paying a full
+        # control parse + per-clause parse first cost
+        # 2-11s before that refusal.  Skip control routing
+        # for over-limit text (a buried "pause" clause in a
+        # paste is not a command); the desktop matcher
+        # truncates internally and stays fast, so a long
+        # type-this routine keeps its existing lane, and
+        # everything else gets the same refusal below.
+        _over_limit = isinstance(text, str) \
+            and len(text.strip()) > 4000
         try:
-            from friday.conversation.parser import (
-                parse as _parse_control)
-            _control = _parse_control(text).intent in (
-                "pause", "resume", "kill", "kill_reset",
-                "status") or _compound_control_clause(text)
+            if _over_limit:
+                _control = False
+            else:
+                from friday.conversation.parser import (
+                    parse as _parse_control)
+                _control = _parse_control(text).intent in (
+                    "pause", "resume", "kill", "kill_reset",
+                    "status") or _compound_control_clause(text)
         except Exception as exc:
             _log_swallowed("panel control parse", exc)
             _control = False
@@ -4105,6 +4189,15 @@ class PanelState:
                     desktop.get("answer") or "")
                 desktop["pending_cancelled"] = True
             return desktop
+        if _over_limit:
+            # Same refusal the conversation lane returns for
+            # >4000 chars, without re-entering it.
+            return {"path": "answer", "mode": "answer",
+                    "intent": "answer",
+                    "answer": "Message too long (4000 char "
+                              "limit). Chhota karke bhejo.",
+                    "status": "refused", "task": None,
+                    "routine": ""}
         def model_answer(question: str, *, prev=None,
                          correction: str = "",
                          previous_answer: str = "") -> str:
@@ -7517,6 +7610,32 @@ def build_router(ctx, auth) -> APIRouter:
                               "wahan se main bina dekhe use kar "
                               "sakta hun.",
                     "progress_id": progress_id}
+        # Over-limit paste (prod-e2e-d): API admits 20000
+        # chars but the conversation lane refuses >4000
+        # whole; full-parsing first cost 0.5-1.3s before
+        # that refusal.  The desktop matcher truncates
+        # internally and is fast, so only a real desktop
+        # routine (long type-this) falls through to the
+        # full path; everything else refuses here with the
+        # same shape the conversation lane returns.  The
+        # secret scan above already ran, so no secret is
+        # echoed, stored or queued by this refusal.
+        if isinstance(text, str) and len(text.strip()) > 4000:
+            from friday.human.desktop_routines import (
+                match_desktop_command as _match_desktop,
+                preferred_apps_from_settings as _pref_apps)
+            if _match_desktop(
+                    text,
+                    preferred_apps=_pref_apps(
+                        panel.profile.settings or {})) is None:
+                return {"path": "answer", "mode": "answer",
+                        "intent": "answer", "routine": "",
+                        "args": {}, "task": None,
+                        "status": "refused",
+                        "answer": "Message too long (4000 "
+                                  "char limit). Chhota "
+                                  "karke bhejo.",
+                        "progress_id": progress_id}
         from friday.conversation.parser import parse as _parse_cmd
         _parsed = _parse_cmd(text)
         # Deterministic desktop/media/app routines run before

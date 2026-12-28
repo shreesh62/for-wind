@@ -954,6 +954,18 @@ _UNEXPECTED_PHRASES = (
         "बदल जतन करायचे", "badal jatan karayche",
         "jatan karayche ka", "badal save karayche ka",
         "leave this page?", "save your changes before")),
+    # Generic modal confirmation (prod-e2e-b): an
+    # "Are you sure...?" dialog is a blocking screen like
+    # save_changes; typing/clicking behind it claimed a
+    # verified end state the modal never allowed.
+    ("confirmation_dialog", (
+        "are you sure", "do you really want to",
+        "do you want to continue", "confirm you want to",
+        "this action cannot be undone",
+        "क्या आप निश्चित", "पक्का करना चाहते",
+        "तुम्हाला खात्री आहे", "नक्की करायचे",
+        "pakka karna hai", "nakki ahe ka",
+        "sure ahes ka", "sure ho kya")),
     ("update_restart", (
         "update available", "restart required",
         "restart now to", "update is ready",
@@ -996,6 +1008,7 @@ HARD_UNEXPECTED_KINDS = frozenset((
     "captcha", "two_factor", "login_wall", "session_timeout",
     "age_gate", "paywall", "permission", "security_prompt",
     "lock_screen", "wrong_account", "save_changes",
+    "confirmation_dialog",
     "network_offline", "error_state", "payment_dialog",
     "blank_screen"))
 # Goal/step words that make a screen the asked task itself.
@@ -1028,6 +1041,9 @@ _UNEXPECTED_GOAL_WORDS = {
                        "buy", "purchase"),
     "cookie_consent": ("cookie",),
     "loading": ("wait for it to load", "loading"),
+    "confirmation_dialog": ("confirm the dialog",
+                            "answer the confirmation",
+                            "are you sure"),
 }
 _QUOTED_RE = _re_core.compile(
     r'"[^"\n]{0,500}"|“[^”\n]{0,500}”|\'[^\'\n]{0,500}\'')
@@ -1076,6 +1092,8 @@ _STEP_ANSWER_BUTTONS = {
     "network_offline": ("retry", "try again", "reload"),
     "session_timeout": ("stay signed in", "sign out"),
     "wrong_account": ("switch account",),
+    "confirmation_dialog": ("ok", "cancel", "yes", "no",
+                            "continue", "leave", "stay"),
 }
 
 

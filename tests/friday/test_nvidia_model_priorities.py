@@ -77,8 +77,11 @@ def test_summarization_led_by_lightning(router, provider):
 
 
 def test_embedding_stays_isolated_from_chat_capabilities(provider):
+    # Live 2026-12-28 rerun: embed-1b/8b DEGRADED, other
+    # catalogue embedders 404; no embedding capability is
+    # claimed until a live canary proves a route.
     embed = next(m for m in provider.models if m.model_id == "nvidia/nemotron-3.5-embed-1b")
-    assert embed.capabilities == [ModelCapability.EMBEDDING]
+    assert embed.capabilities == []
 
 
 def test_every_text_capability_has_more_than_one_candidate(router, provider):
