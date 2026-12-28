@@ -95,6 +95,8 @@ RERANK_HEAD_CAP = 50
 # beyond this bound is a broken/poison output, not a vector.
 MAX_EMBEDDING_DIM = 16384
 _TOKEN_RE = re.compile(r"[^\W_]+", re.UNICODE)
+_ZERO_WIDTH_RE = re.compile(
+    "[\u200b-\u200f\u202a-\u202e\u2060\ufeff\u00ad]")
 
 
 MAX_TEXT_CHARS = 50000
@@ -202,9 +204,7 @@ def tokenize(text: str) -> List[str]:
     """Unicode tokens: Devanagari/Hinglish/English all first-class."""
     normalized = unicodedata.normalize(
         "NFKC", _clean_text(text)).lower()
-    normalized = re.sub(
-        "[\u200b-\u200f\u202a-\u202e\u2060\ufeff\u00ad]",
-        "", normalized)
+    normalized = _ZERO_WIDTH_RE.sub("", normalized)
     return _TOKEN_RE.findall(normalized)
 
 
@@ -248,6 +248,66 @@ def _embed_tokens(tokens, cache=None) -> List[float]:
             vec[index] += delta
     norm = math.sqrt(sum(v * v for v in vec)) or 1.0
     return [round(v / norm, 5) for v in vec]
+
+
+def _sparse_embed_tokens(tokens, cache=None):
+    """Sparse twin of _embed_tokens: {index: rounded value}.
+
+    Recall's no-overlap rescore builds a dense 96-float vector
+    plus a full cosine for each of ~300 candidates, although
+    a short item touches only a handful of indices.  The
+    sparse form carries exactly the nonzero components of
+    the same rounded, normalised vector (accumulation and
+    norm summed in the same order), so _sparse_cosine below
+    is bit-identical to cosine(_embed_tokens(a),
+    _embed_tokens(b)) at a fraction of the work (suite16
+    huge-memory latency under load)."""
+    acc: Dict[int, float] = {}
+    for token in list(tokens)[:4096]:
+        hit = cache.get(token) if cache is not None else None
+        if hit is None and cache is not None:
+            # Populate the shared memo via the dense path's
+            # own construction, then reuse it.
+            _embed_tokens([token], cache)
+            hit = cache.get(token)
+        if hit is None:
+            contrib: Dict[int, float] = {}
+            padded = f"#{token[:64]}#"
+            features = [token] + [
+                padded[i:i + 3]
+                for i in range(len(padded) - 2)]
+            for feature in features:
+                digest = hashlib.sha256(
+                    feature.encode()).digest()
+                index = int.from_bytes(
+                    digest[:2], "little") % VECTOR_DIM
+                contrib[index] = contrib.get(index, 0.0) + (
+                    1.0 if digest[2] % 2 == 0 else -1.0)
+            hit = tuple(contrib.items())
+        for index, delta in hit:
+            acc[index] = acc.get(index, 0.0) + delta
+    norm = math.sqrt(sum(acc[i] * acc[i]
+                         for i in sorted(acc))) or 1.0
+    return {i: round(acc[i] / norm, 5) for i in sorted(acc)
+            if round(acc[i] / norm, 5) != 0.0}
+
+
+def _sparse_cosine(a: Dict[int, float],
+                   b: Dict[int, float]) -> float:
+    """cosine() of two _sparse_embed_tokens vectors.
+
+    Both are already rounded/normalised, so cosine()'s
+    type/extreme-magnitude guards cannot trigger; sums run
+    in ascending index order exactly as the dense path."""
+    if not a or not b:
+        return 0.0
+    denom = math.sqrt(sum(a[i] * a[i] for i in sorted(a))) * \
+        math.sqrt(sum(b[i] * b[i] for i in sorted(b)))
+    if denom == 0.0 or not _finite(denom):
+        return 0.0
+    total = sum(a[i] * b[i] for i in sorted(a.keys() & b.keys())) \
+        / denom
+    return total if _finite(total) else 0.0
 
 
 def embed(text: str) -> List[float]:
@@ -1678,12 +1738,12 @@ class MemoryBrain:
                 # it first (the old order) was pure waste on
                 # every no-overlap candidate.
                 if _content_vec is None:
-                    _content_vec = _embed_tokens(
+                    _content_vec = _sparse_embed_tokens(
                         sorted(content_tokens),
                         _feature_cache)
-                semantic = max(0.0, cosine(
+                semantic = max(0.0, _sparse_cosine(
                     _content_vec,
-                    _embed_tokens(
+                    _sparse_embed_tokens(
                         sorted(item_tokens - _STOPWORDS),
                         _feature_cache)))
             else:

@@ -49,8 +49,12 @@ _PARSE_SHAPES = (
     "volume 40 kar do",
     # Long pasted text (speed28): pre-pays the consequential
     # span-gate derivation so the first long command does
-    # not pay it inline.
+    # not pay it inline.  Suite16: the 720-char shape left
+    # the 5000-char paste lanes (single-token and repeated
+    # words) cold, so warm that class too.
     "please karo " * 60,
+    "x" * 2500,
+    "the quick brown fox jumps over the lazy dog " * 55,
     # Messaging / settings-toggle / compound level lanes:
     # their planner alternations are the widest in the
     # system and the first real command paid ~0.7s of

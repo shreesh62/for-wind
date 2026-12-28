@@ -92,7 +92,8 @@ def _reps(value, default=40):
 
 
 def _timeit(fn: Callable[[], object], reps: int,
-            clock=time.perf_counter) -> List[float]:
+            clock=time.perf_counter,
+            min_samples: int = 0) -> List[float]:
     """Sample fn() after one warmup call.
 
     Pure-CPU stages pass ``clock=time.thread_time``: their
@@ -105,8 +106,21 @@ def _timeit(fn: Callable[[], object], reps: int,
     runner while the find itself cost a fraction of it.
     Stages that sleep/wait (synth, TTFT, pacing,
     subprocess, HTTP) keep wall time, because waiting is
-    exactly what they measure."""
-    reps = _reps(reps)
+    exactly what they measure.
+
+    Cheap CPU stages pass ``min_samples``: with only a
+    handful of samples p95 is effectively the max, and
+    Windows thread_time accounting is coarse (a ~15.6ms
+    tick), so one tick-crossing sample from a ~0.02ms
+    parse read as p95 13.281ms against the 5ms target
+    (run23 dm_macro_parse; run19 find_exact 10.156ms
+    was the same shape).  A p95 needs enough samples
+    for the top 5% to be a tail, not a single tick;
+    the per-call target itself is unchanged."""
+    reps = max(_reps(reps), _reps(min_samples, default=0)
+               if isinstance(min_samples, int)
+               and not isinstance(min_samples, bool)
+               and min_samples > 0 else 0)
     fn()
     out = []
     for _ in range(reps):
@@ -137,10 +151,12 @@ def bench_voice_frontend(reps: int) -> Dict[str, dict]:
     speech = _frame(8000)
     results = {}
     results["wake_frame_cpu"] = summarise(_timeit(
-        lambda: frame_energy(speech), reps * 4, clock=time.thread_time))
+        lambda: frame_energy(speech), reps * 4, clock=time.thread_time,
+        min_samples=100))
     gate = BargeInGate()
     results["vad_frame_cpu"] = summarise(_timeit(
-        lambda: gate.feed(speech, True), reps * 4, clock=time.thread_time))
+        lambda: gate.feed(speech, True), reps * 4, clock=time.thread_time,
+        min_samples=100))
     results["vad_endpoint_hangover"] = {
         "n": 1, "p50_ms": float(HANGOVER_FRAMES * FRAME_MS),
         "p95_ms": float(HANGOVER_FRAMES * FRAME_MS),
@@ -179,7 +195,8 @@ def bench_voice_frontend(reps: int) -> Dict[str, dict]:
 
     assert one_utterance() == "open gmail"
     results["vad_endpoint_pipeline_cpu"] = summarise(
-        _timeit(one_utterance, reps, clock=time.thread_time))
+        _timeit(one_utterance, reps, clock=time.thread_time,
+                min_samples=40))
     return results
 
 
@@ -218,13 +235,17 @@ def bench_parser_fastpath(reps: int) -> Dict[str, dict]:
     router = FastPathRouter()
     return {
         "parser": summarise(_timeit(
-            lambda: [parse(c) for c in commands], reps, clock=time.thread_time)),
+            lambda: [parse(c) for c in commands], reps, clock=time.thread_time,
+            min_samples=40)),
         "parser_per_command": summarise(_timeit(
-            lambda: parse(commands[2]), reps * 2, clock=time.thread_time)),
+            lambda: parse(commands[2]), reps * 2, clock=time.thread_time,
+            min_samples=100)),
         "fastpath_route": summarise(_timeit(
-            lambda: [router.route(c) for c in commands], reps, clock=time.thread_time)),
+            lambda: [router.route(c) for c in commands], reps, clock=time.thread_time,
+            min_samples=100)),
         "dm_macro_parse": summarise(_timeit(
-            lambda: parse_dm_command(commands[1]), reps * 2, clock=time.thread_time)),
+            lambda: parse_dm_command(commands[1]), reps * 2, clock=time.thread_time,
+            min_samples=100)),
     }
 
 
@@ -424,12 +445,16 @@ def bench_snapshot(reps: int) -> Dict[str, dict]:
         "snapshot_300el": summarise(_timeit(
             lambda: observation_from_dom(data), reps, clock=time.thread_time)),
         "layout_hash_300el": summarise(_timeit(
-            lambda: obs.layout_hash, reps, clock=time.thread_time)),
+            lambda: obs.layout_hash, reps, clock=time.thread_time,
+            min_samples=100)),
         "find_exact": summarise(_timeit(
-            lambda: obs.find("Compose", role="button"), reps * 2, clock=time.thread_time)),
+            lambda: obs.find("Compose", role="button"), reps * 2, clock=time.thread_time,
+            min_samples=100)),
         "find_substring_miss": summarise(_timeit(
-            lambda: obs.find("nonexistent thing"), reps, clock=time.thread_time)),
-        "summary_60": summarise(_timeit(lambda: obs.summary(), reps, clock=time.thread_time)),
+            lambda: obs.find("nonexistent thing"), reps, clock=time.thread_time,
+            min_samples=100)),
+        "summary_60": summarise(_timeit(lambda: obs.summary(), reps, clock=time.thread_time,
+            min_samples=100)),
     }
     if hasattr(obs, "candidates"):
         out["candidates_300el"] = summarise(_timeit(
@@ -443,7 +468,8 @@ def bench_terminal(reps: int) -> Dict[str, dict]:
     with tempfile.TemporaryDirectory() as tmp:
         runner = TerminalRunner(Path(tmp))
         out = {"terminal_classify": summarise(_timeit(
-            lambda: runner.classify(["git", "status"]), reps * 2, clock=time.thread_time))}
+            lambda: runner.classify(["git", "status"]), reps * 2, clock=time.thread_time,
+            min_samples=100))}
         try:
             result = runner.run_string("echo jarvis-bench")
             out["terminal_echo_run"] = summarise(_timeit(

@@ -386,6 +386,37 @@ _ATTACHMENT_MSG = re.compile(
     r"|\.\w{2,5}\s*$", re.IGNORECASE)
 
 
+# Recipient/message identity guards, compiled once: the
+# inline re.search/re.match forms paid a stdlib cache
+# lookup per parse on the zero-model fast lane.
+_ALTERNATIVE_WHO = re.compile(
+    r"\S+\s+(?:kinva|kivha|kiva|athava|"
+    r"athva|athwa|nahitar|varna|ya|or)\s+\S+"
+    r"|\S+\s+(?:nahi\s+(?:tar|to)|"
+    r"ya\s+phir|varna\s+to)\s+\S+", re.IGNORECASE)
+_POSSESSIVE_WHO = re.compile(
+    r"(?:tichya|tyachya|uski|uske|unki|unke)\s+\w+",
+    re.IGNORECASE)
+_GROUP_WHO = re.compile(
+    r"(?:all|both|every|each|sare|sagle|sarva|"
+    r"sabhi|kadachit|shayad|group)\s+\w+", re.IGNORECASE)
+_FROM_WHO = re.compile(r"\s+from\s+\w+$", re.IGNORECASE)
+_TRAILING_DIGITS_WHO = re.compile(r"\s+\d+$")
+_RELATIVE_WHO = re.compile(
+    r"\b(?:cha|chi|che|ka|ki|ke|chya)\s+"
+    r"(?:aai|amma|mummy|mom|mother|papa|"
+    r"baba|father|vadil|vadeel|bhau|bhai|"
+    r"brother|bahin|behen|sister|tai|dada|"
+    r"aaji|ajji|aajoba|ajoba|kaka|kaki|"
+    r"mama|mami|mitra|maitrin|dost|friend|"
+    r"mavshi|mausi|chacha|chachi|atya|bua|"
+    r"fufa|jija|bhabhi|vahini|aunt|uncle)$", re.IGNORECASE)
+_AND_WHO = re.compile(r"\s+(?:and|aur|ani)\s+", re.IGNORECASE)
+_GREET_LED = re.compile(
+    r"(?:hi|hello|hey|namaste|thanks|bye|dhanyavaad)\b",
+    re.IGNORECASE)
+_HANDLE = re.compile(r"[A-Za-z0-9._]+")
+
 def parse_dm_command(text: str) -> Optional[DmPlan]:
     """Exact-shape parse only. Anything fuzzier returns None and
     the general planner handles it -- the fast path never guesses."""
@@ -412,14 +443,9 @@ def parse_dm_command(text: str) -> Optional[DmPlan]:
         # be guessed as the exact thread.
         if raw_who.startswith("@") and " " in raw_who:
             return None
-        if re.search(r"\S+\s+(?:kinva|kivha|kiva|athava|"
-                     r"athva|athwa|nahitar|varna|ya|or)\s+\S+"
-                     r"|\S+\s+(?:nahi\s+(?:tar|to)|"
-                     r"ya\s+phir|varna\s+to)\s+\S+",
-                     raw_who, re.IGNORECASE):
+        if _ALTERNATIVE_WHO.search(raw_who):
             return None
-        if re.match(r"(?:tichya|tyachya|uski|uske|unki|"
-                    r"unke)\s+\w+", raw_who, re.IGNORECASE):
+        if _POSSESSIVE_WHO.match(raw_who):
             return None
         who = raw_who.strip(" @'\"")
         msg = m.group("msg").strip()
@@ -445,35 +471,19 @@ def parse_dm_command(text: str) -> Optional[DmPlan]:
                     (" channel", " community",
                      " broadcast list", " group members",
                      " members")) \
-                or re.match(
-                    r"(?:all|both|every|each|sare|sagle|sarva|"
-                    r"sabhi|kadachit|shayad|group)\s+\w+",
-                    who, re.IGNORECASE) \
-                or re.search(r"\s+from\s+\w+$", who,
-                             re.IGNORECASE) \
+                or _GROUP_WHO.match(who) \
+                or _FROM_WHO.search(who) \
                 or "(" in who or ")" in who \
-                or re.search(r"\s+\d+$", who) \
+                or _TRAILING_DIGITS_WHO.search(who) \
                 or who.lower().endswith(("'s", "’s")) \
-                or re.search(
-                    r"\b(?:cha|chi|che|ka|ki|ke|chya)\s+"
-                    r"(?:aai|amma|mummy|mom|mother|papa|"
-                    r"baba|father|vadil|vadeel|bhau|bhai|"
-                    r"brother|bahin|behen|sister|tai|dada|"
-                    r"aaji|ajji|aajoba|ajoba|kaka|kaki|"
-                    r"mama|mami|mitra|maitrin|dost|friend|"
-                    r"mavshi|mausi|chacha|chachi|atya|bua|"
-                    r"fufa|jija|bhabhi|vahini|aunt|uncle)$",
-                    who, re.IGNORECASE) \
-                or re.search(r"\s+(?:and|aur|ani)\s+", who,
-                             re.IGNORECASE) \
+                or _RELATIVE_WHO.search(who) \
+                or _AND_WHO.search(who) \
                 or _DEFER_TAIL.search(who):
             return None
         # A trailing time word defers only a greeting
         # ("hi later"); content mentioning a time
         # ("call me later") is the exact message.
-        _greet_led = bool(re.match(
-            r"(?:hi|hello|hey|namaste|thanks|bye|"
-            r"dhanyavaad)\b", msg, re.IGNORECASE))
+        _greet_led = bool(_GREET_LED.match(msg))
         if not quoted and (_TAIL_REFUSAL.search(msg)
                            or (_greet_led
                                and _DEFER_TAIL.search(msg))
@@ -545,7 +555,7 @@ def instagram_thread_url(username: str) -> str:
     if not isinstance(username, str):
         return ""
     handle = username.strip().lstrip("@")
-    if not re.fullmatch(r"[A-Za-z0-9._]+", handle or ""):
+    if not _HANDLE.fullmatch(handle or ""):
         return ""
     if not handle or len(handle) > 60 \
             or handle.strip(".") == "" \
