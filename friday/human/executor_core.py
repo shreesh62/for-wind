@@ -865,6 +865,8 @@ _UNEXPECTED_PHRASES = (
         "code has been sent", "otp sent to",
         "enter one-time code", "authentication code required",
         "confirm it's you", "confirm it is you",
+        "enter otp", "enter the otp",
+        "ओटीपी टाका", "ओटीपी डालो", "otp टाका",
         "otp taka", "otp dalo", "otp bhara", "code taka",
         "code dalo", "6 anki code", "code pathavla ahe",
         "तुमच्या फोनवर पाठवलेला कोड", "फोन पर भेजा गया कोड",
@@ -882,6 +884,8 @@ _UNEXPECTED_PHRASES = (
         "you've been logged out", "you have been logged out",
         "signed out for security", "enter your password to",
         "your session timed out",
+        "पासवर्ड टाका", "अपना पासवर्ड डालें",
+        "पासवर्ड डालो", "अपला पासवर्ड टाका",
         "लॉग इन करून पुढे जा", "पासवर्ड टाका आणि पुढे जा",
         "पुन्हा लॉग इन करा", "सत्र संपले",
         "login karke aage", "login karo aage",
@@ -930,6 +934,8 @@ _UNEXPECTED_PHRASES = (
         "windows protected your pc",
         "administrator permission required",
         "verify your identity to continue",
+        "account locked", "account has been locked",
+        "your account is locked", "खाते बंद केले",
         "admin parvangi", "parvangi havi ahe",
         "badal karaychi parvangi")),
     ("lock_screen", (
@@ -957,7 +963,13 @@ _UNEXPECTED_PHRASES = (
         "changes may not be saved", "leave site?",
         "बदल जतन करायचे", "badal jatan karayche",
         "jatan karayche ka", "badal save karayche ka",
-        "leave this page?", "save your changes before")),
+        "leave this page?", "save your changes before",
+        # File-conflict modal (prod2-b): Replace/Overwrite
+        # destroys the existing file; typing behind it
+        # claimed an end state the modal never allowed.
+        "file already exists", "already exists. replace",
+        "overwrite existing", "replace existing file",
+        "फाईल आधीच आहे")),
     # Generic modal confirmation (prod-e2e-b): an
     # "Are you sure...?" dialog is a blocking screen like
     # save_changes; typing/clicking behind it claimed a
@@ -977,7 +989,9 @@ _UNEXPECTED_PHRASES = (
         "permanently delete", "confirm deletion",
         "delete this file permanently",
         "delete this item permanently",
-        "delete this message permanently")),
+        "delete this message permanently",
+        "this will delete", "will delete all",
+        "सर्व फाईली हटवल्या जातील")),
     ("update_restart", (
         "update available", "restart required",
         "restart now to", "update is ready",
@@ -1006,13 +1020,25 @@ _UNEXPECTED_PHRASES = (
         "page load nahi hua", "load zala nahi",
         "payment failed", "transaction failed",
         "payment declined", "card declined",
-        "payment unsuccessful")),
+        "payment unsuccessful", "permission denied",
+        "access is denied")),
     ("payment_dialog", (
         "confirm payment", "complete your payment",
         "enter card details", "payment method required",
         "enter your card number", "payment confirm karo",
         "card details dalo", "card cha tapshil",
-        "card tapshil bhara")),
+        "card tapshil bhara",
+        # Charge-about-to-happen (prod2-b): money is
+        # about to move even without the word payment.
+        "will be charged", "will be deducted",
+        "amount will be deducted",
+        "पैसे कापले जातील", "खाते से पैसे कटेंगे",
+        "पैसे कटेंगे")),
+    # Devanagari cookie consent (prod2-b): the consent
+    # modal without the Latin word cookie.
+    ("cookie_consent", (
+        "कुकीज स्वीकारा", "कुकी स्वीकारा",
+        "कुकीज़ स्वीकारें", "कुकीज वापरण्यास")),
 )
 # Kinds that, appearing after an act, void a verified claim:
 # the act may have landed, but the screen now demands a human,

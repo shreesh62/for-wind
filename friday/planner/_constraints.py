@@ -32,29 +32,38 @@ CATEGORY_WORDS = {
     # "mat bhejo" prohibits communicating exactly like
     # "do not send"; without them the negation looked bare
     # and swallowed the following positive clause too.
+    # Devanagari stems likewise (live 2026-12-29 prod2-c:
+    # "ईमेल पाठवू नका" named no category, so the prohibition
+    # was invisible). Stem matching carries inflections:
+    # पाठवू/पाठवा, फाइलमध्ये, उघडा all contain their stem.
     "communicate": (
         "email", "mail", "message", "dm", "send", "text", "reply",
         "whatsapp", "telegram", "inbox", "gmail",
-        "bhej", "bhejo", "bhejna", "bhejiye", "bhejdo"),
+        "bhej", "bhejo", "bhejna", "bhejiye", "bhejdo",
+        "ईमेल", "संदेश", "पाठव", "भेज"),
     "payment": (
         "pay", "buy", "purchase", "order", "checkout", "payment",
         "cart", "book", "reserve", "subscribe", "transfer",
-        "kharid", "kharido", "kharidna", "kharidiye"),
+        "kharid", "kharido", "kharidna", "kharidiye",
+        "पेमेंट", "पैसे", "खरेदी", "खरीद"),
     "delete": ("delete", "remove", "erase", "trash", "uninstall",
                "wipe", "format", "shutdown",
                "hata", "hatao", "hatana", "mita", "mitao",
-               "mitana", "डिलीट", "मिटवा", "हटवा"),
+               "mitana", "डिलीट", "मिटवा", "हटवा", "हटाओ"),
     "file": (
         "save", "download", "upload", "attach", "file", "folder",
-        "document", "spreadsheet", "edit"),
+        "document", "spreadsheet", "edit",
+        "फाइल", "फ़ाइल", "जतन", "सेव्ह", "सहेज"),
     "post": ("post", "share", "publish", "submit", "comment", "like",
-             "follow"),
+             "follow", "पोस्ट", "शेअर"),
     "open": ("open", "launch", "visit", "navigate",
              "login", "log in", "sign in",
-             "khol", "kholo", "kholna", "kholiye"),
-    "call": ("call", "ring", "dial"),
+             "khol", "kholo", "kholna", "kholiye",
+             "उघड", "खोल"),
+    "call": ("call", "ring", "dial", "कॉल"),
     "run": ("run", "execute", "install",
-            "chala", "chalao", "chalana", "chalaiye"),
+            "chala", "chalao", "chalana", "chalaiye",
+            "चालव", "चलाओ", "चलाएं"),
 }
 
 _INFLECT = r"(?:s|es|ed|ing|d)?"
@@ -266,7 +275,8 @@ def _split_negation(text: str) -> tuple:
                 "permitted", "ok", "instead", "rather",
                 "in place", "skip", "avoid", "without",
                 "bina", "alawa", "kuch", "nothing", "except",
-                "nako", "naka", "नको", "मत", "नाही", "नहीं",
+                "nako", "naka", "नको", "नका", "नये", "मत",
+                "नाही", "नहीं",
                 "mat", "nahi", "not",
                 "n't", "dont", "cannot", "never", "refrain",
                 "no")):
@@ -320,6 +330,38 @@ def _split_negation(text: str) -> tuple:
                 positive.append(_chead)
                 prohibited.append(_ctail)
                 continue
+        # Devanagari prohibitions (live 2026-12-29 prod2-c:
+        # "कोणालाही ईमेल पाठवू नका" stayed positive text, so
+        # neither the prohibition gate nor the file-output
+        # gate could see it). Marathi prohibitive is postfix
+        # ("<verb>ऊ नका/नको/नये"); Hindi is मत + imperative
+        # ("फ़ाइल मत बनाओ") or नहीं + infinitive ("ईमेल नहीं
+        # भेजना"). मत as a noun (opinion/vote: "अपना मत बताओ")
+        # is excluded by the tell/show verb guard. A positive
+        # head joined by आणि/और/पण/लेकिन stays requested;
+        # only the negated tail is prohibited.
+        _dev_neg = re.search(
+            r"(?<!\S)(?:नका|नको|नये)(?!\S)"
+            r"|(?<!\S)मत\s+(?!(?:बताओ|बताएं|सुनाओ|दिखाओ)(?!\S))"
+            r"\S+(?:ो|ओ|इए|िए|ना)(?!\S)"
+            r"|(?<!\S)नहीं\s+\S+(?:ना|नी|ने)(?!\S)",
+            seg)
+        if _dev_neg:
+            _dhead = seg[:_dev_neg.start()].strip(" ,;")
+            _conj = None
+            for _cm in re.finditer(
+                    r"(?<!\S)(?:आणि|और|पण|परंतु|लेकिन|मगर)"
+                    r"(?!\S)", _dhead):
+                _conj = _cm
+            if _conj and _dhead[_conj.end():].strip(" ,;"):
+                positive.append(
+                    _dhead[:_conj.start()].strip(" ,;"))
+                prohibited.append(
+                    (_dhead[_conj.end():].strip(" ,;") + " "
+                     + seg[_dev_neg.start():].strip()).strip())
+            else:
+                prohibited.append(seg.strip())
+            continue
         # Skip-ads is a prohibition on the ads, never the
         # requested action ("skip the ads, play song" kept
         # the ads clause as requested; "ads skip karo"

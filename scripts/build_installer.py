@@ -579,17 +579,42 @@ _FORBIDDEN_SHIPPED_SUFFIXES = (
     ".sqlite-wal", ".sqlite-shm", ".log", ".pem", ".key",
     ".p12", ".pfx", ".corrupt", ".kdbx", ".keystore",
     ".jks", ".ppk",
+    # Backup/temp/editor artifacts are polluted-dist
+    # pollution, never payload (prod2-d): a notes.txt.bak
+    # or settings.tmp beside the real file shipped whatever
+    # the editor had open, unscanned by suffix.
+    ".bak", ".old", ".orig", ".tmp", ".temp", ".swp",
+    ".swo", ".save", ".rej", "~",
 )
 _FORBIDDEN_SHIPPED_TOP_DIRS = {"memory", "kernel-memory",
                                "profiles", "daemon"}
 # Text payloads whose CONTENTS are secret-scanned (below).
-# Code/binary payloads are not: frozen bytecode and pattern
-# tables legitimately contain credential-shaped strings as
-# data, and scanning them would block every real build.
+# Code payloads get only the bare high-confidence key-shape
+# scan: panel.html / pattern tables legitimately contain
+# credential labels as data, and a prose scan of them would
+# block every real build, but an actual pasted key in a
+# .html/.js/.py payload is still a shipped key (prod2-d).
 _CONTENT_SCAN_SUFFIXES = (
     ".txt", ".json", ".toml", ".yaml", ".yml", ".ini",
     ".cfg", ".md", ".csv", ".xml", ".properties", ".pem",
+    ".conf", ".config", ".reg", ".inf", ".list",
 )
+_BARE_KEY_SCAN_SUFFIXES = (
+    ".html", ".htm", ".js", ".ts", ".py", ".ps1", ".bat",
+    ".cmd", ".sh", ".dat",
+)
+# Bare key shapes only, word-boundaried and long enough that
+# ordinary hyphenated words / label tables cannot match.
+_BARE_KEY_SHAPE = re.compile(
+    r"(?:\bsk-(?:or-|ant-|proj-)?[A-Za-z0-9_-]{20,}"
+    r"|\bnvapi-[A-Za-z0-9_-]{20,}"
+    r"|\bgsk_[A-Za-z0-9]{20,}"
+    r"|\bAKIA[0-9A-Z]{16}\b"
+    r"|\bghp_[A-Za-z0-9]{30,}"
+    r"|\bgithub_pat_[A-Za-z0-9_]{30,}"
+    r"|\bxox[baprs]-[A-Za-z0-9-]{10,}"
+    r"|\bAIza[A-Za-z0-9_-]{30,}"
+    r"|-----BEGIN [A-Z ]*PRIVATE KEY-----)")
 _CONTENT_SCAN_MAX_BYTES = 2_000_000
 
 
@@ -623,11 +648,32 @@ def _content_has_secret(path: Path) -> bool:
     """Secret shape inside an innocently named text file.
 
     Name-only scanning shipped a key pasted into notes.txt
-    verbatim (prod-final-d).  Bounded read, text payloads
-    only; an unreadable/oversized text file is unprovable
-    and fails closed."""
-    if path.suffix.lower() not in _CONTENT_SCAN_SUFFIXES:
+    verbatim (prod-final-d).  Bounded read; an unreadable/
+    oversized scanned file is unprovable and fails closed.
+    Code payloads (.html/.js/.py/...) get the bare key-shape
+    scan only, never the prose scan their label tables
+    would false-positive on (prod2-d)."""
+    suffix = path.suffix.lower()
+    if suffix not in _CONTENT_SCAN_SUFFIXES \
+            and suffix not in _BARE_KEY_SCAN_SUFFIXES:
         return False
+    if suffix in _BARE_KEY_SCAN_SUFFIXES:
+        # Streamed with overlap: a legitimate large JS bundle
+        # must not fail closed on size, and a key split by a
+        # chunk boundary must not slip through either.
+        try:
+            tail = ""
+            with path.open("r", encoding="utf-8",
+                           errors="ignore") as fh:
+                while True:
+                    chunk = fh.read(1 << 20)
+                    if not chunk:
+                        return False
+                    if _BARE_KEY_SHAPE.search(tail + chunk):
+                        return True
+                    tail = chunk[-256:]
+        except OSError:
+            return True
     try:
         if path.stat().st_size > _CONTENT_SCAN_MAX_BYTES:
             return True
@@ -644,12 +690,17 @@ def _content_has_secret(path: Path) -> bool:
 
 
 def _distribution_dist_ok(dist_hashes) -> bool:
-    """Distribution needs a shipped tree that was hashed.
+    """Distribution needs the actual daemon payload hashed.
 
     With no dist/ at all the manifest's dist_sha256 is empty
     and --for-distribution could claim ready while shipping
-    nothing verifiable (prod-final-d)."""
-    return bool(dist_hashes)
+    nothing verifiable (prod-final-d); any single hashed
+    file (a stray notes.txt, an unrelated exe) passed the
+    same gate (prod2-d).  NSIS ships dist/jarvis-daemon
+    wholesale and guards on jarvis-daemon.exe inside it, so
+    that exact payload entry is the honest minimum."""
+    return isinstance(dist_hashes, dict) \
+        and "jarvis-daemon.exe" in dist_hashes
 
 
 def _dist_inventory():
@@ -1166,23 +1217,36 @@ def dry_run(for_distribution: bool = False,
     # unsigned, placeholder updater key, missing Cargo.lock and
     # GPL components are warnings locally, failures to publish.
     _dist_ok = _distribution_dist_ok(_dist_hashes)
+    # NSIS also ships the compiled Tauri shell; a hashed
+    # sidecar alone is not a distributable installer
+    # (prod2-d).  Absence is normal pre-build locally, so
+    # this gates only the distribution claim, not warnings.
+    _shell_exe = (ROOT / "shell" / "src-tauri" / "target"
+                  / "release" / "Jarvis.exe")
+    _shell_ok = _shell_exe.is_file() \
+        and not _shell_exe.is_symlink() \
+        and _shell_exe.stat().st_size > 0
     check("distribution-ready",
           not for_distribution
-          or (not all_warnings and _dist_ok),
+          or (not all_warnings and _dist_ok and _shell_ok),
           "ready to distribute" if not all_warnings
-          and _dist_ok else
+          and _dist_ok and _shell_ok else
           "not ready to distribute: " + "; ".join(
               all_warnings
               + ([] if _dist_ok else
-                 ["no dist/jarvis-daemon tree hashed; "
-                  "build the sidecar before publishing"]))
+                 ["no hashed jarvis-daemon.exe in "
+                  "dist/jarvis-daemon; build the sidecar "
+                  "before publishing"])
+              + ([] if _shell_ok else
+                 ["no compiled shell Jarvis.exe; build the "
+                  "Tauri shell before publishing"]))
           if for_distribution else
           "local build only; --for-distribution fails while "
           "warnings remain or no dist tree is hashed")
     manifest = {"mode": "dry-run", "checks": checks,
                 "for_distribution": bool(for_distribution),
                 "distribution_ok": not all_warnings
-                and _dist_ok and all(
+                and _dist_ok and _shell_ok and all(
                     c["ok"] for c in checks),
                 "strict_release": strict_release,
                 "canonical_installer": "packaging/installer.nsi",

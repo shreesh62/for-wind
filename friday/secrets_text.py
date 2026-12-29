@@ -2754,7 +2754,10 @@ _CODE_WORD_LABEL = (
     r"संकेत\s*(?:शब्द|कोड)|कोड\s*शब्द|कोडवर्ड)")
 _CODE_WORD_FORWARD = re.compile(
     r"(?<![A-Za-z0-9])" + _CODE_WORD_LABEL + r"(?:['’]s)?"
-    r"(?P<rest>[^\n.!?;]{0,80})",
+    # Rest window covers a long multi-token phrase
+    # (prod2-d: 80 chars truncated the span search and the
+    # phrase tail beyond it leaked verbatim).
+    r"(?P<rest>[^\n.!?;]{0,320})",
     re.IGNORECASE)
 _CODE_WORD_REVERSE = re.compile(
     r"(?<![A-Za-z0-9'\"‘’“”])['\"‘“]?"
@@ -2823,6 +2826,16 @@ _CODE_WORD_STOP = {
     "is", "was", "were", "are", "है", "हैं", "आहे",
     "to", "for", "ke", "ka", "ki", "liye", "then",
     "phir", "remember", "remind", "please"}
+# Frame words that end a reverse-frame phrase when scanning
+# backwards from the token before the copula/label: the
+# phrase is everything after the last frame word, however
+# many tokens it has (prod2-d: only the last token was
+# masked, the rest of the phrase leaked).
+_CODE_WORD_FRAME = _CODE_WORD_STOP | {
+    "that", "say", "said", "bolo", "batao", "bataiye",
+    "note", "yaad", "rakho", "rakhna", "likho", "sunno",
+    "dekho", "if", "when", "jab", "agar", "but", "lekin",
+    "par", "magar", "so", "isliye", "because", "kyunki"}
 
 
 def _code_word_spans(text: str):
@@ -2870,18 +2883,21 @@ def _code_word_spans(text: str):
                 first.lower() in ("entry", "form", "list",
                                   "game", "system"):
             continue
-        # Mask the value phrase: up to four tokens, stopping
-        # at a conjunction/copula tail so trailing prose
-        # ("is mango and remind me", "mango hai") survives.
-        # Assignment/colon glue ("code_word=X", "codeword:X")
-        # keeps the separator visible, masks only the value.
+        # Mask the whole value phrase, stopping at a
+        # conjunction/copula tail so trailing prose ("is
+        # mango and remind me", "mango hai") survives.  The
+        # old four-token cap leaked token five onwards of a
+        # longer phrase (prod2-d); a stated phrase has no
+        # length limit, so the stop words / sentence end
+        # are the only honest boundary.  Assignment/colon
+        # glue ("code_word=X", "codeword:X") keeps the
+        # separator visible, masks only the value.
         _lead = len(tokens[idx][0]) - len(
             tokens[idx][0].lstrip(":=->—–|/\\#@`*_+"))
         val_start = tokens[idx][1] + _lead
         end = tokens[idx][2]
-        taken = 1
         j = idx + 1
-        while j < len(tokens) and taken < 4:
+        while j < len(tokens):
             word = tokens[j][0].strip(",.")
             if word.lower() in _CODE_WORD_STOP:
                 break
@@ -2890,7 +2906,6 @@ def _code_word_spans(text: str):
             if any(c in tokens[j][0] for c in ":=<>|/\\"):
                 break
             end = tokens[j][2]
-            taken += 1
             j += 1
         # Trim trailing punctuation off the masked span.
         while end > val_start and \
@@ -2904,7 +2919,30 @@ def _code_word_spans(text: str):
             if val.lower() in _CODE_WORD_BENIGN or \
                     _is_redacted_placeholder(val):
                 continue
-            spans.append((m.start("val"), m.end("val")))
+            start = m.start("val")
+            # Extend backwards over the rest of a multi-token
+            # phrase ("alpha bravo ... foxtrot is my code
+            # word"): plain tokens separated by single spaces,
+            # stopping at a frame word or any punctuation.
+            # Bounded so a long preceding sentence is not
+            # scanned token by token without limit.
+            prefix = text[max(0, start - 320):start]
+            base = start - len(prefix)
+            tokens = list(re.finditer(
+                r"[^\s'\"‘’“”,;.!?()\[\]{}<>:=|/\\]+", prefix))
+            extended = 0
+            for tok in reversed(tokens):
+                if extended >= 16:
+                    break
+                gap = prefix[tok.end():]
+                if gap.strip() or "\n" in gap:
+                    break
+                if tok.group(0).lower() in _CODE_WORD_FRAME:
+                    break
+                start = base + tok.start()
+                prefix = prefix[:tok.start()]
+                extended += 1
+            spans.append((start, m.end("val")))
     return spans
 
 

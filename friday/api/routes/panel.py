@@ -2337,7 +2337,14 @@ class PanelState:
             else False,
             presence_fn=lambda: self._presence_sample()[1],
             app_id_fn=lambda: (self.profile.settings or {}).get(
-                "notifications.toast_app_id"))
+                "notifications.toast_app_id"),
+            # Held toasts survive restart (prod2-a): the
+            # queue is durable in the profile, reloaded
+            # here and flushed below if no hold applies.
+            queue_path=profile_dir / "deferred-toasts.json")
+        if getattr(self.toast_lane, "persistence_error", ""):
+            self.degraded_notices.append(
+                self.toast_lane.persistence_error)
         self.scheduler = Scheduler(
             profile_dir, self.gate, runner=self._run_job,
             notify=self._on_notification)
@@ -2603,6 +2610,12 @@ class PanelState:
         # never during construction, where it starved boot.
         if self._warmup_deferred_to_init_end:
             self.start_warmup()
+        # Held toasts reloaded from the durable queue
+        # surface on boot when no pause/kill/quiet hold
+        # applies (the lane re-checks and keeps the queue
+        # untouched while held, exactly once when clear).
+        if getattr(self.toast_lane, "deferred_count", 0):
+            self._flush_deferred_toasts_async()
         # Every store is constructed by now: any DB a store
         # quarantined on open becomes a visible degraded
         # notice, never a silently-empty store.
@@ -5679,6 +5692,25 @@ class PanelState:
             if isinstance(deferred, int) \
             and not isinstance(deferred, bool) \
             and deferred >= 0 else 0
+        persist_error = getattr(
+            lane, "persistence_error", "")
+        if isinstance(persist_error, str) and persist_error:
+            view["toast"]["persistence_error"] = \
+                persist_error[:300]
+        # Quiet-end flush (prod2-a): presence is polled, so
+        # a meeting/fullscreen ending surfaces held toasts
+        # without waiting for the next notice or a resume
+        # click. Only on a known-clear sample (quiet is a
+        # real False, not paused/killed); the lane still
+        # re-checks every governor before claiming.
+        if view["toast"]["deferred"] \
+                and view.get("quiet") is False \
+                and not _paused(self) \
+                and not _paused_unknown(self) \
+                and not _kill_blocked(self) \
+                and getattr(self, "_toast_pending",
+                            False) is not True:
+            self._flush_deferred_toasts_async()
         return view
 
     def _send_toast_async(self, title, body, *,

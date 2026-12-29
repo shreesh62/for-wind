@@ -83,7 +83,7 @@ _REDIRECT_STATUSES = (301, 302, 303, 307, 308)
 _BLOCKED_HOST_SUFFIXES = (".local", ".internal", ".home.arpa", ".lan",
                           ".metadata.google.internal", ".home",
                           ".corp", ".intranet", ".private",
-                          ".localdomain")
+                          ".localdomain", ".svc")
 _BLOCKED_HOSTS = ("metadata.google.internal", "metadata",
                   "metadata.google.com", "instance-data",
                   "instance-data.internal",

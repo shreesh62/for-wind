@@ -557,6 +557,11 @@ class ConversationEngine:
         self.pending_load_error: str = ""
         self.pending_quarantined: str = ""
         self._pending_quarantine_failed: bool = False
+        # Fingerprint of pending-conversation.json as last
+        # loaded/saved by this process (prod2-a): a file
+        # corrupted or replaced after load must not be
+        # silently overwritten by the next save.
+        self._pending_file_hash = None
         self._expired_notes: Dict[str, str] = {}
         # Per-session control epoch: a cancel/pause arriving
         # while a compound command is dispatching its clauses
@@ -873,8 +878,10 @@ class ConversationEngine:
         base = getattr(self.panel, "profile_dir", None)
         return (base / "pending-conversation.json") if base else None
 
-    def _quarantine_pending(self, path, exc) -> None:
-        self._pending = {}
+    def _quarantine_pending(self, path, exc,
+                            keep_pending: bool = False) -> None:
+        if not keep_pending:
+            self._pending = {}
         try:
             import uuid as _uuid
             dest = path.with_name(
@@ -883,21 +890,132 @@ class ConversationEngine:
             from friday.atomic_io import replace_atomic
             replace_atomic(path, dest)
             self.pending_quarantined = dest.name
+            self._pending_file_hash = None
             self.pending_load_error = (
                 f"pending-conversation.json was corrupt "
                 f"({type(exc).__name__}); quarantined to "
-                f"{dest.name} and started with no pending "
-                "clarify; other profile data untouched")
+                f"{dest.name} and "
+                + ("kept the in-memory pending clarify"
+                   if keep_pending else
+                   "started with no pending clarify")
+                + "; other profile data untouched")
         except Exception as q_exc:  # noqa: BLE001
             self._pending_quarantine_failed = True
             self.pending_load_error = (
                 f"pending-conversation.json was corrupt "
                 f"({type(exc).__name__}) and could not be "
                 f"quarantined ({type(q_exc).__name__}); "
-                "started with no pending clarify and "
-                "refusing to overwrite the corrupt file")
+                + ("kept the in-memory pending clarify"
+                   if keep_pending else
+                   "started with no pending clarify")
+                + " and refusing to overwrite the corrupt "
+                "file")
         self.last_error = self.pending_load_error
         logger.warning("conversation %s", self.last_error)
+
+    def _pending_external_change(self, path, data) -> bool:
+        """Guard the save against post-load file changes.
+
+        Returns False when the save must not overwrite the
+        file. A file corrupted after load (torn external
+        write, hand edit, sync) is quarantined first, the
+        in-memory clarify kept, then the save proceeds. A
+        valid file written by another process is merged:
+        sessions this process does not hold are adopted
+        instead of being overwritten away. An unchanged
+        or externally deleted file proceeds normally.
+        """
+        import hashlib
+        try:
+            if path.is_symlink():
+                raise OSError(
+                    "pending-conversation.json is a symlink")
+            if not path.is_file():
+                return True
+            from friday.bounded_io import read_bytes_capped
+            raw = read_bytes_capped(path, 16777216)
+        except FileNotFoundError:
+            return True
+        except Exception as exc:  # noqa: BLE001
+            self._quarantine_pending(
+                path, exc, keep_pending=True)
+            return not self._pending_quarantine_failed
+        digest = hashlib.sha256(raw).hexdigest()
+        if digest == getattr(self, "_pending_file_hash",
+                             None):
+            return True
+        try:
+            external = json.loads(raw.decode("utf-8"))
+            if not isinstance(external, dict):
+                raise ValueError(
+                    "pending file is not an object")
+        except Exception as exc:  # noqa: BLE001
+            self._quarantine_pending(
+                path, exc, keep_pending=True)
+            return not self._pending_quarantine_failed
+        # Valid external write: adopt unknown sessions
+        # (same validation as load) rather than losing
+        # another process's clarify to this save.
+        try:
+            from friday.conversation.parser import Parsed
+            import math
+            now = self.clock()
+            merged = 0
+            for sess, item in list(external.items())[:100]:
+                if not isinstance(sess, str) \
+                        or not isinstance(item, dict):
+                    continue
+                key = self._session_key(sess)
+                if key in self._pending \
+                        or redact_secret_shapes(sess) in data:
+                    continue
+                created = item.get("created")
+                if isinstance(created, bool) \
+                        or not isinstance(created,
+                                          (int, float)):
+                    continue
+                try:
+                    created = float(created)
+                except OverflowError:
+                    continue
+                if not math.isfinite(created) \
+                        or created > now \
+                        or now - created > PENDING_TTL_S:
+                    continue
+                parsed = Parsed(
+                    item.get("intent", ""),
+                    slots=item.get("slots", {}),
+                    needs=item.get("needs", []),
+                    ambiguous=item.get("ambiguous", ""),
+                    raw=item.get("raw", ""))
+                if not parsed.intent:
+                    continue
+                question = item.get("question", "")
+                self._pending[key] = Pending(
+                    "clarify", parsed,
+                    question[:4000]
+                    if isinstance(question, str) else "",
+                    created=created)
+                merged += 1
+            if merged:
+                logger.warning(
+                    "conversation pending-conversation.json "
+                    "changed after load; merged %d external "
+                    "clarify entr%s instead of overwriting",
+                    merged, "y" if merged == 1 else "ies")
+        except Exception as exc:  # noqa: BLE001
+            # Merge failure must not lose the external
+            # file: refuse this save, surface it, retry
+            # on the next save.
+            self.last_error = (
+                "pending-conversation.json changed after "
+                f"load and could not be merged "
+                f"({type(exc).__name__}); refusing to "
+                "overwrite it")
+            logger.warning("conversation %s",
+                           self.last_error)
+            return False
+        return True
 
     def _save_pending(self):
         path = self._pending_path()
@@ -914,35 +1032,51 @@ class ConversationEngine:
             logger.warning("conversation %s", self.last_error)
             return
         try:
-            data = {redact_secret_shapes(sess): {
-                           "kind": pend.kind,
-                           "question": redact_secret_shapes(
-                               pend.question),
-                           "created": pend.created,
-                           "intent": redact_secret_shapes(
-                               pend.parsed.intent)
-                           if isinstance(
-                               pend.parsed.intent, str) else "",
-                           "slots": redact_obj_shapes(
-                               {k: v for k, v in
-                                pend.parsed.slots.items()
-                                if isinstance(
-                                    v, (str, int, float, bool,
-                                        dict, list, type(None)))}),
-                           "needs": redact_obj_shapes(
-                               pend.parsed.needs),
-                           "ambiguous": redact_secret_shapes(
-                               pend.parsed.ambiguous)
-                           if isinstance(
-                               pend.parsed.ambiguous, str) else "",
-                           # Never persist a secret value in the
-                           # clarify file (restart-surviving).
-                           "raw": redact_obj_shapes(
-                               pend.parsed.raw)}
+            def _entry(pend):
+                return {
+                    "kind": pend.kind,
+                    "question": redact_secret_shapes(
+                        pend.question),
+                    "created": pend.created,
+                    "intent": redact_secret_shapes(
+                        pend.parsed.intent)
+                    if isinstance(
+                        pend.parsed.intent, str) else "",
+                    "slots": redact_obj_shapes(
+                        {k: v for k, v in
+                         pend.parsed.slots.items()
+                         if isinstance(
+                             v, (str, int, float, bool,
+                                 dict, list, type(None)))}),
+                    "needs": redact_obj_shapes(
+                        pend.parsed.needs),
+                    "ambiguous": redact_secret_shapes(
+                        pend.parsed.ambiguous)
+                    if isinstance(
+                        pend.parsed.ambiguous, str) else "",
+                    # Never persist a secret value in the
+                    # clarify file (restart-surviving).
+                    "raw": redact_obj_shapes(
+                        pend.parsed.raw)}
+            data = {redact_secret_shapes(sess): _entry(pend)
                     for sess, pend in self._pending.items()
                     if pend.kind == "clarify"}
+            if not self._pending_external_change(path, data):
+                return
+            # Sessions adopted by the external-change merge
+            # land in this same save, not a later one a
+            # crash could pre-empt.
+            for sess, pend in self._pending.items():
+                if pend.kind == "clarify" and \
+                        redact_secret_shapes(sess) not in data:
+                    data[redact_secret_shapes(sess)] = \
+                        _entry(pend)
+            text = json.dumps(data)
             from friday.atomic_io import write_text_atomic
-            write_text_atomic(path, json.dumps(data))
+            write_text_atomic(path, text)
+            import hashlib
+            self._pending_file_hash = hashlib.sha256(
+                text.encode("utf-8")).hexdigest()
         except Exception as exc:  # noqa: BLE001
             # Clarify state will not survive restart; recorded
             # instead of silently promising continuity.
@@ -956,8 +1090,12 @@ class ConversationEngine:
             return
         try:
             from friday.conversation.parser import Parsed
-            from friday.bounded_io import read_text_capped
-            data = json.loads(read_text_capped(path, 16777216))
+            from friday.bounded_io import read_bytes_capped
+            raw = read_bytes_capped(path, 16777216)
+            import hashlib
+            self._pending_file_hash = hashlib.sha256(
+                raw).hexdigest()
+            data = json.loads(raw.decode("utf-8"))
             if not isinstance(data, dict):
                 raise ValueError("pending file is not an object")
             now = self.clock()

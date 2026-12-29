@@ -11,6 +11,15 @@ exactly once on resume / quiet-end via flush_deferred()
 (or opportunistically before the next clear send). The
 queue is bounded and deduplicated; overflow coalesces into
 one summary toast and the inbox always keeps every notice.
+When queue_path is given the held queue is durable: every
+mutation is persisted atomically (cleaned text only) and
+reloaded on boot, so a restart while paused/killed/quiet
+does not lose held toasts; a corrupt queue file is
+quarantined with a visible error, never silently emptied
+and overwritten. Claimed entries are removed from the
+durable queue before they are attempted, so a crash
+mid-flush cannot re-show them after restart (attempted
+once, inbox keeps the notice).
 Urgent safety/kill confirmations (urgent=True, only a real
 True counts) bypass pause/kill/quiet so a kill can always
 confirm itself, but never the settings toggle. Unknown
@@ -190,7 +199,8 @@ class ToastLane:
             backend: Optional[Callable[..., Any]] = None,
             platform: Optional[str] = None,
             timeout_s: float = 10.0,
-            max_deferred: int = 20) -> None:
+            max_deferred: int = 20,
+            queue_path: Any = None) -> None:
         self.enabled_fn = enabled_fn
         self.kill_fn = kill_fn
         self.paused_fn = paused_fn
@@ -214,6 +224,124 @@ class ToastLane:
         # count. Raw title/body never sit in the queue.
         self._deferred: list = []
         self._deferred_overflow = 0
+        # Durable held queue (restart persistence). Only a
+        # real path counts; anything else is in-memory only
+        # and says so via persistence_error staying empty
+        # with queue_path None (callers that need durability
+        # pass the profile path, panel wiring does).
+        from pathlib import Path as _Path
+        self.queue_path = queue_path \
+            if isinstance(queue_path, (str, _Path)) \
+            and str(queue_path) else None
+        self.persistence_error = ""
+        self._queue_quarantine_failed = False
+        if self.queue_path is not None:
+            self._load_queue()
+
+    # -- durable held queue ----------------------------------
+    def _load_queue(self) -> None:
+        from pathlib import Path
+        path = Path(self.queue_path)
+        try:
+            if path.is_symlink():
+                raise OSError("deferred toast queue is a "
+                              "symlink; refusing to read it")
+            if not path.is_file():
+                return
+            from friday.bounded_io import read_text_capped
+            import json as _json
+            data = _json.loads(read_text_capped(path, 262144))
+            if not isinstance(data, dict) \
+                    or data.get("version") != 1 \
+                    or not isinstance(data.get("entries"), list):
+                raise ValueError("deferred toast queue shape")
+            overflow = data.get("overflow", 0)
+            if isinstance(overflow, bool) \
+                    or not isinstance(overflow, int) \
+                    or not 0 <= overflow <= 100000:
+                raise ValueError("deferred toast overflow")
+            entries = []
+            for item in data["entries"][:self.max_deferred]:
+                if not (isinstance(item, list)
+                        and len(item) == 2
+                        and isinstance(item[0], str)
+                        and isinstance(item[1], str)):
+                    raise ValueError(
+                        "deferred toast entry shape")
+                # Re-clean on load: a hand-edited queue file
+                # must not smuggle secret/spoof text past
+                # the send-time redaction.
+                entry = (_clean_text(item[0], _TITLE_CAP)
+                         or "JARVIS",
+                         _clean_text(item[1], _BODY_CAP))
+                if entry not in entries:
+                    entries.append(entry)
+            if len(data["entries"]) > self.max_deferred:
+                overflow += len(data["entries"]) \
+                    - self.max_deferred
+            self._deferred = entries
+            self._deferred_overflow = overflow
+        except FileNotFoundError:
+            return
+        except Exception as exc:  # noqa: BLE001
+            # Corrupt/unreadable queue: quarantine the only
+            # copy with a visible error instead of starting
+            # empty and letting the next persist overwrite
+            # it (routines/pending contract).
+            self._deferred = []
+            self._deferred_overflow = 0
+            try:
+                import time as _time
+                import uuid as _uuid
+                dest = path.with_name(
+                    f"{path.name}.corrupt-"
+                    f"{int(_time.time())}-"
+                    f"{_uuid.uuid4().hex[:8]}")
+                from friday.atomic_io import replace_atomic
+                replace_atomic(path, dest)
+                self.persistence_error = (
+                    "deferred toast queue was corrupt "
+                    f"({type(exc).__name__}); quarantined to "
+                    f"{dest.name}, held toasts kept in panel "
+                    "inbox")
+            except Exception as q_exc:  # noqa: BLE001
+                self._queue_quarantine_failed = True
+                self.persistence_error = (
+                    "deferred toast queue was corrupt "
+                    f"({type(exc).__name__}) and could not "
+                    f"be quarantined ({type(q_exc).__name__}); "
+                    "held toasts are in memory only and the "
+                    "corrupt file will not be overwritten")
+
+    def _persist_queue_locked(self) -> None:
+        """Persist held queue; caller holds _lock.
+
+        Failure never loses the in-memory queue and never
+        claims durability: persistence_error says a restart
+        would lose held toasts (inbox still keeps them).
+        """
+        if self.queue_path is None:
+            return
+        if self._queue_quarantine_failed:
+            return
+        try:
+            import json as _json
+            from friday.atomic_io import write_text_atomic
+            write_text_atomic(
+                self.queue_path,
+                _json.dumps({
+                    "version": 1,
+                    "entries": [list(e)
+                                for e in self._deferred],
+                    "overflow": self._deferred_overflow}),
+                mode=0o600)
+            self.persistence_error = ""
+        except Exception as exc:  # noqa: BLE001
+            self.persistence_error = (
+                "deferred toast queue could not be saved "
+                f"({type(exc).__name__}); held toasts are "
+                "in memory only, a restart would lose them "
+                "(panel inbox keeps the notices)")
 
     def _finish(self, result: ToastResult) -> ToastResult:
         self.last_result = result
@@ -290,10 +418,15 @@ class ToastLane:
                 depth = len(self._deferred) \
                     + self._deferred_overflow
                 note = "queued"
+            self._persist_queue_locked()
+            persist_note = (
+                f"; {self.persistence_error}"
+                if self.persistence_error else "")
         return self._finish(ToastResult(
             "deferred",
             f"{reason}; toast {note} for resume "
-            f"({depth} held), notice kept in panel inbox"))
+            f"({depth} held), notice kept in panel inbox"
+            f"{persist_note}"))
 
     def send(self, title: Any, body: Any = "",
              *, urgent: Any = False) -> ToastResult:
@@ -339,6 +472,7 @@ class ToastLane:
             with self._lock:
                 self._deferred = []
                 self._deferred_overflow = 0
+                self._persist_queue_locked()
             return [self._finish(ToastResult(
                 "disabled",
                 "OS toast toggle off or unreadable; held "
@@ -355,6 +489,11 @@ class ToastLane:
             overflow = self._deferred_overflow
             self._deferred = []
             self._deferred_overflow = 0
+            # Claim durably before attempting: a crash
+            # mid-flush must not re-show claimed toasts
+            # after restart (attempted once; inbox keeps
+            # every notice).
+            self._persist_queue_locked()
         results = []
         for index, (title, body) in enumerate(entries):
             # Pause/kill can re-trip mid-flush: unattempted
@@ -366,6 +505,7 @@ class ToastLane:
                     self._deferred = entries[index:] \
                         + self._deferred
                     self._deferred_overflow += overflow
+                    self._persist_queue_locked()
                 results.append(self._finish(ToastResult(
                     "deferred",
                     f"{reason}; remaining held toast(s) "

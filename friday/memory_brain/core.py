@@ -4559,6 +4559,25 @@ class MemoryBrain:
                 data.get("format") != "jarvis-memory-export" or \
                 not isinstance(data.get("items"), list):
             raise ValueError("not a jarvis-memory-export snapshot")
+        # Explicit version must be one this build reads
+        # (1 legacy, 2 current; missing is pre-versioning
+        # v1). A future/corrupt version silently imported
+        # as v2 could half-restore with wrong semantics
+        # and report success: refuse whole, import nothing
+        # (prod2-a).
+        version = data.get("version", 1)
+        if isinstance(version, bool) \
+                or not isinstance(version, int) \
+                or version not in (1, 2):
+            raise ValueError(
+                "unsupported jarvis-memory-export version "
+                + (str(version)
+                   if isinstance(version, int)
+                   and not isinstance(version, bool)
+                   and abs(version) < 1000000
+                   else f"({type(version).__name__})")
+                + "; this build reads versions 1-2, "
+                "nothing was imported")
         now = self._clock()
         if not isinstance(now, (int, float)) or \
                 isinstance(now, bool) or not _finite(now):

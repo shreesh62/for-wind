@@ -2052,7 +2052,10 @@ _NEG_WORDS = {"not", "no", "never", "without", "cannot",
 # thanks, hi sent") breaks the binding.
 _NEG_BRIDGE = {"to", "be", "been", "yet", "still", "fully",
                "successfully", "able", "is", "was", "are",
-               "were", "the", "a", "an"}
+               "were", "the", "a", "an",
+               # Empty-result nouns (prod2-b): "no results
+               # found" binds the negation across the noun.
+               "results", "result", "items", "matches"}
 # Hindi/Marathi negation is postposed: "message bheja
 # nahi" / "file pathavli nahi" is the not-sent end state.
 _NEG_POSTPOSED = {"nahi", "nahin", "nako", "नाही", "नहीं",
@@ -2098,8 +2101,14 @@ def _expect_scan(haystack: str, expect: str):
         # only ("unable to open", "could not be opened");
         # a content word between negation and expect breaks
         # the binding ("error log opened" did open).
-        clause = _re.split(r"[.!?;\n]", before[-80:])[-1]
-        words = _re.findall(r"[a-z']+", clause)
+        clause = _re.split(r"[.!?;,\n]", before[-80:])[-1]
+        # Tokenise on whitespace/punctuation, never on
+        # \w runs: Devanagari combining marks are not \w,
+        # so [^\W_]+ shatters "नाही" into fragments and a
+        # postposed/preposed negation never binds
+        # (prod2-b false-ok on "पाठवला नाही").
+        words = _re.findall(
+            r"[^\s.!?;:,|/()\[\]{}<>\"']+", clause)
         _negated = False
         for back in range(1, min(4, len(words)) + 1):
             if words[-back] in _NEG_WORDS and all(
@@ -2107,12 +2116,40 @@ def _expect_scan(haystack: str, expect: str):
                     for w in words[len(words) - back + 1:]):
                 _negated = True
                 break
+        if not _negated and words and (
+                words[-1] in _NEG_POSTPOSED
+                or (len(words) >= 2
+                    and words[-2] in _NEG_POSTPOSED
+                    and words[-1] in _NEG_BRIDGE)):
+            # Preposed Devanagari/Hindi negation:
+            # "संदेश नहीं भेजा" is the not-sent state.
+            _negated = True
+        if not _negated and words and words[-1] in (
+                "maybe", "perhaps", "possibly", "शायद",
+                "कदाचित"):
+            # Uncertain evidence is not an end state:
+            # "maybe sent" never verifies a send.
+            _negated = True
+        if not _negated and words and words[0] in (
+                "no", "zero", "0") and len(words) <= 3:
+            # Empty-result shape: "no results found" /
+            # "0 results" is absence, not presence. The
+            # clause bound keeps "no thanks, hi sent"
+            # (comma clause, longer) a sent message.
+            _negated = True
         if not _negated:
-            after = _re.findall(
-                r"[^\W_]+", hay[idx + len(exp):idx + len(exp) + 40],
-                flags=_re.UNICODE)
-            _negated = bool(after) and \
-                after[0] in _NEG_POSTPOSED
+            after_text = hay[idx + len(exp):
+                             idx + len(exp) + 40]
+            if after_text.lstrip().startswith("?"):
+                # Questioned evidence: "order placed?"
+                # asks, it does not report the end state.
+                _negated = True
+            else:
+                after = _re.findall(
+                    r"[^\s.!?;:,|/()\[\]{}<>\"']+",
+                    after_text)
+                _negated = bool(after) and \
+                    after[0] in _NEG_POSTPOSED
         if not exp_negated and _negated:
             continue
         return True
@@ -5436,6 +5473,25 @@ class HumanOperator:
                 fuzzy=fuzzy and not _flag(step, "exact"),
                 exact_only=_flag(step, "exact"))
             if element is not None:
+                # Glued-twin identity (prod2-b): a
+                # single-token target resolving only inside
+                # a longer single-token label ("Priya" ->
+                # "Priyanka") is a different person/control,
+                # never a substring match. A qualified
+                # multiword neighbour ("Compose email")
+                # keeps ordinary grounding.
+                _want = " ".join(
+                    str(step.target or "").lower().split())
+                _got = " ".join(
+                    str(getattr(element, "label", "")
+                        or "").lower().split())
+                if _want and " " not in _want and \
+                        " " not in _got and _got != _want \
+                        and _want in _got:
+                    raise LookupError(
+                        f"ambiguous: {_want!r} only matches "
+                        f"glued twin {_got!r}; refusing to "
+                        "act on a different identity")
                 break
         if element is None and step.action == "click" and \
                 not _flag(step, "exact"):

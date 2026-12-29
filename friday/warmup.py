@@ -60,6 +60,13 @@ _PARSE_SHAPES = (
     "please karo " * 60,
     "x" * 2500,
     "the quick brown fox jumps over the lazy dog " * 55,
+    # Long money paste (prod2-d): its semantic-arithmetic /
+    # consequential span gates are not reached by the fox
+    # shape, so the first pasted bill paid ~0.3-0.8s of gate
+    # derivation inline even after warmup.  The shape must
+    # be paste-length: a short money line never reaches the
+    # arithmetic lane that derives those gates.
+    "rs 500 and $20 and 10 percent discount " * 48,
     # Messaging / settings-toggle / compound level lanes:
     # their planner alternations are the widest in the
     # system and the first real command paid ~0.7s of

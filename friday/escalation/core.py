@@ -540,6 +540,39 @@ class PromptPacket:
         }
 
 
+# Assignment frame only: "password hashing" redacts to
+# "password [redacted]" and must not drop the clause.
+_CREDENTIAL_MENTION_RE = re.compile(
+    r"(?i)\b(?:code\s*word|password|passwd|passcode|passphrase|"
+    r"secret|token|otp|pin|cvv|cvc|api[_-]?key|credential|"
+    r"locker\s+code|tijori\s+code)\s*(?:is|hai|:|=)\s*"
+    r"\[redacted")
+
+
+def _drop_credential_clauses(text: str) -> str:
+    """Drop clauses that mention a redacted credential.
+
+    Live 2026-12-29 prod2-c: a packet goal retaining "my code
+    word is [redacted] and password=[redacted]" made the model
+    refuse the whole task over credentials it was never meant
+    to see, and revealed that secrets exist at all. The value
+    was already redacted; the mention itself is the derailer.
+    Only clauses carrying both a credential noun and a
+    [redacted] placeholder drop, so "explain password hashing"
+    is untouched. If every clause would drop, the redacted
+    text stays (honest refusal beats an empty task)."""
+    if "[redacted" not in text:
+        return text
+    parts = re.split(r"\s*;\s*|(?<=[.])\s+|\s+and\s+|,\s+",
+                     text)
+    kept = [p for p in parts if p.strip() and not (
+        "[redacted" in p and _CREDENTIAL_MENTION_RE.search(p))]
+    if not kept or len(kept) == len(
+            [p for p in parts if p.strip()]):
+        return text
+    return "; ".join(p.strip().rstrip(".") for p in kept)
+
+
 def build_packet(req: EscalationRequest, service: str, *,
                  allow_personal: bool = False,
                  max_context_chars: int = 6000,
@@ -591,7 +624,8 @@ def build_packet(req: EscalationRequest, service: str, *,
             dropped.append(
                 f"{redact(str(item.label))[:80]}: personal, toggle off")
             continue
-        text = redact(item.text.strip()) if isinstance(
+        text = _drop_credential_clauses(
+            redact(item.text.strip())) if isinstance(
             item.text, str) else ""
         if not text:
             continue
@@ -634,7 +668,8 @@ def build_packet(req: EscalationRequest, service: str, *,
     # task the big AI is asked to do: note it in dropped.
     if len(req.goal.strip()) > 4000:
         dropped.append("goal over cap: truncated in packet")
-    goal = redact(req.goal.strip())[:4000]
+    goal = _drop_credential_clauses(
+        redact(req.goal.strip()))[:4000]
     lines = [f"Task ({req.kind}): {goal}"]
     if kept:
         lines.append("\nContext (only what is needed):\n" + "\n".join(kept))

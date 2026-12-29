@@ -9,7 +9,7 @@ import ipaddress
 import re
 
 _CONFUSABLE_SCRIPTS = ("CYRILLIC", "GREEK", "ARMENIAN", "CHEROKEE")
-_WILDCARD_LOCAL_HOSTS = ("lvh.me", "localtest.me")
+_WILDCARD_LOCAL_HOSTS = ("lvh.me", "localtest.me", "vcap.me")
 
 
 def _mixed_script_spoof(host: str) -> bool:

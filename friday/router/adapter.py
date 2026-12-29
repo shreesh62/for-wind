@@ -1756,7 +1756,16 @@ def redact(text: str) -> str:
     The guards cannot skip a real match -- each is a literal
     the pattern itself requires -- and a glued label can
     always match starting within 64 chars of the label, so
-    bounding its prefix loses no redaction."""
+    bounding its prefix loses no redaction.
+
+    Key shapes are not the whole story (prod2-d): a provider
+    error echoing the prompt ("my code word is ...",
+    "locker code is ...", "password is ...") rode verbatim
+    into panel detail, vault status at rest and logs because
+    this lane never ran the prose redactor.  The strong
+    secrets_text redactor therefore runs last; it is bounded
+    (~10ms at the 20k detail cap, ~0.07ms on short status
+    strings) and leaves benign provider errors verbatim."""
     import re
     if not isinstance(text, str):
         text = str(text or "")
@@ -1829,7 +1838,14 @@ def redact(text: str) -> str:
             r"\uff50\uff41\uff53\uff53\uff57\uff4f\uff52\uff44)"
             r"\s*[:=]\s*['\"]?)[^'\"\s,}\]]+",
             r"\1[redacted]", text)
-    return text
+    try:
+        from friday.secrets_text import redact as _strong
+        return _strong(text)
+    except Exception as exc:  # noqa: BLE001 - fail closed
+        # The prose layer is the one that knows code-word /
+        # locker / password prose; presenting the key-shape
+        # pass alone as safe would leak exactly those.
+        return f"[redaction unavailable: {type(exc).__name__}]"
 
 def _usage_count(value) -> int:
     """One usage field: ints, integral floats and numeric

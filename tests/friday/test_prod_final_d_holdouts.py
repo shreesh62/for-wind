@@ -147,4 +147,8 @@ def test_distribution_gate_requires_hashed_dist(tmp_path,
     hashes, forbidden, symlinks = module._dist_inventory()
     assert hashes == {} and not forbidden and not symlinks
     assert module._distribution_dist_ok(hashes) is False
-    assert module._distribution_dist_ok({"a.exe": "0" * 64}) is True
+    # Prod2-d: any single hashed file is not a distribution;
+    # the daemon payload NSIS guards on must be hashed.
+    assert module._distribution_dist_ok({"a.exe": "0" * 64}) is False
+    assert module._distribution_dist_ok(
+        {"jarvis-daemon.exe": "0" * 64}) is True

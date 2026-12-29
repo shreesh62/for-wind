@@ -206,6 +206,10 @@ _SCOPE_TOKENS = frozenset((
     "all", "everyone", "everybody", "everything",
     "everywhere", "anyone", "anybody", "account",
     "permanently", "forever",
+    # Money object (prod2-b): "Send money" moves funds,
+    # it is not the bare "Send" message control; the
+    # qualified label widens what the action hits.
+    "money", "cash", "funds", "payment",
     # Round 3 (crazy140): "Permanent delete" and
     # "Factory reset" widen exactly like "Delete all".
     "permanent", "factory",
@@ -246,6 +250,7 @@ _SCOPE_TOKEN_RE = re.compile(
     r"(?<![^\W\d_])(?<![\u0300-\u036f\u0900-\u0d7f])"
     r"(?:all|everyone|everybody|everything|everywhere|"
     r"anyone|anybody|account|permanently|forever|permanent|"
+    r"money|cash|funds|payment|"
     r"factory|every|other|others|entire|whole|"
     r"सर्व|सर्वांना|सगळे|सगळ्या|सगळ्यांना|सभी|सब|सबको|"
     r"सारे|खाते|खाता|कायमचे|कायम|हमेशा|सर्वत्र|कायमचा|"

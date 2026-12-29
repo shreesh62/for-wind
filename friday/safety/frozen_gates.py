@@ -336,6 +336,17 @@ _COMMIT_HEADS = frozenset({
     "हटाओ", "हटवा", "हटव", "मिटाओ", "मिटवा", "काढा", "डिलीट",
     "kharedi", "kharidi", "खरेदी", "खरीदो",
     "प्रकाशित", "पेमेंट",
+    # lex3 (prod2-b): the same commit families in their
+    # remaining common label shapes. Discard/deposit/
+    # approve/authorize/allow/install/restart/shutdown
+    # move or destroy state exactly like delete/pay/
+    # grant; "kharedo"/"mitav" are the buy/erase
+    # imperatives the lex2 table missed. Benign
+    # neighbours (save/ok/continue/next/done/apply/
+    # archive) name no commit and stay clickable.
+    "discard", "deposit", "approve", "authorize",
+    "authorise", "allow", "install", "restart",
+    "shutdown", "kharedo", "kharido", "mitav",
 })
 _COMMIT_PHRASES = (
     ("place", "order"), ("confirm", "order"), ("pay", "now"),
@@ -346,6 +357,18 @@ _COMMIT_PHRASES = (
     ("kadhun", "taka"), ("kadhun", "tak"), ("काढून", "टाका"),
     ("paise", "bharo"), ("paise", "bhara"), ("paise", "dya"),
     ("पैसे", "भरा"), ("पैसे", "द्या"), ("पैसे", "भरो"),
+    # lex3 (prod2-b): two-word imperatives whose head
+    # alone is benign ("bhej"/"hata" + "do", "pathavun"
+    # + "taka"), session-ending and subscription-ending
+    # commits, and the Devanagari order/send/erase
+    # imperatives. "Cancel" alone stays a dismiss; only
+    # cancelling a subscription/membership/plan commits.
+    ("bhej", "do"), ("hata", "do"), ("pathavun", "taka"),
+    ("sign", "out"), ("log", "out"),
+    ("cancel", "subscription"), ("cancel", "membership"),
+    ("cancel", "plan"),
+    ("ऑर्डर", "करा"), ("ऑर्डर", "करो"),
+    ("पाठवून", "टाका"), ("भेज", "दो"), ("हटा", "दो"),
 )
 _SECRET_FIELD_TOKENS = frozenset({
     "password", "passwd", "otp", "pin", "cvv", "credential",

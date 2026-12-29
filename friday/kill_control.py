@@ -437,4 +437,16 @@ def reset_kill(panel) -> dict:
             "kill switch still tripped/unknown after reset"))
         return {"reset": False, "errors": errors}
     _set_orb(panel, "IDLE", errors)
+    # Held toasts surface on every reset route (panel,
+    # daemon, conversation, control file), not only the
+    # panel HTTP route (prod2-a). The lane re-checks
+    # pause/quiet/toggle and claims exactly once, so a
+    # route that also flushes cannot double-show.
+    flush = getattr(panel, "_flush_deferred_toasts_async",
+                    None)
+    if callable(flush):
+        try:
+            flush()
+        except Exception as exc:  # noqa: BLE001
+            _note(errors, "deferred toast flush", exc)
     return {"reset": True, "errors": errors}

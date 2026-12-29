@@ -321,12 +321,18 @@ _POLLUTED_TEXT_RE = re.compile(
 # fabricated end state.
 _QUERY_FUNCTION_WORDS = frozenset((
     "karo", "kara", "kar", "par", "pe", "mein", "madhe",
-    "kuch", "something", "anything", "search", "google",
-    "youtube", "lekin", "but", "mat", "nahi", "nako",
-    "for", "the", "a", "an", "please", "do", "it"))
+    "kuch", "bhi", "something", "anything", "search",
+    "google", "youtube", "lekin", "but", "mat", "nahi",
+    "nako", "for", "the", "a", "an", "please", "do", "it"))
 _QUERY_POLLUTED_RE = re.compile(
     r"\b(?:search\s+for|search\s+karo|google\s+par|"
-    r"mat\s+karo|actually|instead)\b|,\s*(?:no|wait)\s*,",
+    r"mat\s+karo|actually|instead)\b|,\s*(?:no|wait)\s*,|"
+    # Correction/exclusion swallowed as query (prod2-b):
+    # "cats nahi dogs" supersedes cats, "cats but not
+    # dogs" excludes dogs; searching either verbatim is a
+    # fabricated end state. A title phrase ("do not
+    # disturb") carries neither shape and stays content.
+    r"\b\w+\s+nahi\s+\w+\b|\bbut\s+not\b",
     re.IGNORECASE)
 # Open/click target identity: a negation or instruction
 # function word inside the target ("notepad nako" opened
@@ -341,13 +347,27 @@ _TARGET_FUNCTION_RE = re.compile(
     r"karo|kara)\b", re.IGNORECASE)
 _ORDINAL_TARGET_RE = re.compile(
     r"^(?:the\s+)?(?:first|second|third|fourth|fifth|last|"
-    r"pehla|pahila|dusra|doosra|tisra|teesra|chautha|"
-    r"pachva|akhri)(?:\s+(?:one|wala|wali|vale|vala|"
-    r"waala))?$", re.IGNORECASE)
+    r"pehla|pahila|dusra|doosra|dusri|dusre|tisra|teesra|"
+    r"chautha|pachva|akhri|other|another|top|bottom|"
+    r"sabse\s+(?:upar|neeche|niche)\s+(?:wala|wali)|"
+    r"upar\s+(?:wala|wali)|neeche\s+(?:wala|wali))"
+    r"(?:\s+(?:one|wala|wali|vale|vala|waala))?$",
+    re.IGNORECASE)
 _GENERIC_CLICK_RE = re.compile(
     r"^(?:the\s+)?(?:blue|red|green|yellow|black|white|"
-    r"big|small|large|lal|nila|hara|kala|pandhra)"
+    r"big|small|large|lal|nila|hara|kala|pandhra|"
+    r"left|right|top|bottom|upar|neeche|niche|"
+    r"bayein|dayein|davya|ujvya)"
     r"(?:\s+(?:one|button|wala|wali))?$", re.IGNORECASE)
+# Contentless targets/content (prod2-b): "open something",
+# "kuch kholo", "file kholo", "type something" name no
+# identity or content; opening an app literally called
+# "kuch"/"something"/"file" or typing the placeholder is
+# a fabricated end state. Quoted dictation stays exempt.
+_CONTENTLESS = frozenset((
+    "something", "anything", "kuch", "kuch bhi", "file",
+    "the file", "window", "the window", "this window",
+    "काहीतरी", "कुछ"))
 # "write hello in notepad" / "notepad mein hello likho":
 # the locative names the surface. A plan that only types
 # (wherever focus is) or types the locative itself never
@@ -457,8 +477,25 @@ def _polluted_step_reason(goal: str, steps,
         action = str(getattr(step, "action", "") or "")
         target = str(getattr(step, "target", "") or "") \
             .strip().lower()
+        if action == "key" and target == "alt+f4" and \
+                re.match(
+                    r"^(?:please\s+)?(?:close\s+(?:the\s+|this\s+)?"
+                    r"window|window\s+(?:band|close)\s+"
+                    r"(?:karo|kara|kar)|खिडकी\s+बंद\s+कर|"
+                    r"विंडो\s+बंद\s+करो)"
+                    r"(?:\s+please)?[.!]?$",
+                    goal_text):
+            # Generic window close (prod2-b): which window
+            # is foreground, and whether it holds unsaved
+            # work, lives on the screen the planner cannot
+            # see; a blind Alt+F4 can close the wrong one.
+            # A named app close and an explicit Alt+F4
+            # request are different goals and stay planned.
+            return ("generic window close has no window "
+                    "identity; not pressing Alt+F4 blind")
         if action in ("open", "click") and (
                 target in _PRONOUN_TARGETS
+                or target in _CONTENTLESS
                 or _ORDINAL_TARGET_RE.match(target)
                 or (action == "click"
                     and _GENERIC_CLICK_RE.match(target))
@@ -507,6 +544,11 @@ def _polluted_step_reason(goal: str, steps,
             text = str(getattr(step, "text", "") or "")
             if text.strip() in quoted_texts:
                 continue
+            if " ".join(text.strip().lower().split()) in \
+                    _CONTENTLESS:
+                return ("contentless placeholder swallowed "
+                        f"as {action} content; not acting "
+                        "on a polluted plan")
             tokens = re.findall(r"[a-z]+", text.lower())
             # Short correction shape "hello nahi bye": a
             # negation between two content words in a tiny
@@ -707,14 +749,28 @@ class GoalPlanner:
         # trip it. Reject whole, honestly, like prohibitions.
         from friday.planner._constraints import positive_text
         _positive = positive_text(goal).lower()
+        # Devanagari/roman-Marathi creation verbs are the same
+        # request (live 2026-12-29 prod2-c: a Marathi goal to
+        # जतन करा into paus-suraksha.md got a research-only
+        # plan accepted as source=model because this gate only
+        # read English/Hinglish verbs). Prohibited Devanagari
+        # clauses are already out of _positive (नका/मत split
+        # in _constraints), so "फाइल जतन करू नका" never trips.
+        _verbs = (
+            r"save|create|write|make|banao|bana|banav|likho|"
+            r"save\s+karo|save\s+kar|jatan\s+kar|"
+            r"जतन\s+करा|जतन\s+कर|सेव्ह\s+करा|बनवा|तयार\s+करा|"
+            r"लिहा|सहेजो|सहेजें|बनाओ|बनाएं|लिखो|लिखें|"
+            r"सेव\s+करो|सेव\s+करें")
+        _file_noun = (
+            r"(?:\bfile\b|फाइल|फ़ाइल|"
+            r"\b[\w-]+\.(?:txt|md|docx?|pdf|csv|"
+            r"xlsx?|pptx?|json|html?)\b)")
         _file_output = re.search(
-            r"\b(?:save|create|write|make|banao|bana|likho|"
-            r"save\s+karo|save\s+kar)\b[^.]{0,60}?"
-            r"(?:\bfile\b|\b[\w-]+\.(?:txt|md|docx?|pdf|csv|"
-            r"xlsx?|pptx?|json|html?)\b)"
-            r"|\b(?:file|[\w-]+\.(?:txt|md|docx?|pdf|csv|"
-            r"xlsx?|pptx?|json|html?))\b[^.]{0,40}?"
-            r"\b(?:banao|bana|save|create|write|make)\b",
+            r"(?:\b(?:" + _verbs + r")\b|(?:" + _verbs + r"))"
+            r"[^.]{0,60}?" + _file_noun
+            + r"|" + _file_noun + r"[^.]{0,40}?"
+            r"(?:\b(?:" + _verbs + r")\b|(?:" + _verbs + r"))",
             _positive)
         if _file_output and not any(
                 s.action == "write_file" for s in steps):
