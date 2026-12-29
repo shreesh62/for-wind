@@ -1,0 +1,9 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "panel",
+  "description": "Panel window: no plugin/core permissions. Autostart, updater, hide and quit are custom Rust commands invoked by name; the daemon does all fs/shell work via the localhost API.",
+  "windows": [
+    "panel"
+  ],
+  "permissions": []
+}

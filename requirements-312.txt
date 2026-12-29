@@ -1,0 +1,5 @@
+# Deprecated alias: the canonical Python 3.12 set is
+# requirements.txt (+ requirements-windows.txt on Windows).
+# This file used to be a stale subset with a heavy GPU
+# heavy stack on Linux; it now just forwards to canonical set.
+-r requirements.txt

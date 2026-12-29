@@ -1,0 +1,440 @@
+"""One canonical kill-switch implementation for every route.
+
+Before this module the kill existed in divergent copies:
+panel ``POST /kill`` (tasks+progress+persist+cursor+voice),
+daemon ``kill()`` (same minus cursor, different task claim),
+conversation with no daemon (trip + three task states only:
+no progress, persist, orb, cursor or voice stop), and reset
+paths that disagreed on whether an explicit-failure return
+from ``reset()`` counted.  Readers drifted too (truthiness
+here, strict-bool there, ``kill=None`` clear in conversation
+but unknown in the panel).  Copies that drift are how a kill
+route silently stops blocking a lane.
+
+Every route now delegates here:
+
+- panel ``POST /kill`` / ``/kill/reset`` and
+  ``POST /daemon/{kill,reset-kill}``
+- daemon ``kill()`` / ``reset_kill()`` (conversation, CLI
+  control file, panel daemon route)
+- conversation kill / kill-reset with no daemon attached
+- orb/status/singular/voice/scheduler/cloud readers via
+  :func:`kill_blocked` / :func:`kill_value_blocked`
+
+State itself is still the one ``KillSwitch`` instance the
+panel wires into operator/windows/hardening/repair/voice/
+heartbeat/lifecycle (durable marker, corrupt marker fails
+closed as tripped; see ``friday.human.executor.KillSwitch``).
+This module owns tripping/resetting it plus the cleanup that
+must accompany every trip, and the strict reading of it.
+
+Semantics preserved from the panel route (the strictest
+copy): trip lands first and stands even when persistence
+fails (reported as killed-now/not-durable, never masked);
+cleanup steps are isolated so one failure cannot skip the
+rest; a switch that refused to trip is not a killed panel;
+reset only reports cleared when the switch verifiably reads
+clear afterwards, and only then does the orb go idle.
+Authorisation is unchanged: routes keep their auth and the
+conversation reset keeps its confirmation; nothing here
+widens who may trip or reset.
+"""
+from __future__ import annotations
+
+import contextlib
+import logging
+import threading
+from typing import Optional
+
+log = logging.getLogger("jarvis.kill")
+
+# Trip/reset return verdict is the shared verdict leaf, not a
+# local copy: False/0/failure spellings and failure containers
+# are failure, None (legacy doubles) and True are not.  The
+# leaf is wider than the narrow copy this replaced (dicts,
+# "blocked"/"timeout", unreadable values now count), which
+# only makes durability/reset claims more conservative.
+from friday.verdict import explicit_failure as _explicit_failure
+
+ACTIVE_TASK_STATUSES = (
+    "queued", "running", "waiting_approval", "paused",
+    "blocked", "cancelling")
+
+
+# -- strict reading ---------------------------------------------------
+
+def _switch(panel):
+    return getattr(panel, "kill", None)
+
+
+def kill_tripped(panel) -> bool:
+    """Only a real True is a tripped kill.  A raising or
+    corrupt (``"false"``/1) state is not tripped for display;
+    execution gates use :func:`kill_blocked`, which treats
+    unknown as blocked."""
+    try:
+        return getattr(_switch(panel), "tripped", False) is True
+    except Exception:
+        return False
+
+
+def kill_unknown(panel) -> bool:
+    """Kill state unreadable (missing/corrupt): not clear.
+
+    A panel always wires a kill switch, so ``kill=None`` on a
+    panel is corrupt state, not "no switch installed" -- the
+    conversation lane used to read it as clear while the
+    panel blocked, which is exactly the drift this removes.
+    """
+    try:
+        switch = _switch(panel)
+        return switch is None or type(
+            getattr(switch, "tripped", None)) is not bool
+    except Exception:
+        return True
+
+
+def kill_blocked(panel) -> bool:
+    return kill_tripped(panel) or kill_unknown(panel)
+
+
+def kill_state(panel) -> Optional[bool]:
+    """True tripped / False clear / None unknown.
+
+    One read of the switch (run17): ``tripped`` may stat the
+    durable marker file, and health/execution gates call this
+    on hot paths -- composing kill_tripped()+kill_unknown()
+    read it twice per call, and health then repeated it via
+    daemon.state(), for eight filesystem stats per probe.
+    """
+    try:
+        switch = _switch(panel)
+        if switch is None:
+            return None
+        value = getattr(switch, "tripped", None)
+    except Exception as exc:
+        log.warning("kill state unreadable (%s)",
+                    type(exc).__name__)
+        return None
+    if type(value) is not bool:
+        return None
+    return value
+
+
+def kill_value_blocked(value, *, unwired_clear: bool = True,
+                       errors: Optional[list] = None) -> bool:
+    """Strict reading of a standalone kill value (voice loop /
+    pipeline checker / operator switch).
+
+    Only an exact False is clear.  ``None`` means unwired for
+    standalone components (a VoiceLoop constructed without a
+    kill in tests) and stays clear only when
+    ``unwired_clear``; a wired-but-unreadable or contradictory
+    value (``tripped=False`` beside ``killed=True``) blocks.
+
+    A raising reader still blocks; when ``errors`` is given
+    the typed diagnostic is appended there so callers can say
+    *why* the state is unknown instead of reporting a plain
+    trip (the terminal runner's kill detail).
+    """
+    if value is None:
+        return not unwired_clear
+    try:
+        if isinstance(value, bool):
+            return value is not False
+        if callable(value):
+            return value() is not False
+        seen = False
+        for attr in ("tripped", "killed", "is_set", "paused",
+                     "kill_unknown", "paused_unknown",
+                     "unknown", "stopped", "halted",
+                     "cancelled", "canceled",
+                     # Contradictory spellings beside a clear
+                     # tripped=False must not read clear
+                     # (deep-gaps2 C).
+                     "emergency_stop", "kill_tripped",
+                     "is_tripped", "is_paused", "blocked",
+                     "disabled", "engaged"):
+            if hasattr(value, attr):
+                seen = True
+                field = getattr(value, attr)
+                if callable(field):
+                    field = field()
+                if field is not False:
+                    return True
+        return not seen
+    except Exception as exc:  # noqa: BLE001 - unknown blocks
+        if errors is not None:
+            try:
+                from friday.exc_note import exc_note
+                errors.append(exc_note(exc))
+            except Exception:
+                errors.append(type(exc).__name__)
+        return True
+
+
+def kill_switch_blocked(switch,
+                        errors: Optional[list] = None) -> bool:
+    """A wired switch object: anything but exact False blocks,
+    including a missing switch (operator lanes are always
+    wired in production; ``None`` there is corrupt)."""
+    return kill_value_blocked(switch, unwired_clear=False,
+                              errors=errors)
+
+
+def execution_block_reason(panel) -> str:
+    """Why an execution-bearing route must not run, or "".
+
+    Paused is a block, not just unknown pause state
+    (deep-gaps C): routes that relied on this gate alone
+    (direct terminal, approvals, sign-in, escalation, ...)
+    executed under a global pause while repair/terminal
+    approval lanes special-cased it.  Read-only/status
+    routes do not consult this gate and keep working
+    paused; every execution-bearing route refuses.
+    """
+    state = kill_state(panel)
+    if state is True:
+        return "kill switch is tripped"
+    if state is None:
+        return "kill switch state is unknown; not executing"
+    try:
+        paused = getattr(panel, "paused", None)
+    except Exception:
+        paused = None
+    if type(paused) is not bool:
+        return "pause state is unknown; not executing"
+    if paused is True:
+        return "daemon is paused; not executing"
+    return ""
+
+
+def _typed_error(exc: BaseException) -> str:
+    """Panel cleanup-error format: type, plus redacted message
+    when present (bare exceptions stay just the type)."""
+    try:
+        if str(exc).strip():
+            from friday.exc_note import exc_note
+            return exc_note(exc)
+    except Exception:
+        pass
+    return type(exc).__name__
+
+
+def _note(errors: list, label: str, exc: BaseException) -> None:
+    detail = _typed_error(exc)
+    log.warning("%s failed: %s", label, detail)
+    errors.append((label, detail))
+
+
+# -- trip --------------------------------------------------------------
+
+def _set_orb(panel, name: str, errors: list) -> None:
+    try:
+        from friday.voice import OrbState
+        panel.orb_state = OrbState[name]
+    except Exception as exc:  # noqa: BLE001
+        _note(errors, "kill orb", exc)
+
+
+def begin_kill(panel) -> dict:
+    """Trip synchronously; return the trip verdict.
+
+    Split from cleanup so the panel route can trip on the
+    event loop (kill stays reachable while threadpool routes
+    are blocked) and run cleanup in the threadpool under a
+    timeout.  Preview cancellation and the orb land here too:
+    a preview synthesizing while cleanup queues must already
+    be fenced, and its audio cut, before cleanup starts.
+    """
+    errors: list = []
+    trip_result = None
+    trip_raised = False
+    try:
+        trip_result = _switch(panel).trip()
+    except Exception as exc:  # noqa: BLE001
+        # Continue with cleanup regardless: a kill that stops
+        # halfway is worse than a recorded failure.
+        trip_raised = True
+        _note(errors, "kill switch trip", exc)
+    tripped = kill_tripped(panel)
+    if not tripped and not trip_raised:
+        _note(errors, "kill switch trip",
+              RuntimeError("trip reported refusal"))
+    # trip() returns False when the durable marker could not
+    # be written, but the in-memory trip stands: that is
+    # killed-now/not-durable, not "did not trip".  Refused
+    # only when the switch is not actually tripped.
+    durable = not _explicit_failure(trip_result) \
+        and not trip_raised
+    detail = ""
+    if tripped and not durable:
+        detail = (
+            "kill switch tripped in memory only; saving it "
+            "failed (" + str(getattr(
+                _switch(panel), "last_persist_error", "")
+                or "unknown error") + "), so a restart would "
+            "clear it")
+    try:
+        from friday.voice.preview import (
+            cancel_preview, speaker_interrupt)
+        cancel_preview(panel,
+                       interrupt=speaker_interrupt(panel))
+    except Exception as exc:  # noqa: BLE001
+        _note(errors, "kill voice preview cancel", exc)
+    _set_orb(panel, "ERROR", errors)
+    return {"tripped": tripped, "durable": durable,
+            "detail": detail, "errors": errors}
+
+
+def _task_lock(panel):
+    lock = getattr(panel, "_inbox_lock", None)
+    if lock is not None:
+        return lock
+    lock = threading.RLock()
+    try:
+        return panel.__dict__.setdefault("_inbox_lock", lock)
+    except Exception:
+        return contextlib.nullcontext()
+
+
+def _stop_voice_bounded(panel, errors: list,
+                        timeout_s: float = 2.0) -> None:
+    """Voice stop must never hang kill.  Only stops a loop
+    someone else started; voice is never started here."""
+    voice_loop = getattr(panel, "voice_loop", None)
+    stop = getattr(voice_loop, "stop", None)
+    if not callable(stop):
+        return
+    failure: list = []
+
+    def _run():
+        try:
+            stop()
+        except Exception as exc:  # noqa: BLE001
+            failure.append(exc)
+
+    thread = threading.Thread(
+        target=_run, name="jarvis-voice-stop", daemon=True)
+    thread.start()
+    thread.join(timeout=max(0.0, min(30.0, timeout_s)))
+    if thread.is_alive():
+        _note(errors, "kill voice stop", TimeoutError(
+            f"still stopping after {timeout_s}s"))
+    elif failure:
+        _note(errors, "kill voice stop", failure[0])
+
+
+def finish_kill(panel, verdict: Optional[dict] = None) -> dict:
+    """Cleanup after :func:`begin_kill`: tasks, progress,
+    persist, cursor, voice.  Each step isolated; returns the
+    verdict with ``cleanup_errors`` (panel format: typed
+    strings, durable detail appended last when present)."""
+    verdict = dict(verdict or {})
+    errors = list(verdict.get("errors") or [])
+    # Snapshot first: a finishing executor mutating the dict
+    # during iteration must not crash cleanup, and no cap may
+    # leave the tail running while status says killed.
+    try:
+        with _task_lock(panel):
+            tasks = list(panel.tasks.values())
+    except Exception as exc:  # noqa: BLE001
+        _note(errors, "kill task snapshot", exc)
+        tasks = []
+    progress = getattr(panel, "progress", None)
+    for task in tasks:
+        claimed = False
+        try:
+            # Same transition lock the panel claim uses: a
+            # task that reached a terminal state first keeps
+            # it; an active task becomes killed and no
+            # finishing executor overwrites it.
+            with _task_lock(panel):
+                if getattr(task, "status", None) in \
+                        ACTIVE_TASK_STATUSES:
+                    task.status = "killed"
+                    task.result = "kill switch tripped"
+                    claimed = True
+        except Exception as exc:  # noqa: BLE001
+            _note(errors, "kill task", exc)
+            continue
+        if not claimed:
+            continue
+        try:
+            panel.task_ledger.record(task.id, "killed")
+        except Exception as exc:  # noqa: BLE001
+            _note(errors, "kill task ledger", exc)
+        try:
+            if progress is not None:
+                progress.task_error(
+                    task.id, error="kill switch tripped",
+                    state="killed")
+        except Exception as exc:  # noqa: BLE001
+            _note(errors, "kill progress state", exc)
+    try:
+        # Progress-only cards (no panel task row) are active
+        # work too: left running, they resurrect as acting
+        # after a kill reset.
+        kill_all = getattr(progress, "kill_all_active", None)
+        if callable(kill_all):
+            kill_all()
+    except Exception as exc:  # noqa: BLE001
+        _note(errors, "kill progress cards", exc)
+    try:
+        # Killed tasks must stay killed across a restart:
+        # without persisting, the inbox reload resurrects
+        # them as queued work.
+        persist = getattr(panel, "persist_inbox", None)
+        if callable(persist) and persist() is not True:
+            errors.append((
+                "kill inbox persist",
+                "inbox persist: " + str(getattr(
+                    panel, "_inbox_persist_error", "") or
+                    "inbox persist refused")))
+    except Exception as exc:  # noqa: BLE001
+        _note(errors, "kill inbox persist", exc)
+    try:
+        cursor = getattr(panel, "cursor", None)
+        hide = getattr(cursor, "hide", None)
+        if callable(hide):
+            hide(phase="error")
+    except Exception as exc:  # noqa: BLE001
+        _note(errors, "kill cursor hide", exc)
+    _stop_voice_bounded(panel, errors)
+    verdict["errors"] = errors
+    cleanup_errors = [detail for _label, detail in errors]
+    if verdict.get("detail"):
+        cleanup_errors = [*cleanup_errors, verdict["detail"]]
+    verdict["cleanup_errors"] = cleanup_errors
+    return verdict
+
+
+def trip_kill(panel) -> dict:
+    """Full canonical kill: trip + cleanup, one call."""
+    return finish_kill(panel, begin_kill(panel))
+
+
+# -- reset -------------------------------------------------------------
+
+def reset_kill(panel) -> dict:
+    """Explicit un-kill, canonical verdict.
+
+    ``{"reset": bool, "errors": [(label, detail)]}``.  An
+    explicit-failure return, a raise, or a switch that still
+    reads tripped/unknown afterwards is not a reset: no idle
+    orb, no cleared claim.  (Daemon reset used to ignore an
+    explicit-failure return when the switch read clear; the
+    panel refused.  The panel semantics win.)
+    """
+    errors: list = []
+    try:
+        result = _switch(panel).reset()
+    except Exception as exc:  # noqa: BLE001
+        _note(errors, "kill switch reset", exc)
+        return {"reset": False, "errors": errors}
+    if _explicit_failure(result) or kill_blocked(panel):
+        _note(errors, "kill switch reset", RuntimeError(
+            "kill switch still tripped/unknown after reset"))
+        return {"reset": False, "errors": errors}
+    _set_orb(panel, "IDLE", errors)
+    return {"reset": True, "errors": errors}

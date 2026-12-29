@@ -1,0 +1,845 @@
+"""Licence-clean mechanisms adopted from famous projects (P0).
+
+Mechanisms only, no code copied:
+- Stagehand: observe -> cache -> replay, self-heal exactly once.
+- Snapshot-bound refs: stale ref -> second snapshot -> UNKNOWN
+  needs approval (never act on a stale ref silently).
+- Leon: modes with progressive toolkit disclosure.
+- Pipecat: SmartTurn-style endpointing, barge-in, spoken-only text.
+- OpenClaw patterns: heartbeat, SKILL.md validation, security
+  audit, task ledger.
+- Jan: paste-key fitness scoring, exact-approval binding.
+"""
+from __future__ import annotations
+
+import copy
+import hashlib
+import json
+import math
+import os
+import re
+import threading
+import time
+import uuid
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional
+
+
+# ---------------------------------------------------------- Stagehand
+@dataclass
+class ObservedRoutine:
+    goal_key: str
+    snapshot_fingerprint: str
+    steps: List[dict]
+    successes: int = 0
+    self_heals: int = 0
+
+
+class ObserveCache:
+    """Observe once, cache steps bound to a snapshot fingerprint,
+    replay while the fingerprint matches. On mismatch, self-heal
+    exactly once (re-observe); a second mismatch is a failure."""
+
+    MAX_ENTRIES = 128
+    MAX_STEPS = 1000
+    # Count alone is not a bound: 1000 steps each carrying a
+    # megabyte of text is a gigabyte cache. Total step payload
+    # (bounded walk, no serialisation of untrusted objects)
+    # and nesting are capped too.
+    MAX_STEP_BYTES = 262144
+    MAX_STEP_NODES = 10000
+    MAX_STEP_DEPTH = 32
+
+    def __init__(self) -> None:
+        self._cache: Dict[str, ObservedRoutine] = {}
+        self._lock = threading.Lock()
+        # Goals with a replay in flight: a second concurrent
+        # replay of the same routine must not execute the same
+        # steps twice (duplicate side effects) or spend the
+        # self-heal budget twice.
+        self._inflight: set = set()
+
+    @staticmethod
+    def fingerprint(snapshot_text: str) -> str:
+        # Whole snapshot, token-streamed: truncating at 200k
+        # made snapshots differing only in the tail collide,
+        # so stale steps replayed against a changed page.
+        digest = hashlib.sha256()
+        if isinstance(snapshot_text, str):
+            first = True
+            for token in snapshot_text.lower().split():
+                if not first:
+                    digest.update(b" ")
+                first = False
+                digest.update(token.encode())
+        return digest.hexdigest()[:16]
+
+    @staticmethod
+    def _goal_key(goal) -> str:
+        key = goal.lower().strip() if isinstance(goal, str) else ""
+        if len(key) > 400:
+            # Truncated keys collided distinct long goals.
+            key = key[:368] + ":" + hashlib.sha256(
+                key.encode()).hexdigest()[:31]
+        return key
+
+    @classmethod
+    def _steps_within_bounds(cls, steps) -> bool:
+        """Bounded payload walk: total string/bytes/key size,
+        node count and depth. Cycles and absurd nesting are
+        refused, never recursed into."""
+        total = 0
+        nodes = 0
+        stack = [(step, 0) for step in steps]
+        seen = set()
+        while stack:
+            value, depth = stack.pop()
+            nodes += 1
+            if nodes > cls.MAX_STEP_NODES \
+                    or depth > cls.MAX_STEP_DEPTH:
+                return False
+            if isinstance(value, (str, bytes, bytearray)):
+                total += len(value)
+                if total > cls.MAX_STEP_BYTES:
+                    return False
+            elif isinstance(value, dict):
+                if id(value) in seen:
+                    return False
+                seen.add(id(value))
+                for key, item in value.items():
+                    if isinstance(key, (str, bytes)):
+                        total += len(key)
+                        if total > cls.MAX_STEP_BYTES:
+                            return False
+                    stack.append((item, depth + 1))
+            elif isinstance(value, (list, tuple, set, frozenset)):
+                if id(value) in seen:
+                    return False
+                seen.add(id(value))
+                stack.extend((item, depth + 1) for item in value)
+        return True
+
+    def observe(self, goal: str, snapshot_text: str,
+                steps: List[dict]) -> ObservedRoutine:
+        goal_key = self._goal_key(goal)
+        raw_steps = list(steps) if isinstance(
+            steps, (list, tuple)) else []
+        # Over-cap or non-dict steps dropped silently cached a
+        # partial routine that replayed as complete.
+        clean_steps = [copy.deepcopy(step) for step in raw_steps
+                       if isinstance(step, dict)] \
+            if len(raw_steps) <= self.MAX_STEPS and all(
+                isinstance(step, dict) for step in raw_steps) \
+            and self._steps_within_bounds(raw_steps) \
+            else []
+        if not goal_key or not clean_steps or not isinstance(
+                snapshot_text, str) or not snapshot_text.strip():
+            # Empty goal/snapshot/steps is not a replayable routine;
+            # it also evicts any stale routine for that goal.
+            with self._lock:
+                self._cache.pop(goal_key, None)
+            return ObservedRoutine(goal_key, "", [])
+        routine = ObservedRoutine(
+            goal_key, self.fingerprint(snapshot_text), clean_steps)
+        with self._lock:
+            if goal_key in self._inflight:
+                # Replacing the routine mid-replay orphans the
+                # running execution (its heal/success writes
+                # land on a routine no longer cached). Refuse
+                # to cache; caller re-observes after replay.
+                return ObservedRoutine(goal_key, "", [])
+            # LRU bound: one entry per distinct goal forever
+            # is unbounded growth in a long-lived daemon.
+            self._cache.pop(routine.goal_key, None)
+            self._cache[routine.goal_key] = routine
+            while len(self._cache) > self.MAX_ENTRIES:
+                self._cache.pop(next(iter(self._cache)))
+        # A copy: caller mutation of the returned routine
+        # must not rewrite the cached steps/fingerprint.
+        return copy.deepcopy(routine)
+
+    @staticmethod
+    def _result_ok(result: dict) -> bool:
+        # ok=True beside verified=False / status failed /
+        # truncated / an error is a contradictory verdict,
+        # not a successful replay.
+        if result.get("ok") is not True:
+            return False
+        if any(key in result and result[key] is not True
+               for key in ("success", "verified", "approved",
+                           "completed", "succeeded", "done")):
+            return False
+        if any(result.get(key) not in (None, "", False, [], {})
+               for key in ("failed", "failure", "blocked", "partial",
+                           "truncated", "timed_out", "timeout",
+                           "cancelled", "canceled", "denied",
+                           "incomplete")):
+            return False
+        if any(str(result.get(key) or "").strip().lower().replace(
+                "-", "_").replace(" ", "_") in (
+                "failed", "failure", "error", "timeout", "timed_out",
+                "partial", "unknown", "incomplete", "blocked",
+                "denied", "cancelled", "canceled", "missing",
+                "offline", "not_found", "stale", "expired",
+                "invalid", "crashed", "gone", "absent",
+                "unreachable", "disconnected", "forbidden",
+                "unauthorized", "corrupt", "broken")
+               for key in ("status", "state", "result", "outcome")):
+            return False
+        return not result.get("error") and \
+            not result.get("errors")
+
+    @staticmethod
+    def _safe_result(result: dict) -> dict:
+        try:
+            from friday.secrets_text import redact_obj
+            safe = redact_obj(dict(list(result.items())[:100]))
+            if not isinstance(safe, dict):
+                safe = {}
+        except Exception:  # noqa: BLE001 - withhold raw
+            safe = {}
+        status = result.get("status")
+        if isinstance(status, str) and status.strip():
+            # Explicit executor verdict stays visible beside the
+            # replay label instead of being overwritten by it.
+            safe["executor_status"] = status.strip().lower()[:50]
+        return safe
+
+    @staticmethod
+    def _execute(execute, steps) -> dict:
+        try:
+            result = execute([copy.deepcopy(step) for step in steps
+                              if isinstance(step, dict)])
+        except Exception as exc:  # noqa: BLE001 - executor is untrusted
+            return {"ok": False,
+                    "detail": f"executor failed: {type(exc).__name__}"}
+        return result if isinstance(result, dict) else {
+            "ok": False, "detail": "executor malformed"}
+
+    def replay(self, goal: str, snapshot_text: str, *,
+               execute: Callable[[List[dict]], dict],
+               reobserve: Optional[Callable[[], Any]] = None
+               ) -> dict:
+        key = self._goal_key(goal)
+        with self._lock:
+            routine = self._cache.pop(key, None)
+            if routine is not None:
+                self._cache[key] = routine  # LRU touch
+            if routine is None or not key or not isinstance(
+                    snapshot_text, str) \
+                    or not snapshot_text.strip() \
+                    or not routine.steps:
+                return {"status": "cache_miss", "ok": False,
+                        "detail": "observe first; nothing cached"}
+            if key in self._inflight:
+                # Same routine already executing: running it
+                # again duplicates side effects. Honest refusal,
+                # never a queued second execution.
+                return {"status": "replay_in_progress",
+                        "ok": False,
+                        "detail": "replay already in progress "
+                                  "for this goal; not executed "
+                                  "twice"}
+            self._inflight.add(key)
+            # Snapshot under the lock: heal/success bookkeeping
+            # below mutates only through the lock, and the
+            # executor never sees the cached objects.
+            fingerprint = routine.snapshot_fingerprint
+            steps_snapshot = copy.deepcopy(routine.steps)
+        try:
+            return self._replay_claimed(
+                key, routine, fingerprint, steps_snapshot,
+                snapshot_text, execute=execute,
+                reobserve=reobserve)
+        finally:
+            with self._lock:
+                self._inflight.discard(key)
+
+    def _note_success(self, routine) -> None:
+        with self._lock:
+            if self._cache.get(routine.goal_key) is routine:
+                routine.successes = routine.successes + 1 \
+                    if isinstance(routine.successes, int) \
+                    and not isinstance(routine.successes, bool) \
+                    and routine.successes >= 0 else 1
+
+    def _replay_claimed(self, key, routine, fingerprint,
+                        steps_snapshot, snapshot_text, *,
+                        execute, reobserve) -> dict:
+        if self.fingerprint(snapshot_text) == fingerprint:
+            result = self._execute(execute, steps_snapshot)
+            if self._result_ok(result):
+                self._note_success(routine)
+            # Executor cannot relabel a replay as done/verified,
+            # and its payload text is redacted before returning.
+            return {**self._safe_result(result),
+                    "status": "replayed",
+                    "ok": self._result_ok(result)}
+        # Claim the single self-heal atomically before any
+        # re-observe work, so concurrent stale replays cannot
+        # each spend it.
+        with self._lock:
+            heals = routine.self_heals if isinstance(
+                routine.self_heals, int) \
+                and not isinstance(routine.self_heals, bool) \
+                and routine.self_heals >= 0 else 1
+            if heals >= 1 or reobserve is None:
+                routine.self_heals = heals
+                return {"status": "stale", "ok": False,
+                        "detail": "snapshot changed and "
+                                  "self-heal budget (once) is "
+                                  "spent; re-observe with "
+                                  "approval"}
+            routine.self_heals = heals + 1
+        try:
+            fresh_snapshot, fresh_steps = reobserve()
+        except Exception as exc:  # noqa: BLE001
+            return {"status": "stale", "ok": False,
+                    "detail": f"re-observe failed: "
+                              f"{type(exc).__name__}"}
+        _fresh = list(fresh_steps) if isinstance(
+            fresh_steps, (list, tuple)) else []
+        clean = [copy.deepcopy(step) for step in _fresh] \
+            if len(_fresh) <= self.MAX_STEPS and all(
+                isinstance(step, dict) for step in _fresh) \
+            and self._steps_within_bounds(_fresh) else []
+        if not clean or not isinstance(
+                fresh_snapshot, str) \
+                or not fresh_snapshot.strip():
+            return {"status": "stale", "ok": False,
+                    "detail": "re-observe produced no usable "
+                              "routine"}
+        with self._lock:
+            if self._cache.get(key) is routine:
+                routine.snapshot_fingerprint = \
+                    self.fingerprint(fresh_snapshot)
+                routine.steps = copy.deepcopy(clean)
+        result = self._execute(execute, clean)
+        if self._result_ok(result):
+            self._note_success(routine)
+        return {**self._safe_result(result),
+                "status": "self_healed_once",
+                "ok": self._result_ok(result)}
+
+
+# ------------------------------------------------ snapshot-bound refs
+
+
+# ---------------------------------------------------------- Leon modes
+MODES = {
+    "companion": {"tools": ["answer", "memory", "voice"],
+                  "detail": "chat + memory only"},
+    "operator": {"tools": ["answer", "memory", "voice", "browser",
+                           "desktop", "scheduler", "credentials"],
+                 "detail": "acts on the PC under toggles"},
+    "developer": {"tools": ["answer", "memory", "voice", "browser",
+                            "desktop", "scheduler", "credentials",
+                            "repair", "benchmarks", "skills"],
+                  "detail": "operator plus self-repair/benchmarks"},
+}
+
+
+def toolkit_for(mode: str, *, toggles: Optional[dict] = None) -> dict:
+    """Progressive disclosure: tools appear by mode, and toggle-off
+    tools are hidden rather than erroring later."""
+    if not isinstance(mode, str) or mode not in MODES:
+        mode = "companion"
+    spec = MODES[mode]
+    tools = list(spec["tools"])
+    if toggles is not None:
+        # Unknown/malformed toggles hide toggle-gated tools; only an
+        # explicit True enables them. toggles=None means "no toggle
+        # information requested" (mode disclosure only).
+        mapping = {"browser": "browser", "desktop": "system_control",
+                   "voice": "voice_listening",
+                   "scheduler": "system_control"}
+        safe_toggles = toggles if isinstance(toggles, dict) else {}
+        tools = [t for t in tools
+                 if mapping.get(t) is None
+                 or safe_toggles.get(mapping[t]) is True]
+    return {"mode": mode,
+            "tools": tools, "detail": spec["detail"],
+            "all_modes": sorted(MODES)}
+
+
+# ---------------------------------------------------------- Pipecat
+
+
+def spoken_only(text: str, max_chars: int = 600) -> str:
+    """Text safe to speak: no markdown, code, URLs or tables."""
+    if isinstance(max_chars, bool) or not isinstance(max_chars, int) \
+            or not 0 < max_chars <= 10000:
+        max_chars = 600
+    source = text[:20000] if isinstance(text, str) else ""
+    try:
+        from friday.secrets_text import redact as _redact
+        source = _redact(source)
+    except Exception:  # noqa: BLE001 - never speak unredacted
+        return ""
+    out = re.sub(r"```.*?```", " (code omitted) ", source,
+                 flags=re.S)
+    out = re.sub(r"https?://\S+", "a link", out)
+    out = re.sub(r"[#*_`>|]", "", out)
+    out = re.sub(r"\s+", " ", out).strip()
+    return out[:max_chars]
+
+
+class BargeIn:
+    """Speaking state that user speech interrupts immediately."""
+
+    def __init__(self) -> None:
+        self.speaking = False
+        self.interrupted = 0
+
+    def start_speaking(self) -> None:
+        self.speaking = True
+
+    def user_speech(self) -> bool:
+        if self.speaking:
+            self.speaking = False
+            self.interrupted += 1
+            return True
+        return False
+
+    def finish(self) -> None:
+        self.speaking = False
+
+
+# ---------------------------------------------------------- OpenClaw
+class Heartbeat:
+    """Periodic liveness + due-work tick, kill-aware."""
+
+    def __init__(self, tick: Callable[[], dict], *,
+                 interval_s: float = 60.0, kill=None) -> None:
+        self._tick = tick
+        from friday.polling import bounded_seconds
+        self.interval_s = max(0.05, bounded_seconds(
+            interval_s, default=60.0, maximum=86400.0) or 60.0)
+        self.kill = kill
+        self.beats = 0
+        self.last: dict = {}
+        self.last_error = ""
+        self._stop = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+
+    def beat(self) -> dict:
+        # Canonical strict reading: unknown kill state
+        # ("false"/1/raising) fails closed; unwired clear.
+        from friday.kill_control import kill_value_blocked
+        if kill_value_blocked(self.kill):
+            self.last = {"status": "killed"}
+            return self.last
+        self.beats += 1
+        try:
+            tick_result = self._tick()
+        except Exception as exc:
+            from friday.exc_note import exc_note
+            self.last_error = f"heartbeat tick failed: {exc_note(exc)}"
+            self.last = {"status": "error", "error": self.last_error}
+            raise
+        if not isinstance(tick_result, dict):
+            tick_result = {}
+        # An explicit tick failure verdict is not liveness ok,
+        # and tick payload text is redacted before it is kept
+        # in status surfaces. Contradictory forms count:
+        # ok="false", verified=False, status timeout/unknown,
+        # truncated, or a non-empty error beside ok.
+        tick_failed = any(
+            key in tick_result and tick_result[key] is not True
+            for key in ("ok", "success", "verified", "approved",
+                        "completed", "succeeded", "done")) or \
+            any(tick_result.get(key) not in (None, "", False, [], {})
+                for key in ("failed", "failure", "blocked", "partial",
+                            "truncated", "timed_out", "timeout",
+                            "cancelled", "canceled", "denied",
+                            "incomplete")) or \
+            str(tick_result.get("status") or "").strip().lower(
+                ).replace("-", "_").replace(" ", "_") \
+            in ("error", "failed", "failure", "timeout",
+                "timed_out", "partial", "unknown", "incomplete",
+                "blocked", "denied", "cancelled", "canceled",
+                "missing", "offline", "not_found", "stale",
+                "expired", "invalid", "crashed", "gone",
+                "absent", "unreachable", "disconnected",
+                "forbidden", "unauthorized", "corrupt",
+                "broken") or \
+            bool(tick_result.get("error")) or \
+            bool(tick_result.get("errors"))
+        try:
+            from friday.secrets_text import redact_obj
+            safe_tick = redact_obj(
+                dict(list(tick_result.items())[:100]))
+            if not isinstance(safe_tick, dict):
+                safe_tick = {}
+        except Exception:  # noqa: BLE001 - withhold raw
+            safe_tick = {}
+        self.last = {**safe_tick,
+                     "status": "error" if tick_failed else "ok",
+                     "beat": self.beats, "ts": time.time()}
+        return self.last
+
+    def start(self) -> bool:
+        if self._thread and self._thread.is_alive():
+            if not self._stop.is_set():
+                return True
+            # Stop-then-start while a tick is in flight used
+            # to no-op here, then the old thread exited on the
+            # stop flag: the restart was silently lost. Wait
+            # for the old thread, then start a fresh one.
+            self._thread.join(timeout=2.0)
+            if self._thread.is_alive():
+                self.last_error = (
+                    "previous heartbeat thread still stopping")
+                return False
+        stop = self._stop = threading.Event()
+
+        def run():
+            while not stop.wait(self.interval_s):
+                try:
+                    self.beat()
+                    self.last_error = ""
+                except Exception as exc:  # noqa: BLE001
+                    # A throwing tick must not kill the
+                    # heartbeat thread silently forever.
+                    from friday.exc_note import exc_note
+                    self.last_error = (
+                        f"heartbeat tick failed: {exc_note(exc)}")
+                    self.last = {"status": "error",
+                                 "error": self.last_error}
+        self._thread = threading.Thread(target=run, daemon=True,
+                                        name="jarvis-heartbeat")
+        self._thread.start()
+        return True
+
+    def stop(self, timeout: float = 2.0) -> bool:
+        self._stop.set()
+        if self._thread is not None:
+            from friday.polling import bounded_seconds
+            self._thread.join(timeout=bounded_seconds(
+                timeout, default=2.0, maximum=3600.0))
+            return not self._thread.is_alive()
+        return True
+
+    def status(self) -> dict:
+        return {"beats": self.beats, "last": self.last,
+                "last_error": self.last_error,
+                "running": bool(self._thread
+                                and self._thread.is_alive())}
+
+
+def security_audit(*, settings: dict, toggles: dict,
+                   providers: List[dict]) -> dict:
+    """Static audit of the live configuration (no secrets read)."""
+    findings = []
+    if not isinstance(settings, dict):
+        findings.append("settings malformed: audit incomplete")
+        settings = {}
+    if not isinstance(toggles, dict):
+        findings.append("toggles malformed: audit incomplete")
+        toggles = {}
+    if not isinstance(providers, list):
+        findings.append("providers malformed: audit incomplete")
+        providers = []
+    elif len(providers) > 100:
+        findings.append("provider list too large to audit fully")
+    if settings.get("router.allow_personal_nvidia") is True:
+        findings.append("NVIDIA personal toggle present: it is "
+                        "hard-blocked and ignored; remove it")
+    for provider in providers[:100]:
+        if not isinstance(provider, dict):
+            findings.append("malformed provider entry in audit")
+            continue
+        provider_id = str(provider.get("id", "")).lower()
+        if "nvidia" in provider_id and \
+                str(provider.get("privacy") or "").lower() != "public_only":
+            findings.append("NVIDIA privacy must stay public_only")
+        if "groq" in provider_id:
+            findings.append("Groq provider present: forbidden")
+    # A malformed payments toggle is unknown, not off: audit it.
+    if toggles.get("shopping_payments") not in (False, None) and \
+            settings.get(
+            "payments.exact_approval") is not True:
+        findings.append("payments without exact approval")
+    return {"ok": not findings, "findings": findings,
+            "checked": ["nvidia_personal_hard_block", "no_groq",
+                        "payments_exact_approval"]}
+
+
+def _redact_text(text: str) -> str:
+    try:
+        from friday.secrets_text import redact
+        raw = text if isinstance(text, str) else str(text or "")
+        return redact(raw[:20000])
+    except Exception as exc:  # noqa: BLE001 - never leak raw
+        # Redactor failure is unknown, not clean: returning the
+        # raw text would write unredacted secrets to the ledger.
+        return f"[redaction failed: {type(exc).__name__}]"
+
+
+def _strict_ledger_loads(text: str):
+    """Duplicate JSON keys refused (see repair AuditTrail)."""
+    def _no_dupes(pairs):
+        obj = {}
+        for key, value in pairs:
+            if key in obj:
+                raise ValueError(f"duplicate JSON key: {key}")
+            obj[key] = value
+        return obj
+    return json.loads(text, object_pairs_hook=_no_dupes)
+
+
+class TaskLedger:
+    """Append-only task ledger (JSONL) with hash chaining."""
+
+    def __init__(self, path: Path) -> None:
+        self.path = Path(path)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.Lock()
+
+    def _recover_torn_tail(self) -> str:
+        """Recover a crash-torn final line; return append prefix.
+
+        A final line with no terminating newline was never
+        committed: if it still parses as a complete entry the
+        newline alone was lost (prefix one, never concatenate
+        two entries into one corrupt line); if it does not
+        parse it is a torn write and is truncated back to the
+        last committed line, so one crash does not brick the
+        ledger forever. A newline-terminated corrupt line is
+        committed corruption and is left for record() to
+        refuse. Caller holds the lock."""
+        try:
+            size = self.path.stat().st_size
+        except OSError:
+            return ""
+        if size == 0:
+            return ""
+        with self.path.open("rb+") as fh:
+            fh.seek(size - 1)
+            if fh.read(1) in (b"\n", b"\r"):
+                return ""
+            # Bounded tail scan for the last terminator.
+            window = min(size, 1024 * 1024)
+            fh.seek(size - window)
+            raw = fh.read(window)
+            cut = max(raw.rfind(b"\n"), raw.rfind(b"\r"))
+            tail = raw[cut + 1:]
+            if cut < 0 and window < size:
+                # No terminator in the last megabyte: the tail
+                # is not a plausible single entry; refuse to
+                # guess where the torn write began.
+                raise ValueError(
+                    "task ledger tail is corrupt; refusing "
+                    "to append")
+            try:
+                parsed = _strict_ledger_loads(
+                    tail.decode("utf-8"))
+            except (ValueError, UnicodeDecodeError):
+                parsed = None
+            if isinstance(parsed, dict) and parsed.get("hash"):
+                return "\n"
+            fh.truncate(size - len(tail))
+            fh.flush()
+            os.fsync(fh.fileno())
+            return ""
+
+    def record(self, task_id: str, status: str,
+               detail: str = "") -> dict:
+        if self.path.is_symlink() or (
+                self.path.exists() and self.path.is_file()
+                and self.path.stat().st_nlink > 1):
+            raise ValueError(
+                "task ledger path is linked; refusing to "
+                "append through a link")
+        with self._lock:
+            prefix = self._recover_torn_tail() \
+                if self.path.is_file() else ""
+            prev = ""
+            if self.path.is_file():
+                # Tail only: re-reading the whole ledger on every
+                # append is O(n^2) over the ledger's life.
+                from friday.bounded_io import tail_lines
+                # Blank trailing lines must not reset the
+                # chain to genesis (repair audit fixed this;
+                # the ledger had the same hole).
+                lines = [ln for ln in tail_lines(self.path, 100)
+                         if ln.strip()]
+                if lines:
+                    try:
+                        prev = _strict_ledger_loads(lines[-1]).get("hash", "")
+                    except (ValueError, AttributeError):
+                        prev = None
+                    if not isinstance(prev, str) or not prev:
+                        # A corrupt tail must not reset the chain
+                        # to genesis and read as a fresh ledger.
+                        raise ValueError(
+                            "task ledger tail is corrupt; refusing "
+                            "to append")
+            def _bounded_label(value, limit):
+                # Overlong labels hash-suffix instead of truncating
+                # into an alias of a different task/status.
+                text = _redact_text(str(value))
+                if len(text) <= limit:
+                    return text
+                digest = hashlib.sha256(
+                    text.encode("utf-8")).hexdigest()[:31]
+                return text[:limit - 32] + ":" + digest
+            detail_text = _redact_text(detail)
+            if len(detail_text) > 500:
+                detail_text = detail_text[:486] + "...[truncated]"
+            entry = {"id": uuid.uuid4().hex[:12],
+                     "task": _bounded_label(task_id, 200),
+                     "status": _bounded_label(status, 50),
+                     "detail": detail_text,
+                     "ts": time.time(), "prev": prev}
+            entry["hash"] = hashlib.sha256(json.dumps(
+                entry, sort_keys=True).encode()).hexdigest()[:16]
+            with self.path.open("a", encoding="utf-8") as fh:
+                fh.write(prefix + json.dumps(entry) + "\n")
+                fh.flush()
+                # Durable before record() returns: a crash
+                # after a reported append must not lose it
+                # (or leave the torn tail recovery above to
+                # guess whether it committed).
+                os.fsync(fh.fileno())
+            return entry
+
+    def entries(self, limit: int = 50) -> List[dict]:
+        if not self.path.is_file():
+            return []
+        from friday.bounded_io import tail_lines
+        if isinstance(limit, bool) or not isinstance(limit, int):
+            limit = 50
+        limit = max(0, min(limit, 1000))
+        lines = [ln for ln in tail_lines(
+            self.path, limit,
+            max_bytes=max(65536, limit * 4096)) if ln.strip()]
+        entries = []
+        for line in lines:
+            try:
+                parsed = _strict_ledger_loads(line)
+            except ValueError:
+                # Corrupt lines are observable, never silently
+                # dropped into a clean-looking ledger.
+                entries.append({"event": "corrupt_line",
+                                "status": "corrupt"})
+                continue
+            if isinstance(parsed, dict):
+                entries.append(parsed)
+            else:
+                entries.append({"event": "corrupt_line",
+                                "status": "corrupt"})
+        return entries
+
+    def verify(self) -> bool:
+        # Streamed line by line: verifying the chain inherently
+        # visits every entry, but never materialises the file.
+        from friday.bounded_io import iter_lines_capped
+        prev = ""
+        if not self.path.exists() and not self.path.is_symlink():
+            return True
+        if not self.path.is_file() or self.path.is_symlink():
+            # A directory/broken link is not an empty ledger.
+            return False
+        for line in iter_lines_capped(self.path):
+            if not line.strip():
+                continue
+            try:
+                entry = _strict_ledger_loads(line)
+            except ValueError:
+                return False
+            if not isinstance(entry, dict) or \
+                    entry.get("prev") != prev:
+                return False
+            check = dict(entry)
+            digest = check.pop("hash", None)
+            if not isinstance(digest, str) or not digest:
+                return False
+            if hashlib.sha256(json.dumps(
+                    check, sort_keys=True).encode()
+            ).hexdigest()[:16] != digest:
+                return False
+            prev = digest
+        return True
+
+
+# ---------------------------------------------------------- Jan
+
+
+def exact_approval_binding(action: str, amount: Optional[float],
+                           target: str = "", *, toggle: str = "",
+                           task_id: str = "",
+                           approval_id: str = "",
+                           expires_at=None,
+                           created_at=None) -> str:
+    """Approval binds to the exact action+amount+target; any
+    change invalidates it (Jan exact-approval pattern).
+
+    With the identity fields supplied (crazy129) the binding
+    also covers toggle, task, approval id and its lifetime:
+    mutating any of them after creation -- retargeting the
+    standing rule to another toggle, pointing the approval
+    at another task, extending its expiry, or transplanting
+    the binding onto a fresh approval id for a replay --
+    invalidates it.  The bare three-field form is unchanged
+    for legacy callers; the panel upgrades it at add time."""
+    try:
+        amount_value = float(amount) if amount is not None else None
+    except (TypeError, ValueError, OverflowError):
+        amount_value = float("nan")
+    if amount is not None and (isinstance(amount, bool) or not
+                               isinstance(amount, (int, float)) or
+                               amount_value is None or not
+                               math.isfinite(amount_value)
+                               or amount_value < 0):
+        # Distinct invalid amounts must not share a binding:
+        # hash the FULL repr, never a truncated prefix whose
+        # differing suffix would collide.
+        try:
+            amount_text = repr(amount)
+        except Exception:  # noqa: BLE001 - unrepr-able amount
+            amount_text = "<unrepr-able>"
+        amount_repr = "invalid:" + hashlib.sha256(
+            f"{type(amount).__name__}:{amount_text}".encode(
+                "utf-8", "surrogatepass")).hexdigest()
+    elif amount is None:
+        amount_repr = None
+    else:
+        amount_repr = repr(amount_value)
+    # Bind to the FULL action/target: truncating first would let a
+    # changed suffix ride on an approval for a different action.
+    # Non-str action/target binds to type + full repr, so two
+    # distinct dicts cannot share one approval.
+    def _bind_text(value):
+        if isinstance(value, str):
+            return value
+        try:
+            return "\x00non-str:" + type(value).__name__ \
+                + ":" + repr(value)
+        except Exception:  # noqa: BLE001
+            return "\x00non-str:" + type(value).__name__
+    action_text = _bind_text(action)
+    target_text = _bind_text(target)
+    parts = [hashlib.sha256(action_text.encode(
+                 "utf-8", "surrogatepass")).hexdigest(),
+             amount_repr,
+             hashlib.sha256(target_text.encode(
+                 "utf-8", "surrogatepass")).hexdigest()]
+    if toggle or task_id or approval_id \
+            or expires_at is not None or created_at is not None:
+        def _stamp(value):
+            # Exact float repr: a nudged expiry is a
+            # different approval lifetime.
+            if isinstance(value, bool) or not isinstance(
+                    value, (int, float)):
+                return _bind_text(value)
+            return repr(float(value))
+        for value in (toggle, task_id, approval_id):
+            parts.append(hashlib.sha256(
+                _bind_text(value).encode(
+                    "utf-8", "surrogatepass")).hexdigest())
+        parts.append(_stamp(expires_at))
+        parts.append(_stamp(created_at))
+    payload = json.dumps(parts, separators=(",", ":"))
+    return hashlib.sha256(payload.encode()).hexdigest()[:16]
