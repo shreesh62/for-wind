@@ -270,11 +270,22 @@ def test_poller_delays_are_bounded_and_fetches_time_out():
     poller = seg("/* poller:start */", "/* poller:end */")
     assert "_boundDelay" in poller
     api = seg("async function api(", "let profile")
-    assert "AbortSignal.timeout" in api
-    assert "timeoutMs" in api
-    # Poll GETs pass a timeout so a hung request cannot stall a
-    # single-flight poller forever. (24: panelui39 candidates.)
-    assert SCRIPT.count("timeoutMs:") == 24
+    # Timeouts are validated/bounded before use and combined
+    # with any caller signal (run38 audit); a raw
+    # AbortSignal.timeout(timeoutMs) coercion is not used.
+    assert "boundedTimeoutMs" in api
+    assert "AbortController" in api
+    assert "AbortSignal.timeout(" not in api
+    # Poll/read GETs pass a timeout so a hung request cannot
+    # stall a single-flight poller (or busy-guarded read)
+    # forever. 29 = 24 panelui39 + memory-brain export (60s,
+    # residuals-b; the run38 25th) + wizard setup summary +
+    # profile export + profile backup reads (run38 audit) +
+    # memory-brain import (120s, suite31; the one idempotent
+    # write, reconciled with run38's unbounded-writes rule).
+    assert SCRIPT.count("timeoutMs:") == 29
+    assert 'api("/api/panel/memory-brain/export"' in SCRIPT
+    assert "{timeoutMs: 60000}" in SCRIPT
 
 
 # ------------------------------------------------ malformed payloads

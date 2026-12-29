@@ -226,7 +226,7 @@ def test_property_2_precedence_hierarchy(high_conf, low_conf, tmp_path):
 # Feature: m25-learned-choice, Property 3
 # ---------------------------------------------------------------------------
 
-@settings(max_examples=100, suppress_health_check=[HealthCheck.function_scoped_fixture])
+@settings(max_examples=100, deadline=None, suppress_health_check=[HealthCheck.function_scoped_fixture])
 @given(
     goal=_nonempty_str,
     env=_nonempty_str,

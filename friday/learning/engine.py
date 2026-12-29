@@ -254,7 +254,18 @@ class LearningEngine:
         derived only from ``competence.updated`` evidence recorded via :meth:`_record_competence`.
         """
 
-        history = self._competence_history.get(key)
+        # Stored keys are cleaned identities (secret-shaped or
+        # overlong parts hashed by the event handler); clean the
+        # lookup key the same way or a secret-shaped environment
+        # name would record evidence improvement() can never find.
+        # _clean_id itself never raises (non-str -> ""); a
+        # malformed key shape is simply unseen, never a crash
+        # and never a two-character string aliasing a real key.
+        if not isinstance(key, (tuple, list)) or len(key) != 2:
+            return 0.0
+        clean_key = (_clean_id(key[0], 256),
+                     _clean_id(key[1], 256))
+        history = self._competence_history.get(clean_key)
         if not history or len(history) != 2:
             return 0.0
         first = _strict_number(history[0])

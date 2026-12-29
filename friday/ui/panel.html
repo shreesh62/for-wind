@@ -889,40 +889,101 @@ function announce(msg, assertive) {
 async function api(path, opts = {}) {
   const {timeoutMs, ...rest} = opts;
   // Poll/read GETs pass timeoutMs so a hung request cannot stall
-  // a single-flight poller (or a busy-guarded action) forever.
-  // Long actions (command, doctor, escalation) pass none.
-  const signal = timeoutMs && typeof AbortSignal !== "undefined"
-      && AbortSignal.timeout ? AbortSignal.timeout(timeoutMs)
-    : rest.signal;
-  const r = await fetch(path, {headers: {"Content-Type": "application/json",
-    ...(key ? {"X-API-Key": key} : {})}, ...rest,
-    ...(signal ? {signal} : {})});
-  if (!r.ok) {
-    let detail = "";
-    try { detail = (await r.json()).detail || ""; } catch (e) {}
-    // Structured detail (validation list, typed dict) carries
-    // the real reason in msg/message: surface it, never
-    // "[object Object]".
-    if (Array.isArray(detail))
-      detail = detail.map(d => d && typeof d === "object"
-        ? (d.msg || d.message || "") : String(d ?? ""))
-        .filter(Boolean).join("; ");
-    else if (detail && typeof detail === "object")
-      detail = detail.message || detail.detail || "";
-    if (typeof detail !== "string") detail = "";
-    const err = new Error(detail || (path + " -> " + r.status));
-    err.status = r.status;
-    throw err;
+  // a single-flight poller (or a busy-guarded read) forever.
+  // Long actions (command, doctor, escalation) and ordinary
+  // writes pass none: aborting them client-side would leave an
+  // unknown outcome and invite a duplicate retry.  The one
+  // write exception is memory-brain import, whose server-side
+  // duplicate/core/graph gates make re-importing the same
+  // snapshot idempotent; its timeout still reports the outcome
+  // as unknown rather than claiming nothing was imported.
+  // A corrupt timeout (NaN, negative, string, Infinity) must
+  // never reach AbortSignal.timeout, where WebIDL coercion can
+  // turn it into an immediate or near-infinite wait: only a
+  // finite positive number counts, bounded to [250ms, 120s].
+  // A caller signal and the timeout both apply; neither may
+  // silently replace the other.
+  const boundedTimeoutMs = typeof timeoutMs === "number"
+      && Number.isFinite(timeoutMs) && timeoutMs > 0
+    ? Math.max(250, Math.min(120000, timeoutMs)) : 0;
+  const callerSignal = rest.signal || null;
+  let controller = null, timer = null, onCallerAbort = null;
+  if ((boundedTimeoutMs || callerSignal)
+      && typeof AbortController !== "undefined") {
+    controller = new AbortController();
+    if (callerSignal && callerSignal.aborted) {
+      controller.abort(callerSignal.reason);
+    } else if (callerSignal
+        && typeof callerSignal.addEventListener === "function") {
+      onCallerAbort = () => controller.abort(callerSignal.reason);
+      callerSignal.addEventListener("abort", onCallerAbort,
+        {once: true});
+    }
+    if (boundedTimeoutMs && !controller.signal.aborted) {
+      timer = setTimeout(() => {
+        const err = new Error("timed out");
+        err.name = "TimeoutError";
+        controller.abort(err);
+      }, boundedTimeoutMs);
+    }
   }
-  // An empty 200 body is a success with no payload, not a parse
-  // failure that looks like the action failed. A non-JSON body
-  // (proxy/error page) stays an honest failure.
-  const text = await r.text();
-  if (!text) return {};
-  try { return JSON.parse(text); } catch (e) {
-    const err = new Error(path + " -> non-JSON response");
-    err.status = r.status;
-    throw err;
+  const signal = controller ? controller.signal : callerSignal;
+  try {
+    const r = await fetch(path,
+      {headers: {"Content-Type": "application/json",
+        ...(key ? {"X-API-Key": key} : {})}, ...rest,
+        ...(signal ? {signal} : {})});
+    if (!r.ok) {
+      let detail = "";
+      try { detail = (await r.json()).detail || ""; } catch (e) {
+        // A timeout while reading the error body is still a
+        // timeout, not a detail-less HTTP failure.
+        if (controller && controller.signal.aborted) throw e;
+      }
+      // Structured detail (validation list, typed dict) carries
+      // the real reason in msg/message: surface it, never
+      // "[object Object]".
+      if (Array.isArray(detail))
+        detail = detail.map(d => d && typeof d === "object"
+          ? (d.msg || d.message || "") : String(d ?? ""))
+          .filter(Boolean).join("; ");
+      else if (detail && typeof detail === "object")
+        detail = detail.message || detail.detail || "";
+      if (typeof detail !== "string") detail = "";
+      const err = new Error(detail || (path + " -> " + r.status));
+      err.status = r.status;
+      throw err;
+    }
+    // An empty 200 body is a success with no payload, not a parse
+    // failure that looks like the action failed. A non-JSON body
+    // (proxy/error page) stays an honest failure.
+    const text = await r.text();
+    if (!text) return {};
+    try { return JSON.parse(text); } catch (e) {
+      if (controller && controller.signal.aborted) throw e;
+      const err = new Error(path + " -> non-JSON response");
+      err.status = r.status;
+      throw err;
+    }
+  } catch (e) {
+    const reason = controller && controller.signal.aborted
+      ? controller.signal.reason : null;
+    if (boundedTimeoutMs && reason && reason.name === "TimeoutError"
+        && !(callerSignal && callerSignal.aborted)) {
+      // Client-side abort does not prove the server stopped:
+      // the outcome is unknown, never a clean failure claim.
+      const err = new Error(path + " timed out after "
+        + boundedTimeoutMs + " ms; outcome unknown");
+      err.code = "timeout";
+      err.timeoutMs = boundedTimeoutMs;
+      throw err;
+    }
+    throw e;
+  } finally {
+    if (timer != null) clearTimeout(timer);
+    if (callerSignal && onCallerAbort
+        && typeof callerSignal.removeEventListener === "function")
+      callerSignal.removeEventListener("abort", onCallerAbort);
   }
 }
 let profile = null, orbState = "unknown", orbVisible = true;
@@ -1893,7 +1954,8 @@ $("memoryImport").onclick = once(async () => {
         || !Array.isArray(snap.items))
       throw new Error("file is not a Jarvis memory export");
     const r = await api("/api/panel/memory-brain/import",
-      {method: "POST", body: JSON.stringify({snapshot: snap})});
+      {method: "POST", timeoutMs: 120000,
+       body: JSON.stringify({snapshot: snap})});
     const imp = r && r.import && typeof r.import === "object"
       ? r.import : {};
     const core = imp.core_blocks && typeof imp.core_blocks === "object"
@@ -1914,8 +1976,21 @@ $("memoryImport").onclick = once(async () => {
       + " duplicate, " + num(graph.edges_refused) + " refused.");
     announce("Memory import finished.");
   } catch (e) {
-    setText(out, "Memory not imported: " + e.message);
-    announce("Memory import failed: " + e.message, true);
+    if (e && e.code === "timeout") {
+      // Client abort does not stop the server import.  The
+      // outcome is unknown, and retrying this same file is
+      // safe: items/core/graph already landed are duplicates,
+      // never doubled.
+      setText(out, "Memory import timed out; outcome unknown. "
+        + "It may still finish on the server. Retrying the "
+        + "same file is safe: anything already imported will "
+        + "be counted as a duplicate, not imported twice.");
+      announce("Memory import timed out; outcome unknown. "
+        + "Retrying the same file is safe.", true);
+    } else {
+      setText(out, "Memory not imported: " + e.message);
+      announce("Memory import failed: " + e.message, true);
+    }
   } });
 
 let sending = false, commandRefreshTimer = null,
@@ -2491,7 +2566,8 @@ async function loadWizardSummary() {
   if (!box) return;
   const gen = _wizardGen;
   try {
-    const {setup} = await api("/api/panel/setup");
+    const {setup} = await api("/api/panel/setup",
+      {timeoutMs: 15000});
     if (gen !== _wizardGen || !wizardOpen()
         || step !== steps.length - 1 || !$("w_summary")) return;
     const items = arr(setup && setup.items);
@@ -3530,7 +3606,8 @@ $("voiceSave").onclick = () => runInto($("voiceOut"), "Save voice",
     return "Voice saved: " + (r.tts.voice || "auto"); });
 $("profileExport").onclick = once(async () => {
   try {
-    const r = await api("/api/panel/profiles/export");
+    const r = await api("/api/panel/profiles/export",
+      {timeoutMs: 60000});
     if (typeof r.content !== "string" || !r.content)
       throw new Error("export response had no profile content");
     $("profileImportText").value = r.content;
@@ -3604,7 +3681,8 @@ $("profileBackup").onclick = once(async () => {
   const out = $("profileBackupOut");
   setText(out, "Preparing backup…");
   try {
-    const r = await api("/api/panel/profiles/backup");
+    const r = await api("/api/panel/profiles/backup",
+      {timeoutMs: 120000});
     if (typeof r.content_base64 !== "string" || !r.content_base64)
       throw new Error("backup response had no archive");
     const bytes = _b64ToBytes(r.content_base64);

@@ -73,10 +73,15 @@ def test_verdict_missing_or_invalid_is_not_a_pass():
 
 @pytest.mark.parametrize("path", sorted(HOLDOUTS))
 def test_panel_first_action_budgets_holdouts(path):
-    entry = bench_panel_path(path, reps=8, batches=8,
+    # 16 batches: budget basis is the least-contended batch p95,
+    # and under full-suite shard load every one of 8 batches can
+    # eat scheduler steal (suite30: 111/107ms vs 100 budget while
+    # isolated p50 is ~5-11ms). More batches, same budget: a
+    # genuinely slow path is slow in all 16.
+    entry = bench_panel_path(path, reps=8, batches=16,
                              phrasings=HOLDOUTS[path])
     assert entry["invalid_samples"] == 0, entry["routes"]
-    assert entry["first_progress"]["n"] == 64
+    assert entry["first_progress"]["n"] == 128
     assert entry["first_progress_verdict"]["ok"], (
         path, entry["first_progress"], FIRST_PROGRESS_BUDGET_MS)
     assert entry["decision_verdict"]["ok"], (

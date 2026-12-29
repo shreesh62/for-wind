@@ -342,12 +342,29 @@ _GENERIC_CLICK_RE = re.compile(
 # (wherever focus is) or types the locative itself never
 # reaches that surface. Language/style locatives ("in
 # caps", "in hindi") and field locatives ("in the search
-# box") are not surfaces to open.
+# box") are not surfaces to open. The same locative shape
+# is also the Marathi/Hinglish form fill ("city madhe
+# Thane liha", crazy170): there the locative names a form
+# field, and a plan that addresses that exact field
+# (click + type with a form:field:<name> expect) does
+# reach it -- it is not typing wherever focus is. Only a
+# known app/container locative still has to be opened:
+# the fill grammar itself excludes those nouns as fields,
+# and a "field" named after an app is the grammar
+# misreading the surface, in any clause of a compound.
+# Field-plausible nouns (code, settings, camera) are not
+# app surfaces here; the executor's field gate owns them.
 _LOCATIVE_EXEMPT = frozenset((
     "caps", "hindi", "english", "marathi", "hinglish",
     "search", "search box", "box", "field", "chat",
     "comment", "reply", "message", "bold", "italics",
     "cursor", "address", "letters", "small", "bar"))
+_LOCATIVE_APP_SURFACES = frozenset((
+    "app", "brave", "browser", "calc", "calculator",
+    "chrome", "discord", "document", "editor", "excel",
+    "explorer", "file", "form", "mspaint", "notepad",
+    "outlook", "page", "powerpoint", "slack", "spotify",
+    "teams", "telegram", "whatsapp", "word"))
 _LOCATIVE_WRITE_RES = (
     re.compile(
         r"^(?:please\s+)?(?:type|write)\s+.+?\s+"
@@ -404,16 +421,22 @@ def _polluted_step_reason(goal: str, steps,
         # field identity (target + form:field expect):
         # the executor resolves that field on screen and
         # fails if it is absent, so it never types
-        # wherever focus happens to be. An app locative
-        # ("notepad madhe hello liha") has no such bound
-        # step and still needs the surface opened.
-        field_bound = any(
-            str(getattr(s, "action", "") or "") == "type"
-            and str(getattr(s, "target", "") or "")
-            .strip().lower() == surface
-            and str(getattr(s, "expect", "") or "")
-            .lower().startswith(f"form:field:{surface}=")
-            for s in steps)
+        # wherever focus happens to be. An app/container
+        # locative ("notepad madhe hello liha") never
+        # counts as a field, even when the fill grammar
+        # misreads it as one; it still needs opening.
+        field_bound = (
+            surface not in _LOCATIVE_APP_SURFACES
+            and any(
+                str(getattr(s, "action", "") or "") == "type"
+                and str(getattr(s, "target", "") or "")
+                .strip().lower() == surface
+                and re.match(
+                    r"form:field(?:_append)?:"
+                    + re.escape(surface) + r"(?:=|$)",
+                    str(getattr(s, "expect", "") or "")
+                    .lower())
+                for s in steps))
         if not opened and not field_bound:
             return (f"write target surface {surface!r} is "
                     "never opened by the plan; not typing "
@@ -455,6 +478,20 @@ def _polluted_step_reason(goal: str, steps,
                                 "swallowed as search query; "
                                 "not acting on a polluted "
                                 "plan")
+        # An app/container name addressed as a form field
+        # ("notepad madhe hello liha" -> form:field:notepad)
+        # is the surface misread as a field, in any clause:
+        # typing there never opens the app. Decline whole
+        # rather than run the rest of a compound.
+        if action == "type" and target in \
+                _LOCATIVE_APP_SURFACES and re.match(
+                    r"form:field(?:_append)?:"
+                    + re.escape(target) + r"(?:=|$)",
+                    str(getattr(step, "expect", "") or "")
+                    .lower()):
+            return (f"write target surface {target!r} is "
+                    "never opened by the plan; not typing "
+                    "wherever focus happens to be")
         if action in ("type", "media"):
             text = str(getattr(step, "text", "") or "")
             if text.strip() in quoted_texts:
