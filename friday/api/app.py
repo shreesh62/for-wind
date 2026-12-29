@@ -322,10 +322,12 @@ def create_jarvis_api(
     async def _guard(request, call_next):
         from fastapi.responses import JSONResponse
 
-        def refuse(detail, status):
+        def refuse(detail, status, close=False):
             return _security_headers(
-                JSONResponse({"detail": detail},
-                             status_code=status),
+                JSONResponse(
+                    {"detail": detail}, status_code=status,
+                    headers=({"Connection": "close"}
+                             if close else None)),
                 request.url.path)
 
         # Host-header / DNS-rebinding: with no API key the only
@@ -380,16 +382,54 @@ def create_jarvis_api(
                        and request.url.path in (
                            _RESTORE_PATH, _MEMORY_IMPORT_PATH)
                        else MAX_BODY_BYTES)
+        _too_large = (
+            "request body too large (1 MB limit)"
+            if _body_limit == MAX_BODY_BYTES else
+            "request body too large (restore limit)")
+        # Refusing an oversized body without consuming it
+        # closes the socket with unread bytes queued: on
+        # Windows that resets the connection while the client
+        # is still sending, so a just-over-limit payload gets
+        # ConnectionResetError instead of the 413 (run44).
+        # Drain-and-discard a bounded amount past the limit
+        # before refusing, so the client finishes sending and
+        # reliably reads the refusal; a body far past the cap
+        # (or trickling past the deadline) is refused at once
+        # with Connection: close, never drained unbounded.
+        _drain_cap = _body_limit + min(_body_limit, 8_000_000)
+
+        async def _drain_body():
+            """Discard the rest of the body; True if fully read."""
+            import asyncio as _asyncio
+            from starlette.requests import ClientDisconnect
+            drained = 0
+
+            async def _consume():
+                nonlocal drained
+                async for chunk in request.stream():
+                    drained += len(chunk)
+                    if drained > _drain_cap:
+                        return False
+                return True
+
+            try:
+                return await _asyncio.wait_for(
+                    _consume(), timeout=10)
+            except (TimeoutError, ClientDisconnect):
+                return False
+
         # ASCII digits only, bounded length: int() on a
         # several-thousand-digit (or unicode-digit) header
         # raised ValueError out of the guard as a 500.
         if length and length.isascii() and length.isdigit() \
                 and (len(length) > 8
                      or int(length) > _body_limit):
-            return refuse(
-                "request body too large (1 MB limit)"
-                if _body_limit == MAX_BODY_BYTES else
-                "request body too large (restore limit)", 413)
+            declared = (int(length) if len(length) <= 8
+                        else None)
+            drained = declared is not None \
+                and declared <= _drain_cap \
+                and await _drain_body()
+            return refuse(_too_large, 413, close=not drained)
         # Stream every body with a hard cap: a chunked upload
         # without Content-Length (any method, GET included)
         # must not be buffered whole before the limit checks.
@@ -403,15 +443,47 @@ def create_jarvis_api(
                 "transfer-encoding")
         chunks, total = [], 0
         if not _no_body:
-            async for chunk in request.stream():
+            import asyncio as _asyncio
+            from starlette.requests import ClientDisconnect
+            _oversized = False
+            _drain_deadline = None
+            _stream = request.stream().__aiter__()
+            while True:
+                try:
+                    if _oversized:
+                        _remaining = (_drain_deadline
+                                      - time.monotonic())
+                        if _remaining <= 0:
+                            return refuse(_too_large, 413,
+                                          close=True)
+                        chunk = await _asyncio.wait_for(
+                            _stream.__anext__(),
+                            timeout=_remaining)
+                    else:
+                        chunk = await _stream.__anext__()
+                except StopAsyncIteration:
+                    break
+                except (TimeoutError, ClientDisconnect):
+                    if not _oversized:
+                        raise
+                    return refuse(_too_large, 413, close=True)
                 total += len(chunk)
                 if total > _body_limit:
-                    return refuse(
-                        "request body too large (1 MB limit)"
-                        if _body_limit == MAX_BODY_BYTES else
-                        "request body too large (restore limit)",
-                        413)
+                    if not _oversized:
+                        # Drop the buffered prefix: the body
+                        # is refused whole, only the drain
+                        # past the limit remains (run44).
+                        _oversized = True
+                        chunks = []
+                        _drain_deadline = (
+                            time.monotonic() + 10)
+                    if total > _drain_cap:
+                        return refuse(_too_large, 413,
+                                      close=True)
+                    continue
                 chunks.append(chunk)
+            if _oversized:
+                return refuse(_too_large, 413)
         body = b"".join(chunks)
         if request.method not in ("GET", "HEAD", "OPTIONS"):
             # Malformed JSON must never execute a no-body

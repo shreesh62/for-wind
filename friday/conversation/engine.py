@@ -913,17 +913,19 @@ class ConversationEngine:
         self.last_error = self.pending_load_error
         logger.warning("conversation %s", self.last_error)
 
-    def _pending_external_change(self, path, data) -> bool:
+    def _pending_external_change(self, path, data):
         """Guard the save against post-load file changes.
 
-        Returns False when the save must not overwrite the
-        file. A file corrupted after load (torn external
-        write, hand edit, sync) is quarantined first, the
-        in-memory clarify kept, then the save proceeds. A
-        valid file written by another process is merged:
-        sessions this process does not hold are adopted
-        instead of being overwritten away. An unchanged
-        or externally deleted file proceeds normally.
+        Returns None when the save must not overwrite the
+        file, "unchanged" when the file on disk is exactly
+        what this process last loaded/saved, and "changed"
+        otherwise (missing, quarantined, or a valid external
+        write that was merged). A file corrupted after load
+        (torn external write, hand edit, sync) is quarantined
+        first, the in-memory clarify kept, then the save
+        proceeds. A valid file written by another process is
+        merged: sessions this process does not hold are
+        adopted instead of being overwritten away.
         """
         import hashlib
         try:
@@ -931,19 +933,20 @@ class ConversationEngine:
                 raise OSError(
                     "pending-conversation.json is a symlink")
             if not path.is_file():
-                return True
+                return "changed"
             from friday.bounded_io import read_bytes_capped
             raw = read_bytes_capped(path, 16777216)
         except FileNotFoundError:
-            return True
+            return "changed"
         except Exception as exc:  # noqa: BLE001
             self._quarantine_pending(
                 path, exc, keep_pending=True)
-            return not self._pending_quarantine_failed
+            return None if self._pending_quarantine_failed \
+                else "changed"
         digest = hashlib.sha256(raw).hexdigest()
         if digest == getattr(self, "_pending_file_hash",
                              None):
-            return True
+            return "unchanged"
         try:
             external = json.loads(raw.decode("utf-8"))
             if not isinstance(external, dict):
@@ -952,7 +955,8 @@ class ConversationEngine:
         except Exception as exc:  # noqa: BLE001
             self._quarantine_pending(
                 path, exc, keep_pending=True)
-            return not self._pending_quarantine_failed
+            return None if self._pending_quarantine_failed \
+                else "changed"
         # Valid external write: adopt unknown sessions
         # (same validation as load) rather than losing
         # another process's clarify to this save.
@@ -1014,8 +1018,8 @@ class ConversationEngine:
                 "overwrite it")
             logger.warning("conversation %s",
                            self.last_error)
-            return False
-        return True
+            return None
+        return "changed"
 
     def _save_pending(self):
         path = self._pending_path()
@@ -1061,7 +1065,9 @@ class ConversationEngine:
             data = {redact_secret_shapes(sess): _entry(pend)
                     for sess, pend in self._pending.items()
                     if pend.kind == "clarify"}
-            if not self._pending_external_change(path, data):
+            file_state = self._pending_external_change(
+                path, data)
+            if file_state is None:
                 return
             # Sessions adopted by the external-change merge
             # land in this same save, not a later one a
@@ -1072,11 +1078,24 @@ class ConversationEngine:
                     data[redact_secret_shapes(sess)] = \
                         _entry(pend)
             text = json.dumps(data)
+            import hashlib
+            digest = hashlib.sha256(
+                text.encode("utf-8")).hexdigest()
+            if file_state == "unchanged" and digest == \
+                    getattr(self, "_pending_file_hash", None):
+                # Identical bytes are already durable on
+                # disk. _remember calls this on every engine
+                # command (status/time/answer included), so
+                # rewriting unchanged clarify state paid two
+                # fsyncs (~16ms measured, suite37) per
+                # command for no state change. The external
+                # check above still ran, so a corrupted,
+                # merged, or deleted file is never skipped:
+                # those report "changed" and write below.
+                return
             from friday.atomic_io import write_text_atomic
             write_text_atomic(path, text)
-            import hashlib
-            self._pending_file_hash = hashlib.sha256(
-                text.encode("utf-8")).hexdigest()
+            self._pending_file_hash = digest
         except Exception as exc:  # noqa: BLE001
             # Clarify state will not survive restart; recorded
             # instead of silently promising continuity.

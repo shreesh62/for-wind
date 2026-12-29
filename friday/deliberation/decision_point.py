@@ -10,7 +10,9 @@ Design invariants:
   ``site_url``, or window title. The ``decision_id`` is a semantic key
   (e.g. ``"default_browser_profile"``, ``"download_directory"``).
 - Frozen (immutable) and JSON-projectable (``to_dict()``).
-- Imports only stdlib + ``friday.events.event.FrozenDict``.
+- Imports only stdlib + ``friday.events.event.FrozenDict`` (the
+  secret-material detector below lazily reuses
+  ``friday.secrets_text.secret_key_by_parts``).
 """
 
 from __future__ import annotations
@@ -18,6 +20,9 @@ from __future__ import annotations
 
 from friday.verdict import is_finite as _is_finite
 
+import hashlib
+import math
+import re
 from dataclasses import dataclass
 from typing import Any, Dict, Tuple
 
@@ -116,6 +121,141 @@ def _clean_metadata(value: Any) -> dict:
     return cleaned
 
 
+# ---------------------------------------------------------------------------
+# Secret-material detection + canonical decision identity.
+#
+# A decision/preference id is an opaque identity key, not prose and
+# not a value.  A secret-shaped id (labelled/token/high-entropy
+# shape) is therefore never stored or emitted raw, but it is also
+# not rejected: it canonicalises to an opaque ``id-sha256:...``
+# form, consistently on every path that keys by it (learn, apply,
+# correct, supersede, explain, resolve/query, DecisionPoint), so
+# the same raw id always finds its own record.  Secret *values*
+# are a different boundary and stay rejected by the resolver.
+# A bare numeric id is not secret material and round-trips as-is
+# (the prose redactor would mask it as card/phone-shaped).
+# Overlong ids canonicalise to "" (rejected by callers), never
+# truncated into an alias of another decision.
+# ---------------------------------------------------------------------------
+
+_SECRET_PREFIXES = ("sk-", "ghp_", "gho_", "glpat-", "xoxb-", "xoxp-", "Bearer ")
+_PEM_MARKERS = ("-----BEGIN",)
+_VAULT_RE = re.compile(r"^vault://")
+
+
+def _shannon_entropy(s: str) -> float:
+    """Compute Shannon entropy (bits per character) for a string."""
+    if not s:
+        return 0.0
+    freq: Dict[str, int] = {}
+    for ch in s:
+        freq[ch] = freq.get(ch, 0) + 1
+    length = len(s)
+    entropy = 0.0
+    for count in freq.values():
+        p = count / length
+        if p > 0:
+            entropy -= p * math.log2(p)
+    return entropy
+
+
+_LABELLED_SECRET_RE = re.compile(
+    r"(?i)\b(?:password|passwd|passphrase|pwd|api[_ -]?key|"
+    r"access[_ -]?token|auth[_ -]?token|refresh[_ -]?token|secret|"
+    r"private[_ -]?key|signing[_ -]?key|encryption[_ -]?key|"
+    r"access[_ -]?key|ssh[_ -]?key|credential|cookie|session|"
+    r"otp|pin|cvv|token|bearer|auth)\b\s*(?:[:=]|\bis\b|\bhain?\b)\s*\S+"
+    r"|<\s*redacted\s*>|\[\s*redacted\s*\]")
+
+
+def contains_secret_material(value: Any, _depth: int = 0) -> bool:
+    """True if ``value`` looks like secret material (conservative).
+
+    Scans nested dict/list/tuple/set values (bounded), known token
+    prefixes anywhere in the text (case-insensitive), labelled
+    ``password=...`` forms, PEM markers, and high-entropy base64
+    blocks. Vault references (``vault://...``) are allowed only when
+    the whole value is that opaque reference.
+    """
+    if _depth > 6:
+        return True  # uninspectably nested: fail closed
+    if isinstance(value, (bytes, bytearray)):
+        if len(value) > 8192:
+            return True  # beyond the scan window: fail closed
+        try:
+            value = bytes(value).decode("utf-8", "replace")
+        except Exception:  # noqa: BLE001
+            return True
+    if isinstance(value, dict):
+        if len(value) > 128:
+            return True  # unscanned remainder: fail closed
+        return any(
+            contains_secret_material(k, _depth + 1)
+            or (_is_secret_material_key(k) and bool(v))
+            or contains_secret_material(v, _depth + 1)
+            for k, v in list(value.items())[:128])
+    if isinstance(value, (list, tuple, set, frozenset)):
+        if len(value) > 128:
+            return True
+        return any(contains_secret_material(v, _depth + 1)
+                   for v in list(value)[:128])
+    if not isinstance(value, str):
+        return False
+    if len(value) > 8192:
+        return True  # beyond the scan window: fail closed
+    if _VAULT_RE.match(value) and not any(
+            prefix.lower() in value.lower()
+            for prefix in _SECRET_PREFIXES) and not _LABELLED_SECRET_RE.search(
+            value):
+        return False
+    lowered = value.lower()
+    for prefix in _SECRET_PREFIXES:
+        if prefix.lower() in lowered:
+            return True
+    for marker in _PEM_MARKERS:
+        if marker in value:
+            return True
+    if _LABELLED_SECRET_RE.search(value):
+        return True
+    b64_pattern = re.compile(r"[A-Za-z0-9+/=]{20,}")
+    for match in b64_pattern.finditer(value[:8192]):
+        if _shannon_entropy(match.group()) > 4.0:
+            return True
+    return False
+
+
+_SECRET_MATERIAL_KEY_PARTS = ("password", "passwd", "secret", "token", "api_key",
+                     "apikey", "private_key", "credential", "authorization",
+                     "cookie", "session_id", "otp", "cvv", "pin", "auth",
+                     "bearer", "passphrase", "pwd")
+
+
+def _is_secret_material_key(key: Any) -> bool:
+    from friday.secrets_text import secret_key_by_parts
+    return secret_key_by_parts(key, _SECRET_MATERIAL_KEY_PARTS,
+                               non_str=False)
+
+
+def _clean_decision_id(value: Any) -> str:
+    """Canonical identity form of a decision/preference key.
+
+    Non-string, empty/whitespace-only, and overlong (>512) ids
+    canonicalise to ``""``.  A secret-shaped id hashes to
+    ``id-sha256:<32 hex>`` (idempotent: that form is not itself
+    secret material).  Any other id, bare numeric included,
+    round-trips stripped but otherwise verbatim.
+    """
+    if not isinstance(value, str) or len(value) > 512:
+        return ""
+    stripped = value.strip()
+    if not stripped:
+        return ""
+    if contains_secret_material(stripped):
+        return "id-sha256:" + hashlib.sha256(
+            stripped.encode("utf-8", "surrogatepass")).hexdigest()[:32]
+    return stripped
+
+
 @dataclass(frozen=True)
 class DecisionPoint:
     """An immutable representation of a recurring choice requiring resolution.
@@ -176,7 +316,8 @@ class DecisionPoint:
             raise ValueError("DecisionPoint option overlong")
         # Use object.__setattr__ because the dataclass is frozen.
         # Unknown risk is maximal (1), never 0; "false" is not reversible.
-        object.__setattr__(self, "decision_id", _clean_text(decision_id))
+        object.__setattr__(self, "decision_id",
+                           _clean_decision_id(decision_id))
         object.__setattr__(self, "goal_context", _clean_text(goal_context))
         object.__setattr__(self, "environment", _clean_text(environment, 256))
         object.__setattr__(self, "options", _clean_options(options))
@@ -204,7 +345,7 @@ class DecisionPoint:
         candidates = self.candidates if isinstance(
             self.candidates, (list, tuple)) else ()
         return {
-            "decision_id": _clean_text(self.decision_id),
+            "decision_id": _clean_decision_id(self.decision_id),
             "goal_context": _clean_text(self.goal_context),
             "environment": _clean_text(self.environment, 256),
             "options": list(_clean_options(self.options)),

@@ -504,28 +504,29 @@ _PEM_BLOCK = next(p for p in _BARE if "PRIVATE KEY" in p.pattern
 # falls through to the unchanged pattern -- a gate can
 # skip work, never a verdict.  Long clean text otherwise
 # paid ~7ms per contains_secret/redact across ~35 scans.
-# crazy104: one compiled alternation scan per gate tuple
-# instead of a Python `in` per literal (~120 checks per
-# short label across the lanes).  any(lit in low) is
-# exactly a search for the escaped alternation; presence
-# still only falls through to the unchanged lane.
-_GATE_RES: dict = {}
-
-
-def _gate_re(literals):
-    pattern = _GATE_RES.get(literals)
-    if pattern is None:
-        pattern = re.compile(
-            "|".join(re.escape(lit) for lit in literals))
-        if len(_GATE_RES) < 64:
-            _GATE_RES[literals] = pattern
-    return pattern
+# Gate evaluation (suite37-fix-b): any(lit in low) is
+# exactly a search for the escaped alternation, and the
+# substring scan (Boyer-Moore-Horspool in C) beats the
+# compiled alternation on long clean text, where the
+# regex engine tries every alternative at most positions
+# (the 102-literal label gate alone cost ~0.6ms of a
+# ~2.5ms redact on 5k clean chars; the `in` form costs
+# ~0.07ms, and no more than the alternation on short
+# text either).  Presence still only falls through to
+# the unchanged lane.
 
 
 def _any_literal(low: str, literals) -> bool:
-    if not literals:
-        return False
-    return _gate_re(literals).search(low) is not None
+    return any(lit in low for lit in literals)
+
+
+# ASCII digit count via translate-delete: len difference
+# is exactly the digit count, one C pass.
+_DIGIT_DELETE = {ord(c): None for c in "0123456789"}
+
+
+def _ascii_digit_count(low: str) -> int:
+    return len(low) - len(low.translate(_DIGIT_DELETE))
 
 
 # One gate tuple per _BARE pattern, same order; a missing
@@ -545,7 +546,10 @@ _BARE_GATES = (
     ("secret_key_base", "secret-key-base", "secretkeybase",
      "pgpassword", "mysql_pwd", "mysql-pwd", "mysqlpwd"),
     ("curl",), ("sshpass",), ("connect.sid=",), ("cookie",),
-    ("<digit>",),
+    # Card digit run (?:\d[ -]?){13,19} needs 13 digits in
+    # the text at all; one stray digit (a counter suffix
+    # on long clean prose) must not open the scan.
+    ("<digits13>",),
 )
 
 
@@ -561,7 +565,18 @@ def _bare_gate_open(gate, low) -> bool:
         gate = tuple(lit for lit in gate if lit != "<digit>")
         if not gate:
             return False
-    return _gate_re(gate).search(low) is not None
+    if "<digits13>" in gate:
+        # Non-ASCII text may carry the run in unicode
+        # digits (\d matches them); fail open exactly as
+        # the <digit> marker does.
+        if not low.isascii() \
+                or _ascii_digit_count(low) >= 13:
+            return True
+        gate = tuple(
+            lit for lit in gate if lit != "<digits13>")
+        if not gate:
+            return False
+    return any(lit in low for lit in gate)
 
 
 _DIGIT_RE = re.compile(r"[0-9]")
@@ -1893,7 +1908,6 @@ _UNICODE_SUSPECT_RE = re.compile(
     r"[\u00ad\u034f\u061c\u180e\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069\ufe00-\ufe0f\ufeff\ufff9-\ufffb\uff01-\uff5e"
     r"\u0370-\u03ff\u0400-\u04ff\U000e0000-\U000e007f"
     r"\U000e0100-\U000e01ef]")
-_DIGIT_OR_AT_RE = re.compile(r"[0-9@]")
 
 
 def _unicode_suspect(s: str) -> bool:
@@ -2021,6 +2035,13 @@ _GENERIC_CODE = re.compile(
 _SPLIT_KEY_PREFIX = re.compile(
     r"(?i)\b(?:api\s+key|token|secret)\s*(?:is|hai|:|=)?\s*"
     r"(?P<val>[A-Za-z]{2,4}\s*-\s*[A-Za-z0-9]{8,})")
+# Split-label gate (suite37-fix-b): every _SPLIT_LABEL_BARE
+# alternative joins its first two label letters directly
+# ("ot"/"pi"/"pa"/"cv"), with a dot ("o.t"/"p.a"), as
+# "pass", or across whitespace (o\s+t / p\s+i / p\s+a /
+# c\s+v).  Absence of all of those is exactly "the split
+# label cannot match", so long clean prose skips the scan.
+_SPLIT_LABEL_GATE_RE = re.compile(r"[opc]\s+[tiav]")
 _B64_BLOB = re.compile(r"[A-Za-z0-9+/=_-]{16,4000}")
 _HEX_BLOB = re.compile(r"(?<![0-9A-Fa-f])[0-9A-Fa-f]{32,4000}"
                        r"(?![0-9A-Fa-f])")
@@ -2095,12 +2116,27 @@ def _b64_decoded_secret(blob: str, depth: int = 0) -> bool:
 def _exfil_spans(text: str, depth: int = 0):
     spans = []
     low = text.lower()
+    # Literal gates (suite37-fix-b): each pattern below
+    # requires one of its label spellings, so absence is
+    # exactly "cannot match".  Gates judge ASCII text
+    # only -- IGNORECASE folds (long-s for s, Kelvin K)
+    # could hide a label from the lowered copy, so
+    # non-ASCII text fails open to the unchanged scan.
+    _ascii = text.isascii()
     if " " in text or "." in text:
-        spans += [(m.start("val"), m.end("val"))
-                  for m in _SPACED_LABEL_REAL.finditer(text)
-                  if not _is_redacted_placeholder(
-                      m.group("val"))]
-        for m in _SPLIT_LABEL_BARE.finditer(text):
+        if not _ascii or _any_literal(low, (
+                "p a s s w o r d", "o t p", "p i n",
+                "t o k e n", "a p i k e y", "s e c r e t")):
+            spans += [(m.start("val"), m.end("val"))
+                      for m in _SPACED_LABEL_REAL.finditer(text)
+                      if not _is_redacted_placeholder(
+                          m.group("val"))]
+        _split_matches = _SPLIT_LABEL_BARE.finditer(text) \
+            if not _ascii or _any_literal(low, (
+                "ot", "o.", "pi", "pa", "p.", "cv",
+                "pass")) or _SPLIT_LABEL_GATE_RE.search(low) \
+            else ()
+        for m in _split_matches:
             if _is_hostname_label(text, m.start(),
                                   m.group("val")):
                 continue
@@ -2209,9 +2245,17 @@ def _exfil_spans(text: str, depth: int = 0):
             if any(c.isdigit() for c in val) or len(val) >= 8:
                 spans.append((m.start("val"), m.end("val")))
     if " " in text:
-        spans += [(m.start("val"), m.end("val"))
-                  for m in _SPACED_VALUE.finditer(text)]
-        for m in _SPLIT_VALUE.finditer(text):
+        if not _ascii or _any_literal(low, (
+                "p a s s w o r d", "o t p", "t o k e n",
+                "s e c r e t", "password", "passwd",
+                "token", "secret", "api")):
+            spans += [(m.start("val"), m.end("val"))
+                      for m in _SPACED_VALUE.finditer(text)]
+        _split_value_matches = _SPLIT_VALUE.finditer(text) \
+            if not _ascii or _any_literal(low, (
+                "password", "passwd", "api", "token",
+                "secret", "passcode")) else ()
+        for m in _split_value_matches:
             val, cont = m.group("val"), m.group("cont")
             # Continuation must look like the rest of a value
             # (digit-bearing or long), not next prose word:
@@ -2251,7 +2295,11 @@ def _exfil_spans(text: str, depth: int = 0):
                     and depth < 2 and _decoded(segment):
                 spans.append((offset, offset + len(segment)))
             offset += len(segment)
-    if depth < 2:
+    # Hex/base32 blobs are runs of base64-class characters
+    # at least 16 long, so either one matching implies a
+    # _B64_BLOB match above; with none seen, neither scan
+    # can match and long clean text skips both.
+    if depth < 2 and seen:
         for blob_re in (_HEX_BLOB, _B32_BLOB):
             for m in blob_re.finditer(text):
                 if _decoded(m.group(0)):
@@ -2378,6 +2426,10 @@ def _encoded_candidates(s: str) -> list:
     """Decoded spellings to judge when s carries encoding:
     separator-decoded first (least rewriting), then the
     fully decoded copy (encoded label letters)."""
+    # Every encoded token starts with &, % or a backslash;
+    # absence is exactly "no token" without the regex scan.
+    if "&" not in s and "%" not in s and "\\" not in s:
+        return []
     if not _ENCODED_TOKEN.search(s):
         return []
     candidates = []
@@ -2626,7 +2678,8 @@ _ID_SHAPES += [
 # Per-shape literal gates (crazy126), aligned with the
 # reordered _ID_SHAPES above: each entry is a tuple of
 # literal groups, every group needing one literal present
-# (lowercased ASCII), or None for the bounded bare shapes.
+# (lowercased ASCII; "<digits4>" needs four ASCII digits
+# in the text at all), or None to fail open.
 # The UPI-handle shape "[\\w.\\-]{2,}@(?:ok\\w+|paytm|...)"
 # is quadratic on a long word-char run with no "@" (every
 # start re-expands to the end: ~230ms on a 10k hex string,
@@ -2645,14 +2698,20 @@ _ID_GATES = [
     (("upi", "vpa"), ("@",)),                   # UPI labelled
     (("iban",),),                               # IBAN
     (("ssn", "social"),),                       # SSN
-    None,                                       # aadhaar grouped
-    None,                                       # PAN
-    None,                                       # IFSC
+    # Bare shapes carry exact necessary conditions too
+    # (suite37-fix-b): grouped Aadhaar and PAN each need
+    # four digits in the text at all, IFSC its literal 0,
+    # MAC notation a colon or hyphen.  Non-ASCII text
+    # still fails open (low is None), so unicode-digit
+    # spellings scan exactly as before.
+    (("<digits4>",),),                          # aadhaar grouped
+    (("<digits4>",),),                          # PAN
+    (("0",),),                                  # IFSC
     (("@",),),                                  # UPI handle
     (("mobile", "phone", "cell"),),             # phone label
     (("मोबाइल", "मोबाईल", "फोन"),),        # Devanagari phone
     (("खाता", "खाते"),),                    # Devanagari account
-    None,                                       # MAC notation
+    ((":", "-"),),                              # MAC notation
     (("mac",),),                                # MAC dotted
     (("ration",),),                             # ration card
 ]
@@ -2661,8 +2720,11 @@ _ID_GATES = [
 def _id_gate_open(gate, s: str, low) -> bool:
     if gate is None or low is None:
         return True
-    return all(any(lit in low for lit in group)
-               for group in gate)
+    return all(any(
+        _ascii_digit_count(low) >= 4
+        if lit == "<digits4>" else lit in low
+        for lit in group)
+        for group in gate)
 
 
 def _id_any_search(s: str) -> bool:
@@ -2679,11 +2741,19 @@ def _id_shape_possible(s: str) -> bool:
     long digit-free text out of twelve regex scans."""
     if s.isascii():
         # ASCII digits are the only digits ASCII text can
-        # carry; one C regex scan instead of a Python
+        # carry; substring scans instead of a Python
         # per-character loop (speed28: ~1.2ms per 5k chars).
         # A MAC in colon notation may carry no digit at all
-        # (AA:BB:CC:DD:EE:FF), so its shape opens the gate.
-        return bool(_DIGIT_OR_AT_RE.search(s)) or bool(
+        # (AA:BB:CC:DD:EE:FF), so its shape opens the gate;
+        # that shape needs a colon/hyphen, the dotted shape
+        # its "mac" label, so absence of all three is
+        # exactly "no MAC" without the regex scan.
+        if any(d in s for d in "0123456789@"):
+            return True
+        if ":" not in s and "-" not in s \
+                and "mac" not in s.lower():
+            return False
+        return bool(
             re.search(r"(?:[0-9A-Fa-f]{2}[:-]){5}"
                       r"[0-9A-Fa-f]{2}|\bmac\b[^0-9A-Fa-f]{0,16}"
                       r"[0-9A-Fa-f]{4}\.[0-9A-Fa-f]{4}\."
@@ -3001,6 +3071,7 @@ def _redact_raw(text: Any, *,
     # "482 910") must yield to the longer span, or the tail
     # group stays visible and unmatchable (crazy129).
     _labelled = _labelled_code_spans(s)
+    _labelled_text = s
     s = _mask_spans(s, [
         span for span in _exfil_spans(s)
         if not any(la <= span[0] and span[1] <= lb
@@ -3015,7 +3086,13 @@ def _redact_raw(text: Any, *,
     # Labelled codes before assignments: masking only the
     # first group ("otp: 482 910" -> "otp: [redacted] 910")
     # left the rest of the code visible and unmatchable.
-    s = _mask_spans(s, _labelled_code_spans(s))
+    # When no lane above changed the text (the long clean
+    # case), the spans already computed are this text's
+    # spans; identity is the exact test, any masking
+    # produces a new string and recomputes as before.
+    s = _mask_spans(
+        s, _labelled if s is _labelled_text
+        else _labelled_code_spans(s))
     s = _mask_spans(s, _assignment_spans(s))
     s = _mask_spans(s, _near_cred_spans(s))
     def _sub(m: re.Match) -> str:
@@ -3026,13 +3103,12 @@ def _redact_raw(text: Any, *,
         return whole[:len(whole) - len(val)] + "[redacted]"
     if _any_literal(low, _LABEL_GATE):
         s = _SECRET_VALUE.sub(_sub, s)
-    for _pat in (_SPACED_CODE, _SPACED_CARD_CODE):
-        if not _any_literal(low, _SPACED_GATE):
-            continue
-        s = _pat.sub(
-            lambda m: m.group(0)[:len(m.group(0))
-                                   - len(m.group("val"))]
-            + "[redacted]", s)
+    if _any_literal(low, _SPACED_GATE):
+        for _pat in (_SPACED_CODE, _SPACED_CARD_CODE):
+            s = _pat.sub(
+                lambda m: m.group(0)[:len(m.group(0))
+                                       - len(m.group("val"))]
+                + "[redacted]", s)
     _gm = _glued_password_match(s)
     while _gm:
         s = (s[:_gm.start("val")] + "[redacted]"
@@ -3043,16 +3119,21 @@ def _redact_raw(text: Any, *,
     # leaving its country/check prefix visible and the
     # labelled IBAN shape unable to match what remained.
     if _id_shape_possible(s):
+        # One lowering for every gate: an earlier sub only
+        # replaces a span with "[redacted]", which contains
+        # no gate literal, colon, hyphen, 0 or digit, and
+        # the brackets keep prefix/suffix from joining, so
+        # no gate literal or digit count can be created by
+        # a sub -- a stale ``_id_low`` can open a gate
+        # unnecessarily but never close one that would
+        # match (same argument as ``low`` above).  Separate
+        # name: a None here must not poison ``low`` for the
+        # bare-shape gates below (crazy249: appended None
+        # gates made every bare pattern scan long clean
+        # text).  Re-lowering per shape cost ~14 lowerings
+        # of the whole text per redact.
+        _id_low = s.lower() if s.isascii() else None
         for gate, p in zip(_ID_GATES, _ID_SHAPES):
-            # Gate judged on the current s: an earlier sub
-            # only inserts "[redacted]", but the gate must
-            # never close on text the pattern would match.
-            # Separate name: a None gate here must not
-            # poison ``low`` for the bare-shape gates below
-            # (crazy249: appended None gates made every
-            # bare pattern scan long clean text).
-            _id_low = s.lower() if gate is not None \
-                and s.isascii() else None
             if _id_gate_open(gate, s, _id_low):
                 s = p.sub("[redacted]", s)
     for _i, p in enumerate(_BARE):

@@ -26,7 +26,6 @@ Error handling (A2.14.2):
 from __future__ import annotations
 
 import logging
-import math
 
 from friday.verdict import is_finite as _is_finite
 from friday.verdict import strict_number as _strict_number
@@ -36,7 +35,8 @@ import re
 import time
 from typing import Any, Dict, Optional
 
-from friday.deliberation.decision_point import DecisionPoint
+from friday.deliberation.decision_point import (
+    DecisionPoint, _clean_decision_id, contains_secret_material)
 from friday.events.event import make_event
 from friday.memory.interfaces import MemoryTier
 from friday.exc_note import exc_note
@@ -73,21 +73,6 @@ def _clean_text(value: Any, limit: int = 512) -> str:
     return result
 
 
-def _clean_decision_id(value: Any) -> str:
-    """Identity cleaning for a decision/preference key.
-
-    A key is an opaque identifier, not prose: a bare numeric id
-    (``1234567890123``) must round-trip, so the prose redactor
-    (which masks long digit runs as card/phone-shaped) must not
-    rewrite it into ``[redacted]`` and then reject it as secret
-    material. Labelled/token secret shapes are still rejected
-    by ``contains_secret_material`` at the call sites.
-    """
-    if not isinstance(value, str):
-        return ""
-    return value.strip()[:512]
-
-
 def _clean_count(value: Any, fallback: int = 0) -> int:
     if isinstance(value, bool) or not isinstance(value, int):
         return fallback
@@ -97,108 +82,6 @@ def _clean_count(value: Any, fallback: int = 0) -> int:
 # ---------------------------------------------------------------------------
 # C3 — compute_preference_confidence (pure function)
 # ---------------------------------------------------------------------------
-
-
-# ---------------------------------------------------------------------------
-# C4 — contains_secret_material (pure function)
-# ---------------------------------------------------------------------------
-
-_SECRET_PREFIXES = ("sk-", "ghp_", "gho_", "glpat-", "xoxb-", "xoxp-", "Bearer ")
-_PEM_MARKERS = ("-----BEGIN",)
-_VAULT_RE = re.compile(r"^vault://")
-
-
-def _shannon_entropy(s: str) -> float:
-    """Compute Shannon entropy (bits per character) for a string."""
-    if not s:
-        return 0.0
-    freq: Dict[str, int] = {}
-    for ch in s:
-        freq[ch] = freq.get(ch, 0) + 1
-    length = len(s)
-    entropy = 0.0
-    for count in freq.values():
-        p = count / length
-        if p > 0:
-            entropy -= p * math.log2(p)
-    return entropy
-
-
-_LABELLED_SECRET_RE = re.compile(
-    r"(?i)\b(?:password|passwd|passphrase|pwd|api[_ -]?key|"
-    r"access[_ -]?token|auth[_ -]?token|refresh[_ -]?token|secret|"
-    r"private[_ -]?key|signing[_ -]?key|encryption[_ -]?key|"
-    r"access[_ -]?key|ssh[_ -]?key|credential|cookie|session|"
-    r"otp|pin|cvv|token|bearer|auth)\b\s*(?:[:=]|\bis\b|\bhain?\b)\s*\S+"
-    r"|<\s*redacted\s*>|\[\s*redacted\s*\]")
-
-
-def contains_secret_material(value: Any, _depth: int = 0) -> bool:
-    """True if ``value`` looks like secret material (conservative).
-
-    Scans nested dict/list/tuple/set values (bounded), known token
-    prefixes anywhere in the text (case-insensitive), labelled
-    ``password=...`` forms, PEM markers, and high-entropy base64
-    blocks. Vault references (``vault://...``) are allowed only when
-    the whole value is that opaque reference.
-    """
-    if _depth > 6:
-        return True  # uninspectably nested: fail closed
-    if isinstance(value, (bytes, bytearray)):
-        if len(value) > 8192:
-            return True  # beyond the scan window: fail closed
-        try:
-            value = bytes(value).decode("utf-8", "replace")
-        except Exception:  # noqa: BLE001
-            return True
-    if isinstance(value, dict):
-        if len(value) > 128:
-            return True  # unscanned remainder: fail closed
-        return any(
-            contains_secret_material(k, _depth + 1)
-            or (_is_secret_key(k) and bool(v))
-            or contains_secret_material(v, _depth + 1)
-            for k, v in list(value.items())[:128])
-    if isinstance(value, (list, tuple, set, frozenset)):
-        if len(value) > 128:
-            return True
-        return any(contains_secret_material(v, _depth + 1)
-                   for v in list(value)[:128])
-    if not isinstance(value, str):
-        return False
-    if len(value) > 8192:
-        return True  # beyond the scan window: fail closed
-    if _VAULT_RE.match(value) and not any(
-            prefix.lower() in value.lower()
-            for prefix in _SECRET_PREFIXES) and not _LABELLED_SECRET_RE.search(
-            value):
-        return False
-    lowered = value.lower()
-    for prefix in _SECRET_PREFIXES:
-        if prefix.lower() in lowered:
-            return True
-    for marker in _PEM_MARKERS:
-        if marker in value:
-            return True
-    if _LABELLED_SECRET_RE.search(value):
-        return True
-    b64_pattern = re.compile(r"[A-Za-z0-9+/=]{20,}")
-    for match in b64_pattern.finditer(value[:8192]):
-        if _shannon_entropy(match.group()) > 4.0:
-            return True
-    return False
-
-
-_SECRET_KEY_PARTS = ("password", "passwd", "secret", "token", "api_key",
-                     "apikey", "private_key", "credential", "authorization",
-                     "cookie", "session_id", "otp", "cvv", "pin", "auth",
-                     "bearer", "passphrase", "pwd")
-
-
-def _is_secret_key(key: Any) -> bool:
-    from friday.secrets_text import secret_key_by_parts
-    return secret_key_by_parts(key, _SECRET_KEY_PARTS,
-                               non_str=False)
 
 
 def _bounded_json_value(value: Any, depth: int = 0) -> bool:
@@ -367,9 +250,13 @@ class PreferenceResolver:
         options_ok = isinstance(raw_options, (list, tuple)) and bool(
             raw_options) and len(raw_options) <= 128 and all(
             isinstance(o, str) and o for o in raw_options)
+        # Canonical identity: a (fake/mutated) decision point may
+        # carry a raw secret-shaped id; every keying/emission path
+        # below uses the opaque canonical form, never the raw id.
+        decision_id = _clean_decision_id(getattr(dp, "decision_id", ""))
         # 1. Emit decision.required event.
         self._emit("decision.required", {
-            "decision_id": _clean_text(getattr(dp, "decision_id", "")),
+            "decision_id": decision_id,
             "goal_context": _clean_text(getattr(dp, "goal_context", "")),
             "environment": _clean_text(getattr(dp, "environment", ""), 256),
             "options": list(raw_options)[:128] if options_ok else [],
@@ -396,7 +283,7 @@ class PreferenceResolver:
         # 4. Check failure memory for past failures (penalty).
         if self._failure_memory is not None and best_confidence > 0:
             try:
-                failed = self._failure_memory.has_failed_before(dp.decision_id)
+                failed = self._failure_memory.has_failed_before(decision_id)
                 if failed is True:
                     best_confidence = max(0.0, best_confidence * 0.5)
                 elif failed is not False:
@@ -418,7 +305,7 @@ class PreferenceResolver:
         # value that is not one of the offered options (or is secret
         # material) can never be applied autonomously.
         gate = self._gate_decision(dp, best_confidence)
-        if not options_ok:
+        if not options_ok or not decision_id:
             gate = "ask"
             best_confidence = 0.0
         if gate in ("apply", "infer") and (
@@ -432,7 +319,7 @@ class PreferenceResolver:
         if gate == "apply" and best_candidate is not None:
             chosen = best_candidate.get("value", "")
             self._try_apply_preference(
-                dp.decision_id, chosen,
+                decision_id, chosen,
                 reuse_count=_clean_count(best_candidate.get("reuse_count", 0)),
                 confidence=best_confidence,
             )
@@ -478,10 +365,13 @@ class PreferenceResolver:
 
     def _query_preferences(self, dp: DecisionPoint) -> list:
         """Query the retrieval router (or preference memory directly) for candidates."""
+        decision_id = _clean_decision_id(getattr(dp, "decision_id", ""))
+        if not decision_id:
+            return []
         if self._retrieval_router is not None:
             try:
                 items = self._retrieval_router.route(
-                    dp.decision_id,
+                    decision_id,
                     tiers={MemoryTier.PREFERENCE},
                     top_k=5,
                 )
@@ -495,7 +385,7 @@ class PreferenceResolver:
         # Fallback: query preference memory directly if available.
         if self._preference_memory is not None:
             try:
-                items = self._preference_memory.retrieve(dp.decision_id, top_k=5)
+                items = self._preference_memory.retrieve(decision_id, top_k=5)
                 return list(items)[:100] if isinstance(
                     items, (list, tuple)) else []
             except Exception as exc:  # noqa: BLE001
@@ -683,7 +573,9 @@ class PreferenceResolver:
     ) -> None:
         """Learn a new preference: store + emit ``preference.learned``.
 
-        Rejects secret material (hard boundary — logs warning, does not store).
+        A secret-shaped id canonicalises to an opaque hashed key
+        (never stored/emitted raw); a secret *value* is rejected
+        (hard boundary — logs warning, does not store).
         """
         if isinstance(decision_id, str) and len(decision_id) > 512:
             self.last_error = "preference key overlong: rejected"
@@ -892,8 +784,8 @@ class PreferenceResolver:
                 isinstance(new_key, str) and len(new_key) > 512):
             self.last_error = "preference key overlong: rejected"
             return
-        old_key = _clean_text(old_key)
-        new_key = _clean_text(new_key)
+        old_key = _clean_decision_id(old_key)
+        new_key = _clean_decision_id(new_key)
         if not old_key or not new_key or old_key == new_key \
                 or contains_secret_material(old_key) \
                 or contains_secret_material(new_key) \
@@ -1039,7 +931,8 @@ class PreferenceResolver:
     ) -> Dict[str, Any]:
         """Build a JSON-safe resolution result dict."""
         return {
-            "decision_id": _clean_text(getattr(dp, "decision_id", "")),
+            "decision_id": _clean_decision_id(
+                getattr(dp, "decision_id", "")),
             "chosen_option": chosen,
             "confidence": round(_clamp01(confidence, 0.0), 6),
             "source": _clean_text(source, 128),

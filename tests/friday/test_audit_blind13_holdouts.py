@@ -168,6 +168,11 @@ silently, and process_kill's own-process-group guard now
 fails closed to the direct kill with a named error instead
 of passing into a group kill it could not prove was not
 ours. No new remainder entries.
+Suite37 fix-a: contains_secret_material moved verbatim from
+preference_resolver to decision_point (canonical decision
+identity lives with DecisionPoint); its one fail-closed blind
+handler moved with it, net remainder unchanged
+(decision_point 3->4, preference_resolver 2->1).
 """
 from __future__ import annotations
 
@@ -272,8 +277,8 @@ _LEGIT_REMAINDER = {
     ('friday/daemon/logs.py', 'OSError', False, True): 2,
     ('friday/daemon/supervisor.py', 'Exception', True, False): 9,
     ('friday/deliberation/candidate.py', 'Exception', True, False): 3,
-    ('friday/deliberation/decision_point.py', 'Exception', True, False): 3,
-    ('friday/deliberation/preference_resolver.py', 'Exception', True, False): 2,
+    ('friday/deliberation/decision_point.py', 'Exception', True, False): 4,
+    ('friday/deliberation/preference_resolver.py', 'Exception', True, False): 1,
     ('friday/deliberation/recovery_contract.py', 'Exception', True, False): 1,
     ('friday/dom_settle.py', 'Exception', True, False): 1,
     ('friday/events/bus.py', 'Exception', True, True): 1,

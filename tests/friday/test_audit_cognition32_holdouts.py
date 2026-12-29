@@ -203,7 +203,13 @@ def test_preference_resolver_mutated_options_and_secret_key():
     resolver = PreferenceResolver()
     resolver._preference_memory = Memory()
     resolver.learn_preference(SECRET, "plain")
-    assert stored == []
+    # Suite37 m25 semantics: a secret-shaped id is an opaque
+    # identity, stored only under its hashed form, never raw
+    # (secret values stay rejected; see suite37 fix-a holdouts).
+    assert len(stored) == 1
+    assert stored[0]["key"].startswith("id-sha256:")
+    assert stored[0]["value"] == "plain"
+    assert SECRET not in repr(stored)
 
 
 def test_escalation_leak_scan_unscanned_and_redact_new_formats():
