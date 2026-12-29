@@ -866,14 +866,18 @@ _BARE_NOUN_LABELS = ("token", "t0ken", "session", "cookie",
 
 def _is_hostname_label(text: str, label_start: int,
                        val: str) -> bool:
-    """Label is a DNS label: "https://pin.example.com/",
-    "otp.example.org" -- what follows is the rest of the
-    host, not a stated credential.  Host context before
-    the label (//, @, a prior DNS label, or text start)
-    is required, so a stated value ("pin: example.com",
-    "password is hunter.example.com") still masks."""
+    """Label is (part of) a DNS label:
+    "https://pin.example.com/", "otp.example.org", or a
+    longer label the credential word merely prefixes
+    ("https://otpa.example.com/", "pina.example.com") --
+    what follows is the rest of the host, not a stated
+    credential.  Host context before the label (//, @, a
+    prior DNS label, or text start) is required, so a
+    stated value ("pin: example.com", "password is
+    hunter.example.com") still masks."""
     if not re.match(
-            r"\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?"
+            r"[A-Za-z0-9-]*"
+            r"(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)+"
             r"\.[A-Za-z]{2,}(?:[/?#:]|$)", val):
         return False
     before = text[:label_start]

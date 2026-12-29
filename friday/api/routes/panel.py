@@ -2333,6 +2333,7 @@ class PanelState:
         # _toast_thread/_toast_pending.
         self._toast_lock = threading.Lock()
         self._toast_jobs = []
+        self._toast_claimed = None
         self._toast_pending = False
         self._toast_worker_active = False
         self._toast_thread = None
@@ -5768,7 +5769,18 @@ class PanelState:
         queued while paused and a resume flush queued
         after it cannot lose or duplicate a held toast.
         Urgent confirmations jump the pending queue (never
-        the job already running).
+        the job already running, and never each other:
+        urgent jobs keep their call order). The job that
+        wakes an idle worker is claimed synchronously at
+        spawn, before this call returns: thread start can
+        lag arbitrarily on a loaded Windows runner, and
+        until the worker first ran, that job still sat in
+        the pending list where a later urgent insert at
+        the head jumped it (run43: urgent, first, normal,
+        flush). Claiming at spawn makes the first job the
+        running job from the caller's point of view, so
+        urgent priority only ever reorders work that is
+        genuinely still pending.
         """
         lock = self.__dict__.get("_toast_lock")
         if lock is None:
@@ -5777,40 +5789,61 @@ class PanelState:
         with lock:
             jobs = self.__dict__.setdefault("_toast_jobs", [])
             if urgent is True:
-                jobs.insert(0, job)
+                # Behind urgent jobs already pending, ahead
+                # of everything else.
+                at = 0
+                while at < len(jobs) and jobs[at][0]:
+                    at += 1
+                jobs.insert(at, (True, job))
             else:
-                jobs.append(job)
+                jobs.append((False, job))
             self._toast_pending = True
             if self.__dict__.get("_toast_worker_active"):
                 return
+            # Claim the head job now, not when the new
+            # thread first gets scheduled. A job claimed
+            # by an earlier spawn that failed stays
+            # claimed (in _toast_claimed) and runs first
+            # on the retry, ahead of anything queued
+            # since, urgent included.
+            claimed = self.__dict__.get("_toast_claimed")
+            if claimed is None:
+                claimed = jobs.pop(0)
+            self._toast_claimed = None
             self._toast_worker_active = True
             thread = threading.Thread(
                 target=self._toast_worker,
+                args=(claimed[1],),
                 name="jarvis-toast", daemon=True)
             self._toast_thread = thread
             try:
                 thread.start()
             except Exception as exc:  # noqa: BLE001
                 # Never strand queued work behind a worker
-                # that never started; the next enqueue
-                # retries the spawn, pending stays truthful.
+                # that never started; the claimed job stays
+                # claimed, the next enqueue retries the
+                # spawn, pending stays truthful.
+                self._toast_claimed = claimed
                 self._toast_worker_active = False
                 _log_swallowed("os toast worker spawn", exc)
 
-    def _toast_worker(self) -> None:
+    def _toast_worker(self, job=None) -> None:
         while True:
-            lock = self.__dict__["_toast_lock"]
-            with lock:
-                jobs = self.__dict__.get("_toast_jobs") or []
-                if not jobs:
-                    self._toast_pending = False
-                    self._toast_worker_active = False
-                    return
-                job = jobs.pop(0)
+            if job is None:
+                lock = self.__dict__["_toast_lock"]
+                with lock:
+                    jobs = self.__dict__.get(
+                        "_toast_jobs") or []
+                    if not jobs:
+                        self._toast_pending = False
+                        self._toast_worker_active = False
+                        return
+                    job = jobs.pop(0)[1]
             try:
                 job()
             except Exception as exc:  # noqa: BLE001
                 _log_swallowed("os toast", exc)
+            job = None
 
     def _send_toast_async(self, title, body, *,
                           urgent=False) -> None:
