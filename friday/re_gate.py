@@ -114,14 +114,17 @@ _COMPILED: dict = {}
 
 
 def _compiled(pattern, flags):
-    key = (pattern, flags)
-    compiled = _COMPILED.get(key)
-    if compiled is None:
+    # Hit path is the hot one (~160k calls per 64 safety-gate
+    # commands in suite33 profiling): subscript + KeyError
+    # beats .get + None check there.
+    try:
+        return _COMPILED[(pattern, flags)]
+    except KeyError:
         compiled = _re.compile(pattern, flags)
         if len(_COMPILED) >= _MAX_CACHE:
             _COMPILED.clear()
-        _COMPILED[key] = compiled
-    return compiled
+        _COMPILED[(pattern, flags)] = compiled
+        return compiled
 
 # Span-gate derivation is the expensive half of _derive
 # (AST walk + alternative expansion + fragment compiles),
@@ -1239,10 +1242,22 @@ class GatedRe:
     other attribute delegates to the real module unchanged.
     """
 
-    __slots__ = ("_mod",)
+    # Flag constants are bound at construction: hot lanes
+    # read re.IGNORECASE ~1000 times per parse, and routing
+    # each read through __getattr__ + getattr(mod) was pure
+    # overhead (suite33 safety-gate profiling).  Values are
+    # the wrapped module's own, so semantics are identical;
+    # a module without a flag leaves the slot unset and
+    # __getattr__ still delegates (and raises) as before.
+    __slots__ = ("_mod", "IGNORECASE", "I", "MULTILINE", "M",
+                 "DOTALL", "S", "VERBOSE", "X", "ASCII", "A",
+                 "UNICODE", "U", "LOCALE", "L")
 
     def __init__(self, mod=_re):
         self._mod = mod
+        for _name in self.__slots__[1:]:
+            if hasattr(mod, _name):
+                setattr(self, _name, getattr(mod, _name))
 
     def __getattr__(self, name):
         return getattr(self._mod, name)
@@ -1265,21 +1280,35 @@ class GatedRe:
                         span, string)
                     if verdict is False:
                         return None
-        if type(pattern) in (str, bytes):
+        if type(pattern) is str or type(pattern) is bytes:
             return _compiled(pattern, flags).search(string)
         return self._mod.search(pattern, string, flags)
 
     def match(self, pattern, string, flags=0):
-        if not _gate_open(pattern, string, flags):
-            return None
-        if type(pattern) in (str, bytes):
+        # Gate check inlined (same verdict as _gate_open):
+        # short text, the overwhelmingly common case, pays
+        # one len() instead of a helper call.
+        if len(string) > _LONG and type(string) is str \
+                and type(pattern) is str:
+            checker = _checker(pattern, flags)
+            if checker is not None and not _gate_open_checker(
+                    checker, string):
+                return None
+        if type(pattern) is str or type(pattern) is bytes:
             return _compiled(pattern, flags).match(string)
         return self._mod.match(pattern, string, flags)
 
     def fullmatch(self, pattern, string, flags=0):
-        if not _gate_open(pattern, string, flags):
-            return None
-        if type(pattern) in (str, bytes):
+        # Gate check inlined (same verdict as _gate_open):
+        # short text, the overwhelmingly common case, pays
+        # one len() instead of a helper call.
+        if len(string) > _LONG and type(string) is str \
+                and type(pattern) is str:
+            checker = _checker(pattern, flags)
+            if checker is not None and not _gate_open_checker(
+                    checker, string):
+                return None
+        if type(pattern) is str or type(pattern) is bytes:
             return _compiled(pattern, flags).fullmatch(string)
         return self._mod.fullmatch(pattern, string, flags)
 
@@ -1289,31 +1318,31 @@ class GatedRe:
     # for).  Semantics are the compiled pattern's, identical
     # to the module functions.
     def sub(self, pattern, repl, string, count=0, flags=0):
-        if type(pattern) in (str, bytes):
+        if type(pattern) is str or type(pattern) is bytes:
             return _compiled(pattern, flags).sub(
                 repl, string, count=count)
         return self._mod.sub(pattern, repl, string,
                              count=count, flags=flags)
 
     def subn(self, pattern, repl, string, count=0, flags=0):
-        if type(pattern) in (str, bytes):
+        if type(pattern) is str or type(pattern) is bytes:
             return _compiled(pattern, flags).subn(
                 repl, string, count=count)
         return self._mod.subn(pattern, repl, string,
                               count=count, flags=flags)
 
     def findall(self, pattern, string, flags=0):
-        if type(pattern) in (str, bytes):
+        if type(pattern) is str or type(pattern) is bytes:
             return _compiled(pattern, flags).findall(string)
         return self._mod.findall(pattern, string, flags)
 
     def finditer(self, pattern, string, flags=0):
-        if type(pattern) in (str, bytes):
+        if type(pattern) is str or type(pattern) is bytes:
             return _compiled(pattern, flags).finditer(string)
         return self._mod.finditer(pattern, string, flags)
 
     def split(self, pattern, string, maxsplit=0, flags=0):
-        if type(pattern) in (str, bytes):
+        if type(pattern) is str or type(pattern) is bytes:
             return _compiled(pattern, flags).split(
                 string, maxsplit=maxsplit)
         return self._mod.split(pattern, string,

@@ -29,6 +29,7 @@ def _run(tmp_path, body, env_extra, timeout=60):
         [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider",
          "--timeout=600", "test_probe.py"],
         cwd=tmp_path, env=env, capture_output=True, text=True,
+        encoding="utf-8", errors="replace",
         timeout=timeout,
     )
     return proc, time.monotonic() - start
