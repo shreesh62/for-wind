@@ -371,6 +371,20 @@
     <ul class="plain muted" id="memory"></ul>
     <p class="muted">Search facts, events and preferences. Every item
        can be edited or forgotten here.</p>
+    <div class="row">
+      <button id="memoryExport" class="ghost">Export memory</button>
+      <label for="memoryImportFile">Memory export file</label>
+      <input id="memoryImportFile" type="file"
+             accept=".json,application/json">
+      <button id="memoryImport" class="ghost">Import memory</button>
+    </div>
+    <p class="muted">Export downloads your deep memory (facts, core
+       blocks and the people graph) as one JSON file. Secrets and
+       consent-off domains are excluded; keep the file private.
+       Import passes the same consent, secret and forgotten-fact
+       checks as a fresh memory, so an old export cannot bring
+       back something you forgot.</p>
+    <div id="memoryExportOut" class="muted" role="status"></div>
   </section>
 
   <section aria-labelledby="safetyH">
@@ -1803,6 +1817,106 @@ $("memsearch").onclick = async () => {
       announce("Memory search failed: " + e.message, true);
   }
 };
+
+/* --- deep-memory export download / import upload ---
+   Export is the memory-brain snapshot (items + core blocks
+   + graph); import posts it back through the same gates.
+   Every count the API reports is shown, including refusals,
+   so a partial import never reads as a clean one. */
+let _memoryExportUrl = null;
+window.addEventListener("pagehide", () => {
+  if (_memoryExportUrl) URL.revokeObjectURL(_memoryExportUrl);
+  _memoryExportUrl = null;
+});
+$("memoryExport").onclick = once(async () => {
+  const out = $("memoryExportOut");
+  setText(out, "Preparing memory export…");
+  try {
+    const r = await api("/api/panel/memory-brain/export",
+      {timeoutMs: 60000});
+    const snap = r && r.export;
+    if (!snap || typeof snap !== "object"
+        || snap.format !== "jarvis-memory-export")
+      throw new Error("export response was not a memory snapshot");
+    // Never trust a server filename as a path: basename
+    // only, json suffix only, fixed fallback.
+    let name = String(r.filename || "").split(/[\\/]/).pop() || "";
+    if (!/^[A-Za-z0-9._-]+\.json$/.test(name))
+      name = "jarvis-memory-export.json";
+    if (_memoryExportUrl) URL.revokeObjectURL(_memoryExportUrl);
+    _memoryExportUrl = URL.createObjectURL(new Blob(
+      [JSON.stringify(snap, null, 2)],
+      {type: "application/json"}));
+    const a = document.createElement("a");
+    a.href = _memoryExportUrl; a.download = name;
+    document.body.appendChild(a); a.click(); a.remove();
+    const graph = snap.graph && typeof snap.graph === "object"
+      ? snap.graph : {};
+    setText(out, "Memory exported: " + name + " · "
+      + num(snap.count) + " item(s) · "
+      + num(snap.core_block_count) + " core block(s) · "
+      + num(snap.graph_edge_count) + " graph edge(s)"
+      + (snap.truncated === true
+          ? " · truncated at the export limit" : "")
+      + (num(snap.dropped_secret)
+          ? " · " + num(snap.dropped_secret)
+            + " secret-looking row(s) dropped" : "")
+      + ". " + (typeof r.note === "string" ? r.note : ""));
+    announce("Memory export downloaded.");
+  } catch (e) {
+    setText(out, "Memory not exported: " + e.message);
+    announce("Memory export failed: " + e.message, true);
+  } });
+$("memoryImport").onclick = once(async () => {
+  const out = $("memoryExportOut");
+  const file = $("memoryImportFile").files
+    && $("memoryImportFile").files[0];
+  if (!file) {
+    setText(out, "Choose a memory export file first; "
+      + "nothing was imported.");
+    $("memoryImportFile").focus();
+    return;
+  }
+  if (file.size > 45000000) {
+    setText(out, "That file is too large for panel memory "
+      + "import (about 45 MB max); nothing was imported.");
+    announce("Memory export file too large.", true);
+    return;
+  }
+  setText(out, "Importing memory…");
+  try {
+    let snap;
+    try { snap = JSON.parse(await file.text()); }
+    catch (e) { throw new Error("file is not valid JSON"); }
+    if (!snap || typeof snap !== "object"
+        || snap.format !== "jarvis-memory-export"
+        || !Array.isArray(snap.items))
+      throw new Error("file is not a Jarvis memory export");
+    const r = await api("/api/panel/memory-brain/import",
+      {method: "POST", body: JSON.stringify({snapshot: snap})});
+    const imp = r && r.import && typeof r.import === "object"
+      ? r.import : {};
+    const core = imp.core_blocks && typeof imp.core_blocks === "object"
+      ? imp.core_blocks : {};
+    const graph = imp.graph && typeof imp.graph === "object"
+      ? imp.graph : {};
+    setText(out, "Memory import: " + num(imp.imported)
+      + " imported · " + num(imp.duplicate) + " duplicate · "
+      + num(imp.refused) + " refused · "
+      + num(imp.malformed) + " malformed"
+      + (num(imp.truncated)
+          ? " · " + num(imp.truncated) + " truncated" : "")
+      + " · core blocks " + num(core.imported) + " imported, "
+      + num(core.duplicate) + " duplicate, "
+      + num(core.refused) + " refused"
+      + " · graph edges " + num(graph.edges_imported)
+      + " imported, " + num(graph.edges_duplicate)
+      + " duplicate, " + num(graph.edges_refused) + " refused.");
+    announce("Memory import finished.");
+  } catch (e) {
+    setText(out, "Memory not imported: " + e.message);
+    announce("Memory import failed: " + e.message, true);
+  } });
 
 let sending = false, commandRefreshTimer = null,
     commandRefreshPending = false;

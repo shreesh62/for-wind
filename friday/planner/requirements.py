@@ -331,6 +331,24 @@ class RequirementsDiscovery:
             end = text.rfind("]") + 1
             if start < 0 or end <= start:
                 return []
+            # Decline wrapper/prose around the array disowns
+            # the requirements inside it (residuals-d, same
+            # shape as the planner/decomposer lanes).
+            from friday.planner._constraints import (
+                model_decline, refusal_prose)
+            if refusal_prose(text[:start] + " " + text[end:]):
+                self._parse_truncated = True
+                return []
+            if text.lstrip().startswith("{"):
+                try:
+                    _wrapper = json.loads(
+                        text[:start] + "[]" + text[end:])
+                except ValueError:
+                    _wrapper = None
+                if isinstance(_wrapper, dict) and \
+                        model_decline(_wrapper):
+                    self._parse_truncated = True
+                    return []
             data = json.loads(text[start:end])
             if not isinstance(data, list):
                 return []

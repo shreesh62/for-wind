@@ -550,6 +550,13 @@ class ConversationEngine:
         # clause and the next is re-asked (crazy112).
         self._pending_queue: Dict[str, list] = {}
         self.last_error: str = ""
+        # Corrupt pending-store honesty, same contract as
+        # routines.json: quarantine the only copy and
+        # surface a degraded notice, never silently start
+        # empty and let the next save overwrite it.
+        self.pending_load_error: str = ""
+        self.pending_quarantined: str = ""
+        self._pending_quarantine_failed: bool = False
         self._expired_notes: Dict[str, str] = {}
         # Per-session control epoch: a cancel/pause arriving
         # while a compound command is dispatching its clauses
@@ -866,9 +873,45 @@ class ConversationEngine:
         base = getattr(self.panel, "profile_dir", None)
         return (base / "pending-conversation.json") if base else None
 
+    def _quarantine_pending(self, path, exc) -> None:
+        self._pending = {}
+        try:
+            import uuid as _uuid
+            dest = path.with_name(
+                f"{path.name}.corrupt-"
+                f"{int(time.time())}-{_uuid.uuid4().hex[:8]}")
+            from friday.atomic_io import replace_atomic
+            replace_atomic(path, dest)
+            self.pending_quarantined = dest.name
+            self.pending_load_error = (
+                f"pending-conversation.json was corrupt "
+                f"({type(exc).__name__}); quarantined to "
+                f"{dest.name} and started with no pending "
+                "clarify; other profile data untouched")
+        except Exception as q_exc:  # noqa: BLE001
+            self._pending_quarantine_failed = True
+            self.pending_load_error = (
+                f"pending-conversation.json was corrupt "
+                f"({type(exc).__name__}) and could not be "
+                f"quarantined ({type(q_exc).__name__}); "
+                "started with no pending clarify and "
+                "refusing to overwrite the corrupt file")
+        self.last_error = self.pending_load_error
+        logger.warning("conversation %s", self.last_error)
+
     def _save_pending(self):
         path = self._pending_path()
         if path is None:
+            return
+        if getattr(self, "_pending_quarantine_failed", False):
+            # The corrupt file is the only copy and could
+            # not be quarantined: overwriting it would
+            # destroy the evidence (routines.json contract).
+            self.last_error = (
+                "pending-conversation.json is corrupt and "
+                "could not be quarantined; refusing to "
+                "overwrite it")
+            logger.warning("conversation %s", self.last_error)
             return
         try:
             data = {redact_secret_shapes(sess): {
@@ -918,23 +961,35 @@ class ConversationEngine:
             if not isinstance(data, dict):
                 raise ValueError("pending file is not an object")
             now = self.clock()
+            dropped = 0
+            if len(data) > 100:
+                dropped += len(data) - 100
             for sess, item in list(data.items())[:100]:
                 # Per-item: one corrupt entry must not lose the
                 # rest, and a NaN/future created must not make a
                 # clarify immortal (NaN comparisons are False).
+                # Expired entries are normal TTL cleanup, not
+                # corruption; every other dropped entry is
+                # counted so the next save cannot silently
+                # rewrite the file without them.
                 if not isinstance(sess, str) or not isinstance(item, dict):
+                    dropped += 1
                     continue
                 created = item.get("created")
                 if isinstance(created, bool) or not isinstance(
                         created, (int, float)):
+                    dropped += 1
                     continue
                 try:
                     created = float(created)
                 except OverflowError:
+                    dropped += 1
                     continue
                 import math
-                if not math.isfinite(created) or created > now \
-                        or now - created > PENDING_TTL_S:
+                if not math.isfinite(created) or created > now:
+                    dropped += 1
+                    continue
+                if now - created > PENDING_TTL_S:
                     continue
                 question = item.get("question", "")
                 parsed = Parsed(item.get("intent", ""),
@@ -943,15 +998,30 @@ class ConversationEngine:
                                 ambiguous=item.get("ambiguous", ""),
                                 raw=item.get("raw", ""))
                 if not parsed.intent:
+                    dropped += 1
                     continue
                 self._pending[self._session_key(sess)] = Pending(
                     "clarify", parsed,
                     question[:4000] if isinstance(question, str) else "",
                     created=created)
+            if dropped:
+                self.pending_load_error = (
+                    f"{dropped} corrupt pending-conversation "
+                    f"entr{'y was' if dropped == 1 else 'ies were'} "
+                    "dropped on load; the remaining "
+                    f"{len(self._pending)} pending clarify "
+                    "entr"
+                    f"{'y was' if len(self._pending) == 1 else 'ies were'} "
+                    "kept")
+                self.last_error = self.pending_load_error
+                logger.warning(
+                    "conversation %s", self.last_error)
         except Exception as exc:  # noqa: BLE001
-            self.last_error = (f"pending load failed: "
-                               f"{exc_note(exc)}")
-            logger.warning("conversation %s", self.last_error)
+            # Whole-file corruption (bad JSON, not an object,
+            # unreadable/oversize): quarantine the only copy
+            # instead of starting empty and letting the next
+            # _save_pending overwrite it.
+            self._quarantine_pending(path, exc)
 
     # -- public -----------------------------------------------------------
     def handle(self, text: str, *, session: str = "chat",
@@ -12645,8 +12715,13 @@ class ConversationEngine:
                        else "Yaad hai: ")
             return self._out(
                 "memory_ask",
+                # Owner recall answer: credentials still
+                # mask, a remembered code word is the answer
+                # the owner asked for (history/model lanes
+                # redact it by default).
                 _prefix + _redact_hits(
-                    "; ".join(_labelled)),
+                    "; ".join(_labelled),
+                    keep_code_word_values=True),
                 results=hits)
         facts = self.panel.memory.list_items("fact", limit=10)
         if not facts:

@@ -140,8 +140,12 @@ def test_locate_good_coords_clears_last_error():
 # ---- repair retry restates exact file content ----
 
 def test_repair_retry_restates_content_and_recovers(tmp_path):
-    (tmp_path / "calc.py").write_text(
-        "def total(items):\n    return sum(items[1:])\n")
+    # Bytes, not write_text: on Windows text mode would
+    # translate \n to \r\n and the (correct) CRLF-
+    # preserving proposal would not equal the LF
+    # expectation below.
+    (tmp_path / "calc.py").write_bytes(
+        b"def total(items):\n    return sum(items[1:])\n")
     seen = []
 
     def model_complete(messages):

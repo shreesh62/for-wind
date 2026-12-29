@@ -415,7 +415,8 @@ _LABEL_SECRET_RE = re.compile(
     r"\s*(?:[:=]|\bis\b)\s*('[^']*'|\"[^\"]*\"|\S+)")
 
 
-def redact_bounded(text: Any, cap: int = 200000) -> str:
+def redact_bounded(text: Any, cap: int = 200000, *,
+                   keep_code_word_values: bool = False) -> str:
     """Redact without feeding unbounded/long-token text to
     the strong redactor (superlinear on long runs: 10k chars
     of one token takes seconds). A fast labelled-secret pass
@@ -433,7 +434,8 @@ def redact_bounded(text: Any, cap: int = 200000) -> str:
     out = _LABEL_SECRET_RE.sub(r"\1=[redacted]", out)
     try:
         from friday.escalation.core import redact as _fast
-        out = _fast(out)
+        out = _fast(
+            out, keep_code_word_values=keep_code_word_values)
     except Exception:  # noqa: BLE001
         pass
     try:
@@ -441,7 +443,8 @@ def redact_bounded(text: Any, cap: int = 200000) -> str:
     except Exception:  # noqa: BLE001
         return out
     if len(out) <= 1000:
-        return _strong(out)
+        return _strong(
+            out, keep_code_word_values=keep_code_word_values)
     pieces = []
     step = 800
     for start in range(0, len(out), step):
@@ -452,7 +455,9 @@ def redact_bounded(text: Any, cap: int = 200000) -> str:
             # and it is superlinear exactly there.
             pieces.append(chunk[:step])
             continue
-        redacted = _strong(chunk)
+        redacted = _strong(
+            chunk,
+            keep_code_word_values=keep_code_word_values)
         # Keep only this chunk's non-overlap region; the
         # overlap tail is re-redacted as the next chunk's
         # head. Redaction only shrinks labelled spans, so
@@ -466,7 +471,10 @@ def redact_bounded(text: Any, cap: int = 200000) -> str:
             # Recompute remaining from covered offset.
             rest = out[covered:]
             if rest:
-                pieces.append(redact_bounded(rest, cap=cap))
+                pieces.append(redact_bounded(
+                    rest, cap=cap,
+                    keep_code_word_values=
+                    keep_code_word_values))
             return "".join(pieces)
         pieces.append(chunk[:step])
     return "".join(pieces)

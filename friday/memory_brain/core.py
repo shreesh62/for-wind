@@ -52,12 +52,13 @@ _redact_impl = None
 _contains_secret_impl = None
 
 
-def redact(text):
+def redact(text, *, keep_code_word_values=False):
     global _redact_impl
     if _redact_impl is None:
         from friday.escalation.core import redact as _impl
         _redact_impl = _impl
-    return _redact_impl(text)
+    return _redact_impl(
+        text, keep_code_word_values=keep_code_word_values)
 
 
 def contains_secret(text):
@@ -257,6 +258,15 @@ def _item_digest(domain, person_id, subject, predicate,
         f"{_norm_identity_text(text)}".encode()).hexdigest()
 
 
+def _core_block_key(name, text) -> str:
+    """Tombstone key for a core block a forget swept away
+    (residuals-b): importing an old snapshot must not
+    resurrect it; an approved apply_core_block clears it."""
+    return "core:" + hashlib.sha256(
+        f"{_norm_identity_text(name)}|"
+        f"{_norm_identity_text(text)}".encode()).hexdigest()
+
+
 def _legacy_item_digest(domain, subject, predicate,
                         text) -> str:
     """Pre-normalisation digest, recognised only so legacy
@@ -343,21 +353,41 @@ def _sparse_embed_tokens(tokens, cache=None):
     return out
 
 
+def _sparse_norm(vec: Dict[int, float]) -> float:
+    """sqrt(sum of squares) in ascending index order: the
+    exact norm _sparse_cosine used to recompute (with two
+    sorts) for every candidate on every recall."""
+    return math.sqrt(sum(vec[i] * vec[i] for i in sorted(vec)))
+
+
 def _sparse_cosine(a: Dict[int, float],
-                   b: Dict[int, float]) -> float:
+                   b: Dict[int, float],
+                   a_norm: Optional[float] = None,
+                   b_norm: Optional[float] = None) -> float:
     """cosine() of two _sparse_embed_tokens vectors.
 
     Both are already rounded/normalised, so cosine()'s
     type/extreme-magnitude guards cannot trigger; sums run
-    in ascending index order exactly as the dense path."""
+    in ascending index order exactly as the dense path.
+    Precomputed norms (from _sparse_norm) are the identical
+    floats, so passing them changes no result."""
     if not a or not b:
         return 0.0
-    denom = math.sqrt(sum(a[i] * a[i] for i in sorted(a))) * \
-        math.sqrt(sum(b[i] * b[i] for i in sorted(b)))
+    denom = (a_norm if a_norm is not None
+             else _sparse_norm(a)) * \
+        (b_norm if b_norm is not None else _sparse_norm(b))
     if denom == 0.0 or not _finite(denom):
         return 0.0
-    total = sum(a[i] * b[i] for i in sorted(a.keys() & b.keys())) \
-        / denom
+    # Iterate the smaller side in ascending order: the
+    # common terms are still added in ascending index
+    # order, bit-identical to summing the sorted
+    # intersection, without building that intersection.
+    if len(a) <= len(b):
+        total = sum(a[i] * b[i] for i in sorted(a) if i in b) \
+            / denom
+    else:
+        total = sum(a[i] * b[i] for i in sorted(b) if i in a) \
+            / denom
     return total if _finite(total) else 0.0
 
 
@@ -765,6 +795,28 @@ class MemoryBrain:
         self._vector_cache: dict = {}
         self._sparse_cache: dict = {}
         self._feature_cache: dict = {}
+        # Secret-screen verdict per item id, validated by the
+        # exact screened field tuple (residuals-b): recall
+        # re-screened every passing row on every query, and
+        # the scan cache in secrets_text still paid a sha256
+        # of the screened string plus a lock per row, and a
+        # full regex-suite scan whenever varied queries
+        # brought in rows its bounded cache had evicted.
+        # Bounded, cleared when full, RAM only like the
+        # token cache beside it; a changed field always
+        # re-screens.
+        self._secret_cache: dict = {}
+        # Store-version-keyed recall caches (residuals-b):
+        # FTS channel ids, candidate rows and PPR ranks are
+        # pure functions of the store, so they are cached
+        # against (total_changes, data_version) -- any write
+        # on this connection bumps the first, any committed
+        # write from another connection bumps the second,
+        # and a stale entry can therefore never be served.
+        # Bounded, cleared when full.
+        self._channel_cache: dict = {}
+        self._row_cache: dict = {}
+        self._ppr_cache: dict = {}
         from friday.sqlite_guard import quarantine_if_corrupt
         self.quarantined = quarantine_if_corrupt(
             self.dir / "memory_brain.db")
@@ -945,6 +997,15 @@ class MemoryBrain:
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS graph_edges_item "
                 "ON graph_edges(item_id)")
+            # PPR expansion ORs brain_edges.a with .b; without
+            # indexes every recall scanned the whole edge
+            # table per hop (residuals-b).
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_brain_edges_a "
+                "ON brain_edges(a)")
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_brain_edges_b "
+                "ON brain_edges(b)")
             # An FTS table with the wrong shape cannot be
             # migrated in place; it is a derived index, so
             # rebuild it from the items rather than bricking
@@ -1181,7 +1242,11 @@ class MemoryBrain:
             return {"status": "rejected",
                     "detail": "secret-looking text is never stored "
                               "as memory"}
-        text = redact(raw_text)
+        # Storage lane: real credentials were rejected
+        # above; a code word the user explicitly asked
+        # JARVIS to remember must survive storage/recall
+        # (log/prompt/export lanes still mask it).
+        text = redact(raw_text, keep_code_word_values=True)
         if not text:
             return {"status": "rejected", "detail": "empty memory"}
         if len(text) > MAX_TEXT_CHARS:
@@ -1652,6 +1717,166 @@ class MemoryBrain:
              "learned_at,invalidated_at,superseded_by,ttl_class,"
              "trigger_at,modality")
 
+    def _store_version(self):
+        """(own-connection changes, other-connection data
+        version): changes iff the store may have changed."""
+        try:
+            data_version = self._conn.execute(
+                "PRAGMA data_version").fetchone()[0]
+        except sqlite3.Error as exc:
+            # Cache just misses; never serve stale on probe failure.
+            logger.debug("memory_brain store version probe: %s",
+                         type(exc).__name__)
+            data_version = None
+        return (self._conn.total_changes, data_version)
+
+    def _fetch_rows(self, ids: List[str],
+                    version=None) -> List[tuple]:
+        """Full candidate rows for ids, in ids order.
+
+        One union fetch instead of a full-row fetch per
+        channel (residuals-b): the channels overlapped
+        heavily, so recall materialised the ~1.7KB vector
+        string of the same row up to four times.  The vector
+        column is fetched in its own narrow query and
+        patched in: a wide-row IN fetch measured ~2x the
+        narrow+vector pair at 300 rows.  Rows are the exact
+        tuples the per-channel SELECTs returned."""
+        if not ids:
+            return []
+        row_cache = getattr(self, "_row_cache", None)
+        if row_cache is None:
+            row_cache = self._row_cache = {}
+        if version is not None:
+            cached = [row_cache.get(i) for i in ids]
+            if all(hit is not None and hit[0] == version
+                   for hit in cached):
+                return [hit[1] for hit in cached]
+            # Fetch only the misses; hits keep their order
+            # slot below via the by_id map.
+            ids_to_fetch = [
+                i for i, hit in zip(ids, cached)
+                if hit is None or hit[0] != version]
+        else:
+            cached = [None] * len(ids)
+            ids_to_fetch = list(ids)
+        cols = self._COLS.split(",")
+        narrow = ",".join(
+            "NULL" if c == "vector" else c for c in cols)
+        vec_at = cols.index("vector")
+        by_id: Dict[str, tuple] = {}
+        vectors: Dict[str, object] = {}
+        for start in range(0, len(ids_to_fetch), 400):
+            chunk = ids_to_fetch[start:start + 400]
+            marks = ",".join("?" * len(chunk))
+            for row in self._conn.execute(
+                    f"SELECT {narrow},rowid FROM brain_items "
+                    f"WHERE id IN ({marks})", chunk):
+                by_id[row[0]] = row
+            for item_id, vector in self._conn.execute(
+                    "SELECT id,vector FROM brain_items "
+                    f"WHERE id IN ({marks})", chunk):
+                vectors[item_id] = vector
+        out = []
+        for item_id, hit in zip(ids, cached):
+            if hit is not None and hit[0] == version:
+                out.append(hit[1])
+                continue
+            row = by_id.get(item_id)
+            if row is None and not isinstance(item_id, str):
+                # Corrupt FTS item_id of another type: the old
+                # JOIN's TEXT affinity matched the text id.
+                row = by_id.get(str(item_id))
+            if row is None:
+                continue
+            full = row[:vec_at] + (vectors.get(row[0]),) \
+                + row[vec_at + 1:]
+            if version is not None and \
+                    isinstance(item_id, str):
+                if len(row_cache) >= 2048:
+                    row_cache.clear()
+                row_cache[item_id] = (version, full)
+            out.append(full)
+        return out
+
+    def _fts_channel_ids(self, fts_query: str,
+                         domains: List[str],
+                         limit: int, version=None) -> List[str]:
+        """Top-`limit` filtered ids for one FTS channel, in
+        bm25 order: exactly the ids the old JOIN channel
+        returned, in the same order.
+
+        Two-phase (residuals-b): the JOIN evaluated a
+        brain_items PK lookup (into rows carrying the vector
+        string) for EVERY match before the LIMIT could
+        apply -- ~38ms for a common-token query at 3200
+        memories, per channel.  Fetching bm25-ordered ids
+        from the FTS alone (~10ms) and checking
+        status/domain for just the prefix that can fill the
+        channel is the same filter-then-limit result.
+        Duplicate FTS rows for one id count toward the
+        limit exactly as they did in the JOIN, then dedupe
+        keeping first position, as the old rows dict did."""
+        channel_cache = getattr(self, "_channel_cache", None)
+        if channel_cache is None:
+            channel_cache = self._channel_cache = {}
+        cache_key = (fts_query, tuple(domains), limit, version) \
+            if version is not None else None
+        if cache_key is not None:
+            hit = channel_cache.get(cache_key)
+            if hit is not None:
+                return list(hit)
+        domain_set = set(domains)
+        checked: Dict[object, bool] = {}
+        fetch = limit
+        while True:
+            raw = [r[0] for r in self._conn.execute(
+                "SELECT item_id FROM brain_fts WHERE "
+                "brain_fts MATCH ? ORDER BY bm25(brain_fts) "
+                "LIMIT ?", (fts_query, fetch))]
+            unknown = [i for i in dict.fromkeys(raw)
+                       if i not in checked]
+            for start in range(0, len(unknown), 400):
+                chunk = unknown[start:start + 400]
+                marks = ",".join("?" * len(chunk))
+                found = {}
+                for item_id, status, domain in \
+                        self._conn.execute(
+                            "SELECT id,status,domain FROM "
+                            f"brain_items WHERE id IN ({marks})",
+                            chunk):
+                    found[item_id] = (
+                        status in ("active", "contested")
+                        and domain in domain_set)
+                for item_id in chunk:
+                    checked[item_id] = found.get(
+                        item_id,
+                        found.get(str(item_id), False)
+                        if not isinstance(item_id, str)
+                        else False)
+            ids: List[str] = []
+            seen = set()
+            passing = 0
+            for item_id in raw:
+                if not checked.get(item_id, False):
+                    continue
+                passing += 1
+                if passing > limit:
+                    break
+                if item_id not in seen:
+                    seen.add(item_id)
+                    ids.append(item_id)
+            if passing >= limit or len(raw) < fetch:
+                if cache_key is not None:
+                    if len(channel_cache) >= 256:
+                        channel_cache.clear()
+                    channel_cache[cache_key] = tuple(ids)
+                return ids
+            # Filtered-out prefix: widen and re-check.  The
+            # checked map carries over, so only the new tail
+            # pays status/domain lookups.
+            fetch = fetch * 4 + limit
+
     def _candidates(self, query: str, domains: List[str],
                     limit: int = 300,
                     as_of: Optional[float] = None) -> List[tuple]:
@@ -1677,9 +1902,9 @@ class MemoryBrain:
             tokens = raw_tokens[:12]
         expanded = tokens + [HINGLISH_ALIASES[t] for t in tokens
                              if t in HINGLISH_ALIASES]
-        rows: Dict[str, tuple] = {}
         if not domains:
             return []
+        version = self._store_version()
         marks = ",".join("?" * len(domains))
         if as_of is not None:
             # Bi-temporal point-in-time: interval contains
@@ -1687,7 +1912,9 @@ class MemoryBrain:
             # archived history included (it WAS true then).
             # Relevance-prefilter in SQL so the 2000-row bound
             # is spent on rows that can match, not merely the
-            # newest rows in the store.
+            # newest rows in the store.  Ids only, then one
+            # union fetch (residuals-b); same rows, same
+            # order as the full-row channels.
             content = [t for t in expanded
                        if t not in _STOPWORDS][:12]
             clause, params = "", []
@@ -1702,85 +1929,160 @@ class MemoryBrain:
                     params.append(_like_pattern(tok))
                 clause = " AND (" + " OR ".join(likes) + ")"
             base = (
-                f"SELECT {self._COLS},rowid FROM brain_items WHERE "
+                "SELECT id FROM brain_items WHERE "
                 "status IN ('active','contested',"
                 "'superseded','expired','archived') "
                 f"AND domain IN ({marks}) "
                 "AND (valid_from IS NULL OR valid_from<=?) AND "
                 "(valid_to IS NULL OR valid_to>?)")
+            ordered: List[str] = []
+            seen_ids = set()
             if len(likes) > 1:
                 # All-token channel first: exact needle is
                 # not crowded out by newer partial matches.
-                for row in self._conn.execute(
+                for (item_id,) in self._conn.execute(
                         base + " AND (" + " AND ".join(likes)
                         + ") ORDER BY CAST(ts AS REAL) DESC "
                         "LIMIT 300",
                         (*domains, as_of, as_of, *params)):
-                    rows[row[0]] = row
-            for row in self._conn.execute(
+                    if item_id not in seen_ids:
+                        seen_ids.add(item_id)
+                        ordered.append(item_id)
+            for (item_id,) in self._conn.execute(
                     base + clause +
                     " ORDER BY CAST(ts AS REAL) DESC LIMIT 2000",
                     (*domains, as_of, as_of, *params)):
-                rows.setdefault(row[0], row)
-            return [r for r in rows.values() if r[2] in domains]
+                if item_id not in seen_ids:
+                    seen_ids.add(item_id)
+                    ordered.append(item_id)
+            return [r for r in self._fetch_rows(ordered, version)
+                    if r[2] in domains]
+        # Candidate channels, best first so an exact needle
+        # cannot be crowded out of the bound by common-token
+        # rows: all-content-token AND, the rarest content
+        # token, then OR ordered by FTS bm25.  Fetch order
+        # is OR, rare, AND with exact redundancy skips
+        # (residuals-b): each channel is a bm25 sort over
+        # every match, and at 3k memories a common-token
+        # query paid it three times (~250ms under load).
+        # AND/rare matches are subsets of OR matches, so an
+        # OR channel that returned under the limit already
+        # contains them all; AND matches are a subset of
+        # rare-token matches, so a rare channel under the
+        # limit already contains every AND row.  The merged
+        # id order stays AND, rare, OR, importance -- the
+        # old insertion order -- so candidate rows are
+        # identical, not just equivalent.
+        content = list(dict.fromkeys(
+            t for t in expanded if t not in _STOPWORDS))[:12]
+        and_ids: List[str] = []
+        rare_ids: List[str] = []
+        or_ids: List[str] = []
         if expanded:
-            # Candidate channels, best first so an exact
-            # needle cannot be crowded out of the bound by
-            # common-token rows: all-content-token AND, the
-            # rarest content token, then OR ordered by FTS
-            # bm25 (unordered OR returned rowid order).
-            content = list(dict.fromkeys(
-                t for t in expanded if t not in _STOPWORDS))[:12]
-            channels = []
-            if len(content) > 1:
-                channels.append(" AND ".join(
-                    f'"{t}"' for t in content))
-            if content:
-                try:
-                    counts = []
-                    for tok in content:
-                        n = self._conn.execute(
-                            "SELECT count(*) FROM brain_fts "
-                            "WHERE brain_fts MATCH ?",
-                            (f'"{tok}"',)).fetchone()[0]
-                        counts.append((int(n or 0), tok))
-                    rare = min(counts)
-                    if rare[0] > 0:
-                        channels.append(f'"{rare[1]}"')
-                except sqlite3.Error:
-                    pass
-            channels.append(" OR ".join(
-                f'"{t}"' for t in expanded))
+            or_query = " OR ".join(
+                f'"{t}"' for t in expanded)
             try:
-                for fts_query in dict.fromkeys(channels):
-                    for row in self._conn.execute(
-                            f"SELECT i.{',i.'.join(self._COLS.split(','))},i.rowid "
-                            "FROM brain_fts f JOIN brain_items i "
-                            "ON i.id=f.item_id "
-                            "WHERE brain_fts MATCH ? AND "
-                            "i.status IN ('active','contested') "
-                            f"AND i.domain IN ({marks}) "
-                            "ORDER BY bm25(brain_fts) LIMIT ?",
-                            (fts_query, *domains, limit)):
-                        rows.setdefault(row[0], row)
+                or_ids = self._fts_channel_ids(
+                    or_query, domains, limit, version)
+                if len(or_ids) >= limit and content:
+                    rare_tok = None
+                    count_failed = False
+                    if not (len(content) == 1
+                            and or_query == f'"{content[0]}"'):
+                        try:
+                            # Rarest content token, exact
+                            # (count, token) minimum as
+                            # before, but counts are capped
+                            # at best+1: a token already
+                            # known commoner than the best
+                            # cannot be rarest, and counting
+                            # its whole posting list was
+                            # wasted work.  Longest token
+                            # first so the cap bites early.
+                            best = None
+                            for tok in sorted(
+                                    content,
+                                    key=lambda t: (-len(t), t)):
+                                if best is None:
+                                    n = self._conn.execute(
+                                        "SELECT count(*) FROM "
+                                        "brain_fts WHERE "
+                                        "brain_fts MATCH ?",
+                                        (f'"{tok}"',)
+                                    ).fetchone()[0]
+                                else:
+                                    n = self._conn.execute(
+                                        "SELECT count(*) FROM "
+                                        "(SELECT 1 FROM "
+                                        "brain_fts WHERE "
+                                        "brain_fts MATCH ? "
+                                        "LIMIT ?)",
+                                        (f'"{tok}"',
+                                         best[0] + 1)
+                                    ).fetchone()[0]
+                                    if n > best[0]:
+                                        continue
+                                cand = (int(n or 0), tok)
+                                if best is None or cand < best:
+                                    best = cand
+                            if best is not None and best[0] > 0:
+                                rare_tok = best[1]
+                        except sqlite3.Error:
+                            count_failed = True
+                    if rare_tok is not None:
+                        rare_ids = self._fts_channel_ids(
+                            f'"{rare_tok}"', domains, limit, version)
+                    if len(content) > 1 and (
+                            count_failed
+                            or len(rare_ids) >= limit):
+                        # AND rows are a subset of rare rows;
+                        # only a full rare channel (or a
+                        # failed count, where the old code
+                        # still ran AND) can crowd them out.
+                        and_ids = self._fts_channel_ids(
+                            " AND ".join(
+                                f'"{t}"' for t in content),
+                            domains, limit, version)
             except sqlite3.Error as exc:
+                # The old channel order ran AND before OR, so
+                # an OR failure still kept AND rows; preserve
+                # that instead of returning importance-only.
+                if not and_ids and len(content) > 1:
+                    try:
+                        and_ids = self._fts_channel_ids(
+                            " AND ".join(
+                                f'"{t}"' for t in content),
+                            domains, limit, version)
+                    except sqlite3.Error:
+                        pass
                 self.last_recall_error = (
                     f"FTS candidate query failed: "
                     f"{type(exc).__name__}: {redact(str(exc))}")
                 logger.warning("memory_brain %s",
                                self.last_recall_error)
-        # Vector/graph channel candidates: recent+important union so
-        # semantic neighbours without lexical overlap still surface.
-        for row in self._conn.execute(
-                f"SELECT {self._COLS},rowid FROM brain_items WHERE status "
-                f"IN ('active','contested') AND domain IN ({marks}) "
-                "ORDER BY CAST(importance AS REAL) DESC, "
-                "CAST(ts AS REAL) DESC LIMIT ?",
-                (*domains, limit)):
-            rows.setdefault(row[0], row)
-        return [r for r in rows.values() if r[2] in domains]
+        # Vector/graph channel candidates: recent+important
+        # union so semantic neighbours without lexical
+        # overlap still surface.  Ids only (the recall index
+        # covers the ordering), merged last as before.
+        importance_ids = [r[0] for r in self._conn.execute(
+            "SELECT id FROM brain_items WHERE status "
+            f"IN ('active','contested') AND domain IN ({marks}) "
+            "ORDER BY CAST(importance AS REAL) DESC, "
+            "CAST(ts AS REAL) DESC LIMIT ?",
+            (*domains, limit))]
+        ordered = []
+        seen_ids = set()
+        for channel_ids in (and_ids, rare_ids, or_ids,
+                            importance_ids):
+            for item_id in channel_ids:
+                if item_id not in seen_ids:
+                    seen_ids.add(item_id)
+                    ordered.append(item_id)
+        return [r for r in self._fetch_rows(ordered, version)
+                if r[2] in domains]
 
-    def _ppr(self, seeds: List[str]) -> Dict[str, float]:
+    def _ppr(self, seeds: List[str],
+             version=None) -> Dict[str, float]:
         """Personalized PageRank, bounded to the seed neighbourhood.
 
         Loading the whole graph per recall breaks the latency budget
@@ -1788,6 +2090,15 @@ class MemoryBrain:
         """
         seeds = [x for x in dict.fromkeys(seeds)
                  if isinstance(x, str) and x][:64]
+        ppr_cache = getattr(self, "_ppr_cache", None)
+        if ppr_cache is None:
+            ppr_cache = self._ppr_cache = {}
+        cache_key = (frozenset(seeds), version) \
+            if version is not None and seeds else None
+        if cache_key is not None:
+            hit = ppr_cache.get(cache_key)
+            if hit is not None:
+                return dict(hit)
         adjacency: Dict[str, List[str]] = {}
         frontier = set(seeds)
         seen = set(seeds)
@@ -1820,15 +2131,28 @@ class MemoryBrain:
         rank = {n: (1.0 / len(seeds) if n in seeds else 0.0)
                 for n in nodes}
         teleport = dict(rank)
+        # Same iteration, same addition order; neighbour
+        # counts and teleport scaling are loop-invariant
+        # and were recomputed 25 times (residuals-b).
+        _adj = [(node, neighbours, len(neighbours))
+                for node, neighbours in adjacency.items()
+                if neighbours]
+        _tele = {n: 0.15 * teleport.get(n, 0.0)
+                 for n in nodes}
         for _ in range(25):
-            new = {n: 0.15 * teleport.get(n, 0.0) for n in nodes}
-            for node, neighbours in adjacency.items():
-                if not neighbours or rank.get(node, 0) == 0:
+            new = dict(_tele)
+            for node, neighbours, degree in _adj:
+                node_rank = rank.get(node, 0)
+                if node_rank == 0:
                     continue
-                share = 0.85 * rank[node] / len(neighbours)
+                share = 0.85 * node_rank / degree
                 for neighbour in neighbours:
                     new[neighbour] = new.get(neighbour, 0.0) + share
             rank = new
+        if cache_key is not None:
+            if len(ppr_cache) >= 256:
+                ppr_cache.clear()
+            ppr_cache[cache_key] = dict(rank)
         return rank
 
     def recall(self, query: str, *, domains: Optional[List[str]] = None,
@@ -1880,18 +2204,27 @@ class MemoryBrain:
         if not isinstance(now, (int, float)) or \
                 isinstance(now, bool) or not _finite(now):
             now = time.time()
-        query_vec, query_embedder = self._embed_with_name(query)
-        query_tokens = set(tokenize(query))
+        _query_token_list = tokenize(query)
+        if self.embedder is None:
+            # embed(query) is _embed_tokens(tokenize(query)):
+            # reuse the one tokenisation (residuals-b).
+            query_vec = _embed_tokens(_query_token_list)
+            query_embedder = "hashing-v1-fallback"
+        else:
+            query_vec, query_embedder = \
+                self._embed_with_name(query)
+        query_tokens = set(_query_token_list)
         query_tokens |= {HINGLISH_ALIASES[t] for t in query_tokens
                          if t in HINGLISH_ALIASES}
         with self._lock:
+            _version = self._store_version()
             rows = self._candidates(query, allowed, as_of=as_of)
             seeds = [s for s in [person_id] if s]
             # Function/question words are not graph seeds:
             # "kya hai" must not link unrelated subjects.
             seeds += [t for t in query_tokens
                       if t not in _STOPWORDS]
-            ppr = self._ppr(seeds)
+            ppr = self._ppr(seeds, _version)
         _fav_attr = _favourite_query_attribute(query)
         _fav_want = ((_favourite_attribute_group(_fav_attr)
                       | {HINGLISH_ALIASES.get(_fav_attr, "")})
@@ -1901,7 +2234,7 @@ class MemoryBrain:
         # "sister ka favourite khana" must not answer with mine.
         _fav_owner = None
         if _fav_attr:
-            _qtoks = tokenize(query)
+            _qtoks = _query_token_list
             for _i, _t in enumerate(_qtoks):
                 if _t in _FAVOURITE_WORDS:
                     _fav_owner = tuple(
@@ -1924,7 +2257,11 @@ class MemoryBrain:
         if _feature_cache is None:
             _feature_cache = self._feature_cache = {}
         _content_vec = None
+        _content_norm = None
         _query_normed = _vec_norm(query_vec)
+        _secret_cache = getattr(self, "_secret_cache", None)
+        if _secret_cache is None:
+            _secret_cache = self._secret_cache = {}
         for row in rows:
             (item_id, tier, domain, subject, predicate, text, ts,
              importance, confidence, source, provenance, pid, thr,
@@ -1940,17 +2277,45 @@ class MemoryBrain:
                 not isinstance(row[26], bool) else 1 << 62
             # Corrupt/legacy row: coerce, never crash recall
             # for every other item in the store.
-            tier, domain = _row_text(tier), _row_text(domain)
-            subject, predicate = _row_text(subject), \
-                _row_text(predicate)
-            text, source = _row_text(text), _row_text(source)
-            provenance, pid = _row_text(provenance), _row_text(pid)
-            thr, status = _row_text(thr), _row_text(status)
-            modality = _row_text(modality) or "fact"
-            ts_num, expires = _row_time(ts), _row_time(expires)
-            valid_from, valid_to = _row_time(valid_from), \
-                _row_time(valid_to)
-            learned_at = _row_time(learned_at)
+            # _row_text/_row_time inlined on the hot path
+            # (residuals-b): identical results, the helpers
+            # remain the fallback for corrupt row types.
+            if type(tier) is not str:
+                tier = ""
+            if type(domain) is not str:
+                domain = ""
+            if type(subject) is not str:
+                subject = ""
+            if type(predicate) is not str:
+                predicate = ""
+            if type(text) is not str:
+                text = ""
+            if type(source) is not str:
+                source = ""
+            if type(provenance) is not str:
+                provenance = ""
+            if type(pid) is not str:
+                pid = ""
+            if type(thr) is not str:
+                thr = ""
+            if type(status) is not str:
+                status = ""
+            if type(modality) is not str or not modality:
+                modality = "fact"
+            ts_num = float(ts) if type(ts) in (int, float) \
+                and _finite(ts) else None
+            expires = float(expires) \
+                if type(expires) in (int, float) \
+                and _finite(expires) else None
+            valid_from = float(valid_from) \
+                if type(valid_from) in (int, float) \
+                and _finite(valid_from) else None
+            valid_to = float(valid_to) \
+                if type(valid_to) in (int, float) \
+                and _finite(valid_to) else None
+            learned_at = float(learned_at) \
+                if type(learned_at) in (int, float) \
+                and _finite(learned_at) else None
             if since is not None and \
                     (ts_num is None or ts_num < since):
                 continue
@@ -1973,29 +2338,43 @@ class MemoryBrain:
             # Token set via the validated row cache: recall
             # re-tokenised every candidate on every query.
             _tok_key = (subject, predicate, text)
+            # One lock acquisition for every per-row cache
+            # (residuals-b); hits are validated below against
+            # the exact row values, as before.  The token
+            # cache also carries subject/text lowers, which
+            # the score loop used to recompute per row.
             with self._recall_cache_lock:
                 _tok_hit = self._token_cache.get(item_id)
+                _sparse_hit = self._sparse_cache.get(item_id)
+                _vec_hit = self._vector_cache.get(item_id)
+                _secret_hit = _secret_cache.get(item_id)
             if _tok_hit is not None and _tok_hit[0] == _tok_key:
                 item_tokens = _tok_hit[1]
+                _subject_lower = _tok_hit[2]
+                _text_lower = _tok_hit[3]
             else:
                 _toks = set(tokenize(
                     f"{subject} {predicate} {text}"))
                 _toks |= {HINGLISH_ALIASES[t] for t in _toks
                           if t in HINGLISH_ALIASES}
                 item_tokens = frozenset(_toks)
+                _subject_lower = subject.lower()
+                _text_lower = text.lower()
                 if isinstance(item_id, str):
                     with self._recall_cache_lock:
                         if len(self._token_cache) >= 4096:
                             self._token_cache.clear()
                         self._token_cache[item_id] = (
-                            _tok_key, item_tokens)
+                            _tok_key, item_tokens,
+                            _subject_lower, _text_lower)
             # Lexical relevance counts content tokens only:
             # sharing "kya hai" with a stored fact is not a
             # quarter-match, it is no match.
-            lexical = (len(content_tokens & item_tokens)
+            content_overlap = len(content_tokens & item_tokens)
+            lexical = (content_overlap
                        / max(1, len(content_tokens))) \
                 if content_tokens else 0.0
-            graph = max(ppr.get(subject.lower(), 0.0),
+            graph = max(ppr.get(_subject_lower, 0.0),
                         ppr.get(pid, 0.0)) if ppr else 0.0
             if person_id and pid == person_id:
                 graph = max(graph, 0.5)
@@ -2004,7 +2383,6 @@ class MemoryBrain:
             # link -> unrelated, excluded instead of riding
             # RRF ranks into the answer.  Stopword-only overlap
             # ("hai", "mera") does not count as relevance.
-            content_overlap = len(content_tokens & item_tokens)
             # Favourite-attribute relevance: "mera favourite
             # khana" names the food attribute, so a favourite-
             # colour fact sharing only the modifier is the
@@ -2033,23 +2411,26 @@ class MemoryBrain:
                     _content_vec = _sparse_embed_tokens(
                         sorted(content_tokens),
                         _feature_cache)
-                with self._recall_cache_lock:
-                    _sparse_hit = self._sparse_cache.get(item_id)
+                    _content_norm = _sparse_norm(_content_vec)
                 if _sparse_hit is not None and \
                         _sparse_hit[0] == item_tokens:
                     _item_vec = _sparse_hit[1]
+                    _item_norm = _sparse_hit[2]
                 else:
                     _item_vec = _sparse_embed_tokens(
                         sorted(item_tokens - _STOPWORDS),
                         _feature_cache)
+                    _item_norm = _sparse_norm(_item_vec)
                     if isinstance(item_id, str):
                         with self._recall_cache_lock:
                             if len(self._sparse_cache) >= 4096:
                                 self._sparse_cache.clear()
                             self._sparse_cache[item_id] = (
-                                item_tokens, _item_vec)
+                                item_tokens, _item_vec,
+                                _item_norm)
                 semantic = max(0.0, _sparse_cosine(
-                    _content_vec, _item_vec))
+                    _content_vec, _item_vec,
+                    _content_norm, _item_norm))
             else:
                 vec = []
                 _vec_normed = None
@@ -2059,8 +2440,6 @@ class MemoryBrain:
                     # exact stored string: json.loads of a
                     # 96-float vector per candidate per query
                     # was ~17ms of a 600-candidate recall.
-                    with self._recall_cache_lock:
-                        _vec_hit = self._vector_cache.get(item_id)
                     if _vec_hit is not None and \
                             _vec_hit[0] == vector:
                         vec, _vec_normed = _vec_hit[1], _vec_hit[2]
@@ -2118,20 +2497,56 @@ class MemoryBrain:
             # leaves the result identical while irrelevant
             # candidates never pay the scan.  Rows that pass
             # are screened exactly as before.
-            if contains_secret(
-                    f"{subject} {predicate} {text} {provenance} "
-                    f"{source} {pid} {thr} {tier} {domain} "
-                    f"{status} {modality}"):
+            _screen_fields = (
+                subject, predicate, text, provenance, source,
+                pid, thr, tier, domain, status, modality)
+            if _secret_hit is not None and \
+                    _secret_hit[0] == _screen_fields:
+                _is_secret = _secret_hit[1]
+            else:
+                _is_secret = contains_secret(
+                    f"{subject} {predicate} {text} "
+                    f"{provenance} {source} {pid} {thr} "
+                    f"{tier} {domain} {status} {modality}")
+                if isinstance(item_id, str):
+                    with self._recall_cache_lock:
+                        if len(_secret_cache) >= 4096:
+                            _secret_cache.clear()
+                        _secret_cache[item_id] = (
+                            _screen_fields, _is_secret)
+            if _is_secret:
                 continue  # legacy secret row: never recalled
+            # _finite01 fast path: in-range floats pass
+            # through unchanged, anything else takes the
+            # helper exactly as before.
             scored.append(dict(
-                row=row, lexical=_finite01(lexical),
-                semantic=_finite01(semantic),
-                graph=_finite01(graph), stale=stale,
+                row=row,
+                lexical=lexical if type(lexical) is float
+                    and 0.0 <= lexical <= 1.0
+                    else _finite01(lexical),
+                semantic=semantic if type(semantic) is float
+                    and 0.0 <= semantic <= 1.0
+                    else _finite01(semantic),
+                graph=graph if type(graph) is float
+                    and 0.0 <= graph <= 1.0
+                    else _finite01(graph),
+                stale=stale,
                 ts=ts_num if ts_num is not None else now,
-                importance=_finite01(importance, 0.5),
-                confidence=_finite01(confidence, 0.9),
-                status=status, modality=modality or "fact",
+                importance=importance
+                    if type(importance) is float
+                    and 0.0 <= importance <= 1.0
+                    else _finite01(importance, 0.5),
+                confidence=confidence
+                    if type(confidence) is float
+                    and 0.0 <= confidence <= 1.0
+                    else _finite01(confidence, 0.9),
+                status=status, modality=modality,
                 item_tokens=item_tokens, text=text,
+                text_lower=_text_lower,
+                tier=tier, domain=domain, subject=subject,
+                predicate=predicate, source=source,
+                provenance=provenance, pid=pid, thr=thr,
+                expires=expires,
                 valid_from=valid_from, valid_to=valid_to,
                 learned_at=learned_at, ttl_class=ttl_class,
                 seq=_seq))
@@ -2144,27 +2559,41 @@ class MemoryBrain:
             # reshuffle equal-relevance facts).
             ranked = sorted(
                 scored,
-                key=lambda s: (-s[name], s["ts"], s["seq"]))
+                key=lambda s, n=name: (-s[n], s["ts"], s["seq"]))
             for rank, entry in enumerate(ranked, start=1):
                 entry[f"{name}_rank"] = rank if entry[name] > 0 else 0
-        items: List[tuple] = []  # (item, ts, seq)
+        # (rounded score, ts, seq, append order, entry):
+        # MemoryItem construction is deferred until after
+        # sort+dedupe (residuals-b) -- recall built an item
+        # plus explain dict for every scored candidate
+        # (~300) to return limit (usually 10).  Sorting by
+        # the same rounded score the item carries, with
+        # append order as the final tie-break, reproduces
+        # the old stable sort exactly.
+        items: List[tuple] = []
         _query_lower = query.lower()
         _query_nums = [t for t in query_tokens if t.isdigit()]
         _half_lives = {"whatsapp": 30.0, "instagram": 30.0,
                        "gmail": 60.0}
+        _rrf_denom = (1.0 + 0.9 + 0.8) / 61.0
+        _exp = math.exp
         for entry in scored:
-            row = entry["row"]
-            rrf = sum(w / (60 + entry[f"{name}_rank"])
-                      for name, w in channels
-                      if entry[f"{name}_rank"])
-            rrf_norm = rrf / (sum(w for _n, w in channels) / 61.0)
+            _lr = entry["lexical_rank"]
+            _sr = entry["semantic_rank"]
+            _gr = entry["graph_rank"]
+            rrf = (1.0 / (60 + _lr) if _lr else 0.0) + \
+                (0.9 / (60 + _sr) if _sr else 0.0) + \
+                (0.8 / (60 + _gr) if _gr else 0.0)
+            entry["rrf"] = rrf
+            rrf_norm = rrf / _rrf_denom
             age_days = max(0.0, (now - entry["ts"]) / 86400.0)
-            half_life = _half_lives.get(row[2], 180.0)
-            recency = math.exp(-age_days / half_life)
+            half_life = _half_lives.get(entry["domain"], 180.0)
+            recency = _exp(-age_days / half_life)
+            entry["recency"] = recency
             context = 0.0
-            if thread and row[12] == thread:
+            if thread and entry["thr"] == thread:
                 context += 0.15
-            if person_id and row[11] == person_id:
+            if person_id and entry["pid"] == person_id:
                 context += 0.15
             score = rrf_norm * (0.55 + 0.2 * recency
                                 + 0.15 * entry["importance"]
@@ -2181,7 +2610,7 @@ class MemoryBrain:
                     t in entry["item_tokens"]
                     for t in _query_nums):
                 score += 0.5  # exact numeric id wins (D-M11)
-            if _query_lower in entry["text"].lower():
+            if _query_lower in entry["text_lower"]:
                 score += 0.3
             if entry["status"] == "contested":
                 score *= 0.7
@@ -2189,42 +2618,10 @@ class MemoryBrain:
                 score *= 0.5
             if entry["modality"] != "fact":
                 score *= 0.85  # plans/hypotheticals are not facts
-            item = MemoryItem(
-                id=row[0], tier=_row_text(row[1]),
-                domain=_row_text(row[2]),
-                subject=_row_text(row[3]),
-                predicate=_row_text(row[4]),
-                text=_row_text(row[5]), ts=entry["ts"],
-                importance=entry["importance"],
-                confidence=entry["confidence"],
-                source=_row_text(row[9]),
-                provenance=_row_text(row[10]),
-                person_id=_row_text(row[11]),
-                thread=_row_text(row[12]),
-                status=_row_text(row[13]),
-                expires_at=_row_time(row[14]),
-                modality=entry["modality"],
-                score=round(min(score, 1.5), 4)
-                if _finite(score) else 0.0,
-                explain={"lexical": round(entry["lexical"], 3),
-                         "semantic": round(entry["semantic"], 3),
-                         "graph_ppr": round(entry["graph"], 4),
-                         "rrf": round(rrf, 5),
-                         "channel_ranks": {
-                             n: entry[f"{n}_rank"]
-                             for n, _w in channels},
-                         "recency": round(recency, 3),
-                         "importance": entry["importance"],
-                         "confidence": entry["confidence"],
-                         "stale": entry["stale"],
-                         "valid_from": entry["valid_from"],
-                         "valid_to": entry["valid_to"],
-                         "learned_at": entry["learned_at"],
-                         "ttl_class": entry["ttl_class"],
-                         "modality": entry["modality"],
-                         "provenance": _row_text(row[10])
-                         or _row_text(row[9])})
-            items.append((item, entry["ts"], entry["seq"]))
+            entry["final_score"] = round(min(score, 1.5), 4) \
+                if _finite(score) else 0.0
+            items.append((-entry["final_score"], entry["ts"],
+                          entry["seq"], len(items), entry))
         # Working memory participates, bounded and fresh.
         for item in list(self._working.values()):
             if item.domain not in allowed:
@@ -2254,40 +2651,111 @@ class MemoryBrain:
                     continue
             overlap = len(content_tokens & _wtokens) / max(
                 1, len(content_tokens))
-            # Screen only rows that will actually surface
-            # (same exclusion, later gate; see above).
-            if overlap and contains_secret(
-                    f"{item.subject} {item.predicate} "
-                    f"{item.text} {item.provenance} "
-                    f"{item.source} {item.person_id} "
-                    f"{item.thread} {item.tier} {item.domain} "
-                    f"{item.status} {item.modality}"):
-                continue
             if overlap:
-                clone = MemoryItem(**{**vars(item),
-                                      "score": round(0.4 + 0.4 * overlap, 4),
-                                      "explain": {"working": True,
-                                                  "lexical": overlap,
-                                                  "modality":
-                                                  item.modality,
-                                                  "provenance":
-                                                  item.provenance
-                                                  or item.source}})
-                items.append((clone, item.ts, 1 << 62))
+                # Screen only rows that will actually surface
+                # (same exclusion, later gate; see above),
+                # with the same verdict cache.
+                _screen_fields = (
+                    item.subject, item.predicate, item.text,
+                    item.provenance, item.source,
+                    item.person_id, item.thread, item.tier,
+                    item.domain, item.status, item.modality)
+                with self._recall_cache_lock:
+                    _secret_hit = _secret_cache.get(item.id)
+                if _secret_hit is not None and \
+                        _secret_hit[0] == _screen_fields:
+                    _is_secret = _secret_hit[1]
+                else:
+                    _is_secret = contains_secret(
+                        f"{item.subject} {item.predicate} "
+                        f"{item.text} {item.provenance} "
+                        f"{item.source} {item.person_id} "
+                        f"{item.thread} {item.tier} "
+                        f"{item.domain} {item.status} "
+                        f"{item.modality}")
+                    if isinstance(item.id, str):
+                        with self._recall_cache_lock:
+                            if len(_secret_cache) >= 4096:
+                                _secret_cache.clear()
+                            _secret_cache[item.id] = (
+                                _screen_fields, _is_secret)
+                if _is_secret:
+                    continue
+                _wscore = round(0.4 + 0.4 * overlap, 4)
+                items.append((
+                    -_wscore, item.ts, 1 << 62, len(items),
+                    {"working_item": item, "overlap": overlap,
+                     "final_score": _wscore}))
         # Equal scores keep age/insertion order, never
         # candidate fetch order.
-        items.sort(key=lambda t: (-t[0].score, t[1], t[2]))
+        items.sort(key=lambda t: t[:4])
         # Dedupe working/persistent copies of the same item
         # BEFORE reranking: the reranker must never see (or be
         # charged for) the same item twice, and its indices
         # address unique items only. Sorted order means the
-        # highest-scored copy wins.
-        seen, unique = set(), []
-        for item, _ts, _seq in items:
-            if item.id in seen:
+        # highest-scored copy wins.  Only the entries that
+        # can surface are materialised: limit, or the
+        # rerank head when a reranker may reorder it.
+        _needed = max(limit, RERANK_HEAD_CAP) \
+            if self.reranker is not None else limit
+        seen, unique_entries = set(), []
+        for _neg, _ts, _seq, _idx, entry in items:
+            _entry_id = entry["working_item"].id \
+                if "working_item" in entry else entry["row"][0]
+            if _entry_id in seen:
                 continue
-            seen.add(item.id)
-            unique.append(item)
+            seen.add(_entry_id)
+            unique_entries.append(entry)
+            if len(unique_entries) >= _needed:
+                break
+        unique = []
+        for entry in unique_entries:
+            if "working_item" in entry:
+                item = entry["working_item"]
+                unique.append(MemoryItem(
+                    **{**vars(item),
+                       "score": entry["final_score"],
+                       "explain": {
+                           "working": True,
+                           "lexical": entry["overlap"],
+                           "modality": item.modality,
+                           "provenance": item.provenance
+                           or item.source}}))
+                continue
+            unique.append(MemoryItem(
+                id=entry["row"][0], tier=entry["tier"],
+                domain=entry["domain"],
+                subject=entry["subject"],
+                predicate=entry["predicate"],
+                text=entry["text"], ts=entry["ts"],
+                importance=entry["importance"],
+                confidence=entry["confidence"],
+                source=entry["source"],
+                provenance=entry["provenance"],
+                person_id=entry["pid"],
+                thread=entry["thr"],
+                status=entry["status"],
+                expires_at=entry["expires"],
+                modality=entry["modality"],
+                score=entry["final_score"],
+                explain={"lexical": round(entry["lexical"], 3),
+                         "semantic": round(entry["semantic"], 3),
+                         "graph_ppr": round(entry["graph"], 4),
+                         "rrf": round(entry["rrf"], 5),
+                         "channel_ranks": {
+                             n: entry[f"{n}_rank"]
+                             for n, _w in channels},
+                         "recency": round(entry["recency"], 3),
+                         "importance": entry["importance"],
+                         "confidence": entry["confidence"],
+                         "stale": entry["stale"],
+                         "valid_from": entry["valid_from"],
+                         "valid_to": entry["valid_to"],
+                         "learned_at": entry["learned_at"],
+                         "ttl_class": entry["ttl_class"],
+                         "modality": entry["modality"],
+                         "provenance": entry["provenance"]
+                         or entry["source"]}))
         if self.reranker is not None and unique:
             # Head-only rerank: tail keeps RRF order and is
             # never sent to the reranker.
@@ -2909,6 +3377,11 @@ class MemoryBrain:
             self._conn.execute(
                 "INSERT OR REPLACE INTO core_blocks VALUES (?,?,?,?)",
                 (name, text, self._clock(), version))
+            # An approved apply is the explicit un-forget for
+            # a swept core block (residuals-b).
+            self._conn.execute(
+                "DELETE FROM brain_tombstones WHERE key=?",
+                (_core_block_key(name, text),))
             self._conn.commit()
         return {"status": "applied", "name": name, "version": version}
 
@@ -3245,7 +3718,26 @@ class MemoryBrain:
                           "target_entity"), key="id")
             _sweep_table("graph_episodes", ("summary",),
                          key="id")
-            _sweep_table("core_blocks", ("name", "text"))
+            # Core blocks swept by a forget get a tombstone
+            # (residuals-b) so a pre-forget snapshot import
+            # cannot resurrect them; items already had this
+            # via their hash tombstones.
+            for _cb_name, _cb_text in self._conn.execute(
+                    "SELECT name,text FROM core_blocks"
+                    ).fetchall():
+                if _derived_match(_cb_name) or \
+                        _derived_match(_cb_text):
+                    self._conn.execute(
+                        "INSERT OR IGNORE INTO "
+                        "brain_tombstones VALUES (?,?,?)",
+                        (_core_block_key(
+                            _row_text(_cb_name),
+                            _row_text(_cb_text)),
+                         self._clock(), "forget-core"))
+                    cur = self._conn.execute(
+                        "DELETE FROM core_blocks WHERE name=?",
+                        (_cb_name,))
+                    derived_deleted += cur.rowcount
             _sweep_table("core_block_proposals",
                          ("block", "before_text", "after_text"))
             _sweep_table("consolidation_diffs", ("diff_json",))
@@ -3769,7 +4261,18 @@ class MemoryBrain:
         store cannot mint an unbounded export silently.
         Tombstones are NOT exported: importing elsewhere must
         not resurrect forgotten facts there, and this profile's
-        forgets stay this profile's."""
+        forgets stay this profile's.
+
+        Version 2 (residuals-b) also carries core blocks and
+        the graph (entities/episodes/edges plus the PPR
+        brain_edges), which version 1 silently dropped.
+        Graph rows leave only when linked to an exported
+        item, so a consent-off/expired/secret item cannot
+        leak back in through its graph copies; entities and
+        episodes leave only when an exported edge references
+        them.  Each item carries its identity digest as
+        "key" so edges can re-link on import, where item ids
+        are minted fresh."""
         limit = _clamp_limit(limit, 10000, 100000)
         now = self._clock()
         if not isinstance(now, (int, float)) or \
@@ -3777,16 +4280,19 @@ class MemoryBrain:
             now = time.time()
         domains = [d for d in DOMAINS if self.consent.get(d)]
         items: List[dict] = []
+        exported_ids: List[str] = []
+        key_by_id: Dict[str, str] = {}
         dropped_secret = 0
         truncated = False
         if domains:
             marks = ",".join("?" * len(domains))
             with self._lock:
                 rows = self._conn.execute(
-                    "SELECT tier,domain,subject,predicate,text,ts,"
-                    "importance,confidence,provenance,person_id,"
-                    "thread,expires_at,valid_from,ttl_class,"
-                    "trigger_at,modality FROM brain_items WHERE "
+                    "SELECT id,tier,domain,subject,predicate,"
+                    "text,ts,importance,confidence,provenance,"
+                    "person_id,thread,expires_at,valid_from,"
+                    "ttl_class,trigger_at,modality FROM "
+                    "brain_items WHERE "
                     "status IN ('active','contested') AND "
                     "tier != 'working' AND domain IN (" + marks + ") "
                     "AND (expires_at IS NULL OR "
@@ -3798,10 +4304,10 @@ class MemoryBrain:
                 if len(items) >= limit:
                     truncated = True
                     break
-                (tier, domain, subject, predicate, text, ts,
-                 importance, confidence, provenance, person_id,
-                 thread, expires_at, valid_from, ttl_class,
-                 trigger_at, modality) = row
+                (item_id, tier, domain, subject, predicate,
+                 text, ts, importance, confidence, provenance,
+                 person_id, thread, expires_at, valid_from,
+                 ttl_class, trigger_at, modality) = row
                 text = _row_text(text).strip()
                 if not text or tier not in TIERS:
                     continue
@@ -3812,7 +4318,12 @@ class MemoryBrain:
                         f"{_row_text(person_id)}".strip()):
                     dropped_secret += 1
                     continue
+                key = _item_digest(
+                    domain, _row_text(person_id),
+                    _row_text(subject), _row_text(predicate),
+                    text)
                 items.append({
+                    "key": key,
                     "tier": tier, "domain": domain,
                     "subject": _row_text(subject),
                     "predicate": _row_text(predicate),
@@ -3830,11 +4341,197 @@ class MemoryBrain:
                     "trigger_at": _row_time(trigger_at),
                     "modality": modality if modality in
                         MODALITIES else "fact"})
-        return {"format": "jarvis-memory-export", "version": 1,
+                if isinstance(item_id, str):
+                    exported_ids.append(item_id)
+                    key_by_id[item_id] = key
+        # Core blocks: curated profile text, no domain; the
+        # same secret screen, bounded like everything else.
+        core_blocks: List[dict] = []
+        with self._lock:
+            core_rows = self._conn.execute(
+                "SELECT name,text,updated_at,version FROM "
+                "core_blocks ORDER BY name LIMIT ?",
+                (limit + 1,)).fetchall()
+        for name, text, updated_at, version in core_rows:
+            if len(core_blocks) >= limit:
+                truncated = True
+                break
+            name, text = _row_text(name), _row_text(text)
+            if not name or not text:
+                continue
+            if contains_secret(f"{name} {text}"):
+                dropped_secret += 1
+                continue
+            core_blocks.append({
+                "name": name, "text": text,
+                "updated_at": _row_time(updated_at),
+                "version": version if isinstance(version, int)
+                    and not isinstance(version, bool)
+                    and version > 0 else 1})
+        # Graph, linked to exported items only.
+        graph_edges: List[dict] = []
+        episode_ids: List[str] = []
+        entity_ids: List[str] = []
+        if exported_ids:
+            with self._lock:
+                edge_rows = []
+                for start in range(0, len(exported_ids), 400):
+                    chunk = exported_ids[start:start + 400]
+                    marks = ",".join("?" * len(chunk))
+                    edge_rows.extend(self._conn.execute(
+                        "SELECT source_entity,relation,"
+                        "target_entity,fact,item_id,episode_id,"
+                        "valid_from,valid_to,learned_at,"
+                        "invalidated_at,modality FROM graph_edges "
+                        f"WHERE item_id IN ({marks}) "
+                        "ORDER BY CAST(learned_at AS REAL), id",
+                        chunk).fetchall())
+            for row in edge_rows:
+                if len(graph_edges) >= limit:
+                    truncated = True
+                    break
+                (source_entity, relation, target_entity, fact,
+                 item_id, episode_id, valid_from, valid_to,
+                 learned_at, invalidated_at, modality) = row
+                source_entity = _row_text(source_entity)
+                relation = _row_text(relation)
+                target_entity = _row_text(target_entity)
+                fact = _row_text(fact)
+                if not fact or item_id not in key_by_id:
+                    continue
+                if contains_secret(
+                        f"{fact} {source_entity} {relation} "
+                        f"{target_entity}"):
+                    dropped_secret += 1
+                    continue
+                graph_edges.append({
+                    "source_entity": source_entity,
+                    "relation": relation,
+                    "target_entity": target_entity,
+                    "fact": fact,
+                    "item_key": key_by_id[item_id],
+                    "episode_id": _row_text(episode_id) or None,
+                    "valid_from": _row_time(valid_from),
+                    "valid_to": _row_time(valid_to),
+                    "learned_at": _row_time(learned_at),
+                    "invalidated_at": _row_time(invalidated_at),
+                    "modality": modality if modality in
+                        MODALITIES else "fact"})
+                if isinstance(episode_id, str) and episode_id:
+                    episode_ids.append(episode_id)
+                for entity_id in (source_entity, target_entity):
+                    if entity_id:
+                        entity_ids.append(entity_id)
+        graph_episodes: List[dict] = []
+        if episode_ids:
+            wanted = list(dict.fromkeys(episode_ids))
+            with self._lock:
+                ep_rows = []
+                for start in range(0, len(wanted), 400):
+                    chunk = wanted[start:start + 400]
+                    marks = ",".join("?" * len(chunk))
+                    ep_rows.extend(self._conn.execute(
+                        "SELECT id,source,summary,occurred_at,"
+                        "ingested_at FROM graph_episodes "
+                        f"WHERE id IN ({marks})", chunk).fetchall())
+            for ep_id, source, summary, occurred, ingested \
+                    in ep_rows:
+                source, summary = _row_text(source), \
+                    _row_text(summary)
+                if contains_secret(f"{source} {summary}"):
+                    dropped_secret += 1
+                    continue
+                graph_episodes.append({
+                    "id": _row_text(ep_id), "source": source,
+                    "summary": summary,
+                    "occurred_at": _row_time(occurred),
+                    "ingested_at": _row_time(ingested)})
+            kept_episodes = {e["id"] for e in graph_episodes}
+            for edge in graph_edges:
+                if edge["episode_id"] not in kept_episodes:
+                    edge["episode_id"] = None
+        graph_entities: List[dict] = []
+        if entity_ids:
+            wanted = list(dict.fromkeys(entity_ids))
+            with self._lock:
+                ent_rows = []
+                for start in range(0, len(wanted), 400):
+                    chunk = wanted[start:start + 400]
+                    marks = ",".join("?" * len(chunk))
+                    ent_rows.extend(self._conn.execute(
+                        "SELECT id,name,kind,aliases,created_at "
+                        "FROM graph_entities "
+                        f"WHERE id IN ({marks})", chunk).fetchall())
+            for ent_id, name, kind, aliases, created in ent_rows:
+                name, kind = _row_text(name), _row_text(kind)
+                try:
+                    parsed_aliases = json.loads(
+                        _row_text(aliases) or "[]")
+                except ValueError:
+                    parsed_aliases = []
+                if not isinstance(parsed_aliases, list):
+                    parsed_aliases = []
+                parsed_aliases = [
+                    a for a in parsed_aliases
+                    if isinstance(a, str)][:50]
+                if contains_secret(
+                        f"{_row_text(ent_id)} {name} "
+                        f"{' '.join(parsed_aliases)}"):
+                    dropped_secret += 1
+                    continue
+                graph_entities.append({
+                    "id": _row_text(ent_id), "name": name,
+                    "kind": kind or "entity",
+                    "aliases": parsed_aliases,
+                    "created_at": _row_time(created)})
+        # PPR people graph, only pairs an exported item
+        # itself establishes.
+        brain_edges: List[dict] = []
+        pairs = {(i["person_id"], i["subject"].lower())
+                 for i in items
+                 if i["person_id"] and i["subject"]}
+        if pairs:
+            person_ids = list(dict.fromkeys(
+                a for a, _b in pairs))
+            with self._lock:
+                be_rows = []
+                for start in range(0, len(person_ids), 400):
+                    chunk = person_ids[start:start + 400]
+                    marks = ",".join("?" * len(chunk))
+                    be_rows.extend(self._conn.execute(
+                        "SELECT a,b,relation,weight FROM "
+                        f"brain_edges WHERE a IN ({marks})",
+                        chunk).fetchall())
+            for a, b, relation, weight in be_rows:
+                if len(brain_edges) >= limit:
+                    truncated = True
+                    break
+                a, b, relation = _row_text(a), _row_text(b), \
+                    _row_text(relation)
+                if (a, b) not in pairs:
+                    continue
+                if contains_secret(f"{a} {b} {relation}"):
+                    dropped_secret += 1
+                    continue
+                brain_edges.append({
+                    "a": a, "b": b, "relation": relation,
+                    "weight": float(weight)
+                        if isinstance(weight, (int, float))
+                        and not isinstance(weight, bool)
+                        and _finite(weight) else 1.0})
+        return {"format": "jarvis-memory-export", "version": 2,
                 "exported_at": now, "items": items,
                 "count": len(items), "truncated": truncated,
                 "dropped_secret": dropped_secret,
-                "domains": domains}
+                "domains": domains,
+                "core_blocks": core_blocks,
+                "core_block_count": len(core_blocks),
+                "graph": {
+                    "entities": graph_entities,
+                    "episodes": graph_episodes,
+                    "edges": graph_edges,
+                    "brain_edges": brain_edges},
+                "graph_edge_count": len(graph_edges)}
 
     def import_items(self, data, *, limit: int = 10000) -> dict:
         """Re-import an export_items snapshot through remember().
@@ -3845,7 +4542,18 @@ class MemoryBrain:
         snapshot cannot resurrect a fact forgotten here, plant
         a credential, or learn into a consent-off domain.
         Malformed entries are counted, never fatal to the rest.
-        Remaining TTL is preserved, not restarted."""
+        Remaining TTL is preserved, not restarted.
+
+        Version-2 core blocks and graph (residuals-b) pass
+        the same gates: a graph edge imports only when its
+        linked item imported (so tombstone/consent/TTL
+        refusals take the edge with them), its fact is
+        secret-screened and tombstone-checked, and entities/
+        episodes import only when an accepted edge references
+        them.  A core block imports only when absent (or
+        identical): overwriting a curated block still needs
+        the proposal/approval lane, and a block a forget
+        swept away stays gone via its core tombstone."""
         limit = _clamp_limit(limit, 10000, 100000)
         if not isinstance(data, dict) or \
                 data.get("format") != "jarvis-memory-export" or \
@@ -3857,6 +4565,8 @@ class MemoryBrain:
             now = time.time()
         counts = {"imported": 0, "duplicate": 0, "refused": 0,
                   "malformed": 0, "truncated": 0}
+        # key -> (destination id, entry, newly imported?)
+        imported_by_key: Dict[str, tuple] = {}
         for entry in data["items"]:
             if counts["imported"] + counts["duplicate"] + \
                     counts["refused"] + counts["malformed"] >= limit:
@@ -3919,6 +4629,351 @@ class MemoryBrain:
                 counts["duplicate"] += 1
             else:
                 counts["refused"] += 1
+            dest_id = result.get("id") if isinstance(
+                result, dict) else None
+            key = entry.get("key")
+            if status in ("active", "contested", "duplicate",
+                          "unchanged") and \
+                    isinstance(dest_id, str) and \
+                    isinstance(key, str) and key:
+                imported_by_key[key] = (
+                    dest_id, entry,
+                    status in ("active", "contested"))
+        counts["core_blocks"] = self._import_core_blocks(
+            data.get("core_blocks"), limit=limit, now=now)
+        counts["graph"] = self._import_graph(
+            data.get("graph"), imported_by_key,
+            limit=limit, now=now)
+        return counts
+
+    def _import_core_blocks(self, blocks, *, limit: int,
+                            now: float) -> dict:
+        counts = {"imported": 0, "duplicate": 0, "refused": 0,
+                  "malformed": 0, "truncated": 0}
+        if blocks is None:
+            return counts
+        if not isinstance(blocks, list):
+            counts["malformed"] += 1
+            return counts
+        with self._lock, self._txn():
+            for entry in blocks:
+                if sum(counts.values()) - counts["truncated"] \
+                        >= limit:
+                    counts["truncated"] += 1
+                    continue
+                if not isinstance(entry, dict) or \
+                        not isinstance(entry.get("name"), str) or \
+                        not isinstance(entry.get("text"), str) or \
+                        not entry["name"].strip() or \
+                        len(entry["name"]) > 100 or \
+                        not entry["text"] or \
+                        len(entry["text"]) > 4000:
+                    counts["malformed"] += 1
+                    continue
+                name = entry["name"].strip()
+                text = _clean_text(entry["text"], max_chars=4000)
+                if contains_secret(text) or \
+                        contains_secret(name):
+                    counts["refused"] += 1
+                    continue
+                if self._conn.execute(
+                        "SELECT 1 FROM brain_tombstones "
+                        "WHERE key=?",
+                        (_core_block_key(name, text),)
+                        ).fetchone():
+                    counts["refused"] += 1  # forgotten stays gone
+                    continue
+                row = self._conn.execute(
+                    "SELECT text FROM core_blocks WHERE name=?",
+                    (name,)).fetchone()
+                if row is not None:
+                    # Identical is a duplicate; different is a
+                    # conflict the approval lane decides, never
+                    # a silent overwrite of a curated block.
+                    counts["duplicate" if _row_text(row[0]) == text
+                           else "refused"] += 1
+                    continue
+                version = entry.get("version")
+                version = version if isinstance(version, int) \
+                    and not isinstance(version, bool) \
+                    and 0 < version <= 1000000 else 1
+                updated = _row_time(entry.get("updated_at"))
+                self._conn.execute(
+                    "INSERT INTO core_blocks VALUES (?,?,?,?)",
+                    (name, text,
+                     updated if updated is not None else now,
+                     version))
+                counts["imported"] += 1
+            self._conn.commit()
+        return counts
+
+    def _import_graph(self, graph, imported_by_key, *,
+                      limit: int, now: float) -> dict:
+        counts = {"edges_imported": 0, "edges_duplicate": 0,
+                  "edges_refused": 0, "edges_malformed": 0,
+                  "entities_imported": 0,
+                  "episodes_imported": 0,
+                  "brain_edges_imported": 0, "truncated": 0}
+        if graph is None:
+            return counts
+        if not isinstance(graph, dict):
+            counts["edges_malformed"] += 1
+            return counts
+        edges = graph.get("edges")
+        if edges is None:
+            edges = []
+        if not isinstance(edges, list):
+            counts["edges_malformed"] += 1
+            edges = []
+        # Validate edges first: only accepted edges may pull
+        # their entities/episodes in with them.
+        accepted = []
+        for entry in edges:
+            if len(accepted) + counts["edges_duplicate"] + \
+                    counts["edges_refused"] + \
+                    counts["edges_malformed"] >= limit:
+                counts["truncated"] += 1
+                continue
+            if not isinstance(entry, dict) or \
+                    not isinstance(entry.get("fact"), str) or \
+                    not entry["fact"] or \
+                    len(entry["fact"]) > MAX_TEXT_CHARS or \
+                    not isinstance(
+                        entry.get("source_entity"), str) or \
+                    len(entry["source_entity"]) > 500 or \
+                    not isinstance(entry.get("relation"), str) or \
+                    len(entry["relation"]) > 500 or \
+                    not isinstance(
+                        entry.get("target_entity", ""), str) or \
+                    len(entry.get("target_entity", "")) > 500 or \
+                    entry.get("modality", "fact") not in MODALITIES:
+                counts["edges_malformed"] += 1
+                continue
+            linked = imported_by_key.get(entry.get("item_key"))
+            if linked is None:
+                # Item refused/tombstoned/expired/consent-off
+                # (or never in the snapshot): the edge is a
+                # copy of that fact and goes with it.
+                counts["edges_refused"] += 1
+                continue
+            dest_id, item_entry, newly = linked
+            fact = _clean_text(entry["fact"])
+            if contains_secret(
+                    f"{fact} {entry['source_entity']} "
+                    f"{entry['relation']} "
+                    f"{entry.get('target_entity', '')}"):
+                counts["edges_refused"] += 1
+                continue
+            valid_from = _row_time(entry.get("valid_from"))
+            valid_to = _row_time(entry.get("valid_to"))
+            if valid_from is not None and valid_to is not None \
+                    and valid_to <= valid_from:
+                counts["edges_malformed"] += 1
+                continue
+            # Tombstone-check the fact itself under the linked
+            # item's identity: an edge whose fact differs from
+            # the item text must not plant a forgotten fact.
+            domain = item_entry.get("domain", "personal")
+            person_id = item_entry.get("person_id", "") \
+                if isinstance(item_entry.get("person_id"), str) \
+                else ""
+            subject = item_entry.get("subject", "") \
+                if isinstance(item_entry.get("subject"), str) \
+                else ""
+            predicate = item_entry.get("predicate", "") \
+                if isinstance(item_entry.get("predicate"), str) \
+                else ""
+            with self._lock:
+                tombstoned = self._conn.execute(
+                    "SELECT 1 FROM brain_tombstones "
+                    "WHERE key IN (?,?)",
+                    ("hash:" + _item_digest(
+                        domain, person_id, subject, predicate,
+                        fact),
+                     "hash:" + _legacy_item_digest(
+                         domain, subject, predicate, fact))
+                    ).fetchone()
+            if tombstoned:
+                counts["edges_refused"] += 1
+                continue
+            accepted.append({
+                "source_entity": entry["source_entity"],
+                "relation": entry["relation"],
+                "target_entity": entry.get("target_entity", ""),
+                "fact": fact, "item_id": dest_id,
+                "episode_id": entry.get("episode_id")
+                    if isinstance(entry.get("episode_id"), str)
+                    else None,
+                "valid_from": valid_from, "valid_to": valid_to,
+                "learned_at": _row_time(entry.get("learned_at"))
+                    or now,
+                "invalidated_at": _row_time(
+                    entry.get("invalidated_at")),
+                "modality": entry.get("modality", "fact"),
+                "newly": newly})
+        # Referenced entities/episodes from the snapshot,
+        # secret-screened; unreferenced ones never import.
+        def _referenced(section, wanted_ids):
+            raw = graph.get(section)
+            out = {}
+            if not isinstance(raw, list):
+                return out
+            for entry in raw[:limit]:
+                if isinstance(entry, dict) and \
+                        isinstance(entry.get("id"), str) and \
+                        entry["id"] in wanted_ids:
+                    out[entry["id"]] = entry
+            return out
+
+        wanted_episodes = {e["episode_id"] for e in accepted
+                           if e["episode_id"]}
+        wanted_entities = set()
+        for edge in accepted:
+            wanted_entities.add(edge["source_entity"])
+            if edge["target_entity"]:
+                wanted_entities.add(edge["target_entity"])
+        episodes = _referenced("episodes", wanted_episodes)
+        entities = _referenced("entities", wanted_entities)
+        brain_edges = graph.get("brain_edges")
+        if not isinstance(brain_edges, list):
+            brain_edges = []
+        imported_pairs = set()
+        for _dest, item_entry, _newly in \
+                imported_by_key.values():
+            person_id = item_entry.get("person_id", "")
+            subject = item_entry.get("subject", "")
+            if isinstance(person_id, str) and person_id and \
+                    isinstance(subject, str) and subject:
+                imported_pairs.add((person_id, subject.lower()))
+        with self._lock, self._txn():
+            # A newly imported item's remember() already wrote
+            # a graph edge/episode for it; restored edges
+            # replace that copy instead of duplicating the
+            # fact in graph_as_of.  Pre-existing (duplicate)
+            # items keep their graph untouched.
+            replaced_items = {e["item_id"] for e in accepted
+                              if e["newly"]}
+            for item_id in replaced_items:
+                ep_ids = [r[0] for r in self._conn.execute(
+                    "SELECT episode_id FROM graph_edges "
+                    "WHERE item_id=?", (item_id,))]
+                self._conn.execute(
+                    "DELETE FROM graph_edges WHERE item_id=?",
+                    (item_id,))
+                for ep_id in ep_ids:
+                    if ep_id and not self._conn.execute(
+                            "SELECT 1 FROM graph_edges "
+                            "WHERE episode_id=?",
+                            (ep_id,)).fetchone():
+                        self._conn.execute(
+                            "DELETE FROM graph_episodes "
+                            "WHERE id=?", (ep_id,))
+            episode_map: Dict[str, Optional[str]] = {}
+            for ep_id, entry in episodes.items():
+                source = entry.get("source", "")
+                summary = entry.get("summary", "")
+                if not isinstance(source, str) or \
+                        not isinstance(summary, str) or \
+                        len(source) > 500 or \
+                        len(summary) > MAX_TEXT_CHARS or \
+                        contains_secret(f"{source} {summary}"):
+                    episode_map[ep_id] = None
+                    continue
+                existing = self._conn.execute(
+                    "SELECT source,summary FROM graph_episodes "
+                    "WHERE id=?", (ep_id,)).fetchone()
+                if existing is not None:
+                    episode_map[ep_id] = ep_id if (
+                        _row_text(existing[0]) == source
+                        and _row_text(existing[1]) == summary
+                    ) else None
+                    continue
+                self._conn.execute(
+                    "INSERT INTO graph_episodes VALUES "
+                    "(?,?,?,?,?)",
+                    (ep_id, source, summary,
+                     _row_time(entry.get("occurred_at")),
+                     _row_time(entry.get("ingested_at")) or now))
+                episode_map[ep_id] = ep_id
+                counts["episodes_imported"] += 1
+            for ent_id, entry in entities.items():
+                name = entry.get("name", "")
+                kind = entry.get("kind", "entity")
+                aliases = entry.get("aliases", [])
+                if not isinstance(name, str) or len(name) > 500 \
+                        or not isinstance(kind, str) \
+                        or len(kind) > 100 \
+                        or not isinstance(aliases, list) \
+                        or contains_secret(
+                            f"{ent_id} {name} "
+                            f"{' '.join(a for a in aliases if isinstance(a, str))}"):
+                    continue
+                aliases = [a for a in aliases
+                           if isinstance(a, str)
+                           and len(a) <= 200][:50]
+                cur = self._conn.execute(
+                    "INSERT OR IGNORE INTO graph_entities "
+                    "VALUES (?,?,?,?,?)",
+                    (ent_id, name, kind or "entity",
+                     json.dumps(aliases),
+                     _row_time(entry.get("created_at")) or now))
+                counts["entities_imported"] += cur.rowcount
+            for edge in accepted:
+                episode_id = episode_map.get(
+                    edge["episode_id"]) \
+                    if edge["episode_id"] else None
+                duplicate = self._conn.execute(
+                    "SELECT 1 FROM graph_edges WHERE "
+                    "item_id=? AND source_entity=? AND "
+                    "relation=? AND target_entity=? AND "
+                    "fact=? AND valid_from IS ? AND "
+                    "valid_to IS ? AND modality=?",
+                    (edge["item_id"], edge["source_entity"],
+                     edge["relation"], edge["target_entity"],
+                     edge["fact"], edge["valid_from"],
+                     edge["valid_to"], edge["modality"])
+                    ).fetchone()
+                if duplicate:
+                    counts["edges_duplicate"] += 1
+                    continue
+                self._conn.execute(
+                    "INSERT INTO graph_edges VALUES "
+                    "(?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (uuid.uuid4().hex[:12],
+                     edge["source_entity"], edge["relation"],
+                     edge["target_entity"], edge["fact"],
+                     edge["item_id"], episode_id,
+                     edge["valid_from"], edge["valid_to"],
+                     edge["learned_at"],
+                     edge["invalidated_at"], edge["modality"]))
+                counts["edges_imported"] += 1
+            for entry in brain_edges[:limit]:
+                if not isinstance(entry, dict):
+                    continue
+                a, b, relation = entry.get("a"), entry.get("b"), \
+                    entry.get("relation", "")
+                weight = entry.get("weight", 1.0)
+                if not isinstance(a, str) or \
+                        not isinstance(b, str) or \
+                        not isinstance(relation, str) or \
+                        len(relation) > 500 or \
+                        (a, b) not in imported_pairs or \
+                        isinstance(weight, bool) or \
+                        not isinstance(weight, (int, float)) or \
+                        not _finite(weight) or \
+                        contains_secret(f"{a} {b} {relation}"):
+                    continue
+                existing = self._conn.execute(
+                    "SELECT weight FROM brain_edges WHERE "
+                    "a=? AND b=? AND relation=?",
+                    (a, b, relation)).fetchone()
+                self._conn.execute(
+                    "INSERT OR REPLACE INTO brain_edges "
+                    "VALUES (?,?,?,?)",
+                    (a, b, relation, float(weight)))
+                if existing is None:
+                    counts["brain_edges_imported"] += 1
+            self._conn.commit()
         return counts
 
     def status_view(self) -> dict:

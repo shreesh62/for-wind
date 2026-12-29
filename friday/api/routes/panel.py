@@ -2317,8 +2317,12 @@ class PanelState:
                 self.profile.settings or {}))
         # Presence probe + OS toast lane: notification
         # creation (scheduler inbox) also submits a governed
-        # Windows toast; quiet presence/kill/toggle suppress
-        # or block it and the inbox always keeps the notice.
+        # Windows toast. While paused/killed or in quiet
+        # presence a non-urgent toast is deferred in the
+        # lane and surfaced on resume; urgent safety/kill
+        # confirmations still show. The settings toggle
+        # governs all of it and the inbox always keeps the
+        # notice.
         self._presence_sample_cache = None
         self._presence_sample_lock = threading.Lock()
         from friday.toast import ToastLane
@@ -2327,6 +2331,9 @@ class PanelState:
                 self.profile.settings or {},
                 "notifications.os_toast_enabled", default=True),
             kill_fn=lambda: True if _kill_blocked(self)
+            else False,
+            paused_fn=lambda: True if (
+                _paused(self) or _paused_unknown(self))
             else False,
             presence_fn=lambda: self._presence_sample()[1],
             app_id_fn=lambda: (self.profile.settings or {}).get(
@@ -2567,6 +2574,13 @@ class PanelState:
                                  decision),
             model_answer=lambda text: self._model_answer(text),
             classifier=model_classifier(self.router_adapter))
+        if getattr(self.conversation,
+                   "pending_load_error", ""):
+            # Corrupt pending-conversation state was
+            # quarantined/dropped on load: visible degraded
+            # notice, same contract as routines.json.
+            self.degraded_notices.append(
+                self.conversation.pending_load_error)
         # Live-lookup lane (crazy100): live questions check
         # via the existing GUI search lane on the panel
         # surface (real Chrome profile, own tab) -- no API
@@ -2851,6 +2865,10 @@ class PanelState:
             else:
                 self._pause_persist_error = ""
             return
+        was_paused = self.__dict__.get(
+            "_paused_value") is True or (
+                path is not None
+                and self._pause_marker_present())
         # Resume: the durable marker goes first. If it cannot
         # be removed the panel stays paused, so a restart
         # cannot resurrect a pause the user was told cleared
@@ -2867,6 +2885,15 @@ class PanelState:
                 return
         self._paused_value = False
         self._pause_persist_error = ""
+        if was_paused:
+            # Resume surfaces toasts held while paused
+            # (exactly once; the lane re-checks kill/quiet).
+            # Every resume route converges on this setter:
+            # daemon, conversation and panel alike.
+            flush = getattr(
+                self, "_flush_deferred_toasts_async", None)
+            if callable(flush):
+                flush()
 
     # -- approvals/tasks persistence (D-H3) --
     def _inbox_path(self):
@@ -2980,6 +3007,7 @@ class PanelState:
         if _paused(self) or _paused_unknown(self) \
                 or _kill_blocked(self):
             return 0
+        self._flush_deferred_toasts_async()
         resumed = 0
         for task in self._tasks_snapshot():
             if task.status != "queued" or not isinstance(
@@ -5646,25 +5674,31 @@ class PanelState:
                 if last is not None else {
                     "status": "none",
                     "detail": "no toast attempted yet"}
+        deferred = getattr(lane, "deferred_count", 0)
+        view["toast"]["deferred"] = deferred \
+            if isinstance(deferred, int) \
+            and not isinstance(deferred, bool) \
+            and deferred >= 0 else 0
         return view
 
-    def _on_notification(self, title, body) -> None:
-        """Inbox notice -> orb waiting + governed OS toast.
+    def _send_toast_async(self, title, body, *,
+                          urgent=False) -> None:
+        """Governed OS toast on a daemon thread.
 
-        Toast outcome is recorded on the lane (served in
-        presence_view); a toast failure never loses the
-        inbox notice or raises into the scheduler.
+        Async: PowerShell startup must not stall the caller
+        (scheduler tick, kill route). Outcome lands on the
+        lane and is served via presence_view (pending until
+        known, never pre-claimed); a toast failure never
+        loses the inbox notice or raises into the caller.
         """
-        self.orb_state = OrbState.WAITING
-        # Async: PowerShell startup must not stall the
-        # scheduler tick that created the notice. Outcome
-        # lands on the lane and is served via presence_view
-        # (pending until known, never pre-claimed).
+        lane = getattr(self, "toast_lane", None)
+        if lane is None:
+            return
         self._toast_pending = True
 
         def _send():
             try:
-                self.toast_lane.send(title, body)
+                lane.send(title, body, urgent=urgent)
             except Exception as exc:
                 _log_swallowed("os toast", exc)
             finally:
@@ -5673,6 +5707,37 @@ class PanelState:
         self._toast_thread = threading.Thread(
             target=_send, name="jarvis-toast", daemon=True)
         self._toast_thread.start()
+
+    def _flush_deferred_toasts_async(self) -> None:
+        """Surface toasts held while paused/killed/quiet.
+
+        Safe to call on any resume/reset: the lane keeps
+        the queue untouched while a hold still applies and
+        claims each entry exactly once when clear.
+        """
+        lane = getattr(self, "toast_lane", None)
+        if lane is None or not getattr(
+                lane, "deferred_count", 0):
+            return
+        self._toast_pending = True
+
+        def _flush():
+            try:
+                lane.flush_deferred()
+            except Exception as exc:
+                _log_swallowed("os toast flush", exc)
+            finally:
+                self._toast_pending = False
+
+        self._toast_thread = threading.Thread(
+            target=_flush, name="jarvis-toast-flush",
+            daemon=True)
+        self._toast_thread.start()
+
+    def _on_notification(self, title, body) -> None:
+        """Inbox notice -> orb waiting + governed OS toast."""
+        self.orb_state = OrbState.WAITING
+        self._send_toast_async(title, body)
 
     def profile_view(self) -> dict:
         p = self.profile
@@ -6301,6 +6366,16 @@ class BrainRecall(BaseModel):
     token_budget: StrictInt = Field(default=1200, ge=1, le=100000)
     person_id: str = Field(default="", max_length=200)
     thread: str = Field(default="", max_length=200)
+
+
+class BrainMemoryImport(BaseModel):
+    # The snapshot itself is validated by import_items
+    # (format/items/graph/core gates); the model only pins
+    # the envelope so no extra field can ride along.  Body
+    # size is capped at the app layer for this exact route
+    # (a 3k-memory snapshot legitimately exceeds 1 MB).
+    model_config = ConfigDict(extra="forbid", validate_assignment=True)
+    snapshot: Dict[str, Any]
 
 
 class CredentialCreate(BaseModel):
@@ -7963,6 +8038,10 @@ def build_router(ctx, auth) -> APIRouter:
                 raise HTTPException(
                     503, "kill switch did not trip; cleanup "
                          "still pending, state unknown")
+            panel._send_toast_async(
+                "JARVIS killed",
+                "Kill switch tripped; background work "
+                "stopped.", urgent=True)
             return {"killed": True, "cleanup_pending": True,
                     **({"durable": False,
                         "detail": _trip_detail}
@@ -7974,6 +8053,13 @@ def build_router(ctx, auth) -> APIRouter:
             raise HTTPException(
                 503, "kill switch did not trip; tasks were "
                      "cleaned up but state is unknown")
+        # Urgent confirmation: shown even though the kill
+        # now holds every non-urgent toast (toggle still
+        # governs). Async, never delays the kill response.
+        panel._send_toast_async(
+            "JARVIS killed",
+            "Kill switch tripped; background work stopped.",
+            urgent=True)
         result = {"killed": True}
         if _trip_detail:
             result["durable"] = False
@@ -7993,6 +8079,9 @@ def build_router(ctx, auth) -> APIRouter:
             raise HTTPException(
                 409, "kill switch did not reset; still "
                      "tripped or state unknown")
+        # Held toasts surface now unless pause/quiet still
+        # holds them (the lane decides, exactly once).
+        panel._flush_deferred_toasts_async()
         return {"killed": False}
 
     @router.get("/orb", dependencies=[Depends(auth)])
@@ -9002,6 +9091,37 @@ def build_router(ctx, auth) -> APIRouter:
         return {"pack": panel.memory_brain.pack_context(
             req.query, token_budget=req.token_budget,
             person_id=req.person_id, thread=req.thread)}
+
+    @router.get("/memory-brain/export",
+                dependencies=[Depends(auth)])
+    def memory_brain_export() -> dict:
+        # The user's own memory snapshot (items + core
+        # blocks + graph), secret-screened and consent-
+        # gated inside export_items; auth like every other
+        # memory read.  Residuals-b: this API existed with
+        # no panel route surfacing it.
+        return {"export": panel.memory_brain.export_items(),
+                "filename": "jarvis-memory-export.json",
+                "note": "secrets and consent-off domains are "
+                        "excluded; keep this file private"}
+
+    @router.post("/memory-brain/import",
+                 dependencies=[Depends(auth)])
+    def memory_brain_import(req: BrainMemoryImport) -> dict:
+        # Import writes long-term memory (execution); the
+        # snapshot still passes every consent/secret/
+        # tombstone/TTL gate inside import_items, so this
+        # route cannot resurrect a forgotten fact or plant
+        # a credential.
+        _blocked = _execution_block_reason(panel)
+        if _blocked:
+            raise HTTPException(409, _blocked)
+        try:
+            result = panel.memory_brain.import_items(
+                req.snapshot)
+        except ValueError as exc:
+            raise HTTPException(422, _exc_detail(exc))
+        return {"import": result}
 
     @router.get("/background/lanes", dependencies=[Depends(auth)])
     def background_lanes() -> dict:

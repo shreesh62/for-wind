@@ -240,7 +240,9 @@ class PeopleKnowledge:
                     else:
                         direction = "third_party"
                 safe_ts = _safe_ts(msg.ts)
-                claim = redact(msg.text)[:2000]
+                claim = redact(
+                    msg.text,
+                    keep_code_word_values=True)[:2000]
                 safe_sender = _safe_field(msg.sender, cap=200)
                 existing = self._conn.execute(
                     "SELECT claim,speaker,audience,direction "

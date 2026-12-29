@@ -33,7 +33,7 @@ owner can supply; **gap** = honest missing piece, not faked.
 | Real Chrome Profile 1, never Chromium | VM, fixed strict-primary here; session PC owed | |
 | RustyFiles not Explorer | VM, fixed silent-substitution here; launch PC owed | |
 | Presence/toast/meeting/fullscreen | VM, fixed OS-quiet deferral + toast spoofing here; Windows signals PC owed | muted camera-off meeting undetectable, never claimed absent |
-| Thermal | gap: labelled unavailable | no stdlib source, never fabricated |
+| Thermal | VM fixtures: Windows WMI/perf-counter + Linux thermal-zone source wired into presence, PC sensor owed | no sensor/permission/implausible reads labelled unavailable, never fabricated; toast-while-paused defers non-urgent, urgent kill confirmation shows |
 | Sign-in/CAPTCHA/2FA human lane | VM, real sites PC owed | no bypass path |
 | Models: NVIDIA/OpenRouter :free, no Groq, privacy/quota/circuit | VM code, fixed per-model TPM here; real keys separate lane | personal hard-block NVIDIA |
 | Voice last/off | VM gating, PC proof owed last | presets OFF, opt-in + models + kill gates |

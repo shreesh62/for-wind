@@ -45,6 +45,12 @@ MAX_BODY_BYTES = 1_000_000
 # JSON-object validation below still applies.
 _RESTORE_BODY_BYTES = 45_100_000
 _RESTORE_PATH = "/api/panel/profiles/restore"
+# Memory-brain snapshot import (residuals-b): a few thousand
+# memories plus graph/core blocks legitimately exceed 1 MB
+# as JSON.  Same hard streamed cap as restore, exact
+# method+path only; import_items validates the snapshot and
+# bounds every section.
+_MEMORY_IMPORT_PATH = "/api/panel/memory-brain/import"
 
 _DEFAULT_CORS = [
     "http://127.0.0.1:8801",
@@ -371,7 +377,8 @@ def create_jarvis_api(
         length = request.headers.get("content-length")
         _body_limit = (_RESTORE_BODY_BYTES
                        if request.method == "POST"
-                       and request.url.path == _RESTORE_PATH
+                       and request.url.path in (
+                           _RESTORE_PATH, _MEMORY_IMPORT_PATH)
                        else MAX_BODY_BYTES)
         # ASCII digits only, bounded length: int() on a
         # several-thousand-digit (or unicode-digit) header

@@ -75,7 +75,11 @@ def contains_secret_shape(value) -> bool:
     # secret shapes too: a direct caller gating on this
     # must not wave "mypassword is <value>" or a glued
     # alpha-only credential through as ordinary text.
-    redacted = redact_secret_shapes(value)
+    # Code-word values are the exception: redact() masks
+    # them for logs/prompts, but they are a remember/recall
+    # feature, not a credential shape to refuse.
+    redacted = redact_secret_shapes(
+        value, keep_code_word_values=True)
     return redacted != value and "[redacted" in redacted
 
 
@@ -124,7 +128,9 @@ def _glued_tail_is_credential(tail: str) -> bool:
     return len(low) >= 8 and low.isalpha()
 
 
-def redact_secret_shapes(value: str) -> str:
+def redact_secret_shapes(value: str, *,
+                         keep_code_word_values: bool = False
+                         ) -> str:
     from friday.secrets_text import redact
     if not isinstance(value, str):
         return ""
@@ -189,7 +195,8 @@ def redact_secret_shapes(value: str) -> str:
     out = _COMPOUND_SECRET.sub(_assign, out)
     out = _GLUED_SECRET.sub(_glued, out)
     out = _COMPOUND_PROSE_SECRET.sub(_prose, out)
-    return redact(out)
+    return redact(
+        out, keep_code_word_values=keep_code_word_values)
 
 
 def redact_obj_shapes(value, _depth=0):

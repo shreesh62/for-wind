@@ -392,7 +392,9 @@ _LEGIT_REMAINDER = {
     ('friday/self_awareness.py', 'Exception', True, False): 5,
     ('friday/self_awareness.py', 'Exception', True, True): 1,
     ('friday/shell/validate.py', 'Exception', True, False): 4,
-    ('friday/toast.py', 'Exception', True, False): 4,
+    # toast.py entry retired residuals-C: governor reads
+    # consolidated into one typed handler, backend
+    # failure names its exception type.
     ('friday/terminal/runner.py', 'Exception', True, False): 1,
     ('friday/verdict.py', 'Exception', True, False): 2,
     ('friday/verification/evidence.py', 'Exception', True, False): 3,

@@ -159,7 +159,13 @@ class LLMDecomposer:
         "- A report/summary/shortlist file needs its content produced first: "
         "GENERATE_TEXT (or SUMMARIZE) before CREATE_FILE, never CREATE_FILE alone "
         "for content nobody composed. Do not create a file the goal did not ask "
-        "to save. End consequential multi-step plans with VERIFY_RESULT.\n"
+        "to save. End consequential multi-step plans with VERIFY_RESULT. "
+        "VERIFY_RESULT only proves an outcome after the action "
+        "that produces it, never before it; put a verify step "
+        "between consecutive consequential steps. If you "
+        "cannot decompose the whole goal, reply "
+        "{\"decline\": true, \"reason\": \"...\"} with no steps "
+        "instead of a partial plan or prose refusal.\n"
         "- Fewer steps is better. 2-6 steps is typical. More than 8 is almost always "
         "over-decomposed.\n\n"
         f"{_CAPABILITY_DESCRIPTIONS}\n\n"
@@ -308,7 +314,9 @@ class LLMDecomposer:
         OPEN_APPLICATION (an invented tool must not become an app
         launch). Non-string fields, empty targets, secret-bearing
         steps and duplicate consequential steps are dropped too."""
-        from friday.planner._constraints import as_text
+        from friday.planner._constraints import (
+            as_text, model_decline, outcome_claim,
+            refusal_prose)
         from friday.secrets_text import contains_secret
         self._parse_truncated = False
         if not isinstance(text, str) or len(text) > 200_000:
@@ -319,6 +327,26 @@ class LLMDecomposer:
             end = text.rfind("]") + 1
             if start < 0 or end <= start:
                 return []
+            # Decline shapes around the array (residuals-d):
+            # a wrapper object saying decline/error/partial/
+            # needs_clarification, or refusal prose beside the
+            # array, disowns the steps inside it.  Extracting
+            # the array anyway laundered a decline into a
+            # clean decomposition.  A benign {"steps": [...]}
+            # wrapper still rescues live output.
+            if refusal_prose(text[:start] + " " + text[end:]):
+                self._parse_truncated = True
+                return []
+            if text.lstrip().startswith("{"):
+                try:
+                    _wrapper = json.loads(
+                        text[:start] + "[]" + text[end:])
+                except ValueError:
+                    _wrapper = None
+                if isinstance(_wrapper, dict) and \
+                        model_decline(_wrapper):
+                    self._parse_truncated = True
+                    return []
             def _no_dupes(pairs):
                 obj = {}
                 for k, v in pairs:
@@ -337,11 +365,21 @@ class LLMDecomposer:
                 if not isinstance(item, dict):
                     self._parse_truncated = True
                     continue
-                from friday.planner._constraints import \
-                    explicit_failure
-                if explicit_failure(item):
+                # A declined/partial/error step, or a step
+                # carrying its own approval/evidence claim,
+                # refuses the whole decomposition: dropping
+                # it and keeping the rest presents a partial
+                # plan the model disowned as usable steps.
+                from friday.human.executor_core import \
+                    is_bypass_claim_name
+                if model_decline(item) or any(
+                        isinstance(k, str) and k.lower() not in (
+                            "capability", "target",
+                            "description", "depends_on_previous")
+                        and is_bypass_claim_name(k)
+                        for k in item):
                     self._parse_truncated = True
-                    continue
+                    return []
                 _t_raw = item.get("target", "")
                 _d_raw = item.get("description", "")
                 if (isinstance(_t_raw, str) and len(_t_raw) > 2000) or \
@@ -395,6 +433,67 @@ class LLMDecomposer:
                 steps.append(DecomposedStep(
                     capability=cap, target=target,
                     description=description.strip()))
+            # Evidence ordering (residuals-d): a verify step
+            # only proves an outcome after the action that
+            # produces it.  Verify-before-action with no
+            # verify after the last producing step is stale
+            # evidence, and a verify-only decomposition is a
+            # decline shape, not a plan.  Reject whole for
+            # replan/fallback rather than silently reorder a
+            # consequential sequence.  A final consequential
+            # step without its own verify stays usable: the
+            # operator planner appends goal verification.
+            # Consecutive consequential steps with no verify
+            # between compound an unproven effect, so the
+            # decomposition is incomplete, never clean.
+            _verify = {"verify_result", "verify_goal"}
+            _producing = self._CONSEQUENTIAL | {
+                "create_file", "edit_file", "create_document",
+                "download_file"}
+            _read = {"read_screen", "read_dom",
+                     "read_ui_controls", "read_file",
+                     "extract_web_content"}
+            if steps and all(s.capability in _verify
+                             for s in steps):
+                self._parse_truncated = True
+                return []
+            _last_producing = max(
+                (i for i, s in enumerate(steps)
+                 if s.capability in _producing), default=-1)
+            _verify_after = any(
+                s.capability in _verify
+                for s in steps[_last_producing + 1:]) \
+                if _last_producing >= 0 else False
+            for _i, _step in enumerate(steps):
+                if _step.capability in _verify | _read:
+                    import re as _re
+                    for _ref in _re.finditer(
+                            r"\bstep\s*(\d{1,3})\b",
+                            f"{_step.target} "
+                            f"{_step.description}",
+                            _re.IGNORECASE):
+                        if int(_ref.group(1)) > _i + 1:
+                            self._parse_truncated = True
+                            return []
+                if _last_producing > _i and not _verify_after \
+                        and (_step.capability in _verify
+                             or (_step.capability in _read
+                                 and outcome_claim(
+                                     f"{_step.target} "
+                                     f"{_step.description}"))):
+                    self._parse_truncated = True
+                    return []
+                if _step.capability in self._CONSEQUENTIAL:
+                    _tail = steps[_i + 1:]
+                    _next = next(
+                        (s for s in _tail
+                         if s.capability in _verify
+                         or s.capability
+                         in self._CONSEQUENTIAL), None)
+                    if _next is not None and \
+                            _next.capability \
+                            in self._CONSEQUENTIAL:
+                        self._parse_truncated = True
             return steps
         except (json.JSONDecodeError, ValueError):
             # Bracketed but unparseable (trailing junk,

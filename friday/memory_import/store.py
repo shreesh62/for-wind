@@ -443,7 +443,12 @@ class MemoryImportStore:
                             "DELETE FROM candidate_facts WHERE "
                             "evidence_msg_id=?", (existing[0],))
                         counts["superseded"] += 1
-                    safe_text = redact(msg.text)
+                    # Imported-memory storage lane: real
+                    # credentials still mask; a code word in
+                    # the user's own imported memory survives
+                    # storage/search like a remembered fact.
+                    safe_text = redact(
+                        msg.text, keep_code_word_values=True)
                     safe_ts = _safe_ts(msg.ts)
                     self._conn.execute(
                         "INSERT INTO source_messages VALUES "

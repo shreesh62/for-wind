@@ -1662,11 +1662,52 @@ class GoalExecutor:
                 _raw, dict) else None
             if not isinstance(_real_path, str) or not _real_path:
                 _real_path = result.target
-            if _real_path.startswith("~"):
+            import os as _os
+
+            def _evidence_real_path(_p, _raw_evidence):
                 # Display redaction rewrote home to ~; the
                 # recorded path must open the real file.
-                import os as _os
-                _real_path = _os.path.expanduser(_real_path)
+                # expanduser trusts $HOME first, which on
+                # Windows can name a different root than
+                # the profile the redaction stripped
+                # (Git-Bash-style HOME, service accounts),
+                # so a just-created file read back as
+                # missing. Try the other profile roots
+                # too, adopting one only when the file
+                # there matches the writer-verified size.
+                if not isinstance(_p, str) or \
+                        not _p.startswith("~"):
+                    return _p
+                _rest = _p[1:].lstrip("/\\")
+                _roots = [_os.path.expanduser("~"),
+                          _os.environ.get("USERPROFILE", ""),
+                          (_os.environ.get("HOMEDRIVE", "") +
+                           _os.environ.get("HOMEPATH", ""))]
+                try:
+                    from pathlib import Path as _Path
+                    _roots.append(str(_Path.home()))
+                except Exception as _exc:
+                    _log.debug(
+                        "home root unavailable: %s",
+                        exc_note(_exc))
+                _want_size = _raw_evidence.get("size") \
+                    if isinstance(_raw_evidence, dict) \
+                    else None
+                _fallback = _os.path.expanduser(_p)
+                for _root in _roots:
+                    if not _root:
+                        continue
+                    _cand = _os.path.join(_root, _rest) \
+                        if _rest else _root
+                    _sz = self._file_size(_cand)
+                    if _sz >= 0 and (
+                            not isinstance(_want_size, int)
+                            or isinstance(_want_size, bool)
+                            or _sz == _want_size):
+                        return _cand
+                return _fallback
+
+            _real_path = _evidence_real_path(_real_path, _raw)
             # Read-back: a success claim is not evidence.
             # The file must exist at the requested name
             # with the produced content (plain-text formats
@@ -1724,15 +1765,33 @@ class GoalExecutor:
                                         None), "raw", None)
                 _path2 = _raw2.get("path") if isinstance(
                     _raw2, dict) else None
-                if isinstance(_path2, str) and \
-                        _path2.startswith("~"):
-                    # Same home redaction as above; compare
-                    # real paths, not display forms.
-                    _path2 = _os.path.expanduser(_path2)
+                # Same home redaction as above; compare
+                # real paths, not display forms. Spelling
+                # variants of one path (separator runs,
+                # ./ segments, Windows case) are the
+                # same file, not a different landing.
+                _path2 = _evidence_real_path(_path2, _raw2)
                 if getattr(_again, "is_success", None) \
-                        is True and _path2 == _real_path:
+                        is True and isinstance(_path2, str) \
+                        and _os.path.normpath(
+                            _path2).casefold() == \
+                        _os.path.normpath(
+                            _real_path).casefold():
                     result = _again
+                    _real_path = _path2
                     size = self._file_size(_real_path)
+                    if size < 0:
+                        # The recreated file gets the same
+                        # bounded visibility poll as the
+                        # first write; one instant check
+                        # races the same AV/indexer lag.
+                        import time as _time
+                        for _ in range(10):
+                            _time.sleep(0.05)
+                            size = self._file_size(
+                                _real_path)
+                            if size >= 0:
+                                break
             if size < 0:
                 return ("File creation failed: created "
                         "file not found on read-back "

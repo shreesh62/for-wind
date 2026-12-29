@@ -167,7 +167,12 @@ def _safe_row_text(value, cap: int = 5000) -> str:
             r"\U000e0000-\U000e007f"
             r"\U000e0100-\U000e01ef]", "",
             cleaned)
-        return _redact_text(cleaned)[:cap]
+        # Owner-facing memory read: credentials/PII still
+        # mask, but a code word the user asked JARVIS to
+        # remember is recallable by its owner (log/prompt/
+        # export lanes use the default and mask it).
+        return _redact_text(
+            cleaned, keep_code_word_values=True)[:cap]
     except Exception:
         return "[redacted]"
 

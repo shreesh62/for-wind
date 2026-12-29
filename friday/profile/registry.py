@@ -603,9 +603,12 @@ def core_registry() -> SettingsRegistry:
                     True,
                     "Show a Windows toast when JARVIS creates "
                     "a notification (scheduled/proactive "
-                    "results); suppressed during fullscreen, "
-                    "meeting/mic use and OS quiet states, and "
-                    "the panel inbox always keeps the notice"),
+                    "results); held and shown on resume while "
+                    "paused/killed, during fullscreen, "
+                    "meeting/mic use and OS quiet states, "
+                    "while urgent safety/kill confirmations "
+                    "still show; the panel inbox always "
+                    "keeps the notice"),
         SettingSpec("notifications.toast_app_id", "str", "",
                     "Registered Windows app id (AUMID) toasts "
                     "are sent under; empty = PowerShell route "

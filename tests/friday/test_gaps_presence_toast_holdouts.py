@@ -271,16 +271,22 @@ def test_toast_toggle_off_and_corrupt():
 
 
 def test_toast_kill_blocked_and_unknown_blocked():
+    # Residuals-C product decision: killed/unknown holds a
+    # non-urgent toast deferred for resume, not blocked
+    # and lost. It is still never shown while killed.
     for kill in (lambda: True, lambda: None, lambda: 1):
         toast, calls = lane(kill_fn=kill)
-        assert toast.send("t").status == "blocked"
+        assert toast.send("t").status == "deferred"
+        assert toast.deferred_count == 1
         assert calls == []
 
 
 def test_toast_quiet_suppressed_unknown_labelled():
     busy = PresenceSnapshot(fullscreen=True)
     toast, calls = lane(presence_fn=lambda: busy)
-    assert toast.send("t").status == "suppressed"
+    # Quiet defers (held for quiet-end), never shows.
+    assert toast.send("t").status == "deferred"
+    assert toast.deferred_count == 1
     assert calls == []
     unknown = PresenceSnapshot()
     toast, calls = lane(presence_fn=lambda: unknown)

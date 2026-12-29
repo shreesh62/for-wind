@@ -6,11 +6,24 @@ Truth rules (the whole point of this module):
   Unknown is never upgraded to present/absent/fullscreen/
   meeting, and a failed read is unknown, not "idle".
 - "Unavailable" is distinct from "unknown": the platform has
-  no source for that signal at all (e.g. fullscreen on a
-  non-Windows host, thermal everywhere -- no stdlib source).
-  Unavailable signals are labelled as such and do not block
-  background work forever; a Windows read that *fails* is
-  unknown and does gate (see router.buddy.background_decision).
+  no usable source for that signal (e.g. fullscreen on a
+  non-Windows host, or thermal where the OS exposes no
+  sensor / denies permission / returns only implausible
+  values). Unavailable signals are labelled as such and do
+  not block background work forever; a read that *fails* on
+  a signal with a source is unknown and does gate (see
+  router.buddy.background_decision).
+- Thermal is read where the OS exposes it generally:
+  Windows MSAcpi_ThermalZoneTemperature (WMI, tenths of a
+  kelvin) with the Thermal Zone Information performance
+  counter as fallback, Linux /sys/class/thermal zones
+  (millidegrees C). ``thermal_throttling`` means thermal
+  *pressure*: the hottest plausible sensor is at/above the
+  pressure threshold (90C, or a lower passive trip point
+  the OS itself declares). It is not proof the CPU has
+  throttled, and no value is ever fabricated: no sensor,
+  no permission, or only implausible readings (0K, 200C,
+  unscaled junk) read unavailable with a degraded note.
 - Meeting evidence is tiered. Microphone/camera in use (the
   generic Windows CapabilityAccessManager consent store, no
   app list) is strong evidence the human is busy, but it is
@@ -29,10 +42,14 @@ with fakes; the real backend only runs on Windows.
 
 from __future__ import annotations
 
+import json
 import math
 import re
+import subprocess
 import sys
+import threading
 import time
+from pathlib import Path
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -97,6 +114,343 @@ def _age(value: Any) -> Optional[float]:
     return number
 
 
+# ---------------------------------------------------------- thermal
+# Plausible sensor window. Below -20C / above 125C is a broken
+# or unscaled reading (0K, 65535, degrees fed as millidegrees),
+# never evidence. Pressure threshold: hottest sensor at/above
+# 90C defers background work; an OS-declared passive trip
+# point below that is the machine's own earlier warning and
+# wins. A passive trip above 95C does not raise the bar.
+_THERMAL_MIN_C = -20.0
+_THERMAL_MAX_C = 125.0
+_THERMAL_PRESSURE_C = 90.0
+_THERMAL_CACHE_TTL_S = 60.0
+_thermal_cache: Dict[str, Any] = {}
+_thermal_cache_lock = threading.Lock()
+
+
+def _plausible_celsius(value: Any) -> Optional[float]:
+    if isinstance(value, bool) \
+            or not isinstance(value, (int, float)):
+        return None
+    number = float(value)
+    if not math.isfinite(number) \
+            or number < _THERMAL_MIN_C \
+            or number > _THERMAL_MAX_C \
+            or round(number, 1) == 0.0:
+        # Exactly 0C is the classic no-sensor sentinel, not
+        # a measurement of a running machine.
+        return None
+    return round(number, 1)
+
+
+def _thermal_result(values_c, thresholds_c, degraded):
+    """Raw thermal dict from plausible readings, or the
+    honest unavailable form when there are none."""
+    plausible = [c for c in (_plausible_celsius(v)
+                             for v in values_c)
+                 if c is not None]
+    if not plausible:
+        return {"thermal_throttling": None,
+                "thermal_celsius": None,
+                "unavailable": ("thermal",),
+                "degraded": list(degraded)}
+    threshold = _THERMAL_PRESSURE_C
+    for trip in thresholds_c or ():
+        trip_c = _plausible_celsius(trip)
+        if trip_c is not None and 60.0 <= trip_c <= 95.0:
+            threshold = min(threshold, trip_c)
+    hottest = max(plausible)
+    return {"thermal_throttling": hottest >= threshold,
+            "thermal_celsius": hottest,
+            "unavailable": (),
+            "degraded": list(degraded)}
+
+
+def _thermal_unavailable(reason: str):
+    return {"thermal_throttling": None,
+            "thermal_celsius": None,
+            "unavailable": ("thermal",),
+            "degraded": [reason]}
+
+
+def _tenths_kelvin_to_celsius(value: Any) -> Optional[float]:
+    if isinstance(value, bool) \
+            or not isinstance(value, (int, float)):
+        return None
+    return _plausible_celsius(float(value) / 10.0 - 273.15)
+
+
+def _json_rows(text: Any):
+    """PowerShell ConvertTo-Json output -> list of dicts.
+
+    A single instance serialises as one object, several as a
+    list, none as empty/null. Anything else is malformed.
+    """
+    if not isinstance(text, str) or not text.strip():
+        return None
+    try:
+        data = json.loads(text)
+    except ValueError:
+        return None
+    if isinstance(data, dict):
+        return [data]
+    if isinstance(data, list) and all(
+            isinstance(row, dict) for row in data):
+        return data[:64]
+    return None
+
+
+def _row_value(row: dict, name: str) -> Any:
+    for key, value in row.items():
+        if isinstance(key, str) and key.lower() == name.lower():
+            return value
+    return None
+
+
+def parse_windows_thermal_json(text: Any):
+    """MSAcpi_ThermalZoneTemperature JSON -> raw thermal.
+
+    CurrentTemperature / PassiveTripPoint are tenths of a
+    kelvin. No instances, an access-denied / unsupported
+    class error, or only implausible values all read
+    unavailable (labelled, with the reason), never a
+    fabricated cool/hot claim.
+    """
+    if isinstance(text, str) and re.search(
+            r"access (?:is )?denied|permission|not supported|"
+            r"invalid (?:class|namespace)|no such",
+            text, re.IGNORECASE):
+        return _thermal_unavailable(
+            "thermal sensor unavailable: WMI thermal zone "
+            "denied or unsupported on this machine")
+    rows = _json_rows(text)
+    if rows is None:
+        return _thermal_unavailable(
+            "thermal sensor unavailable: WMI thermal zone "
+            "returned no usable reading")
+    if not rows:
+        return _thermal_unavailable(
+            "thermal sensor unavailable: no WMI thermal zone "
+            "on this machine")
+    values, thresholds, degraded = [], [], []
+    for row in rows:
+        celsius = _tenths_kelvin_to_celsius(
+            _row_value(row, "CurrentTemperature"))
+        if celsius is None:
+            degraded.append(
+                "thermal sensor reading implausible; ignored")
+        else:
+            values.append(celsius)
+        passive = _tenths_kelvin_to_celsius(
+            _row_value(row, "PassiveTripPoint"))
+        if passive is not None:
+            thresholds.append(passive)
+    if not values:
+        return _thermal_unavailable(
+            "thermal sensor unavailable: WMI thermal zone "
+            "readings implausible")
+    return _thermal_result(values, thresholds, degraded)
+
+
+def parse_windows_perf_thermal_json(text: Any):
+    """Thermal Zone Information counter JSON -> raw thermal.
+
+    CookedValue for the Temperature counter is kelvin.
+    """
+    if isinstance(text, str) and re.search(
+            r"access (?:is )?denied|permission|not supported|"
+            r"does not exist|invalid",
+            text, re.IGNORECASE):
+        return _thermal_unavailable(
+            "thermal sensor unavailable: thermal performance "
+            "counter denied or unsupported on this machine")
+    rows = _json_rows(text)
+    if not rows:
+        return _thermal_unavailable(
+            "thermal sensor unavailable: no thermal "
+            "performance counter on this machine")
+    values, degraded = [], []
+    for row in rows:
+        cooked = _row_value(row, "CookedValue")
+        celsius = _plausible_celsius(
+            float(cooked) - 273.15) if isinstance(
+                cooked, (int, float)) and not isinstance(
+                    cooked, bool) else None
+        if celsius is None:
+            degraded.append(
+                "thermal counter reading implausible; ignored")
+        else:
+            values.append(celsius)
+    if not values:
+        return _thermal_unavailable(
+            "thermal sensor unavailable: thermal counter "
+            "readings implausible")
+    return _thermal_result(values, (), degraded)
+
+
+def _read_small(path: Path) -> Optional[str]:
+    try:
+        with path.open("r", encoding="utf-8",
+                       errors="replace") as handle:
+            return handle.read(128).strip()
+    except OSError:
+        return None
+
+
+def read_linux_thermal(root: Any = "/sys/class/thermal"):
+    """Linux thermal zones -> raw thermal dict.
+
+    Each thermal_zone*/temp is millidegrees C; passive trip
+    points (trip_point_*_temp beside a "passive" type) lower
+    the pressure threshold. No zones, unreadable zones
+    (permission), unparseable or implausible-only values
+    read unavailable with a degraded note. A value like
+    "45" is 0.045C here -- unscaled junk is rejected, not
+    guessed into degrees.
+    """
+    base = Path(root) if isinstance(
+        root, (str, Path)) else Path("/sys/class/thermal")
+    try:
+        zones = sorted(base.glob("thermal_zone*"))[:64]
+    except OSError as exc:
+        return _thermal_unavailable(
+            "thermal sensor unavailable: thermal zones "
+            f"unreadable ({type(exc).__name__})")
+    zones = [zone for zone in zones if zone.is_dir()]
+    if not zones:
+        return _thermal_unavailable(
+            "thermal sensor unavailable: no thermal zone "
+            "on this machine")
+    values, thresholds, degraded = [], [], []
+    for zone in zones:
+        text = _read_small(zone / "temp")
+        celsius = None
+        if text is not None:
+            try:
+                millidegrees = int(text)
+                # |value| < 1000 is unscaled degrees or the
+                # zero sentinel, not millidegrees: reject
+                # rather than guess the scale.
+                celsius = _plausible_celsius(
+                    millidegrees / 1000.0) \
+                    if abs(millidegrees) >= 1000 else None
+            except ValueError:
+                celsius = None
+        if celsius is None:
+            degraded.append(
+                "thermal zone unreadable or implausible; "
+                "ignored")
+            continue
+        values.append(celsius)
+        for trip_temp in sorted(
+                zone.glob("trip_point_*_temp"))[:16]:
+            trip_type = _read_small(
+                Path(str(trip_temp)[:-len("_temp")] + "_type"))
+            if trip_type != "passive":
+                continue
+            trip_text = _read_small(trip_temp)
+            if trip_text is None:
+                continue
+            try:
+                trip_milli = int(trip_text)
+                trip_c = _plausible_celsius(
+                    trip_milli / 1000.0) \
+                    if abs(trip_milli) >= 1000 else None
+            except ValueError:
+                continue
+            if trip_c is not None:
+                thresholds.append(trip_c)
+    if not values:
+        return _thermal_unavailable(
+            "thermal sensor unavailable: thermal zones "
+            "unreadable or implausible")
+    return _thermal_result(values, thresholds, degraded)
+
+
+_WINDOWS_THERMAL_WMI_SCRIPT = (
+    "$ErrorActionPreference='Stop';"
+    "Get-CimInstance -Namespace root/wmi "
+    "-ClassName MSAcpi_ThermalZoneTemperature | "
+    "Select-Object CurrentTemperature,PassiveTripPoint,"
+    "CriticalTripPoint | ConvertTo-Json -Compress")
+_WINDOWS_THERMAL_PERF_SCRIPT = (
+    "$ErrorActionPreference='Stop';"
+    "(Get-Counter '\\Thermal Zone Information(*)\\Temperature')"
+    ".CounterSamples | Select-Object InstanceName,CookedValue "
+    "| ConvertTo-Json -Compress")
+
+
+def _powershell_text(script: str, runner, timeout_s: float):
+    """(stdout, stderr) from a fixed PowerShell script, or
+    ("", reason). The script is a constant; no user data."""
+    if runner is not None:
+        try:
+            outcome = runner(script)
+        except OSError as exc:
+            return "", f"powershell unavailable: {type(exc).__name__}"
+        if isinstance(outcome, tuple) and len(outcome) == 3:
+            _rc, out, err = outcome
+            return (out if isinstance(out, str) else "",
+                    err if isinstance(err, str) else "")
+        return "", "thermal runner returned malformed result"
+    try:
+        proc = subprocess.run(
+            ["powershell.exe", "-NoProfile", "-NonInteractive",
+             "-ExecutionPolicy", "Bypass", "-Command", "-"],
+            input=script, capture_output=True, text=True,
+            encoding="utf-8", errors="replace",
+            timeout=timeout_s)
+    except subprocess.TimeoutExpired:
+        return "", "thermal probe timed out"
+    except OSError as exc:
+        return "", f"powershell unavailable: {type(exc).__name__}"
+    return proc.stdout or "", proc.stderr or ""
+
+
+def read_windows_thermal(runner=None, timeout_s: float = 5.0):
+    """Windows thermal: WMI first, perf counter fallback.
+
+    MSAcpi zones need ACPI support and often elevation; the
+    perf counter is the generally-available fallback. Both
+    absent/denied/implausible reads unavailable, labelled.
+    """
+    out, err = _powershell_text(
+        _WINDOWS_THERMAL_WMI_SCRIPT, runner, timeout_s)
+    result = parse_windows_thermal_json(out or err)
+    if result["thermal_throttling"] is not None:
+        return result
+    out, err = _powershell_text(
+        _WINDOWS_THERMAL_PERF_SCRIPT, runner, timeout_s)
+    fallback = parse_windows_perf_thermal_json(out or err)
+    if fallback["thermal_throttling"] is not None:
+        return fallback
+    notes = list(result["degraded"]) + [
+        note for note in fallback["degraded"]
+        if note not in result["degraded"]]
+    return {"thermal_throttling": None,
+            "thermal_celsius": None,
+            "unavailable": ("thermal",),
+            "degraded": notes[:4]}
+
+
+def _cached_thermal(key: str, producer) -> Dict[str, Any]:
+    """60s cache: thermal moves slowly and the Windows read
+    spawns PowerShell; the 5s presence poll must not."""
+    now = time.monotonic()
+    with _thermal_cache_lock:
+        hit = _thermal_cache.get(key)
+        if hit is not None and now - hit[0] < _THERMAL_CACHE_TTL_S:
+            cached = hit[1]
+            return {**cached,
+                    "degraded": list(cached["degraded"])}
+    result = producer()
+    with _thermal_cache_lock:
+        _thermal_cache[key] = (now, {
+            **result, "degraded": list(result["degraded"])})
+    return result
+
+
 @dataclass
 class PresenceSnapshot:
     """One presence sample. None always means unknown."""
@@ -107,6 +461,12 @@ class PresenceSnapshot:
     camera_in_use: Optional[bool] = None
     # Weak title heuristic; True is a hint, never proof.
     title_meeting_hint: Optional[bool] = None
+    # Thermal pressure (hottest sensor at/above threshold),
+    # tri-state; thermal_celsius is that hottest plausible
+    # reading. Both None + "thermal" in unavailable when the
+    # OS exposes no usable sensor -- never fabricated.
+    thermal_throttling: Optional[bool] = None
+    thermal_celsius: Optional[float] = None
     # SHQueryUserNotificationState, normalised; "unknown"
     # when unreadable. Never invented.
     notification_state: str = "unknown"
@@ -124,6 +484,20 @@ class PresenceSnapshot:
         self.mic_in_use = _tri(self.mic_in_use)
         self.camera_in_use = _tri(self.camera_in_use)
         self.title_meeting_hint = _tri(self.title_meeting_hint)
+        self.thermal_throttling = _tri(self.thermal_throttling)
+        self.thermal_celsius = _plausible_celsius(
+            self.thermal_celsius)
+        if self.thermal_celsius is not None and (
+                self.thermal_throttling is None
+                or self.thermal_celsius >= _THERMAL_PRESSURE_C):
+            # A plausible reading derives pressure when the
+            # flag is absent, and positive hot evidence wins
+            # over a contradictory clear flag. A True flag
+            # beside a cool reading stands (another sensor /
+            # pressure already latched).
+            self.thermal_throttling = (
+                self.thermal_celsius >= _THERMAL_PRESSURE_C
+                or self.thermal_throttling is True)
         if self.notification_state not in _NOTIFICATION_STATES:
             self.notification_state = "unknown"
         if self.notification_state == "fullscreen_d3d":
@@ -138,6 +512,10 @@ class PresenceSnapshot:
         self.unavailable = tuple(sorted({
             name for name in (self.unavailable or ())
             if isinstance(name, str) and name in known}))
+        if self.thermal_throttling is not None:
+            self.unavailable = tuple(
+                name for name in self.unavailable
+                if name != "thermal")
         self.degraded = tuple(
             str(item)[:120] for item in (self.degraded or ())
             if isinstance(item, str) and item.strip())[:12]
@@ -207,6 +585,15 @@ class PresenceSnapshot:
                 "busy", "presentation", "quiet_time"):
             out.append(
                 f"OS notification state: {self.notification_state}")
+        if self.thermal_celsius is not None:
+            out.append(
+                "thermal pressure: hottest sensor "
+                f"{self.thermal_celsius:.1f}C"
+                if self.thermal_throttling is True else
+                f"thermal: hottest sensor "
+                f"{self.thermal_celsius:.1f}C")
+        elif self.thermal_throttling is True:
+            out.append("thermal pressure reported")
         return out
 
     @property
@@ -242,6 +629,8 @@ class PresenceSnapshot:
             "meeting_likely": self.meeting_likely,
             "title_meeting_hint": self.title_meeting_hint,
             "notification_state": self.notification_state,
+            "thermal_throttling": self.thermal_throttling,
+            "thermal_celsius": self.thermal_celsius,
             "quiet": self.quiet,
             "evidence": self.evidence,
             "unavailable": list(self.unavailable),
@@ -259,12 +648,16 @@ class PresenceSnapshot:
         """Buddy Presence for background deferral.
 
         Unknown stays None (gating); only signals with no
-        platform source are marked unavailable (labelled,
-        non-gating). Thermal has no stdlib source anywhere,
-        so it is always unavailable, never fabricated False.
+        usable platform source are marked unavailable
+        (labelled, non-gating). Thermal carries its measured
+        pressure flag; it is unavailable only when the probe
+        labelled it so (no sensor/permission/implausible),
+        never fabricated False.
         """
         from friday.router.buddy import Presence
-        unavailable = set(self.unavailable) | {"thermal"}
+        unavailable = set(self.unavailable)
+        if self.thermal_throttling is not None:
+            unavailable.discard("thermal")
         if self.fullscreen is not None:
             unavailable.discard("fullscreen")
         if self.meeting_or_mic is not None:
@@ -289,7 +682,7 @@ class PresenceSnapshot:
             if isinstance(battery_percent, (int, float))
             and not isinstance(battery_percent, bool)
             and math.isfinite(float(battery_percent)) else None,
-            thermal_throttling=None,
+            thermal_throttling=self.thermal_throttling,
             fullscreen_app=self.fullscreen,
             meeting_or_mic=self.meeting_or_mic,
             user_cpu_percent=cpu,
@@ -309,15 +702,37 @@ def _snapshot_from_raw(raw: Any, *, source: str,
     degraded = list(raw.get("degraded") or ()) \
         if isinstance(raw.get("degraded"), (list, tuple)) \
         else []
-    unavailable = raw.get("unavailable") \
+    unavailable = set(raw.get("unavailable")) \
         if isinstance(raw.get("unavailable"),
-                      (list, tuple, set, frozenset)) else ()
+                      (list, tuple, set, frozenset)) else set()
+    # Thermal: an injected backend that omits it has no
+    # thermal source (labelled unavailable, the legacy
+    # contract). Explicit keys are honoured strictly: a
+    # corrupt spelling ("true"/1/implausible degrees) is
+    # unknown and gating, never laundered into unavailable
+    # or a fabricated clear; explicit None beside an
+    # unavailable label is the no-sensor form.
+    thermal = raw.get("thermal_throttling")
+    celsius = raw.get("thermal_celsius")
+    if "thermal_throttling" not in raw \
+            and "thermal_celsius" not in raw:
+        unavailable.add("thermal")
+        thermal = celsius = None
+    elif (thermal is not None
+            and not isinstance(thermal, bool)) or (
+            celsius is not None
+            and _plausible_celsius(celsius) is None):
+        degraded.append("thermal reading corrupt; unknown")
+        unavailable.discard("thermal")
+        thermal = celsius = None
     return PresenceSnapshot(
         user_input_age_s=raw.get("user_input_age_s"),
         fullscreen=raw.get("fullscreen"),
         mic_in_use=raw.get("mic_in_use"),
         camera_in_use=raw.get("camera_in_use"),
         title_meeting_hint=raw.get("title_meeting_hint"),
+        thermal_throttling=thermal,
+        thermal_celsius=celsius,
         notification_state=raw.get("notification_state")
         if isinstance(raw.get("notification_state"), str)
         else "unknown",
@@ -326,11 +741,45 @@ def _snapshot_from_raw(raw: Any, *, source: str,
         source=source, sampled_at=sampled_at)
 
 
+def _merge_thermal(raw: Dict[str, Any],
+                   thermal: Any) -> Dict[str, Any]:
+    """Fold a thermal-reader dict into a raw presence dict."""
+    if not isinstance(thermal, dict):
+        raw["thermal_throttling"] = None
+        raw["thermal_celsius"] = None
+        degraded = list(raw.get("degraded") or ())
+        degraded.append("thermal reader returned malformed "
+                        "result; unknown")
+        raw["degraded"] = degraded
+        return raw
+    raw["thermal_throttling"] = thermal.get(
+        "thermal_throttling")
+    raw["thermal_celsius"] = thermal.get("thermal_celsius")
+    unavailable = set(raw.get("unavailable") or ())
+    unavailable.update(thermal.get("unavailable") or ())
+    if raw["thermal_throttling"] is not None:
+        unavailable.discard("thermal")
+    raw["unavailable"] = tuple(unavailable)
+    degraded = list(raw.get("degraded") or ())
+    degraded.extend(thermal.get("degraded") or ())
+    raw["degraded"] = degraded
+    return raw
+
+
 def probe_presence(backend: Optional[Callable[[], Any]] = None,
                    *, platform: Optional[str] = None,
-                   clock: Callable[[], float] = time.time
+                   clock: Callable[[], float] = time.time,
+                   thermal_backend: Optional[
+                       Callable[[], Any]] = None,
+                   thermal_root: Any = None
                    ) -> PresenceSnapshot:
-    """Sample presence once. Never raises, never fabricates."""
+    """Sample presence once. Never raises, never fabricates.
+
+    Thermal is sampled from the OS where exposed (Windows
+    WMI/perf counter, Linux thermal zones) unless an
+    injected backend supplies/omits it; ``thermal_backend``
+    / ``thermal_root`` inject the thermal source for tests.
+    """
     try:
         sampled_at = float(clock())
     except Exception:
@@ -344,18 +793,55 @@ def probe_presence(backend: Optional[Callable[[], Any]] = None,
                 degraded=(f"presence backend failed: "
                           f"{type(exc).__name__}",),
                 source="injected", sampled_at=sampled_at)
+        if thermal_backend is not None \
+                and isinstance(raw, dict):
+            try:
+                raw = _merge_thermal(
+                    dict(raw), thermal_backend())
+            except Exception as exc:
+                raw = _merge_thermal(dict(raw), {
+                    "thermal_throttling": None,
+                    "thermal_celsius": None,
+                    "unavailable": (),
+                    "degraded": [
+                        "thermal reader failed: "
+                        f"{type(exc).__name__}; unknown"]})
         return _snapshot_from_raw(
             raw, source="injected", sampled_at=sampled_at)
     if plat != "win32":
-        # No source on this platform: labelled unavailable,
-        # values unknown. Not "idle", not "absent".
-        return PresenceSnapshot(
-            unavailable=("input", "fullscreen", "meeting",
-                         "mic", "camera", "notification"),
-            source=f"unavailable:{plat}"[:40],
+        # No presence source on this platform: labelled
+        # unavailable, values unknown. Not "idle", not
+        # "absent". Thermal is the exception on Linux,
+        # where thermal zones are generally exposed.
+        raw: Dict[str, Any] = {
+            "unavailable": ("input", "fullscreen", "meeting",
+                            "mic", "camera", "notification")}
+        if thermal_backend is not None:
+            try:
+                raw = _merge_thermal(raw, thermal_backend())
+            except Exception as exc:
+                raw = _merge_thermal(raw, {
+                    "thermal_throttling": None,
+                    "thermal_celsius": None,
+                    "unavailable": (),
+                    "degraded": [
+                        "thermal reader failed: "
+                        f"{type(exc).__name__}; unknown"]})
+        elif plat.startswith("linux"):
+            root = thermal_root if thermal_root is not None \
+                else "/sys/class/thermal"
+            raw = _merge_thermal(raw, _cached_thermal(
+                f"linux:{root}",
+                lambda: read_linux_thermal(root)))
+        else:
+            raw = _merge_thermal(raw, _thermal_unavailable(
+                "thermal sensor unavailable: no thermal "
+                f"source on {plat}"))
+        return _snapshot_from_raw(
+            raw, source=f"unavailable:{plat}"[:40],
             sampled_at=sampled_at)
     try:
-        raw = _windows_raw()
+        raw = _windows_raw(thermal_backend=thermal_backend)
     except Exception as exc:
         return PresenceSnapshot(
             degraded=(f"windows presence probe failed: "
@@ -368,7 +854,10 @@ def probe_presence(backend: Optional[Callable[[], Any]] = None,
 def sample_presence(backend: Optional[Callable[[], Any]] = None,
                     *, platform: Optional[str] = None,
                     clock: Callable[[], float] = time.time,
-                    psutil_module: Any = None
+                    psutil_module: Any = None,
+                    thermal_backend: Optional[
+                        Callable[[], Any]] = None,
+                    thermal_root: Any = None
                     ) -> Tuple[Any, PresenceSnapshot]:
     """(buddy Presence, snapshot) incl. battery/CPU.
 
@@ -377,7 +866,9 @@ def sample_presence(backend: Optional[Callable[[], Any]] = None,
     power-unavailable instead of fabricated plugged-in.
     """
     snapshot = probe_presence(
-        backend, platform=platform, clock=clock)
+        backend, platform=platform, clock=clock,
+        thermal_backend=thermal_backend,
+        thermal_root=thermal_root)
     cpu = None
     on_battery = plugged_in = battery_percent = None
     power_unavailable = False
@@ -417,7 +908,7 @@ def sample_presence(backend: Optional[Callable[[], Any]] = None,
 
 
 # ------------------------------------------------------- Windows
-def _windows_raw() -> Dict[str, Any]:
+def _windows_raw(thermal_backend=None) -> Dict[str, Any]:
     """Real Windows signals via ctypes/winreg. Each signal
     fails independently to unknown + a degraded note."""
     import ctypes
@@ -497,7 +988,22 @@ def _windows_raw() -> Dict[str, Any]:
     raw["camera_in_use"] = _consent_in_use("webcam", degraded)
 
     raw["degraded"] = degraded
-    return raw
+    # Thermal: WMI/perf-counter source, cached (PowerShell
+    # spawn must not ride the 5s presence poll). Failure of
+    # the reader itself is unknown; no sensor/permission is
+    # labelled unavailable by the reader.
+    if thermal_backend is not None:
+        try:
+            return _merge_thermal(raw, thermal_backend())
+        except Exception as exc:
+            return _merge_thermal(raw, {
+                "thermal_throttling": None,
+                "thermal_celsius": None,
+                "unavailable": (),
+                "degraded": ["thermal reader failed: "
+                             f"{type(exc).__name__}; unknown"]})
+    return _merge_thermal(raw, _cached_thermal(
+        "windows", read_windows_thermal))
 
 
 def _title_hint(user32: Any, hwnd: Any,
@@ -664,5 +1170,7 @@ def _consent_in_use(capability: str,
 
 __all__ = [
     "PresenceSnapshot", "probe_presence", "sample_presence",
-    "tick_age_ms",
+    "tick_age_ms", "read_linux_thermal",
+    "read_windows_thermal", "parse_windows_thermal_json",
+    "parse_windows_perf_thermal_json",
 ]

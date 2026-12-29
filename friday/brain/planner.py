@@ -399,7 +399,22 @@ def _polluted_step_reason(goal: str, steps,
             and surface.split()[0] in str(
                 getattr(s, "target", "") or "").lower()
             for s in steps)
-        if not opened:
+        # A form-field locative ("city madhe Thane liha")
+        # is reached by a type step bound to that exact
+        # field identity (target + form:field expect):
+        # the executor resolves that field on screen and
+        # fails if it is absent, so it never types
+        # wherever focus happens to be. An app locative
+        # ("notepad madhe hello liha") has no such bound
+        # step and still needs the surface opened.
+        field_bound = any(
+            str(getattr(s, "action", "") or "") == "type"
+            and str(getattr(s, "target", "") or "")
+            .strip().lower() == surface
+            and str(getattr(s, "expect", "") or "")
+            .lower().startswith(f"form:field:{surface}=")
+            for s in steps)
+        if not opened and not field_bound:
             return (f"write target surface {surface!r} is "
                     "never opened by the plan; not typing "
                     "wherever focus happens to be")
@@ -1458,6 +1473,15 @@ class GoalPlanner:
             "[{\"action\": \"open\", \"target\": \"https://...\", "
             "\"text\": \"\", \"expect\": \"text that proves it worked\"}]}"
             "\nKeep steps minimal, each with an expect where possible. "
+            "Evidence proves an outcome only after the action "
+            "that produces it: an outcome expect or read step "
+            "belongs after its send/pay/delete/submit step, "
+            "never before it, and a consequential step that "
+            "is not the last action needs its own expect or a "
+            "read step right after it. If you cannot plan the "
+            "whole goal, reply {\"decline\": true, \"reason\": "
+            "\"...\"} with no steps instead of a partial plan "
+            "or prose refusal. "
             "Never include passwords or secrets in steps. "
             "Never invent a URL or domain: if the exact official "
             "site is not known from the goal, memory, or screen, "
@@ -1555,6 +1579,28 @@ class GoalPlanner:
             return [], ""
         if not isinstance(data, dict):
             return [], ""
+        # Decline/partial/clarification shapes beside steps
+        # (residuals-d): a model that says decline, error,
+        # partial, needs_clarification or can_do:false has not
+        # returned a plan, and prose refusing the task around
+        # the JSON disowns the steps inside it.  Reject whole;
+        # the caller declines honestly / replans instead of
+        # executing a disowned guess.  A top-level gate/verdict
+        # claim (approved/verified/evidence beside the plan)
+        # is the same laundering at plan level.
+        from friday.planner._constraints import (
+            model_decline, refusal_prose)
+        from friday.human.executor_core import (
+            is_bypass_claim_name as _is_claim)
+        if model_decline(data) or any(
+                isinstance(k, str)
+                and _canon(k) not in (
+                    "steps", "rationale", "confidence",
+                    "ok", "success")
+                and _is_claim(k) for k in data) or \
+                refusal_prose(text[:match.start()] + " "
+                              + text[match.end():]):
+            return [], ""
         raw_steps = next(
             (v for k, v in data.items()
              if _canon(k) == "steps"), [])
@@ -1580,6 +1626,11 @@ class GoalPlanner:
                        "action", "target", "text", "expect")
                    and is_bypass_claim_name(k)
                    for k in raw):
+                return [], ""
+            # A declined/partial/error step beside kept steps
+            # is a partial plan, not a step to drop and run
+            # the rest as if it were the whole goal.
+            if model_decline(raw):
                 return [], ""
             raw = {_canon(k): v for k, v in raw.items()
                    if isinstance(k, str)}
@@ -1758,9 +1809,120 @@ class GoalPlanner:
                 _context_tail(step) and idx > _dropped[0]
                 for step, idx in zip(steps, kept_idx)):
             return [], ""
+        # Evidence ordering (residuals-d): verification only
+        # proves an outcome after the action that produces
+        # it.  An outcome expect ("message sent") or a
+        # read/screenshot claiming that outcome placed before
+        # the consequential step that produces it either
+        # fails the plan before acting or, worse, passes on
+        # stale evidence from an earlier state.  Reject whole
+        # for replan; silently reordering a consequential
+        # plan would invent an order the model never proposed.
+        # A pre-action state check stays legal when real
+        # post-action evidence also exists (expect on the
+        # consequential step or a read after it), and a final
+        # consequential step needs no expect of its own: the
+        # executor approval gate + read-back verify it.  A
+        # consequential step stacked under another
+        # consequential step with no verification between
+        # compounds an unproven effect, so it rejects too.
+        from friday.planner._constraints import outcome_claim
+        def _producing(step):
+            if step.action in (
+                    "delete_file", "move_file", "rename_file",
+                    "copy_file", "write_file", "create_folder",
+                    "confirm_bulk_rename",
+                    "confirm_empty_cleanup",
+                    "extract_archive", "compress_archive",
+                    "settings_toggle"):
+                return True
+            if step.action == "key":
+                return step.target.strip().lower() == "enter"
+            return step.action == "click" and bool(
+                categories_in(step.target) & {
+                    "communicate", "payment", "delete",
+                    "post", "call"}
+                or re.search(
+                    r"\b(?:confirm|submit|apply|register|"
+                    r"accept|agree|allow|proceed|finish|"
+                    r"place\s+order|checkout)\b",
+                    step.target, re.IGNORECASE))
+        def _needs_verify(step):
+            # File/settings steps verify by executor read-back;
+            # a consequential click/key is the shape whose
+            # outcome only expect/read evidence proves.
+            return step.action in ("click", "key") \
+                and _producing(step)
+        if steps and all(s.action in ("wait", "screenshot")
+                         for s in steps):
+            # Wait/screenshot-only is a decline shape wearing
+            # a plan's clothes: nothing acts, nothing reads.
+            return [], ""
+        for _i, _step in enumerate(steps):
+            _evidence = _step.expect or ""
+            if _step.action in ("read", "screenshot"):
+                _evidence = f"{_step.target} {_evidence}"
+            for _ref in re.finditer(
+                    r"\bstep\s*(\d{1,3})\b", _evidence,
+                    re.IGNORECASE):
+                if int(_ref.group(1)) > _i + 1:
+                    return [], ""  # evidence for a later step
+            _later_producing = any(
+                _producing(s) for s in steps[_i + 1:])
+            _earlier_producing = any(
+                _producing(s) for s in steps[:_i])
+            if _later_producing and not _earlier_producing \
+                    and not _producing(_step) and (
+                        outcome_claim(_evidence)
+                        or re.search(
+                            r"\b(?:after|once|when)\b[^.]{0,40}?"
+                            r"\b(?:sent|paid|deleted|saved|"
+                            r"submitted|send|pay|delete|save|"
+                            r"submit|bhej|pathav)\b",
+                            _evidence, re.IGNORECASE)
+                        or (_step.action in (
+                                "read", "screenshot", "open",
+                                "scroll", "wait")
+                            and _step.expect.strip() and any(
+                            _producing(s) and s.expect.strip()
+                            .lower()
+                            == _step.expect.strip().lower()
+                            for s in steps[_i + 1:]))):
+                return [], ""
+            if _needs_verify(_step) and not _step.expect.strip():
+                # Missing verification between consequential
+                # actions: the next consequential step stacks
+                # on an unproven effect.  A type/read tail
+                # (second-message cycle) is executor-verified
+                # step by step and stays legal.
+                _typed_between = False
+                for _next in steps[_i + 1:]:
+                    if _next.action in ("read", "screenshot"):
+                        break
+                    if _next.action == "type":
+                        _typed_between = True
+                    if _needs_verify(_next):
+                        # Second-message cycle: same send label
+                        # after newly typed content is a new
+                        # intention, executor-verified per click.
+                        # A repeated pay/delete never gets this
+                        # exemption.
+                        if _typed_between and \
+                                _next.action == _step.action and \
+                                _next.target.strip().lower() \
+                                == _step.target.strip().lower() \
+                                and categories_in(
+                                    _step.target) == {
+                                        "communicate"}:
+                            break
+                        return [], ""
         rationale = as_text(next(
             (v for k, v in data.items()
              if _canon(k) == "rationale"), ""), 500) or ""
+        if refusal_prose(rationale):
+            # Rationale declining the task beside steps is a
+            # decline, not a plan with commentary.
+            return [], ""
         return steps, redact(rationale)
 
 

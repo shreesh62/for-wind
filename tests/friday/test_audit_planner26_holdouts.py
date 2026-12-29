@@ -77,9 +77,14 @@ def test_model_parse_type_abuse_and_dangerous_targets_dropped():
 
 
 def test_model_parse_duplicate_consequential_click_collapsed():
+    # residuals-d: the mid-plan consequential click carries
+    # expect evidence; an unverified one with a dependent
+    # tail now rejects whole (see residuals-d holdouts).
     steps, _ = GoalPlanner._parse(json.dumps({"steps": [
-        {"action": "click", "target": "Pay now"},
-        {"action": "click", "target": "Pay now"},
+        {"action": "click", "target": "Pay now",
+         "expect": "Payment successful"},
+        {"action": "click", "target": "Pay now",
+         "expect": "Payment successful"},
         {"action": "click", "target": "Send"},
         {"action": "click", "target": "Send"},
     ]}))

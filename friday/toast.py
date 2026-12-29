@@ -1,12 +1,22 @@
 """OS toast lane: notification creation -> Windows toast.
 
-Governance, in order: settings toggle off -> disabled;
-kill tripped or unreadable -> blocked; known quiet presence
-(fullscreen / mic-camera / OS busy-presentation-quiet) ->
-suppressed (the panel/orb inbox still holds the notice).
-Unknown presence does not suppress: Windows Focus Assist /
-Do Not Disturb is the OS-level backstop, and suppressing on
-a failed probe would silently eat every notice. The result
+Governance, in order: settings toggle off -> disabled
+(the toggle governs even urgent notices; the panel/orb
+inbox still holds them). While JARVIS is paused or killed
+(or that state is unreadable), and during known quiet
+presence (fullscreen / mic-camera / OS
+busy-presentation-quiet), a non-urgent toast is *deferred*:
+queued in the lane, not shown and not lost, and surfaced
+exactly once on resume / quiet-end via flush_deferred()
+(or opportunistically before the next clear send). The
+queue is bounded and deduplicated; overflow coalesces into
+one summary toast and the inbox always keeps every notice.
+Urgent safety/kill confirmations (urgent=True, only a real
+True counts) bypass pause/kill/quiet so a kill can always
+confirm itself, but never the settings toggle. Unknown
+presence does not suppress: Windows Focus Assist / Do Not
+Disturb is the OS-level backstop, and suppressing on a
+failed probe would silently eat every notice. The result
 says so instead of pretending certainty.
 
 Honesty: a toast handed to the Windows notification manager
@@ -29,6 +39,7 @@ import base64
 import re
 import subprocess
 import sys
+import threading
 import unicodedata
 from dataclasses import dataclass
 from typing import Any, Callable, Optional, Tuple
@@ -46,7 +57,7 @@ _DEFAULT_APP_ID = (
 
 _STATUSES = frozenset((
     "submitted", "disabled", "blocked", "suppressed",
-    "unavailable", "failed"))
+    "deferred", "unavailable", "failed"))
 
 
 def _strip_spoof(text: str) -> str:
@@ -167,19 +178,22 @@ def _windows_backend(title: str, body: str, app_id: str,
 
 class ToastLane:
     """Governed toast sender. All governors are callables so
-    panel wiring reads live settings/kill/presence."""
+    panel wiring reads live settings/kill/pause/presence."""
 
     def __init__(
             self, *,
             enabled_fn: Optional[Callable[[], Any]] = None,
             kill_fn: Optional[Callable[[], Any]] = None,
+            paused_fn: Optional[Callable[[], Any]] = None,
             presence_fn: Optional[Callable[[], Any]] = None,
             app_id_fn: Optional[Callable[[], Any]] = None,
             backend: Optional[Callable[..., Any]] = None,
             platform: Optional[str] = None,
-            timeout_s: float = 10.0) -> None:
+            timeout_s: float = 10.0,
+            max_deferred: int = 20) -> None:
         self.enabled_fn = enabled_fn
         self.kill_fn = kill_fn
+        self.paused_fn = paused_fn
         self.presence_fn = presence_fn
         self.app_id_fn = app_id_fn
         self.backend = backend
@@ -189,63 +203,189 @@ class ToastLane:
             if isinstance(timeout_s, (int, float)) \
             and not isinstance(timeout_s, bool) \
             and 0 < float(timeout_s) <= 60 else 10.0
+        self.max_deferred = max_deferred \
+            if isinstance(max_deferred, int) \
+            and not isinstance(max_deferred, bool) \
+            and 1 <= max_deferred <= 100 else 20
         self.last_result: Optional[ToastResult] = None
+        self._lock = threading.Lock()
+        # Cleaned (redacted/capped) notices held while
+        # paused/killed/quiet, plus a coalesced overflow
+        # count. Raw title/body never sit in the queue.
+        self._deferred: list = []
+        self._deferred_overflow = 0
 
     def _finish(self, result: ToastResult) -> ToastResult:
         self.last_result = result
         return result
 
-    def send(self, title: Any, body: Any = "") -> ToastResult:
-        # Toggle: only a real True enables. Corrupt/missing
-        # governor reads disabled, never consent.
+    @property
+    def deferred_count(self) -> int:
+        with self._lock:
+            return len(self._deferred) \
+                + self._deferred_overflow
+
+    @staticmethod
+    def _governor(fn) -> Any:
+        """Governor value; a raising governor is unknown
+        (None), never consent/clear."""
+        if fn is None:
+            return None
         try:
-            enabled = self.enabled_fn() \
-                if self.enabled_fn is not None else True
-        except Exception:
-            enabled = None
-        if enabled is not True:
+            return fn()
+        except Exception as exc:
+            # Unknown, labelled by callers via the tri-state;
+            # the exception type is the diagnostic.
+            _ = type(exc).__name__
+            return None
+
+    def _enabled(self) -> bool:
+        if self.enabled_fn is None:
+            return True
+        return self._governor(self.enabled_fn) is True
+
+    def _hold_reason(self) -> Optional[str]:
+        """Why a non-urgent toast must defer, or None.
+
+        Paused/killed and unreadable pause/kill state hold;
+        known quiet presence holds. Unknown presence does
+        not (OS Focus Assist is the backstop).
+        """
+        if self.kill_fn is not None and \
+                self._governor(self.kill_fn) is not False:
+            return "kill switch tripped or unreadable"
+        if self.paused_fn is not None and \
+                self._governor(self.paused_fn) is not False:
+            return "JARVIS paused or pause state unreadable"
+        if self.presence_fn is not None:
+            snapshot = self._governor(self.presence_fn)
+            quiet = getattr(snapshot, "quiet", None)
+            if quiet is True:
+                return ("quiet presence (fullscreen/meeting/"
+                        "OS busy/presentation)")
+        return None
+
+    def _quiet_unknown(self) -> bool:
+        if self.presence_fn is None:
+            return False
+        snapshot = self._governor(self.presence_fn)
+        quiet = getattr(snapshot, "quiet", None)
+        return quiet is not True and quiet is not False
+
+    def _defer(self, clean_title: str, clean_body: str,
+               reason: str) -> ToastResult:
+        with self._lock:
+            entry = (clean_title, clean_body)
+            if entry in self._deferred:
+                depth = len(self._deferred) \
+                    + self._deferred_overflow
+                note = "already queued"
+            elif len(self._deferred) >= self.max_deferred:
+                self._deferred_overflow += 1
+                depth = len(self._deferred) \
+                    + self._deferred_overflow
+                note = "queue full; coalesced into summary"
+            else:
+                self._deferred.append(entry)
+                depth = len(self._deferred) \
+                    + self._deferred_overflow
+                note = "queued"
+        return self._finish(ToastResult(
+            "deferred",
+            f"{reason}; toast {note} for resume "
+            f"({depth} held), notice kept in panel inbox"))
+
+    def send(self, title: Any, body: Any = "",
+             *, urgent: Any = False) -> ToastResult:
+        # Toggle governs everything, urgent included: only
+        # a real True enables, corrupt reads disabled.
+        if not self._enabled():
             return self._finish(ToastResult(
                 "disabled",
                 "OS toast toggle off or unreadable; "
                 "notice kept in panel inbox"))
-        # Kill: True blocks, unreadable (non-bool/raising)
-        # blocks exactly like tripped.
-        if self.kill_fn is not None:
-            try:
-                killed = self.kill_fn()
-            except Exception:
-                killed = None
-            if killed is not False:
-                return self._finish(ToastResult(
-                    "blocked",
-                    "kill switch tripped or unreadable; "
-                    "toast not sent"))
-        # Presence/quiet: suppress only on positive busy
-        # evidence; unknown is labelled, not suppressing.
-        quiet_note = ""
-        if self.presence_fn is not None:
-            try:
-                snapshot = self.presence_fn()
-                quiet = getattr(snapshot, "quiet", None)
-            except Exception:
-                quiet = None
-            if quiet is True:
-                return self._finish(ToastResult(
-                    "suppressed",
-                    "quiet presence (fullscreen/meeting/OS "
-                    "busy); notice kept in panel inbox"))
-            if quiet is not False:
-                quiet_note = ("presence unknown; OS Focus "
-                              "Assist is the backstop")
         clean_title = _clean_text(title, _TITLE_CAP) \
             or "JARVIS"
         clean_body = _clean_text(body, _BODY_CAP)
+        if urgent is not True:
+            reason = self._hold_reason()
+            if reason is not None:
+                return self._defer(
+                    clean_title, clean_body, reason)
+            # Clear now: held notices surface first, in
+            # order, exactly once, before this one.
+            if self.deferred_count:
+                self.flush_deferred()
+                reason = self._hold_reason()
+                if reason is not None:
+                    return self._defer(
+                        clean_title, clean_body, reason)
+        return self._send_now(clean_title, clean_body)
+
+    def flush_deferred(self) -> list:
+        """Surface held toasts exactly once, if now clear.
+
+        Still paused/killed/quiet: queue stands untouched.
+        Toggle off: the user has refused toasts, so the
+        queue is dropped (inbox keeps the notices) and
+        reported disabled, never shown later by surprise.
+        Claimed entries are attempted once each; a backend
+        failure is reported, not retried into a possible
+        duplicate. Returns the per-toast results.
+        """
+        if not self.deferred_count:
+            return []
+        if not self._enabled():
+            with self._lock:
+                self._deferred = []
+                self._deferred_overflow = 0
+            return [self._finish(ToastResult(
+                "disabled",
+                "OS toast toggle off or unreadable; held "
+                "toasts dropped, notices kept in panel "
+                "inbox"))]
+        reason = self._hold_reason()
+        if reason is not None:
+            return [self._finish(ToastResult(
+                "deferred",
+                f"{reason}; {self.deferred_count} toast(s) "
+                "still held for resume"))]
+        with self._lock:
+            entries = self._deferred
+            overflow = self._deferred_overflow
+            self._deferred = []
+            self._deferred_overflow = 0
+        results = []
+        for index, (title, body) in enumerate(entries):
+            # Pause/kill can re-trip mid-flush: unattempted
+            # entries go back to the front, unshown, rather
+            # than surfacing behind a fresh pause.
+            reason = self._hold_reason()
+            if reason is not None:
+                with self._lock:
+                    self._deferred = entries[index:] \
+                        + self._deferred
+                    self._deferred_overflow += overflow
+                results.append(self._finish(ToastResult(
+                    "deferred",
+                    f"{reason}; remaining held toast(s) "
+                    "re-queued for resume")))
+                return results
+            results.append(self._send_now(title, body))
+        if overflow:
+            results.append(self._send_now(
+                "More JARVIS notices",
+                f"{overflow} more notice(s) were held while "
+                "paused/quiet; see the panel inbox"))
+        return results
+
+    def _send_now(self, clean_title: str,
+                  clean_body: str) -> ToastResult:
+        quiet_note = "presence unknown; OS Focus Assist " \
+            "is the backstop" if self._quiet_unknown() else ""
         app_id = _DEFAULT_APP_ID
         if self.app_id_fn is not None:
-            try:
-                candidate = self.app_id_fn()
-            except Exception:
-                candidate = None
+            candidate = self._governor(self.app_id_fn)
             if isinstance(candidate, str) \
                     and candidate.strip() \
                     and len(candidate) <= 300 \

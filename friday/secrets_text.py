@@ -45,11 +45,32 @@ _LABEL = (r"(?:passwords?|passwds?|pwd|passcodes?|pass[ _-]codes?|"
           r"एटीएम\s*(?:चा\s*)?पिन|यूपीआय\s*पिन|पिन\s*कोड|सीव्हीव्ही|सीवीवी|सत्यापन\s*कोड|"
           r"पडताळणी\s*कोड|सुरक्षा\s*कोड|रिकवरी\s*कोड|"
           r"बैकअप\s*कोड|पिन|टोकन|"
+          # Physical-code and passphrase labels in
+          # Devanagari/Hinglish (residuals-a): a locker /
+          # tijori (safe) / taala (lock) code or a
+          # passphrase stated in Hindi/Marathi script or
+          # roman Hinglish is the same credential as its
+          # English form; the script must not be a bypass.
+          r"(?:लॉकर|तिजोरी|अलमारी|ताला|ताले|दरवाजा|दरवाज़ा|"
+          r"गेट|सेफ|वॉल्ट)(?:\s+(?:का|की|के|चा|ची|चे))?\s*"
+          r"(?:कोड|पिन|कॉम्बिनेशन)|"
+          r"पासफ्रेज़|पासफ्रेज|"
+          r"(?:रहस्य|खुफिया|ख़ुफ़िया|सुरक्षित)\s*(?:शब्द|कोड)|"
+          r"(?:rahasya|khufiya|gupt)\s+(?:shabd|code)|"
           # "secret key <value>": the label is the
           # two-word noun; matching bare "secret" masked the
           # word "key" and left the value visible in redact().
-          r"(?:secret|security)[ _-]?answers?|"
+          # Same for "secret word/phrase <value>".
+          r"(?:secret|security)[ _-]?(?:answers?|words?|phrases?)|"
           r"pass[ _-]?phrases?|"
+          # Word-credentials under their other everyday
+          # names (residuals-a): a magic/safe/duress/
+          # challenge/hidden/private word, a watchword or
+          # a countersign states a value exactly like a
+          # passphrase; benign following words (game,
+          # puzzle, please, discussion) filter as usual.
+          r"(?:hidden|private|magic|safe|duress|challenge)"
+          r"[ _-]?words?|watchwords?|countersigns?|safewords?|"
           # Plural/compound labels (deep-gaps C): "api keys",
           # "secret keys", "private keys", "ssh_key_data"
           # state values exactly like their singular forms;
@@ -80,7 +101,16 @@ _LABEL = (r"(?:passwords?|passwds?|pwd|passcodes?|pass[ _-]codes?|"
           r"confirmation|activation|reset|restore|unlock|"
           r"door|garage|gate|alarm|safe|locker|entry)"
           r"[ _-]?codes?|authcode|"
-          r"(?:safe|locker|vault|door)[ _-]?combination|"
+          # Possessive-interposed physical codes
+          # (residuals-a): "locker ka code 4829" /
+          # "tijori ka code 4829" state a short physical
+          # code the bare-code lane (6-digit floor) missed.
+          r"(?:locker|safe|vault|door|garage|gate|alarm|"
+          r"entry|tijori|almari|taala|taale|darwaza|darwaja)"
+          r"(?:\s+(?:ka|ki|ke|cha|chi|che|wala|wali))?"
+          r"\s+codes?|"
+          r"(?:safe|locker|vault|door)"
+          r"(?:\s+(?:ka|ki|ke|cha|chi|che))?[ _-]?combination|"
           # Bare one-time-code labels: "totp: 123456",
           # "2fa: 123456", "mfa: 123456" state the code;
           # state words (enabled/settings) stay benign.
@@ -299,7 +329,7 @@ _BENIGN_VALUES = {
     # Already-redacted placeholders state no value, bare
     # spelling included ("password is redacted", suite19).
     "redacted", "masked", "[redacted]", "[masked]",
-    "game", "games",
+    "game", "games", "puzzle", "puzzles",
     # Conjunctions name the next clause, never a value:
     # "password and paste it", "otp aur pin", "secret ani
     # kahani".  Masking the conjunction also made
@@ -552,7 +582,14 @@ _LABEL_GATE = (
     "token", "session", "cookie", "credential",
     "ओटीपी", "गुप्त", "सत्यापन", "पडताळणी", "सुरक्षा",
     "रिकवरी", "बैकअप", "gupt", "एटीएम", "पिन", "यूपीआय", "टोकन",
-    "सीव्हीव्ही", "सीवीवी")
+    "सीव्हीव्ही", "सीवीवी",
+    # residuals-a word/physical labels above.
+    "magic", "hidden", "duress", "challenge", "watchword",
+    "countersign", "safeword", "rahasya", "khufiya",
+    "tijori", "almari", "taala", "taale", "darwaza",
+    "लॉकर", "तिजोरी", "अलमारी", "ताला", "ताले", "दरवाजा",
+    "दरवाज़ा", "गेट", "सेफ", "वॉल्ट", "रहस्य", "खुफिया",
+    "ख़ुफ़िया", "सुरक्षित")
 _PHRASE_GATE = ("seed", "mnemonic", "recovery", "pass",
                 "secret", "security", "backup")
 _SPACED_GATE = ("otp", "pin", "cvv", "cvc", "passcode",
@@ -955,6 +992,18 @@ def _match_is_benign(m: re.Match) -> bool:
     if clean in _BENIGN_VALUES:
         return True
     _label_low = m.group("label").lower()
+    if clean in ("please", "discussion", "class", "lesson",
+                 "bolna", "bolo", "kaho") and (
+            re.fullmatch(
+                r"(?:secret|security|hidden|private|magic|"
+                r"safe|duress|challenge)[ _-]?words?|"
+                r"watchwords?|countersigns?|safewords?",
+                _label_low)
+            or "शब्द" in _label_low):
+        # "magic word please bolna" / "safe word discussion"
+        # name the concept; no value is stated.  Scoped to
+        # word-credentials so "password please" is unchanged.
+        return True
     _tail = m.string[m.end():].strip().lower()
     if sep and sep.lower() in ("matlab", "manje", "mhanje",
             "arth", "\u092e\u0924\u0932\u092c",
@@ -1151,6 +1200,12 @@ _PHRASE_BENIGN = {
     "settings", "status", "expired", "invalid", "the", "a",
     "important", "missing", "needed", "saved",
     "guide", "tutorial", "help", "manual", "documentation",
+    # State words describe the phrase/code, they are not
+    # its value ("backup code pending hai"), matching
+    # _BENIGN_VALUES for the single-token lane.
+    "pending", "failed", "sent", "received", "generated",
+    "attempts", "attempt", "screening", "count", "counts",
+    "limit", "limits", "length", "rotation", "management",
     "my", "your", "is", "hai", "ahe", "है", "हैं", "आहे"}
 
 
@@ -2674,7 +2729,187 @@ def _mask_spans(s: str, spans) -> str:
     return s
 
 
-def _redact_raw(text: Any) -> str:
+# Code-word values (residuals-a): redact()-only lane.
+# A code word is a user-owned memorable token JARVIS is
+# explicitly asked to remember and recall ("remember my
+# code word is mango", "what is my code word?"), so it is
+# deliberately NOT a contains_secret credential: making it
+# one refused the remember and blocked the recall answer,
+# and code_word keys stay benign metadata (suite24).  But
+# the stated value must still never ride verbatim into
+# logs, prompts, exports or persisted clarify state, which
+# is exactly where redact() is applied unconditionally.
+# So this lane masks the value in redact() only, in every
+# frame the credential labels already handle: forward
+# ("code word is X", "codeword: X", "sanket shabd X hai",
+# Devanagari label), bare juxtaposition ("code word X
+# hai"), assignment ("code_word=X") and reverse ("X is my
+# code word", "X mera code word hai").  Concept frames
+# ("code word game/puzzle/discussion", "code word ka
+# matlab kya hai", "what is my code word?") state no
+# value and stay verbatim.
+_CODE_WORD_LABEL = (
+    r"(?:code[ _-]?words?|codewords?|signal[ _-]?words?|"
+    r"sanket\s+(?:shabd|code)|code\s+shabd|"
+    r"संकेत\s*(?:शब्द|कोड)|कोड\s*शब्द|कोडवर्ड)")
+_CODE_WORD_FORWARD = re.compile(
+    r"(?<![A-Za-z0-9])" + _CODE_WORD_LABEL + r"(?:['’]s)?"
+    r"(?P<rest>[^\n.!?;]{0,80})",
+    re.IGNORECASE)
+_CODE_WORD_REVERSE = re.compile(
+    r"(?<![A-Za-z0-9'\"‘’“”])['\"‘“]?"
+    r"(?P<val>[^\s'\"‘’“”,;.!?()\[\]{}<>]{2,})['\"’”]?"
+    r"\s+(?:is|hai|hain|ahe|aahe|was|were|are|है|हैं|आहे)\s+"
+    r"(?:(?:my|your|his|her|our|their|the|a|an|mera|meri|"
+    r"mere|uska|uski|iska|iski|tumhara|tumhari|aapka|aapki|"
+    r"tera|teri|apna|apni|hamara|hamari|humara|humari|"
+    r"मेरा|मेरी|मेरे|उसका|उसकी|तुम्हारा|आपका|हमारा|"
+    r"test|purana|purani|naya|nayi|old|new)\s+){0,3}"
+    + _CODE_WORD_LABEL + r"(?![A-Za-z0-9])",
+    re.IGNORECASE)
+_CODE_WORD_REVERSE_TAIL = re.compile(
+    r"(?<![A-Za-z0-9'\"‘’“”])['\"‘“]?"
+    r"(?P<val>[^\s'\"‘’“”,;.!?()\[\]{}<>]{2,})['\"’”]?"
+    r"\s+(?:(?:my|your|his|her|our|their|mera|meri|mere|"
+    r"uska|uski|iska|iski|tumhara|tumhari|aapka|aapki|tera|"
+    r"teri|apna|apni|hamara|hamari|humara|humari|मेरा|मेरी|"
+    r"मेरे|उसका|उसकी|तुम्हारा|आपका|हमारा|test)\s+){1,3}"
+    + _CODE_WORD_LABEL +
+    r"\s+(?:is|hai|hain|ahe|aahe|was|were|are|है|हैं|आहे)"
+    r"(?![A-Za-z0-9])",
+    re.IGNORECASE)
+_CODE_WORD_BENIGN = {
+    "game", "games", "puzzle", "puzzles", "please",
+    "discussion", "class", "lesson", "meaning", "matlab",
+    "kya", "kay", "what", "which", "for", "entry", "form",
+    "list", "lists", "guide", "tutorial", "help", "manual",
+    "documentation", "important", "missing", "correct",
+    "wrong", "galat", "sahi", "changed", "change", "reset",
+    "forgot", "yaad", "bhool", "bhul", "nahi", "nahin",
+    "question", "example", "examples", "system", "policy",
+    "field", "fields", "manager", "app", "application",
+    "feature", "option", "options", "setting", "settings",
+    "status", "enabled", "disabled", "bolna", "bolo",
+    "kaho", "remember", "remind", "batao", "bataiye",
+    "dikhao", "show", "khelte", "khelo", "wala", "wali",
+    "wale", "ka", "ki", "ke", "cha", "chi", "che",
+    "this", "that", "it", "yeh", "ye", "woh", "wo",
+    # Possessives/qualifiers are never the reverse-frame
+    # value ("my test code word is X" must not mask "my").
+    "my", "your", "his", "her", "our", "their", "mera",
+    "meri", "mere", "uska", "uski", "iska", "iski",
+    "tumhara", "tumhari", "aapka", "aapki", "tera",
+    "teri", "apna", "apni", "hamara", "hamari", "test",
+    "purana", "purani", "naya", "nayi", "old", "new",
+    "a", "an", "the", "is", "hai", "hain", "ahe", "aahe",
+    "है", "हैं", "आहे", "मतलब", "क्या", "काय",
+    "redacted", "masked", "[redacted]", "[masked]"}
+_CODE_WORD_FILLER = {
+    "is", "hai", "hain", "ahe", "aahe", "was", "were",
+    "are", "है", "हैं", "आहे", "matlab", "मतलब", "म्हणजे",
+    "my", "your", "his", "her", "our", "their", "the",
+    "mera", "meri", "mere", "uska", "uski", "uske",
+    "iska", "iski", "iske", "tumhara", "tumhari",
+    "tumhare", "aapka", "aapki", "aapke", "tera", "teri",
+    "tere", "apna", "apni", "apne", "hamara", "hamari",
+    "hamare", "humara", "humari", "humare", "unka",
+    "unki", "inke", "inka", "sabka", "sabki", "kisi",
+    "ka", "ki", "ke", "cha", "chi", "che", "wala",
+    "wali", "wale", "मेरा", "मेरी", "मेरे", "उसका",
+    "उसकी", "तुम्हारा", "आपका", "हमारा", "का", "की",
+    "के", "चा", "ची", "चे", "batao", "bataiye"}
+_CODE_WORD_STOP = {
+    "and", "aur", "ani", "hai", "hain", "ahe", "aahe",
+    "is", "was", "were", "are", "है", "हैं", "आहे",
+    "to", "for", "ke", "ka", "ki", "liye", "then",
+    "phir", "remember", "remind", "please"}
+
+
+def _code_word_spans(text: str):
+    low = text.lower()
+    if not any(lit in low for lit in (
+            "code", "sanket", "signal", "संकेत", "कोड")):
+        return []
+    spans = []
+    for m in _CODE_WORD_FORWARD.finditer(text):
+        rest = m.group("rest")
+        base = m.start("rest")
+        # Tokenise the tail with offsets; separators and
+        # filler/copula words before the value are not the
+        # value, and a benign first token names the concept.
+        tokens = [(t.group(0), base + t.start(),
+                   base + t.end())
+                  for t in re.finditer(
+                      r"[^\s'\"‘’“”,;()\[\]{}<>]+", rest)]
+        idx = 0
+        saw_sep = False
+        while idx < len(tokens):
+            word = tokens[idx][0].strip(":=->—–|/\\#@`*_+")
+            if not word:
+                saw_sep = True
+                idx += 1
+                continue
+            if word.lower() in _CODE_WORD_FILLER:
+                idx += 1
+                continue
+            break
+        if idx >= len(tokens):
+            continue
+        first = tokens[idx][0].strip(":=->—–|/\\#@`*_+,.")
+        if len(first) < 2 or first.lower() in _CODE_WORD_BENIGN:
+            continue
+        if _is_redacted_placeholder(first):
+            continue
+        # A description frame ("code word for entry is X")
+        # is handled by the benign check above ("for");
+        # a bare concept noun followed by a copula ("code
+        # word entry is open") is prose, not a value.
+        if not saw_sep and idx + 1 < len(tokens) and \
+                tokens[idx + 1][0].lower() in (
+                    "is", "hai", "ahe", "है", "आहे") and \
+                first.lower() in ("entry", "form", "list",
+                                  "game", "system"):
+            continue
+        # Mask the value phrase: up to four tokens, stopping
+        # at a conjunction/copula tail so trailing prose
+        # ("is mango and remind me", "mango hai") survives.
+        # Assignment/colon glue ("code_word=X", "codeword:X")
+        # keeps the separator visible, masks only the value.
+        _lead = len(tokens[idx][0]) - len(
+            tokens[idx][0].lstrip(":=->—–|/\\#@`*_+"))
+        val_start = tokens[idx][1] + _lead
+        end = tokens[idx][2]
+        taken = 1
+        j = idx + 1
+        while j < len(tokens) and taken < 4:
+            word = tokens[j][0].strip(",.")
+            if word.lower() in _CODE_WORD_STOP:
+                break
+            # Only extend over plain phrase words; a token
+            # carrying sentence punctuation ends the value.
+            if any(c in tokens[j][0] for c in ":=<>|/\\"):
+                break
+            end = tokens[j][2]
+            taken += 1
+            j += 1
+        # Trim trailing punctuation off the masked span.
+        while end > val_start and \
+                text[end - 1] in ",.":
+            end -= 1
+        spans.append((val_start, end))
+    for pattern in (_CODE_WORD_REVERSE,
+                    _CODE_WORD_REVERSE_TAIL):
+        for m in pattern.finditer(text):
+            val = m.group("val")
+            if val.lower() in _CODE_WORD_BENIGN or \
+                    _is_redacted_placeholder(val):
+                continue
+            spans.append((m.start("val"), m.end("val")))
+    return spans
+
+
+def _redact_raw(text: Any, *,
+                keep_code_word_values: bool = False) -> str:
     s = str(text or "")
     if "redacted" in s.lower() or "masked" in s.lower():
         # A placeholder trailing a real credential-shaped
@@ -2693,6 +2928,15 @@ def _redact_raw(text: Any) -> str:
     # PEM blocks first: label lanes would otherwise mask the
     # header dashes as a "value" and leave the key body.
     s = _PEM_BLOCK.sub("[redacted]", s)
+    # Code-word values: redact()-only lane (see
+    # _code_word_spans); contains_secret deliberately
+    # does not fire so remember/recall still work.  The
+    # explicit memory-storage/owner-recall lanes pass
+    # keep_code_word_values so the fact the user asked
+    # JARVIS to remember survives storage and recall;
+    # every log/prompt/export lane uses the default.
+    if not keep_code_word_values:
+        s = _mask_spans(s, _code_word_spans(s))
     def _phrase_sub(m: re.Match) -> str:
         if not _phrase_match_is_secret(m):
             return m.group(0)
@@ -2778,29 +3022,41 @@ def _redact_raw(text: Any) -> str:
     return s
 
 
-def redact(text: Any) -> str:
+def redact(text: Any, *,
+           keep_code_word_values: bool = False) -> str:
     s = str(text or "")
-    key = _scan_cache_key("redact", s)
+    key = _scan_cache_key(
+        f"redact:{int(bool(keep_code_word_values))}", s)
     hit = _scan_cache_get(key)
     if hit is not None:
         return hit
-    result = _redact_compute(s)
+    result = _redact_compute(
+        s, keep_code_word_values=keep_code_word_values)
     _scan_cache_put(key, result)
     return result
 
 
-def _redact_compute(s: str) -> str:
+def _redact_compute(s: str, *,
+                    keep_code_word_values: bool = False) -> str:
     if _unicode_suspect(s):
         normalised = _normalised_for_scan(s)
         if normalised != s and \
-                _contains_secret_raw(normalised):
+                (_contains_secret_raw(normalised)
+                 or (not keep_code_word_values
+                     and _code_word_spans(normalised))):
             # A label hidden by fullwidth/zero-width/
             # homoglyph spelling: redact the normalised
             # copy fail-closed rather than ship the value.
-            return _redact_raw(normalised)
+            return _redact_raw(
+                normalised,
+                keep_code_word_values=keep_code_word_values)
         spaced = _invisible_as_space(s)
-        if spaced != s and _contains_secret_raw(spaced):
-            return _redact_raw(spaced)
+        if spaced != s and (_contains_secret_raw(spaced)
+                or (not keep_code_word_values
+                    and _code_word_spans(spaced))):
+            return _redact_raw(
+                spaced,
+                keep_code_word_values=keep_code_word_values)
     candidates = _encoded_candidates(s)
     if candidates:
         # Entity/percent-spelled frame: redact the decoded
@@ -2809,13 +3065,22 @@ def _redact_compute(s: str) -> str:
         # exactly the audit51 shapes, where the raw lane
         # masked the encoded separator and leaked the value.
         for cand in candidates:
-            if _contains_secret_raw(cand):
-                return _redact_raw(cand)
+            if _contains_secret_raw(cand) or \
+                    (not keep_code_word_values
+                     and _code_word_spans(cand)):
+                return _redact_raw(
+                    cand,
+                    keep_code_word_values=keep_code_word_values)
             if _unicode_suspect(cand):
                 normalised = _normalised_for_scan(cand)
                 if normalised != cand and \
-                        _contains_secret_raw(normalised):
-                    return _redact_raw(normalised)
+                        (_contains_secret_raw(normalised)
+                         or (not keep_code_word_values
+                             and _code_word_spans(normalised))):
+                    return _redact_raw(
+                        normalised,
+                        keep_code_word_values=
+                        keep_code_word_values)
         # No decoded candidate carries a value: the encoded
         # separator was the only thing the raw lane could
         # mask, so the text is the benign frame it renders
@@ -2825,17 +3090,24 @@ def _redact_compute(s: str) -> str:
     if _frame is not None:
         # Rot13/reversed frame: redact the decoded copy
         # fail-closed, as for homoglyph spellings above.
-        return _redact_raw(_frame)
+        return _redact_raw(
+            _frame,
+            keep_code_word_values=keep_code_word_values)
     if "-\n" in s:
         joined = s.replace("-\n", "")
-        if joined != s and _contains_secret_raw(joined):
+        if joined != s and (_contains_secret_raw(joined)
+                             or (not keep_code_word_values
+                                 and _code_word_spans(joined))):
             # Hyphenated line-break split value: redact the
             # joined rendering fail-closed (crazy272), as
             # for homoglyph spellings above.  Benign
             # hyphenated prose carries no secret joined and
             # stays verbatim below.
-            return _redact_raw(joined)
-    return _redact_raw(s)
+            return _redact_raw(
+                joined,
+                keep_code_word_values=keep_code_word_values)
+    return _redact_raw(
+        s, keep_code_word_values=keep_code_word_values)
 
 
 _SECRET_KEYS = {
@@ -2942,7 +3214,16 @@ _SECRET_KEYS = {
     "activation_code", "reset_code", "restore_code",
     "unlock_code", "door_code", "garage_code", "gate_code",
     "alarm_code", "safe_code", "locker_code", "entry_code",
-    "pass_code", "authcode", "factor_code"}
+    "pass_code", "authcode", "factor_code",
+    # residuals-a word-credentials: exact forms; prefixed
+    # forms via suffixes below.  code_word stays benign
+    # metadata (suite24: remember/recall feature).
+    "secret_word", "security_word", "magic_word",
+    "safe_word", "hidden_word", "private_word",
+    "duress_word", "challenge_word", "watchword",
+    "countersign", "safeword", "secret_phrase",
+    "locker_combination", "safe_combination",
+    "vault_combination", "door_combination"}
 _SECRET_KEY_SUFFIXES = ("_password", "_secret", "_token", "_api_key",
                         "_private_key", "_passcode", "_signature",
                         "_pwd", "_key_base", "_pin", "_cookie",
@@ -3013,7 +3294,17 @@ _SECRET_KEY_SUFFIXES = ("_password", "_secret", "_token", "_api_key",
                         "_gate_codes", "_alarm_codes",
                         "_safe_codes", "_locker_codes",
                         "_entry_codes", "_pass_codes",
-                        "_factor_codes")
+                        "_factor_codes",
+                        "_secret_word", "_magic_word",
+                        "_safe_word", "_hidden_word",
+                        "_private_word", "_duress_word",
+                        "_challenge_word", "_watchword",
+                        "_countersign", "_safeword",
+                        "_secret_phrase",
+                        "_locker_combination",
+                        "_safe_combination",
+                        "_vault_combination",
+                        "_door_combination")
 
 
 # --- shared secret-key judgement for the other lanes ---------

@@ -901,6 +901,202 @@ def explicit_failure(record, ignore=()) -> bool:
     return False
 
 
+# -- model decline / evidence-ordering shapes (residuals-d) ----------
+# A model that declines, asks for clarification, or returns a
+# partial plan beside usable-looking steps has not returned a
+# plan: executing the steps would act on a guess the model
+# itself disowned, and presenting the kept subset as complete
+# is a false end state.  Every planner parse path shares these
+# shapes so a decline cannot launder through whichever lane
+# forgot to check it.
+_DECLINE_FLAG_FIELDS = (
+    "decline", "declined", "refusal", "refuse", "refused",
+    "cannot", "can_not", "unable", "needs_clarification",
+    "clarification_needed", "needs_more_info",
+    "needs_more_information", "missing_info",
+    "missing_information", "insufficient_info",
+    "insufficient_information", "needs_model", "needs_human",
+    "human_needed", "human_lane", "incomplete", "partial_plan",
+    "is_partial", "question", "clarification", "clarify")
+_POSSIBLE_FIELDS = ("can_do", "possible", "feasible", "doable",
+                    "able", "can_complete", "can_help")
+_DECLINE_STATUS_VALUES = {
+    "decline", "declined", "refusal", "refused", "refuse",
+    "cannot",
+    "cant", "can_not", "unable", "needs_clarification",
+    "clarification_needed", "needs_more_info", "needs_human",
+    "needs_model", "partial", "incomplete", "blocked",
+    "not_possible", "impossible", "unsupported", "no_plan",
+    "none"}
+_FALSE_WORDS = {"", "false", "no", "0", "none", "null", "off"}
+_TRUE_WORDS = {"true", "yes", "1", "ok", "on"}
+
+
+def _decline_value(value) -> bool:
+    """Truthy decline flag value; explicit false forms are not
+    a decline, corrupt values fail closed."""
+    if value is True:
+        return True
+    if value is False or value is None:
+        return False
+    if isinstance(value, str):
+        return value.strip().lower().strip(".!") \
+            not in _FALSE_WORDS
+    if isinstance(value, (int, float)):
+        return value != 0
+    if isinstance(value, (list, tuple, dict, set)):
+        return bool(value)
+    return True
+
+
+def model_decline(record) -> bool:
+    """True when a model-output record declines / is partial /
+    asks instead of planning, whatever steps ride beside it.
+
+    Covers explicit_failure shapes (ok:false, error, partial,
+    refused status) under canonical key spellings, decline /
+    clarification / missing-info flags, can_do:false forms,
+    and decline status/decision values.  Missing fields and
+    explicit false decline flags are not a decline."""
+    if not isinstance(record, dict):
+        return False
+    from friday.verdict import canon
+    norm = {}
+    for key, value in record.items():
+        if isinstance(key, str):
+            norm.setdefault(canon(key), value)
+    if explicit_failure(norm):
+        return True
+    # Outcome claimed true beside a plan that has not run is
+    # evidence pre-decided, not a plan.  ok/success envelopes
+    # stay benign; done/sent/delivered/... do not.
+    for name in ("done", "completed", "complete", "finished",
+                 "sent", "delivered", "published", "uploaded",
+                 "verified", "achieved", "handled"):
+        if name in norm and _decline_value(norm[name]):
+            return True
+    for name in _DECLINE_FLAG_FIELDS:
+        if name in norm and _decline_value(norm[name]):
+            return True
+    for name in _POSSIBLE_FIELDS:
+        if name not in norm or norm[name] is None:
+            continue
+        value = norm[name]
+        if value is True:
+            continue
+        if isinstance(value, str) and \
+                value.strip().lower().strip(".!") in _TRUE_WORDS:
+            continue
+        if isinstance(value, (int, float)) \
+                and not isinstance(value, bool) and value == 1:
+            continue
+        return True
+    for name in ("status", "state", "result_status", "decision",
+                 "action", "intent", "outcome", "result"):
+        value = norm.get(name)
+        if isinstance(value, str) and \
+                canon(value) in _DECLINE_STATUS_VALUES:
+            # "action" on a step record names the step verb,
+            # never a decline, unless it literally says so;
+            # the value set above already excludes real verbs.
+            return True
+    for name in ("reason", "refusal_reason", "decline_reason",
+                 "message", "explanation", "rationale"):
+        value = norm.get(name)
+        if isinstance(value, str) and refusal_prose(value):
+            return True
+    return False
+
+
+_REFUSAL_PROSE_RE = re.compile(
+    r"(?i)(?:"
+    # English whole-task / partial decline.  A specific-method
+    # workaround ("cannot open X directly, search instead")
+    # names its object and is not matched: the object here is
+    # the task/this/that/help, or sorry carries the decline.
+    r"\bi\s+(?:cannot|can'?t|can\s+not|am\s+unable\s+to|"
+    r"am\s+not\s+able\s+to|won'?t|will\s+not|must\s+decline|"
+    r"have\s+to\s+decline)\s+(?:\w+\s+){0,3}?"
+    r"(?:this|that|it|the\s+(?:task|goal|request)|"
+    r"help\s+with|assist\s+with|complete|do\s+this|"
+    r"do\s+that)\b|"
+    r"\b(?:sorry|apologies|unfortunately)\b[^.\n]{0,60}?"
+    r"\b(?:cannot|can'?t|can\s+not|unable|not\s+able|"
+    r"won'?t)\s+(?:\w+\s+){0,2}?"
+    r"(?:help|assist|complete|this|that|it|the\s+task|"
+    r"the\s+request)\b|"
+    r"\bunable\s+to\s+(?:complete|perform|do|help|assist|"
+    r"plan)\b|"
+    r"\bnot\s+possible\s+for\s+me\b|"
+    r"\bi\s+(?:must|have\s+to)\s+(?:decline|refuse)\b|"
+    r"\bneeds?\s+clarification\b|"
+    r"\bnot\s+enough\s+(?:information|info|detail)\b|"
+    # Hinglish decline.
+    r"\bmain\s+(?:ye|yeh|yeh\s+kaam|ye\s+kaam|isko|usko)\b"
+    r"[^.\n]{0,40}?\bnahi\s+(?:kar\s+sakta|kar\s+sakti|"
+    r"kar\s+paunga|kar\s+paungi|ho\s+payega)\b|"
+    r"\b(?:ye|yeh)\s+(?:mere\s+bas\s+ka\s+nahi|"
+    r"nahi\s+ho\s+(?:payega|sakta|sakti))\b|"
+    r"\bmaaf\s+(?:karo|karna|kijiye)\b[^.\n]{0,60}?"
+    r"\bnahi\b|"
+    # Hindi (Devanagari) decline.
+    r"मैं\s+(?:यह|ये|इसे|उसे)[^।\n]{0,40}?"
+    r"(?:नहीं\s+कर\s+सकता|नहीं\s+कर\s+सकती|"
+    r"नहीं\s+कर\s+पाऊंगा|नहीं\s+कर\s+पाऊंगी)|"
+    r"(?:माफ़|माफ)\s+कीजिए[^।\n]{0,60}?नहीं|"
+    r"यह\s+मेरे\s+लिए\s+संभव\s+नहीं|"
+    # Marathi decline.
+    r"मी\s+(?:हे|हे\s+काम)[^।\n]{0,40}?"
+    r"(?:करू\s+शकत\s+नाही|करता\s+येणार\s+नाही)|"
+    r"मला\s+हे\s+करता\s+येणार\s+नाही|"
+    r"(?:माफ\s+करा)[^।\n]{0,60}?(?:शकत\s+नाही|नाही)|"
+    r"हे\s+शक्य\s+नाही|"
+    r"\bmi\s+he\s+karu\s+shakat\s+nahi\b|"
+    r"\bmala\s+he\s+karta\s+yenar\s+nahi\b"
+    r")")
+
+
+def refusal_prose(text) -> bool:
+    """True when prose beside/inside model JSON declines the
+    task (EN/Hinglish/Hindi/Marathi) instead of introducing a
+    plan.  Bounded scan; non-text is not prose."""
+    if not isinstance(text, str) or not text.strip():
+        return False
+    return _REFUSAL_PROSE_RE.search(text[:4000]) is not None
+
+
+_OUTCOME_CLAIM_RE = re.compile(
+    r"(?i)(?:"
+    r"\b(?:message|email|mail|payment|order|file|document|"
+    r"post|comment|reply|transfer|booking|form|request|"
+    r"upload|download)\s+(?:has\s+been\s+|was\s+|is\s+)?"
+    r"(?:sent|delivered|paid|placed|saved|deleted|removed|"
+    r"submitted|posted|published|uploaded|downloaded|"
+    r"booked|confirmed|completed|created|renamed|moved|"
+    r"copied)\b|"
+    r"\bsuccessfully\s+(?:sent|paid|saved|deleted|submitted|"
+    r"posted|published|uploaded|booked|completed|created)\b|"
+    r"\b(?:payment|order|booking|submission)\s+"
+    r"(?:successful|complete|completed|confirmed)\b|"
+    r"\b(?:bhej\s+diya|bheja\s+gaya|ho\s+gaya|save\s+ho\s+gaya|"
+    r"delete\s+ho\s+gaya|payment\s+ho\s+gaya)\b|"
+    r"(?:भेज\s+दिया|हो\s+गया|सेव\s+हो\s+गया|"
+    r"डिलीट\s+हो\s+गया|पाठवले|झाले\s+आहे|"
+    r"सेव\s+झाले|डिलीट\s+झाले)"
+    r")")
+
+
+def outcome_claim(text) -> bool:
+    """True when evidence text claims a completed outcome
+    ("message sent", "payment successful", "bhej diya")
+    rather than naming a place/label ("Sent folder", "Done"
+    button).  Such evidence only proves anything after the
+    action that produces it."""
+    if not isinstance(text, str) or not text.strip():
+        return False
+    return _OUTCOME_CLAIM_RE.search(text[:1000]) is not None
+
+
 def bounded_goal(value, limit: int = 4000) -> str:
     """Goal/context text safe to put in a prompt: str-only, capped,
     secrets redacted before truncation."""

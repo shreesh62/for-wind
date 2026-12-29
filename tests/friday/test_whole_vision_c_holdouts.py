@@ -176,7 +176,9 @@ def test_toast_quiet_presence_still_suppresses():
     busy = probe_presence(
         _raw(notification_state="presentation"))
     lane = _lane(calls, presence_fn=lambda: busy)
-    assert lane.send("hi", "there").status == "suppressed"
+    # Residuals-C: quiet/presentation defers, not loses.
+    assert lane.send("hi", "there").status == "deferred"
+    assert lane.deferred_count == 1
     assert calls == []
 
 

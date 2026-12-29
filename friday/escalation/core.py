@@ -422,7 +422,8 @@ def _is_secret_key(key: Any) -> bool:
         key, _SECRET_KEY_PARTS)
 
 
-def redact(text: str) -> str:
+def redact(text: str, *,
+           keep_code_word_values: bool = False) -> str:
     if not isinstance(text, str):
         return ""
     # Redact BEFORE truncating (bounded window past the cap):
@@ -436,7 +437,8 @@ def redact(text: str) -> str:
     out = text[:200000 + 1024]
     for pattern, repl in _EXTRA_PATTERNS:
         out = pattern.sub(repl, out)
-    out = _canonical_redact(out)
+    out = _canonical_redact(
+        out, keep_code_word_values=keep_code_word_values)
     # Established packet spelling for a labelled credential
     # is label=[redacted], whatever separator the goal used
     # ("password is hunter2secret" -> "password=[redacted]").
