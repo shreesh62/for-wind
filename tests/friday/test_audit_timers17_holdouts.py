@@ -47,9 +47,15 @@ def test_no_set_interval_anywhere_in_panel_or_shell():
     assert "setTimeout(shellSyncTick, 15000)" in SHELL_PANEL
     assert "if (!document.hidden) { syncShellSettings(); " \
         "refreshQueue(); }" in SHELL_PANEL
-    # Panel timers: poller schedule, orb idle throttle, command
-    # refresh.  Shell orb: its single poll schedule.
-    assert PANEL.count("setTimeout(") == 3
+    # Panel timers: api() one-shot abort, poller schedule, orb
+    # idle throttle, command refresh.  The api timer is not a
+    # poller: it is bounded by the validated timeout and always
+    # cleared in finally, including success and error paths.
+    # Shell orb: its single poll schedule.
+    assert PANEL.count("setTimeout(") == 4
+    assert "timer = setTimeout(() => {" in PANEL
+    assert "}, boundedTimeoutMs);" in PANEL
+    assert "if (timer != null) clearTimeout(timer);" in PANEL
     # Orb: poll schedule + one-shot drag-click reset.
     assert ORB.count("setTimeout(") == 2
     assert "setTimeout(() => { dragged = false; }, 50)" in ORB

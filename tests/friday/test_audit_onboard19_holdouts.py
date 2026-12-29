@@ -214,7 +214,12 @@ def test_every_screen_has_visible_actionable_errors():
 def test_finish_summary_is_honest_about_leftovers():
     w = wizard()
     assert "function loadWizardSummary()" in w
-    assert 'api("/api/panel/setup")' in w
+    # The summary read is bounded like the other setup reads:
+    # a hung request must not wedge the finish screen forever.
+    summary = w.split("async function loadWizardSummary()", 1)[1]
+    assert 'api("/api/panel/setup",' in summary
+    assert "{timeoutMs: 15000}" in summary.split(
+        "const items", 1)[0]
     for phrase in ("Not finished yet:", "needed item",
                    "plus optional items",
                    "Everything needed is done.",

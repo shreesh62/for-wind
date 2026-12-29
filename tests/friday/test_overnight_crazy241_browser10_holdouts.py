@@ -433,9 +433,17 @@ def test_neighbours_forms_messaging_round10():
     assert [(s.action, s.target)
             for s in _plan("submit kar form")] == [
         ("click", "Submit")]
-    steps = _plan("form madhe nav taka")
+    # A generic form container names neither the field nor a
+    # value ("put name in the form"): typing the literal word
+    # "nav" into a field called "form" would corrupt the end
+    # state, so this declines to the model/human lane.  A
+    # named field with a value still fills exactly (suite30).
+    assert _plan("form madhe nav taka") == []
+    steps = _plan("name madhe Aarav liha")
     assert steps and steps[-1].action == "type", steps
-    assert steps[-1].text == "nav", steps
+    assert steps[-1].target == "name", steps
+    assert steps[-1].text == "Aarav", steps
+    assert steps[-1].expect == "form:field:name=Aarav", steps
     for text in ("rahul la message pathav",
                  "whatsapp var rahul la hi pathav",
                  "message madhe link pathav",

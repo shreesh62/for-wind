@@ -253,7 +253,12 @@ def test_memory_search_reports_truncation(tmp_path):
 def test_api_error_detail_never_object_object():
     # Structured detail (validation list / typed dict) must
     # surface its real message, not "[object Object]".
-    api_fn = HTML.split("async function api(", 1)[1][:1600]
+    # Extract the whole shipped api() function, not a fixed
+    # prefix: timeout/caller-signal handling legitimately sits
+    # before error-detail handling, and a byte cap would test
+    # comment length instead of behaviour.
+    api_fn = HTML.split("async function api(", 1)[1].split(
+        "\nlet profile", 1)[0]
     assert "Array.isArray(detail" in api_fn, api_fn
     assert "detail.message" in api_fn or \
         'detail["message"]' in api_fn, api_fn

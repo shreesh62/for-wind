@@ -301,6 +301,17 @@ _POLLUTED_TEXT_RE = re.compile(
     # grammar leaked its own clause ("notepad kholo aur
     # hello" typed verbatim). Quoted dictation is exempt.
     r"\b(?:kholo|ughad|ughda|dabao|kholna)\b|"
+    # A fill verb plus a second locative clause inside typed
+    # content ("Nashik liha ani form madhe nav") is a compound
+    # instruction swallowed as one field value.  The same is
+    # true when the second locative names a generic container
+    # even if the first fill verb was implied.
+    r"\b(?:liha|likho|taka|bharo|bhara)\s*"
+    r"(?:,|ani|aur|and)\s+\w+\s+"
+    r"(?:madhe|madhye|mein|me)\b|"
+    r"\b(?:ani|aur|and)\s+(?:app|browser|chrome|document|"
+    r"editor|excel|file|form|notepad|page|whatsapp|word)\s+"
+    r"(?:madhe|madhye|mein|me)\b|"
     r"^\s*(?:type|write|search|open|click)\s+['\"]",
     re.IGNORECASE)
 # A search query that is only instruction/function words
@@ -505,6 +516,26 @@ def _polluted_step_reason(goal: str, steps,
                 return ("correction swallowed as "
                         f"{action} content; not acting on "
                         "a polluted plan")
+            # A structured field value containing a second
+            # locative clause ("district = Nashik ani surname
+            # madhe Patil") is a compound fill the grammar
+            # failed to split, not a plausible district/name/
+            # code value.  Free-text fields (message, note,
+            # address...) may legitimately contain such a
+            # sentence, so they are exempt; quoted dictation
+            # was already exempted above.
+            expect = str(getattr(step, "expect", "") or "")
+            if action == "type" and expect.startswith(
+                    "form:field") and target not in (
+                    "address", "chat", "comment", "message",
+                    "note", "notes", "reply", "search") and \
+                    re.search(
+                        r"\b(?:ani|aur|and)\s+[a-z][\w-]*\s+"
+                        r"(?:madhe|madhye|mein|me)\b",
+                        text, re.IGNORECASE):
+                return ("compound locative clause swallowed "
+                        "as a structured field value; not "
+                        "acting on a polluted plan")
             if _POLLUTED_TEXT_RE.search(text):
                 return ("instruction clause swallowed as "
                         f"{action} content; not acting on "
@@ -10661,8 +10692,14 @@ def _plan_text_edit(clause: str, preferred_apps=None):
             r"(?:likho|daal\s+do|bhar\s+do)"
             # Two Marathi fills (crazy225): the second
             # clause is never part of the first value.
-            r"|(\w+)\s+madhe\s+(.+?)\s+liha\s+ani\s+"
-            r"(\w+)\s+madhe\s+(.+?)\s+liha",
+            # Taka/bhar are the same fill verbs as liha in
+            # this frame; treating only liha as a clause
+            # boundary typed the whole second instruction
+            # into the first field (suite32).
+            r"|(\w+)\s+madhe\s+(.+?)\s+"
+            r"(?:liha|taka|bharo|bhara)\s+(?:ani|,)\s+"
+            r"(\w+)\s+madhe\s+(.+?)\s+"
+            r"(?:liha|taka|bharo|bhara)",
             clause, flags=re.IGNORECASE)
     if _multi:
         _g = _multi.groups()
