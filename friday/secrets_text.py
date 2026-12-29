@@ -3432,18 +3432,22 @@ _SECRET_KEY_SUFFIXES = ("_password", "_secret", "_token", "_api_key",
 
 # --- shared secret-key judgement for the other lanes ---------
 #
-# Seven lanes carried their own _is_secret_key.  Five shared
-# one shape (deliberation candidate/decision_point/preference,
+# Six lanes carry their own _is_secret_key wrapper.  Four
+# share one shape (deliberation candidate/decision_point,
 # escalation, verification/failure) differing only in the
 # non-string verdict, the strong-substring tuple and the
-# key-parts tuple; two shared another (conversation/answers,
-# daemon/logs) differing in label tuple, an auth/bearer scan
-# (answers) and credential code/link/connection compounds
-# (logs).  Those differences are parameters below; each lane
-# keeps its constants and a thin wrapper, lazy-importing this
-# module as before.  This module's own _is_secret_key and
-# actions/result's are genuinely different algorithms (stem
-# stripping / whole-label credential stores) and stay separate.
+# key-parts tuple; the preference lane's material-key
+# judgement (_is_secret_material_key, same parts tuple,
+# non-string False) lives in decision_point beside
+# contains_secret_material; two share another shape
+# (conversation/answers, daemon/logs) differing in label
+# tuple, an auth/bearer scan (answers) and credential
+# code/link/connection compounds (logs).  Those differences
+# are parameters below; each lane keeps its constants and a
+# thin wrapper, lazy-importing this module as before.  This
+# module's own _is_secret_key and actions/result's are
+# genuinely different algorithms (stem stripping /
+# whole-label credential stores) and stay separate.
 
 _STRONG_SECRET_PARTS = (
     "password", "passwd", "secret", "token", "apikey",

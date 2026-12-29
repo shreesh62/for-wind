@@ -260,8 +260,10 @@ def test_homoglyph_secret_key_names_every_lane():
         ("friday.daemon.logs", "_is_secret_key"),
         ("friday.deliberation.candidate", "_is_secret_key"),
         ("friday.deliberation.decision_point", "_is_secret_key"),
-        ("friday.deliberation.preference_resolver",
-         "_is_secret_key"),
+        # Preference lane detector, moved into decision_point
+        # with contains_secret_material (suite37).
+        ("friday.deliberation.decision_point",
+         "_is_secret_material_key"),
         ("friday.escalation.core", "_is_secret_key"),
         ("friday.verification.failure", "_is_secret_key"),
     ]

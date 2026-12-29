@@ -43,7 +43,7 @@ def test_verdict_family_defined_once_in_leaf():
     # The private copies are gone except the wrappers that
     # pass a lane parameter (agents/scheduler/service record
     # failure, service claim/flag, overlay/streaming explicit
-    # failure, the seven secret-key wrappers and the two
+    # failure, the six secret-key wrappers and the two
     # genuinely divergent secret-key algorithms).
     assert _defs("_canon") == []
     assert _defs("_claim_ok") == ["friday/router/service.py"]
@@ -68,7 +68,6 @@ def test_verdict_family_defined_once_in_leaf():
         "friday/daemon/logs.py",
         "friday/deliberation/candidate.py",
         "friday/deliberation/decision_point.py",
-        "friday/deliberation/preference_resolver.py",
         "friday/escalation/core.py",
         "friday/secrets_text.py",
         "friday/verification/failure.py"]
@@ -167,8 +166,12 @@ def test_secret_key_lane_differences_kept():
     from friday.daemon.logs import _is_secret_key as logs_key
     from friday.deliberation.candidate import (
         _is_secret_key as candidate_key)
-    from friday.deliberation.preference_resolver import (
-        _is_secret_key as preference_key)
+    # The preference lane's detector moved with
+    # contains_secret_material into decision_point (suite37);
+    # its material-key judgement keeps the old preference
+    # parts tuple and non-string verdict.
+    from friday.deliberation.decision_point import (
+        _is_secret_material_key as preference_key)
     from friday.verification.failure import (
         _is_secret_key as failure_key)
 
