@@ -484,6 +484,12 @@ def leak_scan(text: str,
     from friday.secrets_text import contains_secret
     if contains_secret(text):
         leaks.append("secret-like pattern: canonical")
+    # Broken frames canonical policy misses: a secret tail
+    # after a credential placeholder, or a raw reversed /
+    # use-as frame.  Assignment mentions and topic frames
+    # stay clean (see _credential_residual).
+    if _credential_residual(text):
+        leaks.append("secret-like pattern: credential residual")
     for pattern, _ in _EXTRA_PATTERNS:
         for match in pattern.finditer(text):
             match = match.group(0)
@@ -521,16 +527,21 @@ class PromptPacket:
         # Cleaned copy: mutated fields must not leak secrets, and
         # returned lists must not alias the packet's own lists.
         def _text(value, limit):
-            return redact(value)[:limit] if isinstance(value, str) else ""
+            return _packet_text(value, limit=limit) \
+                if isinstance(value, str) else ""
 
         def _list(value, limit=200):
             items = value if isinstance(value, (list, tuple)) else []
-            return [redact(v)[:500] for v in list(items)[:limit]
-                    if isinstance(v, str)]
+            return [t for t in (
+                _packet_text(v, limit=500)
+                for v in list(items)[:limit]
+                if isinstance(v, str)) if t]
         return {
             "service": _text(self.service, 128),
             "prompt": _text(self.prompt, 200000),
-            "goal": _text(self.goal, 4000),
+            "goal": _packet_text(
+                self.goal, keep_placeholder=True, limit=4000)
+            if isinstance(self.goal, str) else "",
             "kind": _text(self.kind, 128),
             "expected_output": _text(self.expected_output, 1000),
             "verify_terms": _list(self.verify_terms, 50),
@@ -540,37 +551,389 @@ class PromptPacket:
         }
 
 
-# Assignment frame only: "password hashing" redacts to
-# "password [redacted]" and must not drop the clause.
-_CREDENTIAL_MENTION_RE = re.compile(
-    r"(?i)\b(?:code\s*word|password|passwd|passcode|passphrase|"
-    r"secret|token|otp|pin|cvv|cvc|api[_-]?key|credential|"
-    r"locker\s+code|tijori\s+code)\s*(?:is|hai|:|=)\s*"
-    r"\[redacted")
+# Credential-assignment mentions in packet-bound text.
+#
+# Live 2026-12-29 prod2-c: a packet goal retaining "my code
+# word is [redacted] and password=[redacted]" made the model
+# refuse the whole task over credentials it was never meant
+# to see, and revealed that secrets exist at all.  The value
+# was already redacted; the mention itself is the derailer.
+# So packet text excises the assignment mention and keeps
+# the surrounding topic ("fix bug, password is X" -> "fix
+# bug").  redact() itself still spells label=[redacted];
+# only the external packet drops the mention.
+#
+# Suite35 fix-A: the old clause-drop only recognised a few
+# label+connector spellings, so compound/plural/leet labels,
+# bare juxtaposition ("mera password [redacted] hai"),
+# reversed frames and every non-goal packet field retained
+# the mention -- and broken frames where redact() ate the
+# connector/descriptor word ("password equals X" ->
+# "password [redacted] X", "secret phrase is X" keeping the
+# phrase tail) retained the secret itself while leak_scan
+# stayed clean.  The scrub below therefore treats words
+# after a credential placeholder in the same clause as
+# suspect residual unless they plainly continue the topic,
+# and fail-closed excises to the clause end.  Topic frames
+# where redact() ate a concept word ("explain password
+# [redacted] and salting", "explain private key
+# [redacted]") keep their clause: the credential noun is
+# the topic there, not an assignment.
+_CRED_LABEL_CORE = (
+    r"(?:code\s*words?|codewords?|sanket\s+(?:shabd|code)|"
+    r"secret\s+phrase|seed\s+phrase|recovery\s+phrase|"
+    r"pass\s+phrase|private\s+key|secret\s+key|access\s+key|"
+    r"encryption\s+key|ssh\s+key|api[\s_-]?keys?|"
+    r"access\s+token|auth\s+token|bearer\s+token|"
+    r"session\s+(?:cookie|id|token)|client\s+secret|"
+    r"locker\s+code|tijori\s+code|verification\s+code|"
+    r"security\s+code|p[a4][s5][s5]w[o0]rds?|passwd|passcode|"
+    r"passphrase|pwd|s[e3]crets?|t[o0]kens?|otp|pin|cvv|"
+    r"cvc|credentials?|cookie|bearer|authorization|key|"
+    r"पासवर्ड|टोकन|ओटीपी|पिन|सीक्रेट)")
+# Compound labels (client_secret, ssh_key_data, api_keys)
+# and camelCase (authToken) count; a label glued inside a
+# longer word (monkey, tokenizer) does not.
+_CRED_LABEL = (
+    r"(?<![A-Za-z0-9_-])(?:[A-Za-z0-9]+[_-])*"
+    + _CRED_LABEL_CORE
+    + r"s?(?:[_-][A-Za-z0-9]+)*(?![A-Za-z0-9_-])"
+    r"|(?<![A-Za-z0-9_-])[a-z]+"
+    r"(?:Token|Secret|Password|Passphrase|Credential|Key)s?"
+    r"(?![A-Za-z0-9_-])")
+_CRED_LABEL_RE = re.compile(_CRED_LABEL, re.IGNORECASE)
+_PLACEHOLDER_RE = re.compile(
+    r"\[redacted(?:-(?:key|code))?\]")
+_COPULA = {"is", "hai", "hain", "ahe", "aahe",
+           "है", "हैं", "आहे"}
+_TOPIC_WORDS = {
+    "explain", "describe", "summarise", "summarize", "tell",
+    "show", "teach", "discuss", "compare", "define", "how",
+    "what", "why", "when", "where", "which", "samjhao",
+    "batao", "fix", "debug", "help", "write", "create",
+    "generate", "translate", "analyse", "analyze", "review",
+    "check", "list", "give", "provide", "make", "build",
+    "design", "implement", "solve", "calculate", "find",
+    "search", "research", "draft", "plan", "remind",
+    "please", "then", "phir", "also"}
+_STATE_WORDS = {
+    "correct", "wrong", "important", "missing", "galat",
+    "sahi", "expired", "invalid", "empty", "changed",
+    "reset", "forgot", "required", "pending", "failed"}
+_FILLER_WORDS = _TOPIC_WORDS | _STATE_WORDS | {
+    "my", "mera", "meri", "mere", "the", "a", "an", "our",
+    "your", "his", "her", "their", "and", "or", "aur",
+    "ani", "where", "when", "with", "for", "to", "of",
+    "on", "about", "note", "notes", "using", "use", "used",
+    "as", "in", "at", "by", "from", "this", "that", "it",
+    "its", "is", "hai", "hain", "ahe", "aahe", "है", "हैं",
+    "आहे", "मेरा", "मेरी", "मेरे", "task", "return",
+    "context", "general", "kya", "kay"}
+_PHRASE_LABEL_WORDS = ("phrase", "passphrase", "code word",
+                       "codeword", "sanket")
 
 
-def _drop_credential_clauses(text: str) -> str:
-    """Drop clauses that mention a redacted credential.
+def _words(text: str):
+    return [w.strip(".,;:!?()[]{}\"'“”‘’").lower()
+            for w in text.split() if w.strip(".,;:!?()[]{}\"'“”‘’")]
 
-    Live 2026-12-29 prod2-c: a packet goal retaining "my code
-    word is [redacted] and password=[redacted]" made the model
-    refuse the whole task over credentials it was never meant
-    to see, and revealed that secrets exist at all. The value
-    was already redacted; the mention itself is the derailer.
-    Only clauses carrying both a credential noun and a
-    [redacted] placeholder drop, so "explain password hashing"
-    is untouched. If every clause would drop, the redacted
-    text stays (honest refusal beats an empty task)."""
-    if "[redacted" not in text:
+
+def _secret_like(word: str) -> bool:
+    token = word.strip(".,;:!?()[]{}\"'“”‘’")
+    if any(c.isdigit() for c in token) and (
+            any(c.isalpha() for c in token)
+            or len([c for c in token if c.isdigit()]) >= 4):
+        return True
+    return len(token) >= 16 and any(c.isalpha() for c in token)
+
+
+def _clause_bounds(text: str, start: int, end: int):
+    left = max(text.rfind(c, 0, start)
+               for c in ",;.!?\n") + 1
+    rights = [i for i in (text.find(c, end)
+                          for c in ",;.!?\n") if i != -1]
+    return left, (min(rights) if rights else len(text))
+
+
+def _mention_action(text: str):
+    """First actionable credential mention in redacted text.
+
+    Returns (start, end, label, residual) -- excise
+    text[start:end]; residual means words after the
+    placeholder may be the secret tail, so end is the
+    clause end -- or None when only topic frames remain.
+    """
+    for ph in _PLACEHOLDER_RE.finditer(text):
+        left, right = _clause_bounds(text, ph.start(), ph.end())
+        clause = text[left:right]
+        rel = ph.start() - left
+        # Reversed: "[redacted] is my password" / hai tail.
+        after = clause[rel + len(ph.group(0)):]
+        rev = re.match(
+            r"\s*(?:is|hai|hain|ahe|aahe|है|हैं|आहे)?\s*"
+            r"(?:(?:mera|meri|mere|my|your|his|her|our|"
+            r"their|the|मेरा|मेरी|मेरे)\s+)?"
+            r"(?P<label>" + _CRED_LABEL + r")"
+            r"(?:\s+(?:hai|hain|ahe|aahe|है|हैं|आहे)(?![A-Za-z0-9]))?",
+            after, re.IGNORECASE)
+        before = clause[:rel]
+        labels = list(_CRED_LABEL_RE.finditer(before))
+        label = labels[-1] if labels else None
+        gap = before[label.end():] if label else ""
+        if label is None or len(gap) > 40 or \
+                len(_words(gap)) > 4:
+            if rev and rev.group("label"):
+                end = ph.end() + rev.end()
+                trailing = text[end:right]
+                residual = bool(_words(trailing)) and not (
+                    _words(trailing)[0] in _TOPIC_WORDS
+                    or _words(trailing)[0] in _STATE_WORDS
+                    or _words(trailing)[0]
+                    in ("and", "or", "aur", "ani"))
+                return (ph.start(),
+                        right if residual else end,
+                        rev.group("label"), residual)
+            continue
+        gap_words = _words(gap)
+        gap_clean = gap.strip(" \t\"'“”‘’()[]")
+        # Whitespace-only gap is bare juxtaposition, which
+        # is also how an eaten concept word looks; a glued,
+        # symbol or copula gap is a definite assignment.
+        bare = gap != "" and gap_clean == ""
+        definite = (
+            gap == ""
+            or (gap_clean
+                and not gap_clean.strip(":=->|/\\#@`*_+"))
+            or (gap_words and gap_words[-1] in _COPULA)
+            or (gap_words and set(gap_words) <= {
+                "of", "for", "to", "mera", "meri", "my",
+                "kya", "the", "a", "an"}))
+        if not definite and not bare:
+            continue
+        start = left + label.start()
+        end = ph.end()
+        # A trailing copula belongs to the assignment
+        # ("mera password [redacted] hai").
+        tail = re.match(
+            r"\s+(?:hai|hain|ahe|aahe|है|हैं|आहे)(?![A-Za-z0-9])",
+            text[end:right], re.IGNORECASE)
+        if tail:
+            end += tail.end()
+        trailing = text[end:right]
+        twords = _words(trailing)
+        prefix_words = _words(clause[:label.start()])
+        topic_prefix = any(w in _TOPIC_WORDS
+                           for w in prefix_words)
+        phrase_label = any(w in label.group(0).lower()
+                           for w in _PHRASE_LABEL_WORDS)
+        if bare:
+            if not twords:
+                if topic_prefix:
+                    continue  # topic: "explain private key …"
+                return start, end, label.group(0), False
+            if twords[0] in ("and", "or", "aur", "ani") and \
+                    not any(_secret_like(w)
+                            for w in trailing.split()):
+                continue  # topic: "password … and salting"
+            if twords[0] in _TOPIC_WORDS and not any(
+                    _secret_like(w) for w in trailing.split()):
+                # Assignment mention before the topic:
+                # "password [redacted] explain sorting".
+                return start, end, label.group(0), False
+            if topic_prefix and not any(
+                    _secret_like(w) for w in trailing.split()):
+                continue  # topic: "bearer … authentication"
+            return start, right, label.group(0), True
+        # Definite assignment: trailing words are residual
+        # secret tail unless they plainly continue the topic.
+        if not twords or twords[0] in _STATE_WORDS or \
+                twords[0] in _TOPIC_WORDS or (
+                    twords[0] in ("and", "or", "aur", "ani")
+                    and len(twords) > 1
+                    and (twords[1] in _TOPIC_WORDS
+                         or not phrase_label)):
+            return start, end, label.group(0), False
+        return start, right, label.group(0), True
+    return None
+
+
+def _clean_excision(text: str) -> str:
+    text = re.sub(r"[ \t]+", " ", text)
+    text = re.sub(r"\s+([,.;:!?])", r"\1", text)
+    text = re.sub(r"([,;])(\s*[,;])+", r"\1", text)
+    text = re.sub(r"\b(?:where|when|with)\s+(and|or)\b",
+                  r"\1", text, flags=re.IGNORECASE)
+    # Orphan punctuation only: never strip brackets, a
+    # trailing "[redacted]" is a later mention to excise.
+    text = re.sub(r"^[\s,;:()\"']+", "", text)
+    text = re.sub(r"[\s,;:()\"']+$", "", text)
+    text = re.sub(r"(?:^[\s,;]+|\s+)(?:and|or|aur|ani)"
+                  r"(?=$|[\s,;.])", " ", text,
+                  flags=re.IGNORECASE) \
+        if re.search(r"(?:^|[\s,;])(?:and|or|aur|ani)"
+                     r"[\s,;.]*$", text, re.IGNORECASE) \
+        else text
+    text = re.sub(r"^[\s,;]+(?:and|or|aur|ani)\s+", "",
+                  text, flags=re.IGNORECASE)
+    text = re.sub(r"[ \t]+", " ", text)
+    text = re.sub(r"^[\s,;:()\"']+", "", text)
+    text = re.sub(r"[\s,;:()\"']+$", "", text)
+    text = re.sub(r",\s*([.!?\n])", r"\1", text)
+    text = re.sub(r"([.!?])\s*[,;]", r"\1", text)
+    return text.strip()
+
+
+def _scrub_credential_mentions(text: str, *,
+                               keep_placeholder: bool = False
+                               ) -> str:
+    """Excise credential-assignment mentions from redacted
+    packet text, keeping the topic.  With keep_placeholder,
+    a text that is only a credential assignment becomes
+    "label=[redacted]" (honest refusal beats an empty task,
+    and residual secret words never ride as the fallback).
+    Otherwise such a text becomes empty so the field drops.
+    """
+    if not isinstance(text, str) or "[redacted" not in text:
+        return text if isinstance(text, str) else ""
+    out = text
+    first_label = ""
+    for _ in range(16):
+        action = _mention_action(out)
+        if action is None:
+            break
+        start, end, label, _residual = action
+        first_label = first_label or label
+        out = _clean_excision(out[:start] + " " + out[end:])
+        if not out:
+            break
+    if out == text:
         return text
-    parts = re.split(r"\s*;\s*|(?<=[.])\s+|\s+and\s+|,\s+",
-                     text)
-    kept = [p for p in parts if p.strip() and not (
-        "[redacted" in p and _CREDENTIAL_MENTION_RE.search(p))]
-    if not kept or len(kept) == len(
-            [p for p in parts if p.strip()]):
+    if not out or all(w in _FILLER_WORDS
+                      for w in _words(out)):
+        if keep_placeholder and first_label:
+            return f"{first_label}=[redacted]"
+        return ""
+    return out
+
+
+# Raw frames canonical redact() misses entirely: the value
+# precedes the label with a trailing copula ("X mera
+# password hai") or rides in a use-as frame ("use X as the
+# password").  Packet text drops those clauses before
+# redaction; leak_scan flags them so other callers fail
+# closed too.
+_RAW_REVERSED_RE = re.compile(
+    r"(?i)[^\s,;.!?()\[\]{}<>\"']{2,}\s+"
+    r"(?:(?:mera|meri|mere|my|your|his|her|our|their|the|"
+    r"मेरा|मेरी|मेरे)\s+)?"
+    r"(?:" + _CRED_LABEL + r")"
+    r"\s+(?:hai|hain|ahe|aahe|है|हैं|आहे)(?![A-Za-z0-9])")
+_RAW_USE_AS_RE = re.compile(
+    r"(?i)\buse\s+.+?\s+as\s+"
+    r"(?:(?:the|my|mera|meri)\s+)?"
+    r"(?:" + _CRED_LABEL + r")\b")
+_RAW_VALUE_FILLER = _FILLER_WORDS | {
+    "yeh", "ye", "woh", "wo", "koi", "kuch", "mera",
+    "meri", "mere", "uska", "uski", "iska", "iski"}
+
+
+def _raw_reversed_search(text: str):
+    for m in _RAW_REVERSED_RE.finditer(text):
+        value = m.group(0).split()[0].strip(
+            ".,;:!?()[]{}\"'").lower()
+        if value not in _RAW_VALUE_FILLER:
+            return m
+    return None
+
+
+def _raw_use_as_search(text: str):
+    for m in _RAW_USE_AS_RE.finditer(text):
+        trailing = _words(text[m.end():].split(",")[0]
+                          .split(";")[0].split(".")[0])
+        # "use hashing as password protection" names a
+        # practice; a stated value ends the clause or is
+        # followed by the topic it serves.
+        if not trailing or trailing[0] in _TOPIC_WORDS or \
+                trailing[0] in ("to", "and", "or", "aur",
+                                 "ani", "for", "hai", "is"):
+            return m
+    return None
+
+
+def _scrub_raw_credential_frames(text: str) -> str:
+    if not isinstance(text, str):
+        return ""
+    if not (_raw_reversed_search(text)
+            or _raw_use_as_search(text)):
         return text
-    return "; ".join(p.strip().rstrip(".") for p in kept)
+    parts = re.split(r"([,;.!?\n]+)", text)
+    kept = []
+    for part in parts:
+        if not part or re.fullmatch(r"[,;.!?\n]+", part):
+            kept.append(part)
+            continue
+        segment = part
+        use_as = _raw_use_as_search(segment)
+        if use_as:
+            segment = _clean_excision(
+                segment[:use_as.start()] + " "
+                + segment[use_as.end():])
+            if not segment or all(
+                    w in _FILLER_WORDS
+                    for w in _words(segment)):
+                continue
+            kept.append(segment)
+            continue
+        if _raw_reversed_search(segment):
+            # A conjunction before the frame separates the
+            # topic from the value ("explain sorting and X
+            # mera password hai"); without one the value
+            # boundary is unknowable, so the clause drops.
+            conj = None
+            for m in re.finditer(
+                    r"\s+(?:and|aur|ani)\s+", segment,
+                    re.IGNORECASE):
+                if _raw_reversed_search(segment[m.end():]):
+                    conj = m
+            if conj is not None:
+                kept.append(segment[:conj.start()])
+            continue
+        kept.append(segment)
+    out = "".join(kept)
+    out = re.sub(r"([,;.!?])(\s*[,;.!?])+", r"\1", out)
+    return _clean_excision(out) if out.strip(" ,;.!?\n") \
+        else ""
+
+
+def _packet_text(raw, *, keep_placeholder: bool = False,
+                 limit: int = 0) -> str:
+    """Packet-bound text: drop raw credential frames,
+    redact, excise assignment mentions, then truncate
+    without leaving a partial placeholder or residual."""
+    if not isinstance(raw, str):
+        return ""
+    text = _scrub_credential_mentions(
+        redact(_scrub_raw_credential_frames(raw.strip())),
+        keep_placeholder=keep_placeholder)
+    if limit and len(text) > limit:
+        cut = text[:limit]
+        if cut.rfind("[") > cut.rfind("]"):
+            cut = cut[:cut.rfind("[")]
+        text = _scrub_credential_mentions(
+            cut, keep_placeholder=keep_placeholder)
+    return text
+
+
+def _credential_residual(text: str) -> bool:
+    """True when redacted text still carries a secret tail
+    after a credential placeholder, or a raw frame
+    canonical policy misses.  A bare assignment mention
+    ("password=[redacted]") and topic frames are clean."""
+    if _raw_reversed_search(text) or \
+            _raw_use_as_search(text):
+        return True
+    action = _mention_action(text)
+    return bool(action and action[3])
 
 
 def build_packet(req: EscalationRequest, service: str, *,
@@ -601,6 +964,12 @@ def build_packet(req: EscalationRequest, service: str, *,
             "secret/unknown sensitivity: prompt packet refused")
     dropped: List[str] = []
     kept: List[str] = []
+
+    def _label(item) -> str:
+        # A label that is only a credential assignment
+        # genericises instead of mentioning the secret.
+        return _packet_text(str(getattr(item, "label", "")),
+                            limit=80) or "context"
     labels: List[str] = []
     budget = max_context_chars
     context = req.context if isinstance(req.context, (list, tuple)) else []
@@ -617,25 +986,24 @@ def build_packet(req: EscalationRequest, service: str, *,
         if _isens not in ("public", "personal", "private",
                           "confidential"):
             dropped.append(
-                f"{redact(str(item.label))[:80]}: secret/unknown, never sent")
+                f"{_label(item)}: secret/unknown, never sent")
             continue
         if _isens in PERSONAL_SENSITIVITIES \
                 and not allow_personal:
             dropped.append(
-                f"{redact(str(item.label))[:80]}: personal, toggle off")
+                f"{_label(item)}: personal, toggle off")
             continue
-        text = _drop_credential_clauses(
-            redact(item.text.strip())) if isinstance(
+        text = _packet_text(item.text) if isinstance(
             item.text, str) else ""
         if not text:
             continue
         if len(text) > budget:
             if budget < 200:
-                dropped.append(
-                    f"{redact(str(item.label))[:80]}: over budget")
+                dropped.append(f"{_label(item)}: over budget")
                 continue
-            text = text[:budget] + " …[truncated]"
-        label = redact(str(item.label))[:80]
+            text = _packet_text(text, limit=budget) \
+                + " …[truncated]"
+        label = _label(item)
         _line = f"[{label}] {text}"
         if _line in kept:
             # Duplicate context is duplicate evidence in the
@@ -655,7 +1023,8 @@ def build_packet(req: EscalationRequest, service: str, *,
             f"{len(bridge_list) - 50} shared-memory fact(s) over "
             "cap: truncated")
     for fact in (bridge_list[:50] if allow_personal else ()):
-        text = redact(fact.strip())[:500] if isinstance(fact, str) else ""
+        text = _packet_text(fact, limit=500) \
+            if isinstance(fact, str) else ""
         if text and f"[shared memory] {text}" in kept:
             dropped.append("shared-memory fact: duplicate dropped")
         elif text and len(text) <= budget:
@@ -668,16 +1037,18 @@ def build_packet(req: EscalationRequest, service: str, *,
     # task the big AI is asked to do: note it in dropped.
     if len(req.goal.strip()) > 4000:
         dropped.append("goal over cap: truncated in packet")
-    goal = _drop_credential_clauses(
-        redact(req.goal.strip()))[:4000]
+    goal = _packet_text(req.goal, keep_placeholder=True,
+                        limit=4000)
     lines = [f"Task ({req.kind}): {goal}"]
     if kept:
         lines.append("\nContext (only what is needed):\n" + "\n".join(kept))
     if isinstance(req.expected_output, str) \
             and len(req.expected_output) > 1000:
         dropped.append("expected_output over cap: truncated in packet")
-    if req.expected_output:
-        lines.append(f"\nReturn: {redact(req.expected_output)[:1000]}")
+    expected = _packet_text(req.expected_output, limit=1000) \
+        if isinstance(req.expected_output, str) else ""
+    if expected:
+        lines.append(f"\nReturn: {expected}")
     raw_terms = [req.verify_terms] if isinstance(
         req.verify_terms, str) else list(req.verify_terms) \
         if isinstance(req.verify_terms, (list, tuple)) else []
@@ -691,8 +1062,9 @@ def build_packet(req: EscalationRequest, service: str, *,
             if len(t.strip()) > 100:
                 dropped.append(
                     "verify term over cap: truncated in packet")
-            term = redact(t)[:100]
-            if term.lower() not in [c.lower() for c in clean_terms]:
+            term = _packet_text(t, limit=100)
+            if term and term.lower() not in \
+                    [c.lower() for c in clean_terms]:
                 clean_terms.append(term)
     if clean_terms:
         lines.append("Make sure the answer covers: "
@@ -702,14 +1074,13 @@ def build_packet(req: EscalationRequest, service: str, *,
     prompt = "\n".join(lines)
     leaks = leak_scan(prompt)
     if leaks:  # last-resort scrub; a leaking packet must never ship
-        prompt = redact(prompt)
+        prompt = _packet_text(prompt)
         leaks = leak_scan(prompt)
         if leaks:
             raise ValueError(f"prompt packet failed privacy scan: {leaks}")
     return PromptPacket(
         service=service, prompt=prompt, goal=goal, kind=req.kind,
-        expected_output=redact(req.expected_output)[:1000]
-        if isinstance(req.expected_output, str) else "",
+        expected_output=expected,
         verify_terms=clean_terms,
         context_labels=labels[:200],
         dropped=dropped[:200],

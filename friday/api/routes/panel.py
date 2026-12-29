@@ -2325,6 +2325,17 @@ class PanelState:
         # notice.
         self._presence_sample_cache = None
         self._presence_sample_lock = threading.Lock()
+        self._toast_presence_cache = None
+        self._toast_presence_lock = threading.Lock()
+        # Single-flight toast worker (run42): boot flush,
+        # resume flush and sends queue in order on one
+        # thread instead of racing claims and clobbering
+        # _toast_thread/_toast_pending.
+        self._toast_lock = threading.Lock()
+        self._toast_jobs = []
+        self._toast_pending = False
+        self._toast_worker_active = False
+        self._toast_thread = None
         from friday.toast import ToastLane
         self.toast_lane = ToastLane(
             enabled_fn=lambda: _setting_bool(
@@ -2335,7 +2346,7 @@ class PanelState:
             paused_fn=lambda: True if (
                 _paused(self) or _paused_unknown(self))
             else False,
-            presence_fn=lambda: self._presence_sample()[1],
+            presence_fn=lambda: self._toast_presence_snapshot(),
             app_id_fn=lambda: (self.profile.settings or {}).get(
                 "notifications.toast_app_id"),
             # Held toasts survive restart (prod2-a): the
@@ -5661,9 +5672,40 @@ class PanelState:
                 return cached[1], cached[2]
             from friday.presence import sample_presence
             presence, snapshot = sample_presence()
-            self._presence_sample_cache = (now, presence,
-                                           snapshot)
+            # TTL runs from completion, not from before the
+            # probe: a slow Windows sample (thermal
+            # PowerShell) must not expire its own cache and
+            # force an immediate full re-probe (run42).
+            self._presence_sample_cache = (
+                self._cache_clock(), presence, snapshot)
             return presence, snapshot
+
+    def _toast_presence_snapshot(self):
+        """Light presence for the toast quiet decision.
+
+        Only fullscreen/meeting/OS-notification state can
+        hold a toast; thermal, battery and CPU cannot, so
+        they are not sampled here. The full sample spawns
+        Windows thermal PowerShell reads (seconds each),
+        which delayed resume flushes past any sane wait
+        (run42). Cached briefly from completion; the lane
+        still re-checks every governor before claiming.
+        """
+        clock = getattr(self, "_cache_clock", time.monotonic)
+        lock = self.__dict__.get("_toast_presence_lock")
+        if lock is None:
+            lock = threading.Lock()
+            self._toast_presence_lock = lock
+        now = clock()
+        with lock:
+            cached = self.__dict__.get(
+                "_toast_presence_cache")
+            if cached is not None and now - cached[0] < 1.0:
+                return cached[1]
+            from friday.presence import probe_presence
+            snapshot = probe_presence(include_thermal=False)
+            self._toast_presence_cache = (clock(), snapshot)
+            return snapshot
 
     def presence_view(self) -> dict:
         try:
@@ -5713,9 +5755,66 @@ class PanelState:
             self._flush_deferred_toasts_async()
         return view
 
+    def _toast_enqueue(self, job, *, urgent=False) -> None:
+        """Queue toast work on the single toast worker.
+
+        Boot flush, resume flush and sends used to spawn a
+        thread each: concurrent flushes raced the lane
+        claim, _toast_thread pointed at whichever spawned
+        last, and _toast_pending could read False while a
+        flush was still in flight (run42). One ordered
+        worker makes pending/thread truthful and every
+        queued flush run in call order, so a boot flush
+        queued while paused and a resume flush queued
+        after it cannot lose or duplicate a held toast.
+        Urgent confirmations jump the pending queue (never
+        the job already running).
+        """
+        lock = self.__dict__.get("_toast_lock")
+        if lock is None:
+            lock = threading.Lock()
+            self._toast_lock = lock
+        with lock:
+            jobs = self.__dict__.setdefault("_toast_jobs", [])
+            if urgent is True:
+                jobs.insert(0, job)
+            else:
+                jobs.append(job)
+            self._toast_pending = True
+            if self.__dict__.get("_toast_worker_active"):
+                return
+            self._toast_worker_active = True
+            thread = threading.Thread(
+                target=self._toast_worker,
+                name="jarvis-toast", daemon=True)
+            self._toast_thread = thread
+            try:
+                thread.start()
+            except Exception as exc:  # noqa: BLE001
+                # Never strand queued work behind a worker
+                # that never started; the next enqueue
+                # retries the spawn, pending stays truthful.
+                self._toast_worker_active = False
+                _log_swallowed("os toast worker spawn", exc)
+
+    def _toast_worker(self) -> None:
+        while True:
+            lock = self.__dict__["_toast_lock"]
+            with lock:
+                jobs = self.__dict__.get("_toast_jobs") or []
+                if not jobs:
+                    self._toast_pending = False
+                    self._toast_worker_active = False
+                    return
+                job = jobs.pop(0)
+            try:
+                job()
+            except Exception as exc:  # noqa: BLE001
+                _log_swallowed("os toast", exc)
+
     def _send_toast_async(self, title, body, *,
                           urgent=False) -> None:
-        """Governed OS toast on a daemon thread.
+        """Governed OS toast on the toast worker.
 
         Async: PowerShell startup must not stall the caller
         (scheduler tick, kill route). Outcome lands on the
@@ -5726,45 +5825,30 @@ class PanelState:
         lane = getattr(self, "toast_lane", None)
         if lane is None:
             return
-        self._toast_pending = True
 
         def _send():
-            try:
-                lane.send(title, body, urgent=urgent)
-            except Exception as exc:
-                _log_swallowed("os toast", exc)
-            finally:
-                self._toast_pending = False
+            lane.send(title, body, urgent=urgent)
 
-        self._toast_thread = threading.Thread(
-            target=_send, name="jarvis-toast", daemon=True)
-        self._toast_thread.start()
+        self._toast_enqueue(_send, urgent=urgent)
 
     def _flush_deferred_toasts_async(self) -> None:
         """Surface toasts held while paused/killed/quiet.
 
         Safe to call on any resume/reset: the lane keeps
         the queue untouched while a hold still applies and
-        claims each entry exactly once when clear.
+        claims each entry exactly once when clear. Always
+        queued (not gated on the count at call time): a
+        send ahead of it in the worker queue may be the
+        one that defers, and this flush must run after it.
         """
         lane = getattr(self, "toast_lane", None)
-        if lane is None or not getattr(
-                lane, "deferred_count", 0):
+        if lane is None:
             return
-        self._toast_pending = True
 
         def _flush():
-            try:
-                lane.flush_deferred()
-            except Exception as exc:
-                _log_swallowed("os toast flush", exc)
-            finally:
-                self._toast_pending = False
+            lane.flush_deferred()
 
-        self._toast_thread = threading.Thread(
-            target=_flush, name="jarvis-toast-flush",
-            daemon=True)
-        self._toast_thread.start()
+        self._toast_enqueue(_flush)
 
     def _on_notification(self, title, body) -> None:
         """Inbox notice -> orb waiting + governed OS toast."""

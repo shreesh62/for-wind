@@ -360,6 +360,27 @@ def _split_negation(text: str) -> tuple:
                     (_dhead[_conj.end():].strip(" ,;") + " "
                      + seg[_dev_neg.start():].strip()).strip())
             else:
+                # A named file before the negated verb stays
+                # as the object of any following positive
+                # clause, exactly like the roman karu-nako
+                # lane below: "डेटा.csv डिलीट करू नको, फक्त
+                # वाच" reads डेटा.csv and never deletes it
+                # (suite35-fix-c). The whole segment stays
+                # prohibited, so the delete category and
+                # the never-act gate are unchanged; a file
+                # named only in a conjunction tail above is
+                # not retained.
+                # Single-token filename: a possessive
+                # prefix ("माझी डेटा.csv ...") is not part
+                # of the file identity.
+                _dev_file = re.search(
+                    r"(?<!\S)([^\s]+\.(?:txt|md|pdf|docx|"
+                    r"xlsx|csv|pptx|log|json|py|js|ts))"
+                    r"(?:\s+\S+){0,3}$",
+                    _dhead, re.IGNORECASE)
+                if _dev_file:
+                    positive.append(
+                        _dev_file.group(1).strip())
                 prohibited.append(seg.strip())
             continue
         # Skip-ads is a prohibition on the ads, never the

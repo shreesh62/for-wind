@@ -136,12 +136,18 @@ def test_preview_cancel_panel_reachable_bypassing_busy_guard():
 def test_warmup_lane_accounting():
     from friday import warmup
 
-    assert len(warmup._PARSE_SHAPES) == 29
+    # prod2-d (3efd8cf9) added 1 long money-paste parse
+    # shape (29 -> 30) pre-paying the semantic-arithmetic /
+    # span-gate derivation; suite35 cluster B updated this
+    # exact pin to match, it was not relaxed.
+    assert len(warmup._PARSE_SHAPES) == 30
     assert len(warmup._ROUTE_SHAPES) == 4
     assert len(warmup._PLANNER_SHAPES) == 11
     # parse + fastpath(route) + planner + desktop(route)
     # + executor-gate 3 + memory-keys 3 + secret-scan 3.
-    # (Suite16: +2 long-paste parse shapes, 55 -> 57.)
+    # (Suite16: +2 long-paste parse shapes, 55 -> 57;
+    # prod2-d money paste: 57 -> 58.  OperatorPlanner lane
+    # is counted in the speed-lightweight total, not here.)
     assert (len(warmup._PARSE_SHAPES)
             + 2 * len(warmup._ROUTE_SHAPES)
-            + len(warmup._PLANNER_SHAPES) + 9) == 57
+            + len(warmup._PLANNER_SHAPES) + 9) == 58

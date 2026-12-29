@@ -94,9 +94,22 @@ def test_escalation_packet_spelling_and_leak_scan():
     packet = build_packet(EscalationRequest(
         goal="fix bug, password is hunter2secret",
         sensitivity="public"), "gemini")
-    assert "password=[redacted]" in packet.prompt
+    # Suite35 fix-A adjudication: prod2-c (a60ed7f5, live
+    # free-key audit) deliberately drops the redacted
+    # credential-assignment clause from packets -- retaining
+    # "password=[redacted]" made the external model refuse
+    # the whole task and revealed a secret exists.  The old
+    # retained-placeholder expectation was stale; the topic
+    # survives and neither secret nor mention rides.
+    assert "fix bug" in packet.prompt
     assert "hunter2secret" not in packet.prompt
+    assert "password" not in packet.prompt
+    assert "[redacted]" not in packet.prompt
     assert leak_scan(packet.prompt) == []
+    # redact() itself is not weakened: it still spells the
+    # placeholder, and that spelling scans clean.
+    assert redact("password is hunter2secret") == \
+        "password=[redacted]"
     assert leak_scan(redact(
         "password is hunter2secret")) == []
     # A real unredacted leak still flags.

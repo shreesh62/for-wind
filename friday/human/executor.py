@@ -2131,11 +2131,28 @@ def _expect_scan(haystack: str, expect: str):
             # "maybe sent" never verifies a send.
             _negated = True
         if not _negated and words and words[0] in (
-                "no", "zero", "0") and len(words) <= 3:
+                "no", "zero", "0") and len(words) <= 3 and \
+                exp.split()[0] in (
+                    "results", "result", "items", "item",
+                    "matches", "match", "found",
+                    "available", "shown", "displayed",
+                    "listed") and \
+                all(w in ("results", "result", "items",
+                          "item", "matches", "match",
+                          "found", "available", "shown",
+                          "displayed", "listed", "were",
+                          "was", "are", "is",
+                          # Title+body repeat the same
+                          # empty marker ("0 results 0
+                          # results ...").
+                          "no", "zero", "0")
+                    for w in words[1:]):
             # Empty-result shape: "no results found" /
-            # "0 results" is absence, not presence. The
-            # clause bound keeps "no thanks, hi sent"
-            # (comma clause, longer) a sent message.
+            # "0 results" is absence, not presence. Every
+            # word after the no/zero must be empty-result
+            # vocabulary: "No thanks hi sent" (dismissed
+            # promo beside a sent message, suite35-fix-c)
+            # is a sent message, not an empty result.
             _negated = True
         if not _negated:
             after_text = hay[idx + len(exp):

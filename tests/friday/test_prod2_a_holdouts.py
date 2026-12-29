@@ -294,8 +294,19 @@ def test_panel_held_toast_survives_restart_and_resume(
         lambda t, b, a: calls.append(t)
         or (True, "handed to Windows notification manager"))
     panel2.toast_lane.platform = "win32"
+    # Deterministic presence (run42): this test proves
+    # restart+resume, not the host's real desktop state.
+    # A quiet Windows runner correctly keeps holding after
+    # resume, and a slow real presence probe must not be
+    # what the join is waiting on; quiet-hold behaviour
+    # is covered by the lane/quiet-end tests.
+    from friday.presence import PresenceSnapshot
+    panel2.toast_lane.presence_fn = lambda: PresenceSnapshot(
+        fullscreen=False, mic_in_use=False,
+        camera_in_use=False, notification_state="accepts")
     panel2.paused = False
     panel2._toast_thread.join(timeout=10)
+    assert not panel2._toast_thread.is_alive()
     assert calls == ["held across restart"]
     assert panel2.toast_lane.deferred_count == 0
     panel3 = make()
@@ -370,6 +381,7 @@ def test_quiet_end_presence_poll_flushes_held(tmp_path):
         camera_in_use=False, notification_state="accepts"))
     panel.presence_view()
     panel._toast_thread.join(timeout=10)
+    assert not panel._toast_thread.is_alive()
     assert [t for t, _b in calls] == ["meeting held"]
     panel.presence_view()
     assert len(calls) == 1

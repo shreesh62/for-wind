@@ -364,10 +364,16 @@ _GENERIC_CLICK_RE = re.compile(
 # identity or content; opening an app literally called
 # "kuch"/"something"/"file" or typing the placeholder is
 # a fabricated end state. Quoted dictation stays exempt.
-_CONTENTLESS = frozenset((
-    "something", "anything", "kuch", "kuch bhi", "file",
-    "the file", "window", "the window", "this window",
+# Placeholders name nothing in any slot; the generic nouns
+# are contentless only as open/click targets -- as typed
+# content or an exact form value/option they are literal
+# identities ("fill seat type with Window", suite35-fix-c).
+_PLACEHOLDER = frozenset((
+    "something", "anything", "kuch", "kuch bhi",
     "काहीतरी", "कुछ"))
+_CONTENTLESS = _PLACEHOLDER | frozenset((
+    "file", "the file", "window", "the window",
+    "this window"))
 # "write hello in notepad" / "notepad mein hello likho":
 # the locative names the surface. A plan that only types
 # (wherever focus is) or types the locative itself never
@@ -493,7 +499,45 @@ def _polluted_step_reason(goal: str, steps,
             # request are different goals and stay planned.
             return ("generic window close has no window "
                     "identity; not pressing Alt+F4 blind")
-        if action in ("open", "click") and (
+        # Exact form identity (suite35-fix-c): a click the
+        # grammar bound to a named field/control, whose
+        # expect encodes that exact option/radio/checkbox
+        # label ("select other in gender" -> click other,
+        # form:option=other; "select window in seat type
+        # radio" -> form:radio=window), names an identity
+        # the executor re-verifies exactly on screen, even
+        # when the label alone reads ordinal/generic
+        # (other/window/blue). A placeholder/pronoun label
+        # names nothing in any slot, and a bare fabricated
+        # form expect with no field step or control word in
+        # the goal ("click the other one") stays ambiguous.
+        _expect = str(getattr(step, "expect", "") or "") \
+            .strip().lower()
+        _form_exact = (
+            action == "click"
+            and target not in _PLACEHOLDER
+            and target not in _PRONOUN_TARGETS
+            and not _TARGET_FUNCTION_RE.search(target)
+            and (_expect in (f"form:radio={target}",
+                             f"form:option={target}")
+                 or _expect.startswith(
+                     f"form:checkbox:{target}="))
+            and (re.search(
+                    r"\b(?:radio|dropdown|checkbox|option)\b",
+                    goal_text)
+                 or any(
+                     other is not step
+                     and str(getattr(other, "action", "")
+                             or "") == "click"
+                     and str(getattr(other, "target", "")
+                             or "").strip().lower()
+                     and re.search(
+                         r"(?<![a-z0-9])" + re.escape(
+                             str(getattr(other, "target", "")
+                                 or "").strip().lower())
+                         + r"(?![a-z0-9])", goal_text)
+                     for other in steps)))
+        if action in ("open", "click") and not _form_exact and (
                 target in _PRONOUN_TARGETS
                 or target in _CONTENTLESS
                 or _ORDINAL_TARGET_RE.match(target)
@@ -544,8 +588,12 @@ def _polluted_step_reason(goal: str, steps,
             text = str(getattr(step, "text", "") or "")
             if text.strip() in quoted_texts:
                 continue
+            # Only placeholders are contentless typed
+            # content; a generic noun is literal dictation
+            # or an exact field value ("fill seat type
+            # with Window" / "type window", suite35-fix-c).
             if " ".join(text.strip().lower().split()) in \
-                    _CONTENTLESS:
+                    _PLACEHOLDER:
                 return ("contentless placeholder swallowed "
                         f"as {action} content; not acting "
                         "on a polluted plan")

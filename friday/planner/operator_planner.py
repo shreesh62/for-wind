@@ -3824,7 +3824,8 @@ class OperatorPlanner:
                 text_lower,
                 ["read", "open", "find", "summarise",
                  "summarize", "show", "translate", "count",
-                 "vach", "padho", "वाच",
+                 "vach", "padho", "वाच", "वाचा",
+                 "पढ़ो", "पढ़ें", "पढो",
                  # Open-a-named-file in HI/MR (crazy237:
                  # "notes.txt kholo/ughad" was verify-only
                  # while "open notes.txt" read exactly).
@@ -3984,7 +3985,8 @@ class OperatorPlanner:
                              "chrome", "browser", "website"]) \
                 and (_code_edit or has_word(
                     text_lower,
-                    ["read", "open", "padho", "vach", "show"])):
+                    ["read", "open", "padho", "vach", "show",
+                     "वाच", "वाचा", "पढ़ो", "पढ़ें", "पढो"])):
             # Every named code file is read/edited, not
             # just the first (crazy253: "app.py aur
             # main.py fix karo" claimed both, edited one).

@@ -317,8 +317,14 @@ def test_c_escalation_privacy_and_leak_scan():
         goal="fix bug, password is hunter2secret",
         sensitivity="public")
     packet = build_packet(req, "gemini")
+    # Suite35 fix-A: prod2-c (a60ed7f5) drops the redacted
+    # credential clause from packets on live evidence (the
+    # retained placeholder derailed the external model into
+    # refusing); topic kept, secret and mention absent.
+    assert "fix bug" in packet.prompt
     assert "hunter2secret" not in packet.prompt
-    assert "password=[redacted]" in packet.prompt
+    assert "password" not in packet.prompt
+    assert "[redacted]" not in packet.prompt
     with pytest.raises(ValueError, match="sensitivity"):
         build_packet(EscalationRequest(goal="x",
                                        sensitivity="secret"),

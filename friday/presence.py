@@ -771,7 +771,8 @@ def probe_presence(backend: Optional[Callable[[], Any]] = None,
                    clock: Callable[[], float] = time.time,
                    thermal_backend: Optional[
                        Callable[[], Any]] = None,
-                   thermal_root: Any = None
+                   thermal_root: Any = None,
+                   include_thermal: Any = True
                    ) -> PresenceSnapshot:
     """Sample presence once. Never raises, never fabricates.
 
@@ -779,7 +780,15 @@ def probe_presence(backend: Optional[Callable[[], Any]] = None,
     WMI/perf counter, Linux thermal zones) unless an
     injected backend supplies/omits it; ``thermal_backend``
     / ``thermal_root`` inject the thermal source for tests.
+    ``include_thermal`` only counts when it is a real True:
+    the light probe (toast quiet decision) must not spawn
+    the Windows thermal PowerShell reads, which can take
+    seconds and say nothing about whether to interrupt.
+    Thermal then reads unavailable, never fabricated.
     """
+    if include_thermal is not True:
+        thermal_backend = lambda: _thermal_unavailable(  # noqa: E731
+            "thermal not sampled (light presence probe)")
     try:
         sampled_at = float(clock())
     except Exception:
