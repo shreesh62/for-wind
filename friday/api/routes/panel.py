@@ -2058,6 +2058,9 @@ class PanelState:
         self.broker.attach_index(
             profile_dir / "credentials-index.json")
         self.routines = RoutineStore(profile_dir)
+        if getattr(self.routines, "load_error", ""):
+            self.degraded_notices.append(
+                self.routines.load_error)
         # Voice-model downloads run as a background job with
         # progress/cancel/resume; the panel polls its snapshot
         # instead of holding one request open for gigabytes.

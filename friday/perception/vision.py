@@ -348,9 +348,15 @@ class VisionPerception:
                     "re-observe before grounding")
                 return None
         if not self.available:
+            self.last_error = (self.last_error
+                               or "vision locate unavailable: "
+                                  "no vision model")
             return None
         image_url = self._screenshot_to_data_url(screenshot)
         if not image_url:
+            self.last_error = (self.last_error
+                               or "vision locate screenshot "
+                                  "encode failed")
             return None
 
         prompt = (
@@ -373,8 +379,29 @@ class VisionPerception:
                 self.last_error = \
                     "vision locate response truncated/failed"
                 return None
-            return self._parse_coords(
+            coords = self._parse_coords(
                 getattr(response, "text", None))
+            if coords is not None:
+                self.last_error = ""
+                return coords
+            # Honest refusal must say why (live 2026-12-29:
+            # image 503 returned empty text, locate returned
+            # None with last_error="" -- indistinguishable
+            # from "element not visible", so callers could
+            # not tell outage from absence). A guessed point
+            # still never becomes a click.
+            _text = getattr(response, "text", None)
+            if not isinstance(_text, str) or not _text.strip():
+                self.last_error = \
+                    "vision locate returned empty response"
+            elif _text.strip().upper().startswith("NOT_FOUND"):
+                self.last_error = \
+                    "vision locate: element not visible"
+            else:
+                self.last_error = \
+                    "vision locate response unparseable; " \
+                    "not guessing a point"
+            return None
         except Exception as exc:  # noqa: BLE001
             self.last_error = (f"vision locate failed: "
                                f"{exc_note(exc)}")

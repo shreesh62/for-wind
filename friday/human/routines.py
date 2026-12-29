@@ -298,33 +298,83 @@ class RoutineStore:
         self.path = Path(profile_dir) / "routines.json"
         self._routines: Dict[str, Routine] = {}
         self._lock = threading.RLock()
+        # Corrupt-store honesty, same contract as the inbox/
+        # profile/DB stores: quarantine the only copy and
+        # surface a degraded notice, never silently start
+        # empty and let the next save overwrite the evidence.
+        self.load_error = ""
+        self.quarantined = ""
+        self._quarantine_failed = False
         self._load()
+
+    def _quarantine_corrupt(self, exc: BaseException) -> None:
+        self._routines = {}   # corrupt store never blocks JARVIS
+        try:
+            import uuid as _uuid
+            dest = self.path.with_name(
+                f"{self.path.name}.corrupt-"
+                f"{int(time.time())}-{_uuid.uuid4().hex[:8]}")
+            from friday.atomic_io import replace_atomic
+            replace_atomic(self.path, dest)
+            self.quarantined = dest.name
+            self.load_error = (
+                f"routines.json was corrupt "
+                f"({type(exc).__name__}); quarantined to "
+                f"{dest.name} and started with no learned "
+                "routines; other profile data untouched")
+        except Exception as q_exc:  # noqa: BLE001
+            self._quarantine_failed = True
+            self.load_error = (
+                f"routines.json was corrupt "
+                f"({type(exc).__name__}) and could not be "
+                f"quarantined ({type(q_exc).__name__}); "
+                "started with no learned routines and "
+                "refusing to overwrite the corrupt file")
 
     def _load(self) -> None:
         if self.path.is_file():
             try:
                 from friday.bounded_io import read_text_capped
                 data = json.loads(read_text_capped(self.path, 4194304))
-            except (ValueError, KeyError, TypeError, OSError):
-                self._routines = {}   # corrupt store never blocks JARVIS
+            except (ValueError, KeyError, TypeError, OSError) as exc:
+                self._quarantine_corrupt(exc)
                 return
             if not isinstance(data, dict):
-                self._routines = {}
+                self._quarantine_corrupt(
+                    ValueError("routines store is not an object"))
                 return
             # Salvage per routine: one corrupt entry must not
             # wipe every learned routine.
             routines: Dict[str, Routine] = {}
+            dropped = 0
             for key, value in list(data.items())[:1000]:
                 try:
                     routine = Routine.from_dict(value)
                 except (ValueError, KeyError, TypeError):
+                    dropped += 1
                     continue
                 if key != routine.goal_key:
+                    dropped += 1
                     continue  # poisoned/mismatched identity mapping
                 routines[routine.goal_key] = routine
+            if len(data) > 1000:
+                dropped += len(data) - 1000
+            if dropped:
+                # The next save rewrites the file without the
+                # dropped entries: say so instead of letting
+                # learned routines vanish silently.
+                self.load_error = (
+                    f"{dropped} corrupt routine entr"
+                    f"{'y was' if dropped == 1 else 'ies were'} "
+                    "dropped on load; the remaining "
+                    f"{len(routines)} routine(s) were kept")
             self._routines = routines
 
     def _save(self) -> None:
+        if self._quarantine_failed:
+            raise OSError(
+                "routines.json is corrupt and could not be "
+                "quarantined; refusing to overwrite it")
         from friday.atomic_io import write_text_atomic
         write_text_atomic(self.path, json.dumps(
             {k: r.to_dict() for k, r in self._routines.items()},

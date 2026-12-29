@@ -674,14 +674,27 @@ def propose_model_patch(error_text: str, *, source_root: Path,
             return finish(ModelLaneOutcome(
                 "refused", problem, diagnosis=diag,
                 files=targets, provider=provider, model=model))
+        # Restate the exact target contents on retry (live
+        # 2026-12-29: the retry hallucinated a different
+        # file's functions entirely -- the original context
+        # was buried above the refused reply). Contents are
+        # the same scrubbed, bounded bytes already sent; the
+        # diff may touch only these paths, and every deleted
+        # or context line must be copied byte-for-byte from
+        # them, never invented.
         messages = messages + [
             {"role": "assistant", "content": text[:4000]},
             {"role": "user", "content":
              "That reply was refused by the strict diff "
              f"parser: {problem}. Reply again with ONLY the "
              "corrected {rationale, diff} JSON object; count "
-             "hunk header lines exactly and copy context "
-             "lines byte-for-byte from the file content."}]
+             "hunk header lines exactly and copy deleted and "
+             "context lines byte-for-byte from the exact file "
+             "content restated here. The diff may touch only "
+             "these files and no others: "
+             + json.dumps(
+                 [{"path": rel, "content": contents[rel]}
+                  for rel in targets], ensure_ascii=False)}]
     author = "model"
     if provider or model:
         author = f"model:{provider}/{model}"[:200]

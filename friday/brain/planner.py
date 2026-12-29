@@ -249,7 +249,8 @@ class Plan:
 
 _PRONOUN_GOAL_RE = re.compile(
     r"^(?:please\s+)?(?:"
-    r"(?:open|click|delete|remove|send)\s+"
+    r"(?:open|click|delete|remove|send|close|shut|"
+    r"minimi[sz]e|maximi[sz]e)\s+"
     r"(?:it|that|this|them|him|her)|"
     r"(?:usko|isko|use|ise|woh|yeh|tyala|tila)\s+"
     r"(?:kholo|khol\s+do|ughad|ughda|delete\s+karo|"
@@ -280,11 +281,90 @@ _POLLUTED_TEXT_RE = re.compile(
     r",\s*then\s+(?:pause|play|open|close|send|delete|"
     r"save|click|press)\b|"
     r"\s+(?:aur|phir|mag|nantar)\s+(?:\w+\s+){0,3}?"
-    r"(?:karo|kara|kholo|chalao|bajao|dabao)\s*$",
+    r"(?:karo|kara|kholo|chalao|bajao|dabao)\s*$|"
+    # Correction markers swallowed as content (prod-final-b):
+    # "hello, actually type goodbye", "cats, wait, dogs".
+    r",\s*(?:actually|wait|no)\b|"
+    r"\bactually\s+(?:type|open|click|search|send|delete|"
+    r"play|pause|write)\b|"
+    r"\sactually\s+\w+\s*$|"
+    # Compound tail swallowed as content: "hello and then
+    # open calculator", "hello and save". A conjunction plus
+    # an imperative verb is an ordered action, not dictation
+    # ("salt and pepper" / "rock and roll" stay content).
+    r"\b(?:and\s+then|then|aur\s+phir|phir|ani\s+mag|mag|"
+    r"nantar)\s+(?:open|close|click|press|send|delete|save|"
+    r"pause|play|kholo|ughad|band|bhejo|pathav)\b|"
+    r"\band\s+(?:open|close|click|send|delete|save|pause|"
+    r"play)\b|"
+    # Bare instruction verbs inside typed content: the
+    # grammar leaked its own clause ("notepad kholo aur
+    # hello" typed verbatim). Quoted dictation is exempt.
+    r"\b(?:kholo|ughad|ughda|dabao|kholna)\b|"
+    r"^\s*(?:type|write|search|open|click)\s+['\"]",
     re.IGNORECASE)
+# A search query that is only instruction/function words
+# ("search karo" -> q=karo, "youtube par search karo" ->
+# q=youtube par) names no subject: there is nothing to
+# search for, and searching the instruction itself is a
+# fabricated end state.
+_QUERY_FUNCTION_WORDS = frozenset((
+    "karo", "kara", "kar", "par", "pe", "mein", "madhe",
+    "kuch", "something", "anything", "search", "google",
+    "youtube", "lekin", "but", "mat", "nahi", "nako",
+    "for", "the", "a", "an", "please", "do", "it"))
+_QUERY_POLLUTED_RE = re.compile(
+    r"\b(?:search\s+for|search\s+karo|google\s+par|"
+    r"mat\s+karo|actually|instead)\b|,\s*(?:no|wait)\s*,",
+    re.IGNORECASE)
+# Open/click target identity: a negation or instruction
+# function word inside the target ("notepad nako" opened
+# as an app, "tum chrome" from a question form) means the
+# grammar swallowed the clause around the name. An ordinal
+# ("second one", "dusra wala") or a colour/size alone
+# ("blue", "big") is a reference, not an identity: which
+# control it means lives on the screen, not in the goal.
+_TARGET_FUNCTION_RE = re.compile(
+    r"\b(?:nako|nahi|nahin|mat|never|actually|tum|kya|"
+    r"sakte|sakta|sakti|kholna|chahiye|kholo|ughad|dabao|"
+    r"karo|kara)\b", re.IGNORECASE)
+_ORDINAL_TARGET_RE = re.compile(
+    r"^(?:the\s+)?(?:first|second|third|fourth|fifth|last|"
+    r"pehla|pahila|dusra|doosra|tisra|teesra|chautha|"
+    r"pachva|akhri)(?:\s+(?:one|wala|wali|vale|vala|"
+    r"waala))?$", re.IGNORECASE)
+_GENERIC_CLICK_RE = re.compile(
+    r"^(?:the\s+)?(?:blue|red|green|yellow|black|white|"
+    r"big|small|large|lal|nila|hara|kala|pandhra)"
+    r"(?:\s+(?:one|button|wala|wali))?$", re.IGNORECASE)
+# "write hello in notepad" / "notepad mein hello likho":
+# the locative names the surface. A plan that only types
+# (wherever focus is) or types the locative itself never
+# reaches that surface. Language/style locatives ("in
+# caps", "in hindi") and field locatives ("in the search
+# box") are not surfaces to open.
+_LOCATIVE_EXEMPT = frozenset((
+    "caps", "hindi", "english", "marathi", "hinglish",
+    "search", "search box", "box", "field", "chat",
+    "comment", "reply", "message", "bold", "italics",
+    "cursor", "address", "letters", "small", "bar"))
+_LOCATIVE_WRITE_RES = (
+    re.compile(
+        r"^(?:please\s+)?(?:type|write)\s+.+?\s+"
+        r"(?:in|on|mein|madhe|par|pe)\s+(?:the\s+)?"
+        r"([a-z][a-z ]*?)[.!]?$", re.IGNORECASE),
+    re.compile(
+        r"^([a-z][\w-]*)\s+(?:mein|madhe|par|pe)\s+.+?\s+"
+        r"(?:likho|liha|type\s+karo|write\s+karo)[.!]?$",
+        re.IGNORECASE),
+    re.compile(
+        r"^.+?\s+([a-z][\w-]*)\s+(?:mein|madhe)\s+"
+        r"(?:likho|liha)[.!]?$", re.IGNORECASE),
+)
 
 
-def _polluted_step_reason(goal: str, steps) -> str:
+def _polluted_step_reason(goal: str, steps,
+                          *, locative: bool = True) -> str:
     """Reason a deterministic plan must decline to the
     model/human lane instead of acting, or "".
 
@@ -298,18 +378,81 @@ def _polluted_step_reason(goal: str, steps) -> str:
     quoted = re.findall(r'"([^"\n]{1,500})"|\'([^\'\n]{1,500})\'',
                         goal or "")
     quoted_texts = {a or b for a, b in quoted}
-    for step in steps or ():
+    steps = list(steps or ())
+    # Locative write: the named surface must be opened by
+    # the plan itself, or the type lands wherever focus is.
+    goal_text = re.sub(r"\s+", " ",
+                       str(goal or "").strip().lower())
+    for pattern in (_LOCATIVE_WRITE_RES if locative
+                    and not quoted_texts else ()):
+        match = pattern.match(goal_text)
+        if not match:
+            continue
+        surface = match.group(1).strip()
+        if surface in _LOCATIVE_EXEMPT or any(
+                word in _LOCATIVE_EXEMPT
+                for word in surface.split()):
+            break
+        opened = any(
+            str(getattr(s, "action", "") or "") in
+            ("open", "write_file", "close_reopen_file")
+            and surface.split()[0] in str(
+                getattr(s, "target", "") or "").lower()
+            for s in steps)
+        if not opened:
+            return (f"write target surface {surface!r} is "
+                    "never opened by the plan; not typing "
+                    "wherever focus happens to be")
+        break
+    for step in steps:
         action = str(getattr(step, "action", "") or "")
         target = str(getattr(step, "target", "") or "") \
             .strip().lower()
-        if action in ("open", "click") and \
-                target in _PRONOUN_TARGETS:
+        if action in ("open", "click") and (
+                target in _PRONOUN_TARGETS
+                or _ORDINAL_TARGET_RE.match(target)
+                or (action == "click"
+                    and _GENERIC_CLICK_RE.match(target))
+                or (not target.startswith(
+                    ("http://", "https://"))
+                    and _TARGET_FUNCTION_RE.search(target))):
             return (f"ambiguous {action} target {target!r} "
                     "has no identity; not acting on a guess")
+        if action == "open" and target.startswith(
+                ("http://", "https://")):
+            from urllib.parse import parse_qs, urlparse
+            params = parse_qs(urlparse(target).query)
+            for key in ("q", "search_query", "query"):
+                for query in params.get(key, ()):
+                    clean = query.strip().strip("'\"")
+                    if clean in quoted_texts:
+                        continue
+                    tokens = re.findall(r"[a-z]+", clean)
+                    if tokens and all(
+                            t in _QUERY_FUNCTION_WORDS
+                            for t in tokens):
+                        return ("search query names no "
+                                "subject; not searching the "
+                                "instruction itself")
+                    if _QUERY_POLLUTED_RE.search(clean) or \
+                            _POLLUTED_TEXT_RE.search(clean):
+                        return ("instruction clause "
+                                "swallowed as search query; "
+                                "not acting on a polluted "
+                                "plan")
         if action in ("type", "media"):
             text = str(getattr(step, "text", "") or "")
             if text.strip() in quoted_texts:
                 continue
+            tokens = re.findall(r"[a-z]+", text.lower())
+            # Short correction shape "hello nahi bye": a
+            # negation between two content words in a tiny
+            # typed text is a superseded first reading, not
+            # a sentence (longer dictation is untouched).
+            if len(tokens) <= 4 and "nahi" in tokens[1:-1]:
+                return ("correction swallowed as "
+                        f"{action} content; not acting on "
+                        "a polluted plan")
             if _POLLUTED_TEXT_RE.search(text):
                 return ("instruction clause swallowed as "
                         f"{action} content; not acting on "
@@ -408,7 +551,9 @@ class GoalPlanner:
             desktop = match_desktop_command(
                 goal, preferred_apps=self.preferred_apps)
             if desktop is not None and getattr(
-                    desktop, "steps", None):
+                    desktop, "steps", None) and not \
+                    _polluted_step_reason(
+                        goal, list(desktop.steps)):
                 return Plan(goal, desktop.toggle,
                             list(desktop.steps),
                             "fastpath", privacy,
@@ -462,6 +607,39 @@ class GoalPlanner:
                         "model plan violated the goal's prohibition "
                         f"({', '.join(sorted(hit))}); not acting on it",
                         needs_model=True)
+        _polluted = _polluted_step_reason(
+            goal, steps, locative=False)
+        if _polluted:
+            return Plan(goal, toggle, [], "none", privacy,
+                        _polluted, needs_model=True)
+        # Final-output completeness (live 2026-12-29): a goal
+        # that explicitly asks to save/create a file whose model
+        # plan contains no file-writing step is an incomplete
+        # plan, not a plan to run partially -- the research
+        # would happen and the requested output never exist,
+        # while the caller reads source=model as done-shaped.
+        # Narrow and general: creation verb near a file/filename
+        # in the positive (non-prohibited) goal text only, so
+        # "open the summary file" and "do not save a file" never
+        # trip it. Reject whole, honestly, like prohibitions.
+        from friday.planner._constraints import positive_text
+        _positive = positive_text(goal).lower()
+        _file_output = re.search(
+            r"\b(?:save|create|write|make|banao|bana|likho|"
+            r"save\s+karo|save\s+kar)\b[^.]{0,60}?"
+            r"(?:\bfile\b|\b[\w-]+\.(?:txt|md|docx?|pdf|csv|"
+            r"xlsx?|pptx?|json|html?)\b)"
+            r"|\b(?:file|[\w-]+\.(?:txt|md|docx?|pdf|csv|"
+            r"xlsx?|pptx?|json|html?))\b[^.]{0,40}?"
+            r"\b(?:banao|bana|save|create|write|make)\b",
+            _positive)
+        if _file_output and not any(
+                s.action == "write_file" for s in steps):
+            return Plan(
+                goal, toggle, [], "none", privacy,
+                "model plan omitted the file the goal asked to "
+                "save; incomplete plan, not acting on it",
+                needs_model=True)
         # Gate by the surface the steps actually touch, not only
         # the surface the goal wording hinted at: a "book a flight"
         # goal whose steps click Pay is shopping/payments work and
@@ -902,7 +1080,9 @@ class GoalPlanner:
             match_desktop_command
         desktop = match_desktop_command(
             goal, preferred_apps=self.preferred_apps)
-        if desktop is not None and getattr(desktop, "steps", None):
+        if desktop is not None and getattr(desktop, "steps", None) \
+                and not _polluted_step_reason(
+                    goal, list(desktop.steps)):
             return Plan(goal, desktop.toggle,
                         list(desktop.steps), "heuristic",
                         classify_privacy(goal),

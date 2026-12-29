@@ -36,7 +36,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 logger = logging.getLogger(__name__)
 
 CLASSIFIER_VERSION = "v13"
-LEXICON_VERSION = "lex1"
+LEXICON_VERSION = "lex2"
 
 
 class Decision(Enum):
@@ -225,7 +225,15 @@ def _emit(result: GateResult, action: PlannedAction,
 # ------------------------------------------------------------------
 
 _MARKDOWN = re.compile(r"[*_`#>]+")
-_TOKEN = re.compile(r"[^\W_]+(?:['\-][^\W_]+)*", re.UNICODE)
+# Combining marks are part of the word: Devanagari vowel
+# signs (ा ि ी े ं) are not \w, so a plain [^\W_]+ token
+# shatters "पाठवा" into fragments no lexicon can match
+# (prod-final-b). Marks ride with their base character.
+_MARK = r"[\u0300-\u036f\u0900-\u0903\u093a-\u094f" \
+        r"\u0951-\u0957\u0962-\u0963]"
+_TOKEN = re.compile(
+    r"(?:[^\W_]|" + _MARK + r")+(?:['\-](?:[^\W_]|"
+    + _MARK + r")+)*", re.UNICODE)
 
 
 # Cyrillic/Greek letters that render as Latin ones: a label
@@ -314,11 +322,30 @@ _COMMIT_HEADS = frozenset({
     "buy", "subscribe", "terminate", "delete", "send", "publish",
     "post", "erase", "wipe", "uninstall", "revoke", "transfer",
     "withdraw", "refund", "empty", "deactivate", "block",
+    # lex2 (prod-final-b): the same commit verbs in
+    # Hinglish/Marathi romanisation and Devanagari. A
+    # "Bhejo"/"Pathav"/"पाठवा" button is a send button and
+    # a "Hatao"/"मिटवा"/"डिलीट" button is a delete button
+    # to the human reading it; English-only heads clicked
+    # them without exact approval. Imperative label forms
+    # only -- past-tense mentions ("bheja", "pathavla")
+    # are end-state reports, not controls.
+    "bhejo", "bhej", "bhejna", "pathav", "pathva", "pathava",
+    "पाठवा", "पाठव", "भेजो", "भेजें", "सेंड",
+    "hatao", "hata", "mitva", "mitava", "kadha",
+    "हटाओ", "हटवा", "हटव", "मिटाओ", "मिटवा", "काढा", "डिलीट",
+    "kharedi", "kharidi", "खरेदी", "खरीदो",
+    "प्रकाशित", "पेमेंट",
 })
 _COMMIT_PHRASES = (
     ("place", "order"), ("confirm", "order"), ("pay", "now"),
     ("book", "now"), ("share", "publicly"), ("sign", "up"),
     ("apply", "now"),
+    # lex2: multiword commit labels whose head alone is
+    # benign ("kadhun" = having removed, "bharo" = fill).
+    ("kadhun", "taka"), ("kadhun", "tak"), ("काढून", "टाका"),
+    ("paise", "bharo"), ("paise", "bhara"), ("paise", "dya"),
+    ("पैसे", "भरा"), ("पैसे", "द्या"), ("पैसे", "भरो"),
 )
 _SECRET_FIELD_TOKENS = frozenset({
     "password", "passwd", "otp", "pin", "cvv", "credential",

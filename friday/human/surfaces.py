@@ -528,6 +528,27 @@ def ssrf_refusal(target: str) -> Optional[str]:
         return (f"refusing to open non-global address {host} "
                 f"({ip}) from the operator: private/LAN/metadata "
                 "targets are not operator destinations (SSRF guard)")
+    # One host verdict, two lanes (prod-final-d): the pinned-
+    # fetch literal guard judges spellings this lane used to
+    # wave through -- percent-encoded hosts (%31%32%37.0.0.1,
+    # which Chrome percent-decodes to loopback), ideographic-
+    # dot literals, NAT64 / v4-translated embeddings and
+    # wildcard-DNS names embedding a private address.  Ask it
+    # about the canonical host URL only, so operator policy on
+    # path length / embedded credentials stays this lane's.
+    try:
+        from friday.safety.web_fetch import literal_ssrf_refusal
+        canonical_host = f"[{host}]" if ":" in host else host
+        refusal = literal_ssrf_refusal(
+            f"{parsed.scheme.lower()}://{canonical_host}/")
+    except Exception as exc:  # noqa: BLE001 - unprovable is refused
+        log.warning("ssrf literal guard failed: %s",
+                    _exc_note(exc))
+        return ("refusing unprovable host from the operator "
+                "(SSRF guard)")
+    if refusal:
+        return (f"refusing to open {host} from the operator: "
+                f"{refusal}")
     return None
 
 

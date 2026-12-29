@@ -557,34 +557,99 @@ def _sha256_file(path: Path) -> str:
 # or polluted dist contains is what users get: a .env, memory
 # database or daemon log left there by a local run would be
 # packaged verbatim. The dry run is the gate before makensis,
-# so it scans that exact tree by NAME only (never reads the
-# contents of a forbidden file, not even to hash it).
+# so it scans that exact tree by name and, for text
+# payloads, by secret shape (never reads the contents of a
+# name-forbidden file, not even to hash it).
 _FORBIDDEN_SHIPPED_NAMES = {
     "profile.toml", "approvals-tasks.json",
     "pending-conversation.json", "kill-switch.state",
     "pause.state", "daemon.lock", "credentials-index.json",
     ".agent-identity", "heartbeat.json",
+    # Credential stores by their canonical names
+    # (prod-final-d): the name scan missed the files a
+    # polluted dist most plausibly carries.
+    "credentials.json", "credentials.toml", "token.json",
+    "tokens.json", "auth.json", "secrets.json", "secrets.toml",
+    "api_keys.txt", "api-keys.txt", ".envrc", ".npmrc",
+    ".pypirc", ".netrc", "cookies.txt", "cookies.json",
+    "login data", "wallet.dat", "keystore.json",
 }
 _FORBIDDEN_SHIPPED_SUFFIXES = (
     ".db", ".db-wal", ".db-shm", ".sqlite", ".sqlite3",
     ".sqlite-wal", ".sqlite-shm", ".log", ".pem", ".key",
-    ".p12", ".pfx", ".corrupt",
+    ".p12", ".pfx", ".corrupt", ".kdbx", ".keystore",
+    ".jks", ".ppk",
 )
 _FORBIDDEN_SHIPPED_TOP_DIRS = {"memory", "kernel-memory",
                                "profiles", "daemon"}
+# Text payloads whose CONTENTS are secret-scanned (below).
+# Code/binary payloads are not: frozen bytecode and pattern
+# tables legitimately contain credential-shaped strings as
+# data, and scanning them would block every real build.
+_CONTENT_SCAN_SUFFIXES = (
+    ".txt", ".json", ".toml", ".yaml", ".yml", ".ini",
+    ".cfg", ".md", ".csv", ".xml", ".properties", ".pem",
+)
+_CONTENT_SCAN_MAX_BYTES = 2_000_000
 
 
 def _forbidden_shipped(rel_parts) -> bool:
     name = rel_parts[-1].lower()
+    # The one legitimate .pem in a frozen bundle: certifi's
+    # public CA bundle (httpx dependency, PyInstaller hook
+    # collects it).  Exact path only, and the content scan
+    # below still runs on it, so a private key renamed to
+    # cacert.pem is caught by shape, not waved by name.
+    lowered = [part.lower() for part in rel_parts]
+    if lowered[-2:] == ["certifi", "cacert.pem"]:
+        return False
     if name == ".env" or name.startswith(".env.") \
             or name in _FORBIDDEN_SHIPPED_NAMES \
-            or name.startswith(("id_rsa", "id_ed25519")) \
+            or name.startswith(("id_rsa", "id_ed25519",
+                                "id_ecdsa", "id_dsa")) \
             or ".secret" in name \
+            or name.startswith("secrets.") \
             or name.endswith(_FORBIDDEN_SHIPPED_SUFFIXES) \
             or ".corrupt-" in name:
         return True
-    return len(rel_parts) > 1 and \
-        rel_parts[0].lower() in _FORBIDDEN_SHIPPED_TOP_DIRS
+    # Runtime-state dirs are forbidden at ANY depth: a stale
+    # copy nested under _internal/ ships exactly like a
+    # top-level one (prod-final-d).
+    return any(part.lower() in _FORBIDDEN_SHIPPED_TOP_DIRS
+               for part in rel_parts[:-1])
+
+
+def _content_has_secret(path: Path) -> bool:
+    """Secret shape inside an innocently named text file.
+
+    Name-only scanning shipped a key pasted into notes.txt
+    verbatim (prod-final-d).  Bounded read, text payloads
+    only; an unreadable/oversized text file is unprovable
+    and fails closed."""
+    if path.suffix.lower() not in _CONTENT_SCAN_SUFFIXES:
+        return False
+    try:
+        if path.stat().st_size > _CONTENT_SCAN_MAX_BYTES:
+            return True
+        text = path.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return True
+    if str(ROOT) not in sys.path:
+        sys.path.insert(0, str(ROOT))
+    try:
+        from friday.secrets_text import contains_secret
+    except Exception:  # noqa: BLE001 - unprovable fails closed
+        return True
+    return bool(contains_secret(text))
+
+
+def _distribution_dist_ok(dist_hashes) -> bool:
+    """Distribution needs a shipped tree that was hashed.
+
+    With no dist/ at all the manifest's dist_sha256 is empty
+    and --for-distribution could claim ready while shipping
+    nothing verifiable (prod-final-d)."""
+    return bool(dist_hashes)
 
 
 def _dist_inventory():
@@ -609,7 +674,8 @@ def _dist_inventory():
             continue
         if not path.is_file():
             continue
-        if _forbidden_shipped(rel.parts):
+        if _forbidden_shipped(rel.parts) \
+                or _content_has_secret(path):
             forbidden.append(rel_posix)
             continue
         hashes[rel_posix] = _sha256_file(path)
@@ -1073,7 +1139,9 @@ def dry_run(for_distribution: bool = False,
     # let a verifier prove WHICH inputs were checked and
     # WHAT the installer would ship, not just that checks
     # ran. Forbidden runtime/secret files in dist fail the
-    # dry run (names only; contents are never read).
+    # dry run (by name, plus a bounded secret-shape content
+    # scan of text payloads; forbidden files themselves are
+    # never read).
     _dist_hashes, _dist_forbidden, _dist_symlinks = \
         _dist_inventory()
     check("dist-no-runtime-or-secret-files",
@@ -1097,16 +1165,24 @@ def dry_run(for_distribution: bool = False,
     # Distribution is a stronger claim than a local owner build:
     # unsigned, placeholder updater key, missing Cargo.lock and
     # GPL components are warnings locally, failures to publish.
+    _dist_ok = _distribution_dist_ok(_dist_hashes)
     check("distribution-ready",
-          not for_distribution or not all_warnings,
-          "ready to distribute" if not all_warnings else
-          "not ready to distribute: " + "; ".join(all_warnings)
+          not for_distribution
+          or (not all_warnings and _dist_ok),
+          "ready to distribute" if not all_warnings
+          and _dist_ok else
+          "not ready to distribute: " + "; ".join(
+              all_warnings
+              + ([] if _dist_ok else
+                 ["no dist/jarvis-daemon tree hashed; "
+                  "build the sidecar before publishing"]))
           if for_distribution else
           "local build only; --for-distribution fails while "
-          "warnings remain")
+          "warnings remain or no dist tree is hashed")
     manifest = {"mode": "dry-run", "checks": checks,
                 "for_distribution": bool(for_distribution),
-                "distribution_ok": not all_warnings and all(
+                "distribution_ok": not all_warnings
+                and _dist_ok and all(
                     c["ok"] for c in checks),
                 "strict_release": strict_release,
                 "canonical_installer": "packaging/installer.nsi",

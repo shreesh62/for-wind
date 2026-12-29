@@ -2044,7 +2044,19 @@ def _obs_haystack(obs) -> str:
 _NEG_WORDS = {"not", "no", "never", "without", "cannot",
               "can't", "couldn't", "won't", "isn't", "aren't",
               "wasn't", "weren't", "don't", "doesn't", "didn't",
-              "unable", "failed"}
+              "unable", "failed", "error", "failure"}
+# Function words a negation/failure may bridge over and
+# still bind the expect: "unable to open", "failed to
+# open", "could not be opened", "not able to connect".
+# A content word in between ("error log opened", "no
+# thanks, hi sent") breaks the binding.
+_NEG_BRIDGE = {"to", "be", "been", "yet", "still", "fully",
+               "successfully", "able", "is", "was", "are",
+               "were", "the", "a", "an"}
+# Hindi/Marathi negation is postposed: "message bheja
+# nahi" / "file pathavli nahi" is the not-sent end state.
+_NEG_POSTPOSED = {"nahi", "nahin", "nako", "नाही", "नहीं",
+                  "नको", "मत"}
 _NEG_PREFIXES = ("un", "dis", "in", "im", "non", "anti", "de")
 
 
@@ -2079,17 +2091,28 @@ def _expect_scan(haystack: str, expect: str):
             for pre in _NEG_PREFIXES)
         if glued and not exp_negated:
             continue
-        # Negation binds only within its clause and the two
-        # words before the expect: "No thanks ... hi sent"
-        # is a dismissed promo plus a sent message, not a
-        # negated send (merge crazy147+crazy153).
+        # Negation binds only within its clause: "No thanks
+        # ... hi sent" is a dismissed promo plus a sent
+        # message, not a negated send (merge
+        # crazy147+crazy153). It may bridge function words
+        # only ("unable to open", "could not be opened");
+        # a content word between negation and expect breaks
+        # the binding ("error log opened" did open).
         clause = _re.split(r"[.!?;\n]", before[-80:])[-1]
         words = _re.findall(r"[a-z']+", clause)
-        _negated = bool(words) and words[-1] in _NEG_WORDS or (
-            len(words) >= 2 and words[-2] in _NEG_WORDS
-            and words[-1] in (
-                "yet", "still", "been", "be", "is", "was",
-                "are", "were", "fully", "successfully"))
+        _negated = False
+        for back in range(1, min(4, len(words)) + 1):
+            if words[-back] in _NEG_WORDS and all(
+                    w in _NEG_BRIDGE
+                    for w in words[len(words) - back + 1:]):
+                _negated = True
+                break
+        if not _negated:
+            after = _re.findall(
+                r"[^\W_]+", hay[idx + len(exp):idx + len(exp) + 40],
+                flags=_re.UNICODE)
+            _negated = bool(after) and \
+                after[0] in _NEG_POSTPOSED
         if not exp_negated and _negated:
             continue
         return True
@@ -4774,6 +4797,59 @@ class HumanOperator:
                         step, False, _why, attempt,
                         effect="none", escalation="ask",
                         status=_status or "failed"), ""
+            # Recipient pre-act fence (prod-final-b): a step
+            # whose expect names the recipient header
+            # ("To: Priya") must not type/send into a draft
+            # whose visible header already says someone else
+            # -- or Priya plus someone else, or Priyanka.
+            # Post-act expect checking caught this only after
+            # the text had landed in the wrong draft. Exact
+            # header identity, judged on the fresh screen;
+            # no visible header means no judgement here (the
+            # post-act expect still applies).
+            if step.action in ("type", "click", "key") and \
+                    before.source not in (
+                        "evidence-action",
+                        "observe-unavailable"):
+                _hdr = _re.match(
+                    r"(?i)(to|recipient|cc|bcc)\s*:\s*(.+)$",
+                    str(getattr(step, "expect", "") or "")
+                    .strip())
+                if _hdr:
+                    _want = " ".join(
+                        _hdr.group(2).lower().split()) \
+                        .rstrip(".")
+                    # Line boundaries bound the header value:
+                    # element labels/values are their own
+                    # lines, never glued onto the header.
+                    _hay = "\n".join(
+                        [str(getattr(before, "text", "")
+                             or "")] + [
+                            str(getattr(e, "label", "")
+                                or "") + " " + str(
+                                getattr(e, "value", "")
+                                or "")
+                            for e in (
+                                getattr(before, "elements",
+                                        ()) or ())[:128]]
+                    ).lower()
+                    _seen = [
+                        " ".join(v.split()).rstrip(".")
+                        for v in _re.findall(
+                            r"(?i)(?<![a-z])"
+                            + _hdr.group(1).lower()
+                            + r"\s*:\s*([^\n;|]{1,80})", _hay)]
+                    _seen = [v for v in _seen if v]
+                    if _seen and _seen != [_want]:
+                        return self._unexpected_human(
+                            step, attempt, "wrong_recipient",
+                            "recipient check failed before "
+                            f"{step.action} {step.target!r}: "
+                            f"expected {_hdr.group(1)}: "
+                            f"{_want!r} but the current "
+                            f"screen shows {_seen!r}; "
+                            "nothing was typed or sent "
+                            "into the wrong draft")
             # Unexpected-screen fence (crazy153): the screen
             # changed under the plan.  Pause the loop: safe-
             # dismiss recovery + re-observe, or the human

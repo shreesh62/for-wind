@@ -1024,8 +1024,8 @@ def _semantic_dates(low, today):
     # Days in a stated month/year: a named month wins over
     # the year total ("2028 me february me kitne din" is
     # 29, not 366; february 1900 is 28, 2000 is 29).
-    m = re.search(r"\b(19|20)[0-9]{2}\b[^.]*\bkitne din\b|"
-                  r"\bkitne din\b[^.]*\b(19|20)[0-9]{2}\b",
+    m = re.search(r"\b(19|20)[0-9]{2}\b[^.]{0,240}\bkitne din\b|"
+                  r"\bkitne din\b[^.]{0,240}\b(19|20)[0-9]{2}\b",
                   low)
     if m:
         year = int(re.search(r"\b(?:19|20)[0-9]{2}\b",
@@ -1135,8 +1135,8 @@ def _semantic_units(low):
                 "result": float(_UNITS[m.group(1)][1])}
     # Litre into stated-size glasses: "1 litre kitne glass
     # 250 ml wale".
-    m = re.search(_AMT + r"\s+(?:litre|liter)\b[^.]*?"
-                  r"glass[^.]*?([0-9]+)\s*ml\b", low)
+    m = re.search(_AMT + r"\s+(?:litre|liter)\b[^.]{0,240}?"
+                  r"glass[^.]{0,240}?([0-9]+)\s*ml\b", low)
     if m and float(m.group(4)):
         amount = _amt_value(m.groups()[:3])
         return {"expression": "litre in glasses",
@@ -1144,6 +1144,12 @@ def _semantic_units(low):
     return None
 
 
+# Intra-sentence component gaps in this module are bounded
+# ([^.]{0,240}, prod-final-d): an unbounded [^.]* rescans to
+# end-of-text from every amount, so a 4.5k money paste with no
+# sentence dots took >20s in parse().  Components of one
+# arithmetic question sit within a clause; 240 chars is
+# generous headroom over every real phrasing.
 def _semantic_money(low):
     # Scale conversion, direction-aware: "75 lakh kitne
     # crore" is 0.75 (the legacy lane answered 100 for any
@@ -1206,10 +1212,10 @@ def _semantic_money(low):
     # Monthly interest amount: "10 lakh par 1 percent
     # monthly interest" is 10000, not an annualised split.
     m = re.search(
-        _AMT + r"\b[^.]*?([0-9]+(?:\.[0-9]+)?)\s*"
+        _AMT + r"\b[^.]{0,240}?([0-9]+(?:\.[0-9]+)?)\s*"
         r"(?:percent|%)\s+(?:monthly|mahina|per month)\b"
-        r"[^.]*\b(?:interest|byaj)\b", low) or re.search(
-        _AMT + r"\b[^.]*?([0-9]+(?:\.[0-9]+)?)\s*"
+        r"[^.]{0,240}\b(?:interest|byaj)\b", low) or re.search(
+        _AMT + r"\b[^.]{0,240}?([0-9]+(?:\.[0-9]+)?)\s*"
         r"(?:percent|%)\s+(?:mahina|monthly)\s+"
         r"(?:byaj|interest)\b", low)
     if m:
@@ -1233,8 +1239,8 @@ def _semantic_money(low):
     # GST-inclusive reverse, Hinglish: "1180 gst samet hai
     # 18 percent gst alag karo base kitna" is 1000.
     m = re.search(
-        _AMT + r"\b[^.]*\bgst\s+(?:samet|included|shamil)\b"
-        r"[^.]*?([0-9]+(?:\.[0-9]+)?)\s*(?:percent|%)", low)
+        _AMT + r"\b[^.]{0,240}\bgst\s+(?:samet|included|shamil)\b"
+        r"[^.]{0,240}?([0-9]+(?:\.[0-9]+)?)\s*(?:percent|%)", low)
     if m:
         total = _amt_value(m.groups()[:3])
         return {"expression": "base before GST",
@@ -1244,10 +1250,10 @@ def _semantic_money(low):
     # saal bhar kitna".
     m = re.search(
         _AMT + r"\s+(?:salary|tankhwah|rent|kiraya)\b"
-        r"[^.]*\b(?:saal bhar|saal ka|annual|per year|"
+        r"[^.]{0,240}\b(?:saal bhar|saal ka|annual|per year|"
         r"yearly)\b", low) or re.search(
         r"\b(?:salary|tankhwah|rent|kiraya)\s+" + _AMT
-        + r"\b[^.]*\b(?:saal bhar|saal ka|annual|per year|"
+        + r"\b[^.]{0,240}\b(?:saal bhar|saal ka|annual|per year|"
         r"yearly)\b", low)
     if m:
         return {"expression": "monthly x 12",
@@ -1338,8 +1344,8 @@ def _semantic_ratio_work(low):
     # mein 500 baanto" is 200 aur 300.
     m = None if re.search(r"\b(bada|chota|chhota)\s+hissa\b",
                           low) else re.search(
-        r"\bratio\s+([0-9]+)\s*:\s*([0-9]+)\b[^.]*?"
-        + _AMT + r"\b[^.]*\b(baanto|baant|share|divide)\b",
+        r"\bratio\s+([0-9]+)\s*:\s*([0-9]+)\b[^.]{0,240}?"
+        + _AMT + r"\b[^.]{0,240}\b(baanto|baant|share|divide)\b",
         low)
     if m:
         a, b = int(m.group(1)), int(m.group(2))
@@ -1377,8 +1383,8 @@ def _semantic_ratio_work(low):
     # workers kitne din" -- man-days stay constant.
     m = re.search(
         r"([0-9]+)\s+(?:workers?|aadmi|log|mazdoor)\b"
-        r"[^.]*?([0-9]+(?:\.[0-9]+)?)\s*(?:din|days?)\b"
-        r"[^.]*?([0-9]+)\s+(?:workers?|aadmi|log|mazdoor)\b",
+        r"[^.]{0,240}?([0-9]+(?:\.[0-9]+)?)\s*(?:din|days?)\b"
+        r"[^.]{0,240}?([0-9]+)\s+(?:workers?|aadmi|log|mazdoor)\b",
         low)
     if m and float(m.group(3)):
         result = float(m.group(1)) * float(m.group(2)) \

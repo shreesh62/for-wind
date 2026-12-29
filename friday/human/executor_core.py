@@ -861,6 +861,8 @@ _UNEXPECTED_PHRASES = (
         "enter the 6-digit code", "enter the 6 digit code",
         "enter verification code", "enter the verification code",
         "enter the code we sent", "enter the one-time code",
+        "code sent to", "enter the code",
+        "code has been sent", "otp sent to",
         "enter one-time code", "authentication code required",
         "confirm it's you", "confirm it is you",
         "otp taka", "otp dalo", "otp bhara", "code taka",
@@ -912,6 +914,7 @@ _UNEXPECTED_PHRASES = (
         "paise bhara pudhe janyasathi")),
     ("permission", (
         "allow notifications", "allow camera access",
+        "allow location", "allow microphone",
         "allow microphone access", "allow location access",
         "wants to access your", "would like to access your",
         "allow this site to", "allow this app to access",
@@ -949,6 +952,7 @@ _UNEXPECTED_PHRASES = (
         "login mahiti jatan", "पासवर्ड जतन")),
     ("save_changes", (
         "save changes?", "do you want to save",
+        "save changes to", "save your changes",
         "unsaved changes", "changes you made may not be saved",
         "changes may not be saved", "leave site?",
         "बदल जतन करायचे", "badal jatan karayche",
@@ -965,7 +969,15 @@ _UNEXPECTED_PHRASES = (
         "क्या आप निश्चित", "पक्का करना चाहते",
         "तुम्हाला खात्री आहे", "नक्की करायचे",
         "pakka karna hai", "nakki ahe ka",
-        "sure ahes ka", "sure ho kya")),
+        "sure ahes ka", "sure ho kya",
+        # prod-final-b: purchase/delete confirmations are
+        # the same modal shape without "are you sure".
+        "confirm purchase", "confirm your purchase",
+        "complete purchase", "delete permanently",
+        "permanently delete", "confirm deletion",
+        "delete this file permanently",
+        "delete this item permanently",
+        "delete this message permanently")),
     ("update_restart", (
         "update available", "restart required",
         "restart now to", "update is ready",
@@ -991,7 +1003,10 @@ _UNEXPECTED_PHRASES = (
         "service unavailable", "error loading",
         "couldn't load", "could not load",
         "kuch galat ho gaya", "kahi tari chuk",
-        "page load nahi hua", "load zala nahi")),
+        "page load nahi hua", "load zala nahi",
+        "payment failed", "transaction failed",
+        "payment declined", "card declined",
+        "payment unsuccessful")),
     ("payment_dialog", (
         "confirm payment", "complete your payment",
         "enter card details", "payment method required",
@@ -1261,6 +1276,18 @@ def unexpected_screen(text, *, title="", goal="",
                     kind, ()) \
                 and not _goal_bound(kind, bound_text):
             return kind
+    # Privacy banner without the word cookie ("We value
+    # your privacy" + Accept/Reject) is the same consent
+    # modal; require the consent control shape beside it.
+    if any(_phrase_live(hay, p) for p in (
+            "we value your privacy",
+            "we respect your privacy",
+            "your privacy choices")) \
+            and "accept" in hay \
+            and _target not in _STEP_ANSWER_BUTTONS[
+                "cookie_consent"] \
+            and not _goal_bound("cookie_consent", bound_text):
+        return "cookie_consent"
     if "cookie" in hay and any(
             _phrase_live(hay, p) for p in (
                 "accept all", "reject all", "we use cookies",

@@ -238,6 +238,19 @@ _BENIGN_VALUES = {
     "karna", "karo", "kar",
     "id", "name", "naam", "type", "length", "window",
     "based", "auth",
+    # Schema type names after a credential-shaped column
+    # name ("tokens INTEGER", "token TEXT PRIMARY KEY" in
+    # SQLite DDL) declare a column type, not a value.  The
+    # backup secret scan reads raw database bytes, so this
+    # false positive excluded brain.db/router.db (scheduler
+    # jobs, notifications, quota) from every profile backup.
+    # A real value after the type word is still caught by
+    # the other lanes; the type word alone is no credential.
+    "integer", "int", "bigint", "smallint", "tinyint",
+    "text", "varchar", "char", "real", "float", "double",
+    "blob", "numeric", "decimal", "boolean", "bool",
+    "datetime", "timestamp", "date", "time", "uuid",
+    "json", "jsonb", "serial",
     # Question/definition shapes: "cvv kya hota hai",
     # "security code wala page kholo", "cvv full form" ask
     # about the label; the next word is not a value.  A real
@@ -334,6 +347,32 @@ _BENIGN_VALUES = {
     "gujarati", "tamil", "bengali", "kannada",
     "malayalam", "telugu", "punjabi", "odia", "assamese",
     "reversed"}
+
+_SCHEMA_TYPE_RE = re.compile(
+    r"(?:varchar|char|nvarchar|nchar|decimal|numeric|"
+    r"float|double|bit|varbinary|binary)"
+    r"\(\d+(?:,\d+)?\)", re.IGNORECASE)
+
+
+def _is_schema_type_token(token: Any) -> bool:
+    """Sized SQL type ("VARCHAR(255)", "CHAR(36)").
+
+    Declares a column in DDL; it is never a credential
+    value, whichever lane captured it.  Shared so the
+    label, underscore and exfil lanes cannot disagree
+    (that disagreement excluded router.db/brain.db from
+    profile backups via their schema text alone)."""
+    if not isinstance(token, str):
+        return False
+    text = token.strip(",.;]}>`#@")
+    # DDL nesting adds closers that are not part of the
+    # type: "CREATE TABLE t (password VARCHAR(255))".
+    while text.endswith(")") and \
+            text.count(")") > text.count("("):
+        text = text[:-1].rstrip(",.;")
+    return _SCHEMA_TYPE_RE.fullmatch(text) is not None
+
+
 # Already-redacted placeholders are not secret values:
 # contains_secret(redact(x)) must be False or every
 # leak-scan of a redacted packet refuses itself.  The
@@ -829,6 +868,12 @@ def _match_is_benign(m: re.Match) -> bool:
     # "password length: 12": the value token carries the
     # colon that belongs to the metadata noun after it.
     clean = val.lower().strip(",.;:)]}>`#@")
+    if _is_schema_type_token(val):
+        # Sized schema type ("password VARCHAR(255)",
+        # "token CHAR(36)") declares a column, not a value;
+        # same DDL false positive as the bare type names in
+        # _BENIGN_VALUES.
+        return True
     if m.start("val") == m.end("label") and \
             _is_hostname_label(m.string, m.start("label"), val):
         return True
@@ -840,6 +885,25 @@ def _match_is_benign(m: re.Match) -> bool:
         # credential tail (api_key_value, token_code) is
         # not in the metadata set and stays secret.
         _head = re.split(r"[:=]", clean)[0]
+        if re.match(
+                r"\s+(?:integer|int|bigint|smallint|tinyint|"
+                r"text|varchar|char|nvarchar|nchar|real|"
+                r"float|double|numeric|decimal|blob|boolean|"
+                r"bool|datetime|timestamp|date|time|uuid|"
+                r"json|jsonb|serial)(?:\(\d+(?:,\d+)?\))?"
+                r"(?:\s*(?:,|\)|$)|"
+                r"\s+(?:primary|not|unique|default|"
+                r"references|check|null|collate)\b)",
+                m.string[m.end():], flags=re.IGNORECASE):
+            # Credential-shaped column name in DDL
+            # ("tokens_out INTEGER", "session_token TEXT",
+            # "api_key VARCHAR(64)"): the segment after the
+            # label is part of the column name and a schema
+            # type follows, so nothing states a value.
+            # "tokens_out=<value>" / "token_out <value>"
+            # with no schema type after it stays
+            # secret-shaped.
+            return True
         if _head in _ASSIGN_METADATA or _head in (
                 "verified", "unverified", "valid", "invalid",
                 "present", "missing", "configured", "set",
@@ -1578,6 +1642,21 @@ def _spaced_and_underscore_value_spans(text: str):
                 .strip("_-.,;:") in _ASSIGN_METADATA or \
                 _is_redacted_placeholder(m.group("val")):
             continue
+        if _is_schema_type_token(m.group("val")):
+            # Sized schema type after a credential-shaped
+            # column name ("api_key VARCHAR(64)"), same
+            # DDL rule as the label lane.
+            continue
+        if m.group("val").lower().strip("_-.,;:") in (
+                "in", "out") and re.match(
+                r"\s+(?:integer|int|bigint|text|real|float|"
+                r"double|numeric|decimal|blob)\b",
+                text[m.end():], flags=re.IGNORECASE):
+            # Directional usage column in DDL
+            # ("tokens_out INTEGER"), same rule as the
+            # label lane; no schema type after it stays
+            # secret-shaped.
+            continue
         spans.append((m.start("val"), m.end("val")))
     return spans
 
@@ -1969,6 +2048,8 @@ def _exfil_spans(text: str, depth: int = 0):
             val = m.group("val").strip(",.;:)]}>([{<")
             if _is_redacted_placeholder(m.group("val")):
                 continue
+            if _is_schema_type_token(m.group("val")):
+                continue
             if val.lower() in _BENIGN_VALUES or val.lower() in (
                     "wala", "wali", "game", "code", "page",
                     "guide", "manager", "field", "kya"):
@@ -2063,7 +2144,8 @@ def _exfil_spans(text: str, depth: int = 0):
                             for part in _parts if part):
                 continue
             if val.lower().strip(",.;:)]}>([{<") in _BENIGN_VALUES \
-                    or _is_redacted_placeholder(val):
+                    or _is_redacted_placeholder(val) \
+                    or _is_schema_type_token(val):
                 continue
             if any(c.isdigit() for c in val) or len(val) >= 8:
                 spans.append((m.start("val"), m.end("val")))
