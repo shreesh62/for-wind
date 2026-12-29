@@ -168,6 +168,12 @@ silently, and process_kill's own-process-group guard now
 fails closed to the direct kill with a named error instead
 of passing into a group kill it could not prove was not
 ours. No new remainder entries.
+Prod3 audit (2026-12-30): bounded_subprocess pipe/kill-probe
+handlers log typed failures (not pinned); its one pass-only
+TimeoutExpired is the wait-loop poll. Scheduler heartbeat
+clock failure logs and retries instead of silently stopping
+lease renewal. Abilities registry / escalation / scheduler
+pass-only counts shrink from bounded-subprocess wiring.
 Suite37 fix-a: contains_secret_material moved verbatim from
 preference_resolver to decision_point (canonical decision
 identity lives with DecisionPoint); its one fail-closed blind
@@ -199,7 +205,6 @@ _LEGIT_REMAINDER = {
     ('friday/abilities/adapters.py', 'AbilityUnavailable', False, True): 3,
     ('friday/abilities/adapters.py', 'Exception', True, False): 4,
     ('friday/abilities/registry.py', 'Exception', True, False): 7,
-    ('friday/abilities/registry.py', 'Exception', True, True): 3,
     ('friday/actions/adapters/browser.py', 'Exception', True, True): 1,
     ('friday/actions/adapters/desktop.py', 'Exception', True, False): 10,
     ('friday/actions/adapters/desktop_actions.py', 'Exception', True, False): 5,
@@ -243,7 +248,7 @@ _LEGIT_REMAINDER = {
     ('friday/brain/providers.py', 'Exception', True, False): 3,
     ('friday/brain/providers.py', 'TypeError', False, True): 1,
     ('friday/brain/scheduler.py', 'Exception', True, False): 4,
-    ('friday/brain/scheduler.py', 'Exception', True, True): 1,
+    ('friday/bounded_subprocess.py', 'subprocess.TimeoutExpired', False, True): 1,
     ('friday/bridge.py', 'Exception', True, False): 15,
     ('friday/browser_unknown.py', 'Exception', True, False): 3,
     ('friday/capabilities/verification_wall.py', 'Exception', True, False): 1,
@@ -430,7 +435,6 @@ _LEGIT_REMAINDER = {
     # passes (installed/already-present verdict stands),
     # screenshot chmod/unlink cleanup passes (capture verdict
     # carries the typed error).
-    ('friday/escalation/core.py', 'Exception', True, False): 1,
     ('friday/human/arithmetic.py', 'Exception', True, False): 1,
     ('friday/onboarding/models.py', 'OSError', False, True): 3,
     ('friday/verification/screenshot_evidence.py', 'OSError', False, True): 1,

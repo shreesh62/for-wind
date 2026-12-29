@@ -87,7 +87,11 @@ def find_binary(env=None, root=None):
         cand = root / "vendor" / "agent-desktop" / name
         if cand.is_file():
             return str(cand)
-    return shutil.which("agent-desktop")
+    # Absolute PATH entries only: shutil.which searches the
+    # current directory first on Windows, where a planted
+    # agent-desktop.exe would run as the executor substrate.
+    from friday.bounded_subprocess import resolve_executable
+    return resolve_executable("agent-desktop", env=env)
 
 
 class AgentDesktopClient:
@@ -103,17 +107,29 @@ class AgentDesktopClient:
             and not isinstance(timeout_s, bool) \
             and math.isfinite(float(timeout_s)) else 20.0
         self._version_checked = False
+        import threading
+        self._version_lock = threading.Lock()
 
     @property
     def available(self):
         return bool(self.binary)
 
     def _run(self, argv, stdin_text=None):
-        proc = subprocess.run(
-            argv, input=stdin_text, capture_output=True, text=True,
-            encoding="utf-8", errors="replace",
-            timeout=self.timeout_s, shell=False)
-        return proc.returncode, proc.stdout or "", proc.stderr or ""
+        # Bounded streaming: the envelope cap is enforced
+        # while reading, not after buffering a spewing binary
+        # whole; the child gets a scrubbed environment (no
+        # provider keys), and a completed command whose
+        # helper holds the pipe is judged on its envelope,
+        # not misreported as a timeout (prod3-d).
+        from friday.bounded_subprocess import run_bounded
+        result = run_bounded(
+            argv, input_text=stdin_text, timeout_s=self.timeout_s,
+            max_stdout_chars=_MAX_OUT + 1, max_stderr_chars=65536,
+            overflow_kill_chars=_MAX_OUT + 1, eof_grace_s=0.1)
+        if result.timed_out:
+            raise subprocess.TimeoutExpired(argv, self.timeout_s)
+        return (result.returncode if result.returncode is not None
+                else -1, result.stdout, result.stderr)
 
     def call(self, *args, stdin_text=None):
         if not self.binary:
@@ -169,13 +185,18 @@ class AgentDesktopClient:
     def ensure_pinned(self):
         if self._version_checked:
             return True
-        got = self.version()
-        if got != PINNED_VERSION:
-            raise AgentDesktopError(
-                "VERSION_MISMATCH",
-                f"pinned {PINNED_VERSION}, found {got or 'unknown'}")
-        self._version_checked = True
-        return True
+        # Single-flight: concurrent first commands share one
+        # version subprocess instead of stampeding the binary.
+        with self._version_lock:
+            if self._version_checked:
+                return True
+            got = self.version()
+            if got != PINNED_VERSION:
+                raise AgentDesktopError(
+                    "VERSION_MISMATCH",
+                    f"pinned {PINNED_VERSION}, found {got or 'unknown'}")
+            self._version_checked = True
+            return True
 
     def status(self):
         self.ensure_pinned()

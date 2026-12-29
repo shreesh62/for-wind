@@ -51,6 +51,65 @@ def _line_buffer_stdio() -> None:
             pass
 
 
+_DOTENV_FALLBACK_WARNED = False
+
+
+def _parse_env_file_fallback(env_path: Path) -> dict:
+    """Minimal .env parser for when python-dotenv is missing.
+
+    Boot must not die with a raw ModuleNotFoundError traceback
+    before main()'s friendly dependency guidance can run
+    (prod3-a: a venv without dotenv, or HOME isolation hiding
+    the user site, bricked every launcher). The fallback covers
+    the shapes first-run writes and guides show: KEY=value,
+    export KEY=value, quoted values, comments, blank lines.
+    No interpolation: a ${...} value stays literal, exactly as
+    a quoted dotenv value would. Bounded read: a multi-MB
+    "env file" is corrupt config, not a reason to stall boot.
+    """
+    values: dict = {}
+    try:
+        with open(env_path, "rb") as fh:
+            raw = fh.read(1024 * 1024 + 1)
+    except OSError:
+        return values
+    if len(raw) > 1024 * 1024:
+        print("[⚠] .env is over 1 MB; ignoring it as corrupt "
+              "config (check JARVIS_ENV_FILE)")
+        return values
+    for line in raw.decode("utf-8-sig", "replace").splitlines():
+        text = line.strip()
+        if not text or text.startswith("#"):
+            continue
+        if text.startswith("export "):
+            text = text[len("export "):].lstrip()
+        name, sep, value = text.partition("=")
+        name = name.strip()
+        if not sep or not name or any(
+                ch.isspace() for ch in name):
+            continue
+        value = value.strip()
+        if len(value) >= 2 and value[0] in ("'", '"') \
+                and value.find(value[0], 1) > 0:
+            # Quoted value, possibly followed by a comment:
+            # '127.0.0.1' # loopback
+            quote = value[0]
+            value = value[1:value.find(quote, 1)]
+            if quote == '"':
+                value = value.replace("\\n", "\n") \
+                    .replace("\\r", "\r") \
+                    .replace('\\"', '"') \
+                    .replace("\\\\", "\\")
+        else:
+            # Unquoted: a spaced # starts a comment.
+            for marker in (" #", "\t#"):
+                if marker in value:
+                    value = value.split(marker, 1)[0].rstrip()
+                    break
+        values[name] = value
+    return values
+
+
 def load_env() -> None:
     """Load .env from a cwd-independent location.
 
@@ -58,7 +117,6 @@ def load_env() -> None:
     Launching from another directory must not silently change
     which secrets are used.
     """
-    from dotenv import dotenv_values, load_dotenv
     override = os.getenv("JARVIS_ENV_FILE", "").strip()
     # Relative override resolves against the project root, not
     # the cwd, so launching elsewhere cannot silently swap
@@ -67,15 +125,29 @@ def load_env() -> None:
                 else PROJECT_ROOT / override) if override \
         else PROJECT_ROOT / ".env"
     if env_path.is_file():
+        try:
+            from dotenv import dotenv_values, load_dotenv
+        except ImportError:
+            dotenv_values = load_dotenv = None
+        if dotenv_values is None:
+            global _DOTENV_FALLBACK_WARNED
+            if not _DOTENV_FALLBACK_WARNED:
+                _DOTENV_FALLBACK_WARNED = True
+                print("[⚠] python-dotenv is not installed; "
+                      "using the built-in .env parser. "
+                      "Install with: pip install -r "
+                      "requirements.txt")
+            file_values = _parse_env_file_fallback(env_path)
+        else:
+            try:
+                file_values = dotenv_values(env_path)
+            except Exception:
+                file_values = {}
         # A stale exported placeholder (change-me from a guide)
         # must not mask the real key first-run generated into
         # .env: load_dotenv never overrides the environment, so
         # drop placeholder exports the file can replace.  A real
         # exported value still wins over the file.
-        try:
-            file_values = dotenv_values(env_path)
-        except Exception:
-            file_values = {}
         for name, file_value in (file_values or {}).items():
             if not any(tag in name.upper() for tag in
                        ("KEY", "TOKEN", "SECRET")):
@@ -86,7 +158,12 @@ def load_env() -> None:
                     file_value and \
                     not is_placeholder_key(file_value):
                 del os.environ[name]
-        load_dotenv(env_path)
+        if load_dotenv is not None:
+            load_dotenv(env_path)
+        else:
+            for name, file_value in (file_values or {}).items():
+                if file_value is not None:
+                    os.environ.setdefault(name, file_value)
 
 
 def resolve_host_port(host=None, port=None):
@@ -612,9 +689,38 @@ def start_server(host: str = None, port: int = None):
                 ws_max_size=65536, limit_concurrency=128)
 
 
+_USAGE = (
+    "usage: python start_jarvis.py   (no arguments)\n"
+    "Host/port come from JARVIS_HOST/JARVIS_PORT; everything "
+    "else is in the panel. See docs/QUICKSTART.md.")
+
+
 def main(argv=None) -> int:
-    """Single entrypoint behaviour for every launcher."""
+    """Single entrypoint behaviour for every launcher.
+
+    Arguments are validated before any side effect (prod3-a):
+    argv used to be ignored entirely, so `--help`, a typo'd
+    `--prot 8802`, or any stray argument silently booted the
+    full server (profile creation, daemon, surface) instead
+    of answering or refusing. Unknown arguments are never
+    echoed: a secret pasted on the command line must not land
+    in terminal logs.
+    """
     _line_buffer_stdio()
+    args = list(sys.argv[1:]) if argv is None else argv
+    if not isinstance(args, (list, tuple)) or not all(
+            isinstance(a, str) for a in args):
+        print("JARVIS could not start: invalid arguments.")
+        print(_USAGE)
+        return 2
+    if list(args) in (["-h"], ["--help"]):
+        print(_USAGE)
+        return 0
+    if args:
+        print("JARVIS could not start: unknown argument(s); "
+              "JARVIS takes no command-line arguments.")
+        print(_USAGE)
+        return 2
     if sys.version_info < (3, 11):
         print(f"JARVIS could not start: Python "
               f"{sys.version_info.major}.{sys.version_info.minor} "

@@ -284,7 +284,11 @@ _POLLUTED_TEXT_RE = re.compile(
     r"(?:karo|kara|kholo|chalao|bajao|dabao)\s*$|"
     # Correction markers swallowed as content (prod-final-b):
     # "hello, actually type goodbye", "cats, wait, dogs".
-    r",\s*(?:actually|wait|no)\b|"
+    # Hinglish/Marathi hold-on markers are the same correction
+    # (prod3-b): "hello, ruko bye" typed the retraction.
+    r",\s*(?:actually|wait|no|ruko|ruk|thamba|thamb)\b|"
+    r"\b(?:ruko|thamba)\s+\w+\s+"
+    r"(?:type|kholo|ughad|search|karo|kara)\b|"
     r"\bactually\s+(?:type|open|click|search|send|delete|"
     r"play|pause|write)\b|"
     r"\sactually\s+\w+\s*$|"
@@ -327,6 +331,12 @@ _QUERY_FUNCTION_WORDS = frozenset((
 _QUERY_POLLUTED_RE = re.compile(
     r"\b(?:search\s+for|search\s+karo|google\s+par|"
     r"mat\s+karo|actually|instead)\b|,\s*(?:no|wait)\s*,|"
+    # Verb-first Hinglish search (prod3-b): "search karo
+    # monsoon" queried "karo monsoon" -- the instruction
+    # verb heading the query is grammar leak, not subject.
+    # A hold-on correction inside the query is the same.
+    r"^\s*(?:karo|kara|kar)\s+\w|"
+    r",\s*(?:ruko|ruk|thamba|thamb|wait)\b|"
     # Correction/exclusion swallowed as query (prod2-b):
     # "cats nahi dogs" supersedes cats, "cats but not
     # dogs" excludes dogs; searching either verbatim is a
@@ -344,14 +354,30 @@ _QUERY_POLLUTED_RE = re.compile(
 _TARGET_FUNCTION_RE = re.compile(
     r"\b(?:nako|nahi|nahin|mat|never|actually|tum|kya|"
     r"sakte|sakta|sakti|kholna|chahiye|kholo|ughad|dabao|"
-    r"karo|kara)\b", re.IGNORECASE)
+    # Hold-on correction swallowed into the target
+    # (prod3-b): "open notepad, wait calculator" opened an
+    # app literally named "wait calculator".
+    r"karo|kara|wait|ruko|ruk|thamba|thamb|sorry)\b",
+    re.IGNORECASE)
+# Referential target (prod3-b): an ordinal/positional/same
+# modifier over a generic noun ("dusri file", "upar wali
+# file", "the same one again", "wahi wala", "teech") names
+# a screen position or prior referent, never an identity;
+# opening an app of that name is a fabricated end state.
+# A named identity ("report file", "downloads folder")
+# carries no referential modifier and stays planned.
 _ORDINAL_TARGET_RE = re.compile(
     r"^(?:the\s+)?(?:first|second|third|fourth|fifth|last|"
     r"pehla|pahila|dusra|doosra|dusri|dusre|tisra|teesra|"
     r"chautha|pachva|akhri|other|another|top|bottom|"
+    r"same|wahi|wohi|teech|toch|tich|tech|"
     r"sabse\s+(?:upar|neeche|niche)\s+(?:wala|wali)|"
-    r"upar\s+(?:wala|wali)|neeche\s+(?:wala|wali))"
-    r"(?:\s+(?:one|wala|wali|vale|vala|waala))?$",
+    r"upar\s+(?:wala|wali)|neeche\s+(?:wala|wali)|"
+    r"niche\s+(?:wala|wali))"
+    r"(?:\s+(?:one|wala|wali|vale|vala|waala|file|folder|"
+    r"app|window|tab|item|result|link|button|page|"
+    r"document|photo|video|song|gaana|gana))?"
+    r"(?:\s+again)?$",
     re.IGNORECASE)
 _GENERIC_CLICK_RE = re.compile(
     r"^(?:the\s+)?(?:blue|red|green|yellow|black|white|"
@@ -597,6 +623,21 @@ def _polluted_step_reason(goal: str, steps,
                 return ("contentless placeholder swallowed "
                         f"as {action} content; not acting "
                         "on a polluted plan")
+            # Transport phrase searched as a title (prod3-b):
+            # "pudcha gana vajav" searched Spotify for "agla
+            # gaana" instead of moving to the next track. A
+            # direction word over a generic media noun is
+            # transport in any language, never a recording
+            # identity; a named title stays a search.
+            if action == "media" and re.fullmatch(
+                    r"(?:next|previous|prev|agla|agli|agle|"
+                    r"pichla|pichli|pichle|pudcha|pudhcha|"
+                    r"pudche|pudhche|magcha|magche)"
+                    r"(?:\s+(?:gaana|gana|gaane|song|track|"
+                    r"video|wala|wali|wale))?",
+                    " ".join(text.strip().lower().split())):
+                return ("transport phrase searched as a "
+                        "title; not acting on a polluted plan")
             tokens = re.findall(r"[a-z]+", text.lower())
             # Short correction shape "hello nahi bye": a
             # negation between two content words in a tiny
@@ -1832,13 +1873,23 @@ class GoalPlanner:
                 continue
             if action == "click" and not target.strip():
                 continue    # a click needs a label to ground on
-            if action in ("click", "type") and re.search(
-                    r"^\s*\(?//|\[@|::[a-z-]+\[", target):
+            if action in ("click", "type", "read") and re.search(
+                    r"^\s*\(?//|\[@|::[a-z-]+\["
+                    r"|^\s*[#.][A-Za-z][\w-]*(?:\s*[>+~]|\s+\.|\[|$)"
+                    r"|^\s*(?:div|span|a|button|input|form|ul|ol|li|"
+                    r"table|tr|td|th|section|article|header|footer|"
+                    r"nav|main|aside|p|h[1-6]|img|label|select|"
+                    r"textarea)[#.][A-Za-z][\w-]*"
+                    r"|\[[A-Za-z-]+[*^$|~]?=", target):
                 # Selector-shaped target (real free-model
-                # output, prod-e2e-b): Step IR grounds on
-                # visible labels, an XPath is ungroundable
-                # and dropping the step would execute the
-                # rest as if it were the whole goal.
+                # output, prod-e2e-b; read XPath live again
+                # prod3-c): Step IR grounds on visible
+                # labels, an XPath/CSS selector is
+                # ungroundable -- a read step carrying one
+                # would read the whole page and verify as
+                # if it extracted the selected nodes -- and
+                # dropping the step would execute the rest
+                # as if it were the whole goal.
                 return [], ""
             if action == "scroll" and target.strip().lower() \
                     not in ("down", "up", "left", "right",

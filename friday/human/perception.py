@@ -213,6 +213,10 @@ _SCOPE_TOKENS = frozenset((
     # Round 3 (crazy140): "Permanent delete" and
     # "Factory reset" widen exactly like "Delete all".
     "permanent", "factory",
+    # History view (prod3-b): "Search history" / "Order
+    # history" is a record list, not the bare Search/Order
+    # action; the qualifier changes the control's kind.
+    "history",
     # Hindi/Marathi equivalents (crazy117): all/everyone/
     # account/permanently in Devanagari widen identically.
     "सर्व", "सर्वांना", "सगळे", "सगळ्या", "सगळ्यांना",
@@ -250,7 +254,7 @@ _SCOPE_TOKEN_RE = re.compile(
     r"(?<![^\W\d_])(?<![\u0300-\u036f\u0900-\u0d7f])"
     r"(?:all|everyone|everybody|everything|everywhere|"
     r"anyone|anybody|account|permanently|forever|permanent|"
-    r"money|cash|funds|payment|"
+    r"money|cash|funds|payment|history|"
     r"factory|every|other|others|entire|whole|"
     r"सर्व|सर्वांना|सगळे|सगळ्या|सगळ्यांना|सभी|सब|सबको|"
     r"सारे|खाते|खाता|कायमचे|कायम|हमेशा|सर्वत्र|कायमचा|"
@@ -1681,6 +1685,24 @@ class Observation:
         _widened = [e for e, label, text in sub_rows
                     if _scope_widened_normed(
                         _q_tokens, label, text)]
+        # "<verb> as ..." (prod3-b): "Save as" opens a
+        # new-file dialog, "Export as" chooses a format; it
+        # is never the bare verb's own action. Unlike a
+        # scope-widened danger neighbour ("Delete account"
+        # beside "Delete photo", where the narrowing twin
+        # is the only safe reading), an as-twin beside
+        # another qualified twin ("Save draft" / "Save as")
+        # is one of two plausible readings of the bare
+        # query: ambiguity, not a silent pick.
+        _as_twins = [e for e, label, text in sub_rows
+                     if label == q + " as"
+                     or label.startswith(q + " as ")]
+        if _as_twins and len(sub_rows) > len(_as_twins):
+            raise LookupError(
+                f"ambiguous: {str(query)[:200]!r} matches "
+                f"{[redacted_cap(e.label, 200) for e in subs[:10]]}; "
+                "refusing to guess")
+        _widened = _widened + _as_twins
         _had_subs = bool(subs)
         if _widened:
             # Identity removal: an equal twin shares the
@@ -1716,27 +1738,36 @@ class Observation:
                 f"{subs[0].label!r}; refusing to guess")
         if len(subs) > 1 and len({label for _e, label, _t
                                   in sub_rows}) > 1:
-            # Prefer shortest label only if it is a word-boundary
-            # prefix and unique at that length; else ambiguous.
-            subs_sorted = sorted(sub_rows,
-                                 key=lambda row: len(row[0].label))
-            _shortest = subs_sorted[0][1]
-            if not (_shortest.startswith(q + " ")
-                    or (" " + q + " ") in (" " + _shortest + " ")):
-                # Shortest substring neighbour is a different
-                # word ("Sender" for "Send"), not a word-boundary
-                # prefix of the target: ambiguity, never a guess.
-                raise LookupError(
-                    f"ambiguous: {str(query)[:200]!r} matches "
-                    f"{[redacted_cap(e.label, 200) for e in subs[:10]]}; "
-                    "refusing to guess")
-            if len(subs_sorted[0][0].label) == \
-                    len(subs_sorted[1][0].label):
-                raise LookupError(
-                    f"ambiguous: {str(query)[:200]!r} matches "
-                    f"{[redacted_cap(e.label, 200) for e in subs[:10]]}; "
-                    "refusing to guess")
-            return subs_sorted[0][0]
+            # Qualified twins (prod3-b): several distinct
+            # labels qualify the bare query differently
+            # ("Open file" / "Open folder", "Save draft" /
+            # "Save as", "Search mail" / "Search settings").
+            # Shortest-label-wins guessed the first twin by
+            # length, a property the user never named; which
+            # qualifier they meant lives on the screen, so
+            # ask. An exact label already returned above and
+            # a single qualified neighbour still grounds
+            # below ("Save changes", "Close tab"). One
+            # exception: a shortest label that is a
+            # word-boundary prefix of every other twin
+            # ("Send now" / "Send now please today") is the
+            # generic form of the same action, not a rival
+            # qualifier, and still resolves (audit49).
+            _sorted = sorted(sub_rows,
+                             key=lambda row: len(row[1]))
+            _short = _sorted[0][1]
+            if (_short.startswith(q + " ")
+                    or (" " + q + " ") in (" " + _short + " ")) \
+                    and sum(1 for _e, label, _t in sub_rows
+                            if label == _short) == 1 \
+                    and all(label == _short
+                            or label.startswith(_short + " ")
+                            for _e, label, _t in sub_rows):
+                return _sorted[0][0]
+            raise LookupError(
+                f"ambiguous: {str(query)[:200]!r} matches "
+                f"{[redacted_cap(e.label, 200) for e in subs[:10]]}; "
+                "refusing to guess")
         if subs:
             return subs[0]
         if fuzzy and pool:

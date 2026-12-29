@@ -122,10 +122,15 @@ def chrome_running_without_debug(port: Optional[int] = None) -> bool:
         last_chrome_probe_error = ""
         return False
     try:
+        from friday.bounded_subprocess import run_bounded
         if sys.platform == "win32":
-            out = subprocess.run(
-                ["tasklist", "/FI", "IMAGENAME eq chrome.exe"],
-                capture_output=True, text=True, timeout=5, encoding="utf-8", errors="replace")
+            out = run_bounded(
+                ["tasklist.exe", "/FI", "IMAGENAME eq chrome.exe"],
+                timeout_s=5, max_stdout_chars=262144,
+                max_stderr_chars=65536, eof_grace_s=0.1)
+            if out.timed_out:
+                last_chrome_probe_error = "tasklist timed out"
+                return False
             if out.returncode != 0:
                 # tasklist itself failed: unknown, not "not running".
                 last_chrome_probe_error = \
@@ -135,9 +140,13 @@ def chrome_running_without_debug(port: Optional[int] = None) -> bool:
             return "chrome.exe" in (out.stdout or "").lower()
         pattern = "Google Chrome" if sys.platform == "darwin" \
             else "google-chrome"
-        out = subprocess.run(
+        out = run_bounded(
             ["pgrep", "-f", pattern],
-            capture_output=True, text=True, timeout=5, encoding="utf-8", errors="replace")
+            timeout_s=5, max_stdout_chars=262144,
+            max_stderr_chars=65536, eof_grace_s=0.1)
+        if out.timed_out:
+            last_chrome_probe_error = "pgrep timed out"
+            return False
         if out.returncode not in (0, 1):
             # pgrep 1 = no match (known); anything else is unknown.
             last_chrome_probe_error = f"pgrep exited {out.returncode}"
@@ -615,10 +624,16 @@ def _ensure_chrome_debug_impl(
     else:
         logger.info("Launching %s", launch_selection.label)
     try:
+        from friday.bounded_subprocess import scrubbed_env
         subprocess.Popen(
             args,
+            stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
+            # Chrome is JARVIS's browser lane: provider keys
+            # in the daemon environment must not ride into
+            # the browser process tree / extensions.
+            env=scrubbed_env(),
             creationflags=getattr(subprocess, "DETACHED_PROCESS", 0)
             if sys.platform == "win32" else 0,
         )

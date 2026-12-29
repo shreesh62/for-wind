@@ -3149,7 +3149,9 @@ def _kill_tree(proc) -> bool:
     an already-dead runner is never killed by a reused pid.
     """
     from friday.process_kill import hard_kill_tree
-    outcome = hard_kill_tree(proc)
+    pgid = proc.pid if os.name != "nt" and isinstance(
+        proc, subprocess.Popen) else None
+    outcome = hard_kill_tree(proc, pgid=pgid)
     if outcome.errors:
         logger.warning(
             "repair kill-tree steps failed (%s); delivered=%s "

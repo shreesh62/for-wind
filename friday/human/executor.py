@@ -715,8 +715,22 @@ def _scan_fold(text) -> str:
     return _re.sub(r"[-_]+", " ", folded)
 
 
+# Benign money-noun phrases (prod3-b): viewing records or
+# settings named with order/payment words moves no money --
+# "Order history", "Track order", "Payment methods" needed
+# payment approval and never completed. Strip exactly
+# those view phrases; a real commit beside them ("order
+# history, place order") still matches on the remainder.
+_BENIGN_MONEY_PHRASE = _re.compile(
+    r"\b(?:order\s+(?:history|details|status|tracking)|"
+    r"(?:track|view|see)\s+(?:your\s+|my\s+|the\s+)?order|"
+    r"payment\s+(?:methods|options|settings|history|"
+    r"details))\b", _re.IGNORECASE)
+
+
 def _payment_search(text):
-    return _PAYMENT_STEP.search(_scan_fold(text))
+    folded = _BENIGN_MONEY_PHRASE.sub(" ", _scan_fold(text))
+    return _PAYMENT_STEP.search(folded)
 
 
 _BARE_COMMIT_LABEL = _re.compile(
@@ -2073,11 +2087,17 @@ def _expect_scan(haystack: str, expect: str):
     in the few words before it (unless the expect itself is the
     negated phrase). None = no plain occurrence found, so the
     caller's normalised contains() verdict stands."""
-    hay = str(haystack or "").lower()
-    exp = str(expect or "").strip().lower()
+    # Contractions (prod3-b): "couldn't save" tokenised as
+    # couldn/t/save and the negation never bound. Expand
+    # n't on both sides so the not binds like "could not".
+    hay = str(haystack or "").lower() \
+        .replace("n't", " not").replace("n’t", " not")
+    exp = str(expect or "").strip().lower() \
+        .replace("n't", " not").replace("n’t", " not")
     if not exp:
         return None
     exp_negated = exp.split()[0] in _NEG_WORDS
+    _exp_tokens = set(exp.split())
     found = False
     start = 0
     while True:
@@ -2130,6 +2150,25 @@ def _expect_scan(haystack: str, expect: str):
             # Uncertain evidence is not an end state:
             # "maybe sent" never verifies a send.
             _negated = True
+        if not _negated:
+            # Pending/future evidence (prod3-b): "pending
+            # approval", "processing payment", "message
+            # will be sent", "yet to be sent" report a
+            # state that has not landed; substring presence
+            # false-oked all of them. The marker binds over
+            # function words only, and naming the pending
+            # state itself as the expect still passes.
+            for back in range(1, min(4, len(words)) + 1):
+                if words[-back] in (
+                        "pending", "processing", "queued",
+                        "will", "shall", "about", "yet") \
+                        and words[-back] not in _exp_tokens \
+                        and all(
+                            w in _NEG_BRIDGE
+                            for w in words[
+                                len(words) - back + 1:]):
+                    _negated = True
+                    break
         if not _negated and words and words[0] in (
                 "no", "zero", "0") and len(words) <= 3 and \
                 exp.split()[0] in (
@@ -2167,6 +2206,42 @@ def _expect_scan(haystack: str, expect: str):
                     after_text)
                 _negated = bool(after) and \
                     after[0] in _NEG_POSTPOSED
+                if not _negated and after:
+                    # Failure after the expect (prod3-b):
+                    # "upload failed", "access denied",
+                    # "order cancelled", "upload has
+                    # failed" -- the expect word naming the
+                    # failed thing is not its success. A
+                    # failure word the expect itself names
+                    # ("cancelled") is the asked end state.
+                    _fail_after = {
+                        "failed", "failure", "denied",
+                        "declined", "cancelled", "canceled",
+                        "rejected", "error", "unsuccessful",
+                        "invalid", "expired", "blocked"}
+                    _tail = after[1:] if after[0] in (
+                        "has", "have", "was", "is", "were",
+                        "got") else after
+                    if _tail and _tail[0] in _fail_after \
+                            and _tail[0] not in _exp_tokens:
+                        _negated = True
+                    # Postposed negation over an auxiliary
+                    # (prod3-b): "सेव्ह झाली नाही" / "save
+                    # hua nahi" -- the negation sits two
+                    # words after the expect, past the
+                    # verb auxiliary, and still negates it.
+                    _aux = {
+                        "झाली", "झाला", "झाले", "झालं", "आहे",
+                        "होता", "होती", "होते", "गया", "गई",
+                        "गए", "हुआ", "हुई", "हुए", "राहिला",
+                        "राहिली", "hua", "hui", "gaya",
+                        "gayi", "zala", "zali", "zale"}
+                    for _i, _w in enumerate(after[:3]):
+                        if _w in _NEG_POSTPOSED and all(
+                                a in _aux
+                                for a in after[:_i]):
+                            _negated = True
+                            break
         if not exp_negated and _negated:
             continue
         return True
@@ -5502,9 +5577,17 @@ class HumanOperator:
                 _got = " ".join(
                     str(getattr(element, "label", "")
                         or "").lower().split())
+                # Glued head (prod3-b): the same twin with
+                # qualifiers after it ("Share" -> "Shared
+                # with me", "Save" -> "Saved items") is a
+                # past-state view, not the bare action; a
+                # multiword tail must not launder the glued
+                # head word. An exact head token ("Compose
+                # new") keeps ordinary grounding.
+                _head = _got.split(" ", 1)[0] if _got else ""
                 if _want and " " not in _want and \
-                        " " not in _got and _got != _want \
-                        and _want in _got:
+                        _got != _want and _head != _want \
+                        and _want in _head:
                     raise LookupError(
                         f"ambiguous: {_want!r} only matches "
                         f"glued twin {_got!r}; refusing to "

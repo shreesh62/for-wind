@@ -822,11 +822,12 @@ class Scheduler:
             self.clock() if now is None else now, "now")
 
     def close(self) -> None:
+        # Via close_store: use-after-close is a typed
+        # StoreClosedError, not ProgrammingError on a dead
+        # connection (prod3-a).
+        from friday.sqlite_guard import close_store
         with self._lock:
-            try:
-                self._conn.close()
-            except Exception:
-                pass
+            close_store(self)
 
     # -- CRUD ---------------------------------------------------------------
     def _lease(self) -> float:
@@ -1709,8 +1710,14 @@ class Scheduler:
             while not stop.wait(interval):
                 try:
                     until = self._now() + self._lease()
-                except Exception:
-                    return
+                except Exception as exc:
+                    # A transient clock failure must not silently
+                    # stop lease renewal (double-fire risk):
+                    # log and retry on the next interval.
+                    log.warning(
+                        "scheduler claim heartbeat clock failed: %s",
+                        type(exc).__name__)
+                    continue
                 with self._lock:
                     cur = self._conn.execute(
                         "UPDATE jobs SET claim_until=?"
@@ -2127,6 +2134,65 @@ class Scheduler:
                        "paused", "human_lane", "blocked")
     _ERROR_STATUSES = ("error", "failed", "failure", "cancelled")
 
+    def _superseded_result(self, job: Job, now: float,
+                           trigger: str, status: str,
+                           detail: str, *,
+                           executed: bool) -> dict:
+        """Outcome of a run whose guarded save lost to a
+        cancel/pause/edit/takeover mid-run (prod3-a).
+
+        The schedule state stays the newer writer's (never
+        resurrected), but work that actually executed must not
+        become invisible: previously a job cancelled while
+        running completed for real, yet showed status=cancelled
+        with no last_run/last_status and no notification, so
+        the panel claimed nothing ever happened. Record
+        last_run/last_status (and the consumed run count) on
+        the row without touching its status/schedule, guarded
+        so a newer run's record is never overwritten, and tell
+        the user what ran.
+        """
+        goal = _safe_text(job.goal, 500)
+        current_status = ""
+        if executed:
+            try:
+                with self._lock:
+                    row = self._conn.execute(
+                        "SELECT status FROM jobs WHERE id=?",
+                        (job.id,)).fetchone()
+                    current_status = row[0] if row else ""
+                    # Only fill the outcome record when no newer
+                    # run has recorded one since this tick began.
+                    self._conn.execute(
+                        "UPDATE jobs SET last_run=?,"
+                        " last_status=?, runs_done=MAX("
+                        " COALESCE(runs_done,0), ?) "
+                        "WHERE id=? AND (last_run IS NULL OR "
+                        " typeof(last_run) NOT IN "
+                        " ('integer','real') OR last_run<=?)",
+                        (now, _safe_text(status, 200),
+                         getattr(job, "runs_done", 0) or 0,
+                         job.id, now))
+                    self._conn.commit()
+            except Exception:
+                log.exception(
+                    "scheduler superseded outcome record failed")
+            note = ("the job was cancelled while it ran; "
+                    "this run still completed and it will not "
+                    "run again" if current_status == "cancelled"
+                    else "the job was paused while it ran; "
+                    "this run still completed"
+                    if current_status == "paused"
+                    else "the job was changed while it ran; "
+                    "this run still completed under the old "
+                    "schedule")
+            self._notify_safe(
+                f"Scheduled task {status}: {goal}",
+                (detail + " (" + note + ")").strip())
+        return {"job": job.id, "goal": goal,
+                "status": "superseded", "detail": detail,
+                "trigger": trigger}
+
     def _run_one(self, job: Job, now: float, trigger: str) -> dict:
         goal = _safe_text(job.goal, 500)
         for toggle, action in (
@@ -2202,9 +2268,9 @@ class Scheduler:
             job.retry_count = max(job.retry_count, 4)
         if status in self._SUCCESS_STATUSES:
             if not self._advance(job, now, status):
-                return {"job": job.id, "goal": goal,
-                        "status": "superseded", "detail": detail,
-                        "trigger": trigger}
+                return self._superseded_result(
+                    job, now, trigger, status, detail,
+                    executed=True)
             if trigger == "missed":
                 detail = ("missed/late catch-up: scheduled "
                           "time guzar chuka tha, ab chalaya. "
@@ -2215,7 +2281,8 @@ class Scheduler:
                     "detail": detail, "trigger": trigger}
         if status in self._RETRY_STATUSES:
             return self._retry_result(
-                job, now, trigger, status, detail)
+                job, now, trigger, status, detail,
+                executed=True)
         # Error-like and unknown statuses: back off, give up
         # after exactly 5 attempts (advance as failed,
         # notified) instead of retrying forever or advancing
@@ -2235,9 +2302,10 @@ class Scheduler:
             job.retry_count = 0
         if job.retry_count >= 4:
             if not self._advance(job, now, "error (gave up)"):
-                return {"job": job.id, "goal": goal,
-                        "status": "superseded", "detail": detail,
-                        "trigger": trigger}
+                return self._superseded_result(
+                    job, now, trigger, "error (gave up)",
+                    detail + " (5 attempts, giving up)",
+                    executed=True)
             self._notify_safe(
                 f"Scheduled task failed: {goal}",
                 detail + " (5 attempts, giving up)")
@@ -2245,12 +2313,13 @@ class Scheduler:
                     "status": "error", "detail": detail,
                     "trigger": trigger, "gave_up": True}
         return self._retry_result(
-            job, now, trigger, "error", detail)
+            job, now, trigger, "error", detail, executed=True)
 
     def _retry_result(self, job: Job, now: float, trigger: str,
                       status: str, detail: str,
                       notify_body: Optional[str] = None,
-                      stored_status: Optional[str] = None) -> dict:
+                      stored_status: Optional[str] = None,
+                      executed: bool = False) -> dict:
         """Backoff path: job stays due, visibly, with a bounded
         retry delay. Killed/paused/denied/queued mid-run must
         not advance the schedule as if done.  stored_status
@@ -2262,9 +2331,9 @@ class Scheduler:
         job.last_run = now
         job.last_status = stored_status or status
         if not self._save(job):
-            return {"job": job.id, "goal": goal,
-                    "status": "superseded", "detail": detail,
-                    "trigger": trigger}
+            return self._superseded_result(
+                job, now, trigger, stored_status or status,
+                detail, executed=executed)
         if first:
             self._notify_safe(
                 f"Scheduled task {status}: {goal}",

@@ -409,12 +409,26 @@ def _apply_diff(contents: Dict[str, str], diff: str):
                 tag, text = body[0], body[1:]
                 if tag == " ":
                     if pos >= len(src) or src[pos] != text:
-                        return None, f"context mismatch in {rel}"
+                        # Name the offending line (redacted,
+                        # capped): the format retry is the
+                        # model's one chance to fix it, and
+                        # a bare "context mismatch" made the
+                        # live model repeat its invented
+                        # closing-brace context line verbatim
+                        # (prod3-c). The line is the model's
+                        # own output, already shown the file.
+                        return None, (
+                            f"context mismatch in {rel}: "
+                            f"{_redact(text, 120)!r} is not the "
+                            f"file line at that position")
                     out.append(text)
                     pos += 1
                 elif tag == "-":
                     if pos >= len(src) or src[pos] != text:
-                        return None, f"deleted-line mismatch in {rel}"
+                        return None, (
+                            f"deleted-line mismatch in {rel}: "
+                            f"{_redact(text, 120)!r} is not the "
+                            f"file line at that position")
                     pos += 1
                     changed += 1
                 elif tag == "+":

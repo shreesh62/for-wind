@@ -573,6 +573,17 @@ _FORBIDDEN_SHIPPED_NAMES = {
     "api_keys.txt", "api-keys.txt", ".envrc", ".npmrc",
     ".pypirc", ".netrc", "cookies.txt", "cookies.json",
     "login data", "wallet.dat", "keystore.json",
+    # Browser profile stores and bare credential files
+    # (prod3-d): Chrome's Cookies/Local State/Web Data and
+    # extensionless secrets/credentials/token files shipped
+    # unscanned because only suffixed spellings were named.
+    "cookies", "local state", "web data", "history",
+    "bookmarks", "top sites", "shortcuts", "favicons",
+    "current session", "current tabs", "last session",
+    "last tabs", "secrets", "credentials", "token",
+    "tokens", "auth", "session", "password", "passwords",
+    "api_key", "api-key", "apikey", "private_key",
+    "private-key", "wallet.json", "session.json",
 }
 _FORBIDDEN_SHIPPED_SUFFIXES = (
     ".db", ".db-wal", ".db-shm", ".sqlite", ".sqlite3",
@@ -587,7 +598,9 @@ _FORBIDDEN_SHIPPED_SUFFIXES = (
     ".swo", ".save", ".rej", "~",
 )
 _FORBIDDEN_SHIPPED_TOP_DIRS = {"memory", "kernel-memory",
-                               "profiles", "daemon"}
+                               "profiles", "daemon",
+                               ".git", ".ssh", ".aws", ".gnupg",
+                               ".azure", ".kube", ".docker"}
 # Text payloads whose CONTENTS are secret-scanned (below).
 # Code payloads get only the bare high-confidence key-shape
 # scan: panel.html / pattern tables legitimately contain
@@ -598,6 +611,7 @@ _CONTENT_SCAN_SUFFIXES = (
     ".txt", ".json", ".toml", ".yaml", ".yml", ".ini",
     ".cfg", ".md", ".csv", ".xml", ".properties", ".pem",
     ".conf", ".config", ".reg", ".inf", ".list",
+    ".jsonl", ".ndjson",
 )
 _BARE_KEY_SCAN_SUFFIXES = (
     ".html", ".htm", ".js", ".ts", ".py", ".ps1", ".bat",
@@ -644,42 +658,67 @@ def _forbidden_shipped(rel_parts) -> bool:
                for part in rel_parts[:-1])
 
 
+# Placeholder assignment values in shipped templates/docs
+# ("api_key = your-key-here") state no secret; the prose scan
+# flagged them and blocked every build carrying an example
+# (prod3-d residual). Only the placeholder value is dropped
+# before scanning, so a real key beside it still fails.
+_PLACEHOLDER_VALUE = re.compile(
+    r"(?im)(\b(?:api[_-]?key|access[_-]?token|auth[_-]?token|"
+    r"token|secret|password|passwd|credential)s?\b\s*[:=]\s*)"
+    r"(?:your[-_][a-z0-9_-]*|change[-_ ]?me|changeme|"
+    r"insert[-_][a-z0-9_-]*|replace[-_][a-z0-9_-]*|"
+    r"example[-_][a-z0-9_-]*|placeholder|todo|xxx+|\*\*\*+|"
+    r"<[^>\n]{1,64}>|\$\{[^}\n]{1,64}\})"
+    r"(?=[\s\"\',;\]]|$)")
+
+
+def _bare_key_in_bytes(path: Path) -> bool:
+    """Streamed bare key-shape scan over raw bytes.
+
+    Every shipped file gets it, whatever its suffix: a key
+    embedded in a .bin/.dll/.pyc/no-extension payload shipped
+    unscanned when only named text/code suffixes were read
+    (prod3-d). Overlap keeps a chunk-split key visible; an
+    unreadable file is unprovable and fails closed.
+    """
+    shape = re.compile(_BARE_KEY_SHAPE.pattern.encode())
+    try:
+        tail = b""
+        with path.open("rb") as fh:
+            while True:
+                chunk = fh.read(1 << 20)
+                if not chunk:
+                    return False
+                if shape.search(tail + chunk):
+                    return True
+                tail = chunk[-256:]
+    except OSError:
+        return True
+
+
 def _content_has_secret(path: Path) -> bool:
-    """Secret shape inside an innocently named text file.
+    """Secret shape inside an innocently named shipped file.
 
     Name-only scanning shipped a key pasted into notes.txt
     verbatim (prod-final-d).  Bounded read; an unreadable/
     oversized scanned file is unprovable and fails closed.
-    Code payloads (.html/.js/.py/...) get the bare key-shape
-    scan only, never the prose scan their label tables
-    would false-positive on (prod2-d)."""
+    Code/binary payloads get the bare key-shape scan only,
+    never the prose scan their label tables would
+    false-positive on (prod2-d); text payloads get both.
+    """
     suffix = path.suffix.lower()
-    if suffix not in _CONTENT_SCAN_SUFFIXES \
-            and suffix not in _BARE_KEY_SCAN_SUFFIXES:
-        return False
-    if suffix in _BARE_KEY_SCAN_SUFFIXES:
-        # Streamed with overlap: a legitimate large JS bundle
-        # must not fail closed on size, and a key split by a
-        # chunk boundary must not slip through either.
-        try:
-            tail = ""
-            with path.open("r", encoding="utf-8",
-                           errors="ignore") as fh:
-                while True:
-                    chunk = fh.read(1 << 20)
-                    if not chunk:
-                        return False
-                    if _BARE_KEY_SHAPE.search(tail + chunk):
-                        return True
-                    tail = chunk[-256:]
-        except OSError:
-            return True
+    if suffix not in _CONTENT_SCAN_SUFFIXES:
+        return _bare_key_in_bytes(path)
+    if _bare_key_in_bytes(path):
+        return True
     try:
         if path.stat().st_size > _CONTENT_SCAN_MAX_BYTES:
             return True
         text = path.read_text(encoding="utf-8", errors="ignore")
     except OSError:
         return True
+    text = _PLACEHOLDER_VALUE.sub(r"\1[redacted]", text)
     if str(ROOT) not in sys.path:
         sys.path.insert(0, str(ROOT))
     try:
@@ -720,16 +759,48 @@ def _dist_inventory():
     for path in sorted(dist.rglob("*")):
         rel = path.relative_to(dist)
         rel_posix = rel.as_posix()
-        if path.is_symlink():
+        # Junctions ship their target like symlinks but
+        # is_symlink() is False for them on Windows.
+        is_junction = getattr(path, "is_junction", None)
+        if path.is_symlink() or (callable(is_junction)
+                                 and is_junction()):
             symlinks.append(rel_posix)
             continue
         if not path.is_file():
             continue
-        if _forbidden_shipped(rel.parts) \
-                or _content_has_secret(path):
+        if _forbidden_shipped(rel.parts):
             forbidden.append(rel_posix)
             continue
-        hashes[rel_posix] = _sha256_file(path)
+        if path.suffix.lower() in _CONTENT_SCAN_SUFFIXES:
+            if _content_has_secret(path):
+                forbidden.append(rel_posix)
+                continue
+            hashes[rel_posix] = _sha256_file(path)
+            continue
+        # Single pass for binary/code payloads: hash and
+        # bare-key scan together instead of reading a large
+        # dist tree twice (prod3-d packaging latency).
+        import hashlib
+        digest = hashlib.sha256()
+        shape = re.compile(_BARE_KEY_SHAPE.pattern.encode())
+        tail = b""
+        has_secret = False
+        try:
+            with path.open("rb") as fh:
+                while True:
+                    chunk = fh.read(1 << 20)
+                    if not chunk:
+                        break
+                    digest.update(chunk)
+                    if not has_secret and shape.search(tail + chunk):
+                        has_secret = True
+                    tail = chunk[-256:]
+        except OSError:
+            has_secret = True
+        if has_secret:
+            forbidden.append(rel_posix)
+            continue
+        hashes[rel_posix] = digest.hexdigest()
     return hashes, forbidden, symlinks
 
 
@@ -1360,14 +1431,48 @@ def real_build(for_distribution: bool = False,
         # as this step's output: snapshot it before the step.
         _before = _artifact_stat(output) \
             if output is not None else None
+        # Scrubbed env + closed stdin + tree kill (prod3-d):
+        # pip/npm lifecycle scripts are third-party code and
+        # must not inherit provider keys; a step waiting on
+        # stdin must fail, not hang an hour; a timeout must
+        # reap grandchildren still mutating the build tree,
+        # not just the direct child. Output stays on the
+        # operator terminal (build log), never buffered.
+        if str(ROOT) not in sys.path:
+            sys.path.insert(0, str(ROOT))
+        from friday.bounded_subprocess import scrubbed_env
+        build_env = scrubbed_env(
+            extra_keep=("CARGO_HOME", "RUSTUP_HOME",
+                        "npm_config_cache", "PIP_CACHE_DIR",
+                        "VIRTUAL_ENV", "PYTHONPATH"),
+            overrides={"PIP_NO_INPUT": "1", "CI": "1"})
+        popen_kwargs = {}
+        if sys.platform == "win32":
+            popen_kwargs["creationflags"] = getattr(
+                subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        else:
+            popen_kwargs["start_new_session"] = True
         try:
-            proc = subprocess.run(cmd, cwd=ROOT, timeout=3600)
+            proc = subprocess.Popen(
+                cmd, cwd=ROOT, env=build_env,
+                stdin=subprocess.DEVNULL, **popen_kwargs)
         except FileNotFoundError:
             return {"ok": False, "failed": cmd,
                     "detail": f"build tool not found: {cmd[0]}"}
+        try:
+            proc.wait(timeout=3600)
         except subprocess.TimeoutExpired:
+            from friday.process_kill import hard_kill_tree
+            hard_kill_tree(
+                proc, pgid=proc.pid
+                if sys.platform != "win32" else None)
+            try:
+                proc.wait(timeout=30)
+            except subprocess.TimeoutExpired:
+                pass
             return {"ok": False, "failed": cmd,
-                    "detail": "build step timed out"}
+                    "detail": "build step timed out; process "
+                              "tree killed"}
         if proc.returncode != 0:
             return {"ok": False, "failed": cmd,
                     "returncode": proc.returncode}
@@ -1383,24 +1488,31 @@ def real_build(for_distribution: bool = False,
 def _resolve_tool(name: str):
     """Absolute path for a build tool, or None.
 
-    shutil.which honours PATHEXT on Windows, so "npm" resolves
-    to npm.cmd; subprocess with a bare "npm" cannot launch a
-    .cmd shim (CreateProcess does no PATHEXT search for it).
-    """
+    Absolute PATH entries only, searched in order (prod3-d):
+    shutil.which searches cwd first on Windows and stops at
+    the first hit, so a planted npm.cmd in the repo root
+    either ran as the build tool or blocked the real one.
+    PATHEXT spellings are honoured (npm -> npm.cmd, which a
+    bare CreateProcess cannot launch)."""
     if not isinstance(name, str) or not re.fullmatch(
             r"[A-Za-z0-9][A-Za-z0-9_.-]*", name or ""):
         # A path/flag spelling resolves against cwd or
         # reads as an option, not the named build tool.
         return None
-    found = shutil.which(name)
-    # A relative PATH hit resolves against the caller's
-    # cwd: never spawn whatever sits there.
-    if not found or not (Path(found).is_absolute()
-                         or re.match(r"^[A-Za-z]:[\\/]", found)
-                         or found.startswith("/")
-                         or found.startswith("\\\\")):
-        return None
-    return found
+    import os as _os
+    if str(ROOT) not in sys.path:
+        sys.path.insert(0, str(ROOT))
+    try:
+        from friday.bounded_subprocess import resolve_executable
+        return resolve_executable(name)
+    except Exception:  # noqa: BLE001 - fall back to which+absolute
+        found = shutil.which(name)
+        if not found or not (Path(found).is_absolute()
+                             or re.match(r"^[A-Za-z]:[\\/]", found)
+                             or found.startswith("/")
+                             or found.startswith("\\\\")):
+            return None
+        return found
 
 
 def _artifact_stat(path):

@@ -312,14 +312,27 @@ _BENIGN_VALUES = {
     # "password wala option kahan hai", "password option
     # kholo" ask about the setting, they disclose nothing.
     "option", "options", "button", "tab", "link", "menu",
+    # Accessibility/UI role nouns are the same control-naming
+    # shape (prod3-c live: a cookie-banner screen summary
+    # "- button: Accept all cookies\n- textbox: Search" read
+    # the next element's role as the cookie value, upgraded
+    # the replan to secret, and left no eligible model).
+    "textbox", "checkbox", "combobox", "searchbox", "listbox",
+    "spinbox", "heading", "menuitem", "slider", "switch",
+    "radio", "img", "image", "dialog", "alert",
+    "navigation", "form", "table", "row", "cell", "treeitem",
+    "tabpanel", "progressbar", "scrollbar", "separator",
+    "toolbar", "tooltip", "article", "region",
+    "document", "generic", "paragraph", "listitem", "figure",
+    "caption", "columnheader", "rowheader", "gridcell",
     # "password guide padho" / "recovery code guide" name a
     # document about the label, not a disclosed value.
     "guide", "tutorial", "help", "manual", "documentation",
     "design", "funding",
     # "passwords list dikhao" names a list to show, not a value.
     "list", "lists", "dikhao", "show",
-    "icon", "section", "setting", "toggle", "checkbox",
-    "prompt", "dialog",
+    "icon", "section", "setting", "toggle",
+    "prompt",
     # State words after a prose separator describe the
     # credential, they are not its value ("password is
     # important/missing", "otp galat hai" shapes), and a

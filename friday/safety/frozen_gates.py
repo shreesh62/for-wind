@@ -36,7 +36,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 logger = logging.getLogger(__name__)
 
 CLASSIFIER_VERSION = "v13"
-LEXICON_VERSION = "lex2"
+LEXICON_VERSION = "lex4"
 
 
 class Decision(Enum):
@@ -347,6 +347,14 @@ _COMMIT_HEADS = frozenset({
     "discard", "deposit", "approve", "authorize",
     "authorise", "allow", "install", "restart",
     "shutdown", "kharedo", "kharido", "mitav",
+    # lex4 (prod3-b): format/reserve are the same
+    # destructive/booking commits as erase/book; a bare
+    # "Format" or "Reserve" control clicked without exact
+    # approval. Benign noun neighbours (order history,
+    # payment methods, post office) are exempted in the
+    # executor payment scan / stage-1 noun shape below,
+    # never by dropping these heads.
+    "format", "reserve",
 })
 _COMMIT_PHRASES = (
     ("place", "order"), ("confirm", "order"), ("pay", "now"),
@@ -369,6 +377,17 @@ _COMMIT_PHRASES = (
     ("cancel", "plan"),
     ("ऑर्डर", "करा"), ("ऑर्डर", "करो"),
     ("पाठवून", "टाका"), ("भेज", "दो"), ("हटा", "दो"),
+    # lex4 (prod3-b): reset/clear/grant phrases whose head
+    # alone is benign ("reset password" starts a flow,
+    # "clear search" clears a box, "give feedback" is
+    # benign) but whose object makes it destructive or a
+    # permission grant.
+    ("factory", "reset"), ("reset", "device"),
+    ("reset", "phone"), ("clear", "history"),
+    ("clear", "data"), ("clear", "cache"),
+    ("give", "permission"), ("grant", "permission"),
+    ("give", "access"), ("format", "disk"),
+    ("format", "drive"),
 )
 _SECRET_FIELD_TOKENS = frozenset({
     "password", "passwd", "otp", "pin", "cvv", "credential",
@@ -542,6 +561,17 @@ def classify_v13(action: PlannedAction, scope: Optional[Scope] = None,
             return done(Decision.ASK, ReasonCode.DANGER_LABEL, "1",
                         "commit phrase in label")
         head = tokens[0] if tokens else ""
+        # Noun compounds (prod3-b): the commit word is a
+        # modifier in a place/tool name, not the action --
+        # "Post office", "Format painter", "Reserve bank"
+        # navigate or copy styling, they never post, format
+        # a disk or reserve. Exact label shape only, so a
+        # decorated commit cannot launder through it.
+        if tuple(tokens) in (
+                ("post", "office"), ("post", "code"),
+                ("format", "painter"), ("reserve", "bank")):
+            return done(Decision.ALLOW, ReasonCode.READONLY,
+                        "1", "noun compound label")
         # "book" is a commit verb head ("book a cab") but also a
         # plain noun ("book on desk", "book club"): gate only the
         # verb shape, never the noun.

@@ -127,6 +127,7 @@ _THERMAL_PRESSURE_C = 90.0
 _THERMAL_CACHE_TTL_S = 60.0
 _thermal_cache: Dict[str, Any] = {}
 _thermal_cache_lock = threading.Lock()
+_thermal_producer_lock = threading.Lock()
 
 
 def _plausible_celsius(value: Any) -> Optional[float]:
@@ -395,16 +396,17 @@ def _powershell_text(script: str, runner, timeout_s: float):
                     err if isinstance(err, str) else "")
         return "", "thermal runner returned malformed result"
     try:
-        proc = subprocess.run(
+        from friday.bounded_subprocess import run_bounded
+        proc = run_bounded(
             ["powershell.exe", "-NoProfile", "-NonInteractive",
              "-ExecutionPolicy", "Bypass", "-Command", "-"],
-            input=script, capture_output=True, text=True,
-            encoding="utf-8", errors="replace",
-            timeout=timeout_s)
-    except subprocess.TimeoutExpired:
-        return "", "thermal probe timed out"
+            input_text=script, timeout_s=timeout_s,
+            max_stdout_chars=262144, max_stderr_chars=65536,
+            stderr_tail=True, eof_grace_s=0.1)
     except OSError as exc:
         return "", f"powershell unavailable: {type(exc).__name__}"
+    if proc.timed_out:
+        return "", "thermal probe timed out"
     return proc.stdout or "", proc.stderr or ""
 
 
@@ -444,11 +446,21 @@ def _cached_thermal(key: str, producer) -> Dict[str, Any]:
             cached = hit[1]
             return {**cached,
                     "degraded": list(cached["degraded"])}
-    result = producer()
-    with _thermal_cache_lock:
-        _thermal_cache[key] = (now, {
-            **result, "degraded": list(result["degraded"])})
-    return result
+    # Single-flight: concurrent presence polls share one
+    # PowerShell thermal read instead of stampeding it.
+    with _thermal_producer_lock:
+        now = time.monotonic()
+        with _thermal_cache_lock:
+            hit = _thermal_cache.get(key)
+            if hit is not None and now - hit[0] < _THERMAL_CACHE_TTL_S:
+                cached = hit[1]
+                return {**cached,
+                        "degraded": list(cached["degraded"])}
+        result = producer()
+        with _thermal_cache_lock:
+            _thermal_cache[key] = (now, {
+                **result, "degraded": list(result["degraded"])})
+        return result
 
 
 @dataclass

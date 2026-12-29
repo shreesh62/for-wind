@@ -847,6 +847,8 @@ _UNEXPECTED_PHRASES = (
     ("captcha", (
         "captcha", "verify you are human",
         "verify you're human", "are you a robot",
+        # prod3-b: confirm/prove phrasing is the same wall.
+        "confirm you are human", "confirm you're human",
         "i am not a robot", "i'm not a robot",
         "human verification", "complete the security check",
         "unusual traffic from your computer",
@@ -883,6 +885,8 @@ _UNEXPECTED_PHRASES = (
         "you've been signed out", "you have been signed out",
         "you've been logged out", "you have been logged out",
         "signed out for security", "enter your password to",
+        # prod3-b: bare password prompt (unlock dialog).
+        "enter password", "enter your password",
         "your session timed out",
         "पासवर्ड टाका", "अपना पासवर्ड डालें",
         "पासवर्ड डालो", "अपला पासवर्ड टाका",
@@ -925,6 +929,11 @@ _UNEXPECTED_PHRASES = (
         "show notifications?", "send you notifications?",
         "use your camera?", "use your microphone?",
         "access your location?", "permission required to",
+        # prod3-b: requested/required permission shapes.
+        "permission required", "access requested",
+        "location access requested",
+        "camera access requested",
+        "microphone access requested",
         "grant permission to", "anumati do", "parvangi dya",
         "camera vapraycha ahe ka",
         "notifications allow karo", "परवानगी द्या")),
@@ -934,6 +943,8 @@ _UNEXPECTED_PHRASES = (
         "windows protected your pc",
         "administrator permission required",
         "verify your identity to continue",
+        # prod3-b: identity check without the tail.
+        "verify your identity", "confirm your identity",
         "account locked", "account has been locked",
         "your account is locked", "खाते बंद केले",
         "admin parvangi", "parvangi havi ahe",
@@ -969,6 +980,9 @@ _UNEXPECTED_PHRASES = (
         # claimed an end state the modal never allowed.
         "file already exists", "already exists. replace",
         "overwrite existing", "replace existing file",
+        # prod3-b: bare file-conflict question shape.
+        "replace file?", "replace the file?",
+        "overwrite file?", "overwrite the file?",
         "फाईल आधीच आहे")),
     # Generic modal confirmation (prod-e2e-b): an
     # "Are you sure...?" dialog is a blocking screen like
@@ -979,6 +993,8 @@ _UNEXPECTED_PHRASES = (
         "do you want to continue", "confirm you want to",
         "this action cannot be undone",
         "क्या आप निश्चित", "पक्का करना चाहते",
+        # prod3-b: Hindi/Marathi "are you sure" shapes.
+        "क्या आप सुनिश्चित", "तुम्ही खात्रीशीर",
         "तुम्हाला खात्री आहे", "नक्की करायचे",
         "pakka karna hai", "nakki ahe ka",
         "sure ahes ka", "sure ho kya",
@@ -995,6 +1011,8 @@ _UNEXPECTED_PHRASES = (
     ("update_restart", (
         "update available", "restart required",
         "restart now to", "update is ready",
+        # prod3-b: downloaded-update restart shape.
+        "restart to install", "restart to finish",
         "a new version is available",
         "new version available", "restart to update",
         "will restart in", "restarting in",
@@ -1066,7 +1084,8 @@ _UNEXPECTED_GOAL_WORDS = {
     "permission": ("allow notifications", "allow camera",
                    "allow microphone", "allow location",
                    "grant permission", "permission"),
-    "security_prompt": ("user account control",),
+    "security_prompt": ("user account control",
+                        "verify identity", "verify my identity"),
     "lock_screen": ("unlock",),
     "wrong_account": ("switch account", "wrong account"),
     "credential_save": ("save password", "save my password",
@@ -1074,6 +1093,7 @@ _UNEXPECTED_GOAL_WORDS = {
     "save_changes": ("save changes", "save the file",
                      "save my", "don't save", "do not save",
                      "discard", "leave site", "leave page",
+                     "replace the file", "overwrite the file",
                      "close without saving"),
     "update_restart": ("update", "restart", "install"),
     "network_offline": ("offline", "reconnect"),

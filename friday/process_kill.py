@@ -57,16 +57,33 @@ def _poll(proc):
         return None, "poll: " + exc_note(exc)
 
 
-def hard_kill_tree(proc, *, timeout: float = 10.0) -> KillOutcome:
+def hard_kill_tree(proc, *, timeout: float = 10.0,
+                   pgid=None) -> KillOutcome:
     """Hard-kill ``proc`` and its tree; never raises.
 
     ``proc`` is a ``subprocess.Popen`` (or anything with
     ``pid``/``poll``/``kill``); a malformed object is a typed
     failure outcome, not an exception escaping a kill path.
+
+    ``pgid`` is the process group captured at spawn (POSIX
+    session leader pid). A leader that already exited can
+    leave helpers in its group holding pipes and doing work;
+    claiming ``tree=True`` from the leader's death alone
+    orphaned them (prod3-d escalation CLI). With a captured
+    pgid the group is killed even when the leader is dead;
+    without one the legacy already-dead verdict stands, since
+    an uncaptured group cannot be identified safely.
     """
     errors = []
     returncode, poll_error = _poll(proc)
     if returncode is not None:
+        if pgid is not None and os.name != "nt":
+            group_error = _kill_group_step(pgid)
+            if group_error is None:
+                return KillOutcome(delivered=True, tree=True)
+            return KillOutcome(
+                delivered=True, tree=False,
+                errors=(group_error,))
         return KillOutcome(delivered=True, tree=True)
     if poll_error:
         errors.append(poll_error)
@@ -109,13 +126,57 @@ def hard_kill_tree(proc, *, timeout: float = 10.0) -> KillOutcome:
                        errors=tuple(errors))
 
 
+def _kill_group_step(pgid):
+    """Kill a captured POSIX process group. None = delivered
+    (or group already gone), else a note. Own group refused."""
+    if isinstance(pgid, bool) or not isinstance(pgid, int) \
+            or pgid <= 1:
+        return f"unusable process group {pgid!r}"
+    getpgrp = getattr(os, "getpgrp", None)
+    if getpgrp is None:
+        return "getpgrp: unavailable on this platform"
+    try:
+        if pgid == getpgrp():
+            return "refusing to kill own process group"
+    except Exception as exc:  # noqa: BLE001 - fail closed
+        return "getpgrp: " + exc_note(exc)
+    killpg = getattr(os, "killpg", None)
+    sigkill = getattr(signal, "SIGKILL", None)
+    if killpg is None or sigkill is None:
+        return "no process-group kill on this platform"
+    try:
+        killpg(pgid, sigkill)
+    except ProcessLookupError:
+        return None  # group already gone: nothing survives
+    except Exception as exc:  # noqa: BLE001
+        return "killpg: " + exc_note(exc)
+    return None
+
+
 def _kill_tree_step(pid: int, proc, timeout: float):
     """Tree/group kill only.  None = delivered, else a note."""
     if os.name == "nt":
+        # System32 taskkill by absolute path: a bare name
+        # resolves through cwd first on Windows, and its
+        # output is never read, so it is never buffered.
+        from friday.bounded_subprocess import resolve_executable
+        taskkill = resolve_executable("taskkill.exe") \
+            or "taskkill"
+        try:
+            wait = float(timeout)
+        except (TypeError, ValueError, OverflowError):
+            wait = 10.0
+        if isinstance(timeout, bool) or wait != wait \
+                or wait in (float("inf"), float("-inf")) \
+                or wait <= 0:
+            wait = 10.0
         try:
             done = subprocess.run(
-                ["taskkill", "/PID", str(pid), "/T", "/F"],
-                capture_output=True, timeout=timeout)
+                [taskkill, "/PID", str(pid), "/T", "/F"],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=min(wait, 60.0))
         except Exception as exc:  # noqa: BLE001 - missing/hung
             return "taskkill: " + exc_note(exc)
         if done.returncode == 0:

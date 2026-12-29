@@ -142,18 +142,22 @@ def _platform_skip_reason(error: str,
 def _import_one(module: str, *, cwd: Path, env: Dict[str, str],
                 timeout_s: float) -> dict:
     started = time.monotonic()
+    # Bounded streaming (prod3-d): a module spewing output at
+    # import time must not balloon RAM before its verdict;
+    # timeout reaps the whole tree, helpers included.
+    from friday.bounded_subprocess import run_bounded
     try:
-        proc = subprocess.run(
+        proc = run_bounded(
             [sys.executable, "-c", _IMPORT_SNIPPET, module],
-            check=False, capture_output=True, text=True,
-            # Explicit encoding: text mode otherwise decodes
-            # with the locale encoding (cp1252 on Windows),
-            # which raises on non-cp1252 bytes in an import
-            # error instead of reporting the failure.
-            encoding="utf-8", errors="replace",
-            timeout=timeout_s,
-            cwd=str(cwd), env=env)
-    except subprocess.TimeoutExpired:
+            timeout_s=timeout_s, max_stdout_chars=65536,
+            max_stderr_chars=65536, stderr_tail=True,
+            cwd=str(cwd), env=env, eof_grace_s=0.1)
+    except OSError as exc:
+        return {"module": module, "status": "failed",
+                "error": f"import check could not start: "
+                         f"{type(exc).__name__}",
+                "elapsed_s": round(time.monotonic() - started, 3)}
+    if proc.timed_out:
         return {"module": module, "status": "failed",
                 "error": f"import timed out after {timeout_s}s",
                 "elapsed_s": round(time.monotonic() - started, 3)}

@@ -218,6 +218,11 @@ def _warm_deterministic_lanes(
             bypass_claim, classify_substrate_envelope,
             validate_plan)
         from friday.human.routines import RoutineStep
+        # Bounded helper-subprocess lane the first executor
+        # command spawns through (prod3-d): import it here,
+        # not inline on that command.
+        from friday.bounded_subprocess import (  # noqa: F401
+            resolve_executable, run_bounded, scrubbed_env)
         step = RoutineStep("click", "Send")
         _run("executor_gate",
              lambda: bypass_claim(step, human=True))

@@ -294,25 +294,45 @@ class SystemActions:
             return None
 
         # 2. Real executable on PATH -> argv list, no shell.
-        resolved = shutil.which(command)
+        # Absolute PATH entries only (prod3-d): shutil.which
+        # searches cwd first on Windows, so a planted
+        # spotify.exe in the daemon cwd would launch instead
+        # of the app. The which() fallback accepts only an
+        # absolute hit outside cwd (injected resolvers).
+        from friday.bounded_subprocess import (
+            resolve_executable, scrubbed_env)
+        resolved = resolve_executable(command)
+        if not resolved:
+            found = shutil.which(command)
+            if found and (os.path.isabs(found) or (len(found) >= 3 and found[1] == ':' and found[2] in '\\/') or found.startswith('\\\\')) and os.path.normcase(
+                    os.path.dirname(found)) != os.path.normcase(
+                    os.getcwd()):
+                resolved = found
+        # Launched apps get no provider keys from the daemon
+        # environment; common app config vars still pass.
+        app_env = scrubbed_env(extra_keep=(
+            "JAVA_HOME", "ANDROID_HOME", "ANDROID_SDK_ROOT",
+            "NODE_PATH", "CARGO_HOME", "RUSTUP_HOME",
+            "XDG_CONFIG_HOME", "XDG_DATA_HOME", "DISPLAY",
+            "WAYLAND_DISPLAY", "XAUTHORITY"))
         if resolved:
             return subprocess.Popen(
                 [resolved, *args],
                 shell=False,
+                stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
+                env=app_env,
             )
 
         # 3. Fallback: ShellExecute via App Paths registry (still no shell parsing).
         if args:
-            # App Paths name + argument: resolve via startfile
-            # on the argument only for folders would go to the
-            # OS default manager, defeating the profile choice;
-            # use the named program through Popen instead.
-            return subprocess.Popen(
-                [command, *args], shell=False,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL)
+            # App Paths name + argument cannot go through
+            # startfile without losing the argument, and a
+            # bare-name Popen searches cwd first on Windows:
+            # refuse rather than launch a planted binary.
+            raise FileNotFoundError(
+                f"{command} not resolvable on absolute PATH")
         os.startfile(command)  # type: ignore[attr-defined]  # Windows-only
         return None
 

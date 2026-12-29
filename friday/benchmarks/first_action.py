@@ -546,19 +546,27 @@ def _cold_child(path: str) -> dict:
 
 def bench_cold(*, reps: int = 3) -> dict:
     root = Path(__file__).resolve().parents[2]
-    env = dict(os.environ)
-    env.update(FRIDAY_DRY_RUN="1", JARVIS_DRY_RUN="1",
-               JARVIS_DISABLE_VOICE_AUTOSTART="1", JARVIS_WARMUP="1",
-               JARVIS_ENV_FILE="/nonexistent/jarvis-bench.env")
+    # Scrubbed: the cold child measures import/warmup, it
+    # never needs provider keys, and a spewing import must
+    # not balloon the bench parent (prod3-d).
+    from friday.bounded_subprocess import scrubbed_env
+    env = scrubbed_env(overrides=dict(
+        FRIDAY_DRY_RUN="1", JARVIS_DRY_RUN="1",
+        JARVIS_DISABLE_VOICE_AUTOSTART="1", JARVIS_WARMUP="1",
+        JARVIS_ENV_FILE="/nonexistent/jarvis-bench.env",
+        PYTHONPATH=str(root)))
     out: Dict[str, dict] = {}
     for path in list(PANEL_PATHS) + ["planner", "replan"]:
         samples = []
         for _ in range(reps):
-            proc = subprocess.run(
+            from friday.bounded_subprocess import run_bounded
+            proc = run_bounded(
                 [sys.executable, "-m", "friday.benchmarks.first_action",
                  "--cold-child", path],
-                cwd=root, env=env, capture_output=True, text=True,
-                timeout=180, encoding="utf-8")
+                cwd=str(root), env=env, timeout_s=180,
+                max_stdout_chars=1_000_000,
+                max_stderr_chars=262144, stderr_tail=True,
+                eof_grace_s=0.1)
             line = [ln for ln in proc.stdout.splitlines()
                     if ln.startswith("{")]
             if proc.returncode != 0 or not line:

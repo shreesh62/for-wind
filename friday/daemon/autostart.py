@@ -577,10 +577,15 @@ class AutostartManager:
             raise RuntimeError(
                 "Task Scheduler autostart is Windows-only; "
                 "generated XML/script are ready for the PC")
-        import subprocess
-        proc = subprocess.run(argv, capture_output=True, text=True,
-                              timeout=30, encoding="utf-8", errors="replace")
-        return proc.returncode, (proc.stdout + proc.stderr).strip()
+        from friday.bounded_subprocess import run_bounded
+        proc = run_bounded(argv, timeout_s=30,
+                           max_stdout_chars=1_000_000,
+                           max_stderr_chars=262144,
+                           stderr_tail=True, eof_grace_s=0.1)
+        if proc.timed_out:
+            raise TimeoutError("schtasks timed out")
+        code = proc.returncode if proc.returncode is not None else -1
+        return code, (proc.stdout + proc.stderr).strip()
 
     def _refuse_non_windows(self) -> None:
         if self.runner is None and self.platform != "win32":

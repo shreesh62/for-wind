@@ -1122,14 +1122,22 @@ _MEDIA_PATTERNS = (
     (r"^(?:next|agla)\s+(?:karo|kar\s+do)$", "next"),
     (r"^(?:previous|prev|pichla)\s+(?:karo|kar\s+do)$",
      "previous"),
-    (r"^(?:next|agla)\s+(?:gaana|song|track|video|"
+    # Marathi play verbs (prod3-b): vajav/aikav are the
+    # same transport verb as chalao/lagao; without them
+    # "pudcha gana vajav" (canonical "agla gaana vajav")
+    # fell through to a Spotify title search. The oblique
+    # direction forms pudche/magche are not canonicalised.
+    (r"^(?:next|agla|pudche|pudhche)\s+"
+     r"(?:gaana|gaane|song|track|video|"
      r"podcast|album|reel)"
-     r"(?:\s+(?:lagao|chalao|bajao|karo|kar\s+do|"
+     r"(?:\s+(?:lagao|chalao|bajao|vajav|vajva|aikav|"
+     r"aikva|karo|kar\s+do|"
      r"play\s+karo|chalu\s+karo))?$",
      "next"),
-    (r"^(?:previous|pichla|pehle\s+wala)\s+"
-     r"(?:gaana|song|track|video|podcast|album|reel)"
-     r"(?:\s+(?:lagao|chalao|bajao|karo|kar\s+do|"
+    (r"^(?:previous|pichla|magche|pehle\s+wala)\s+"
+     r"(?:gaana|gaane|song|track|video|podcast|album|reel)"
+     r"(?:\s+(?:lagao|chalao|bajao|vajav|vajva|aikav|"
+     r"aikva|karo|kar\s+do|"
      r"play\s+karo|chalu\s+karo))?$",
      "previous"),
     # App-context transport, any word order: "spotify par agla
@@ -1175,7 +1183,7 @@ _MEDIA_PATTERNS = (
      # restart of the current track or a title search.
      r"(?:\s+(?:phir(?:\s+se)?|dobara|dubara|again))?"
      r"(?:\s+(?:lagao|chalao|bajao|sunao|dikhao|"
-     r"play\s+karo))?"
+     r"vajav|vajva|aikav|aikva|play\s+karo))?"
      r"(?:\s+(?:phir(?:\s+se)?|dobara|dubara|again))?"
      r"(?:\s+(?:spotify|music|youtube)\s+"
      r"(?:par|pe|mein|me|on|in))?$",
@@ -1199,7 +1207,7 @@ _MEDIA_PATTERNS = (
      # restart of the current track or a title search.
      r"(?:\s+(?:phir(?:\s+se)?|dobara|dubara|again))?"
      r"(?:\s+(?:lagao|chalao|bajao|sunao|dikhao|"
-     r"play\s+karo))?"
+     r"vajav|vajva|aikav|aikva|play\s+karo))?"
      r"(?:\s+(?:phir(?:\s+se)?|dobara|dubara|again))?"
      r"(?:\s+(?:spotify|music|youtube)\s+"
      r"(?:par|pe|mein|me|on|in))?$",

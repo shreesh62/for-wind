@@ -350,8 +350,9 @@ class LocalQueue:
         return conn
 
     def close(self) -> None:
+        from friday.sqlite_guard import close_store
         with self._lock:
-            self._conn.close()
+            close_store(self)
 
     def _now(self) -> float:
         try:

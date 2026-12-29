@@ -214,17 +214,40 @@ def drawtext_filter(font, text) -> str:
             ":expansion=none")
 
 
+_fontconfig_dir = None
+
+
+def _private_fontconfig_dir() -> Path:
+    """Per-process private fontconfig dir (prod3-d).
+
+    The old predictable ``<temp>/jarvis-fontconfig/fonts.conf``
+    was written through whatever sat there: a pre-planted
+    symlink redirected the write, and a planted config was
+    handed to ffmpeg as ours. mkdtemp is private and unique.
+    """
+    global _fontconfig_dir
+    if _fontconfig_dir is None or not Path(_fontconfig_dir).is_dir():
+        _fontconfig_dir = Path(tempfile.mkdtemp(
+            prefix="jarvis-fontconfig-"))
+    return Path(_fontconfig_dir)
+
+
 def ffmpeg_env(env=None) -> Dict[str, str]:
     """Environment for ffmpeg/ffprobe subprocesses.
 
-    If ``FONTCONFIG_FILE`` already points at a real file, or a
-    system default config exists (typical Linux), the env is
-    passed through untouched.  Otherwise (typical Windows) a
-    minimal fonts.conf naming the real font dirs is generated
-    under the temp dir and pointed at, so fontconfig initialises
-    instead of erroring with ``(null)``.  Failure to write it is
-    not fatal: callers pass an explicit ``fontfile=`` anyway."""
-    result = dict(os.environ if env is None else env)
+    Scrubbed allowlist (prod3-d): ffmpeg parses untrusted
+    media, so JARVIS provider keys never ride into it. If
+    ``FONTCONFIG_FILE`` already points at a real file, or a
+    system default config exists (typical Linux), it is
+    respected. Otherwise (typical Windows) a minimal
+    fonts.conf naming the real font dirs is generated in a
+    private temp dir. Failure to write it is not fatal:
+    callers pass an explicit ``fontfile=`` anyway."""
+    from friday.bounded_subprocess import scrubbed_env
+    source = dict(os.environ if env is None else env)
+    result = scrubbed_env(
+        source, extra_keep=("FONTCONFIG_FILE", "FONTCONFIG_PATH",
+                            "JARVIS_FONT_FILE"))
     configured = result.get("FONTCONFIG_FILE")
     if configured and Path(configured).is_file():
         return result
@@ -232,11 +255,11 @@ def ffmpeg_env(env=None) -> Dict[str, str]:
             and Path("/etc/fonts/fonts.conf").is_file():
         return result
     try:
-        base = Path(tempfile.gettempdir()) / "jarvis-fontconfig"
+        base = _private_fontconfig_dir()
         cache = base / "cache"
         cache.mkdir(parents=True, exist_ok=True)
-        dirs = [d for d in _font_dirs(result) if d.is_dir()]
-        font = find_drawtext_font(result)
+        dirs = [d for d in _font_dirs(source) if d.is_dir()]
+        font = find_drawtext_font(source)
         if font is not None and font.parent not in dirs:
             dirs.insert(0, font.parent)
         body = "".join(
@@ -256,11 +279,19 @@ def ffmpeg_env(env=None) -> Dict[str, str]:
 
 
 def _default_runner(argv: List[str]) -> Tuple[int, str, str]:
-    proc = subprocess.run(
-        argv, capture_output=True, text=True,
-        encoding="utf-8", errors="replace", timeout=180,
-        env=ffmpeg_env())
-    return proc.returncode, proc.stdout, proc.stderr
+    # Bounded streaming: ffprobe JSON is capped, ffmpeg's
+    # verbose stderr keeps its tail (where the error is)
+    # without buffering a whole encode log in RAM, and a
+    # timeout reaps the tree.
+    from friday.bounded_subprocess import run_bounded
+    proc = run_bounded(
+        argv, timeout_s=180, max_stdout_chars=4_000_000,
+        max_stderr_chars=262144, stderr_tail=True,
+        env=ffmpeg_env(), eof_grace_s=0.1)
+    if proc.timed_out:
+        raise subprocess.TimeoutExpired(argv, 180)
+    code = proc.returncode if proc.returncode is not None else -1
+    return code, proc.stdout, proc.stderr
 
 
 @dataclass

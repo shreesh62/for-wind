@@ -393,10 +393,9 @@ class QuotaLedger:
         """Release the SQLite handle: on Windows an open
         connection blocks deleting/replacing router.db
         (WinError 32), so owners must be able to close."""
+        from friday.sqlite_guard import close_store
         with self._lock:
-            conn, self._conn = self._conn, None
-            if conn is not None:
-                conn.close()
+            close_store(self)
 
     def __enter__(self):
         return self

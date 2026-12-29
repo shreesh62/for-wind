@@ -4932,8 +4932,20 @@ class TerminalRunner:
         if _prog(argv[0]) in ("python", "python3", "py"):
             exe_argv[0] = sys.executable
         elif "/" not in argv[0] and "\\" not in argv[0]:
-            # Resolve bare names via PATH ourselves, never cwd.
-            _found = shutil.which(argv[0])
+            # Resolve bare names via absolute PATH entries,
+            # never cwd (shutil.which searches cwd first on
+            # Windows; the fallback accepts only an absolute
+            # hit outside cwd, for injected resolvers).
+            from friday.bounded_subprocess import \
+                resolve_executable as _resolve_exe
+            _found = _resolve_exe(argv[0])
+            if not _found:
+                _which_found = shutil.which(argv[0])
+                if _which_found and (os.path.isabs(_which_found) or (len(_which_found) >= 3 and _which_found[1] == ':' and _which_found[2] in '\\/') or _which_found.startswith('\\\\')) \
+                        and os.path.normcase(os.path.dirname(
+                            _which_found)) != os.path.normcase(
+                            os.getcwd()):
+                    _found = _which_found
             if _prog(argv[0]) in _NATIVE_BUILTINS and (
                     os.name == "nt" or not _found or any(
                         re.fullmatch(r"/[a-zA-Z](:.*)?", a)
@@ -5565,7 +5577,9 @@ class TerminalRunner:
         taskkill 128 counts only for a provably dead child.
         """
         from friday.process_kill import hard_kill_tree
-        outcome = hard_kill_tree(proc)
+        pgid = proc.pid if os.name != "nt" and isinstance(
+            proc, subprocess.Popen) else None
+        outcome = hard_kill_tree(proc, pgid=pgid)
         if outcome.tree:
             return ""
         return "; ".join(outcome.errors) or "kill unproven"

@@ -1147,95 +1147,55 @@ class CliDelegationAdapter:
         self._which = which
 
     def available(self, service: str) -> bool:
-        import shutil
         cmd = self.COMMANDS.get(service) or []
         if not cmd:
             return False
-        return bool((self._which or shutil.which)(cmd[0]))
+        if self._which is not None:
+            return bool(self._which(cmd[0]))
+        # Absolute PATH entries only: shutil.which searches
+        # cwd first on Windows, where a planted claude.exe
+        # would receive the escalation prompt.
+        from friday.bounded_subprocess import resolve_executable
+        return resolve_executable(cmd[0]) is not None
 
     @staticmethod
     def _run_cli(cmd, prompt, deadline_s, kill):
-        """Run the vendor CLI in its own process group/tree.
+        """Run the vendor CLI bounded, in its own tree.
 
-        subprocess.run(timeout=) kills only the direct child
-        and never polls the kill switch, so a CLI that spawned
-        helpers kept working (and spending quota) after a
-        kill/deadline. Here the whole group is reaped.
-        Returns (text, returncode) or
-        ("", "killed"|"timeout"|"kill_failed"): the first two
-        only over a child provably dead afterwards, never
-        over a reap that delivered nothing (run33: a failed
-        Windows direct kill was reported "killed" while the
-        CLI kept running and spending quota).
+        Returns (text, returncode) or ("", sentinel) where
+        sentinel is "killed"|"timeout"|"kill_failed"|
+        "overflow": the first two only over a tree provably
+        reaped afterwards, never over a reap that delivered
+        nothing (run33). Bounded streaming (prod3-d): the
+        answer cap is enforced while reading instead of
+        buffering a spewing CLI whole, the child environment
+        is scrubbed of JARVIS provider keys, a bare CLI name
+        resolves from absolute PATH entries only, and a CLI
+        that exits after spawning a pipe-holding helper is
+        judged on its completed answer instead of losing it
+        to a deadline while communicate() waited for EOF.
         """
-        import os
-        import subprocess
-        kwargs = {}
-        if os.name == "nt":
-            kwargs["creationflags"] = getattr(
-                subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
-        else:
-            kwargs["start_new_session"] = True
-        proc = subprocess.Popen(
-            cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE, text=True,
-            encoding="utf-8", errors="replace", **kwargs)
-
-        def _reap() -> bool:
-            """Hard-kill the tree; True only when death proven.
-
-            Shared hard-kill semantics (friday.process_kill):
-            Windows has no signal.SIGKILL/os.killpg, and a
-            taskkill that exits non-zero delivered nothing,
-            so it must fall back to the direct kill -- the
-            old code read it as success and reported
-            "killed" while the CLI kept running (run32).
-            The outcome is not taken on faith either: the
-            child must be provably dead (poll) after the
-            kill, with one retry, or the caller reports
-            kill_failed instead of a clean kill (run33).
-            """
-            import contextlib
-            from friday.process_kill import hard_kill_tree
-            for _attempt in range(2):
-                hard_kill_tree(proc)
-                # Drain/wait bounded; poll is the death proof
-                # (a grandchild holding the pipes can keep
-                # communicate waiting past the child's death).
-                with contextlib.suppress(
-                        subprocess.TimeoutExpired):
-                    proc.communicate(timeout=5)
-                if proc.poll() is not None:
-                    return True
-            return False
-
-        deadline = time.monotonic() + max(
-            0.05, _num(deadline_s, 60, 0, 3600))
-        data = prompt
-        while True:
-            if kill is not None:
-                try:
-                    tripped = kill()
-                except Exception:  # noqa: BLE001
-                    tripped = True
-                if tripped:
-                    return "", ("killed" if _reap()
-                                else "kill_failed")
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                return "", ("timeout" if _reap()
-                            else "kill_failed")
-            try:
-                out, err = proc.communicate(
-                    input=data, timeout=min(0.05, remaining))
-                data = None
-                text = out or ""
-                if proc.returncode != 0 and not text.strip():
-                    text = err or ""
-                return text, proc.returncode
-            except subprocess.TimeoutExpired:
-                data = None
-                continue
+        from friday.bounded_subprocess import run_bounded
+        result = run_bounded(
+            cmd, input_text=prompt,
+            timeout_s=max(0.05, _num(deadline_s, 60, 0, 3600)),
+            max_stdout_chars=1_000_000, max_stderr_chars=262_144,
+            overflow_kill_chars=1_065_536, kill_fn=kill,
+            eof_grace_s=0.05)
+        if result.overflow_killed or result.stdout_total > 1_065_536 \
+                or result.stderr_total > 1_065_536:
+            return "", ("kill_failed" if result.kill_failed
+                        else "overflow")
+        if result.killed:
+            return "", ("kill_failed" if result.kill_failed
+                        else "killed")
+        if result.timed_out:
+            return "", ("kill_failed" if result.kill_failed
+                        else "timeout")
+        text = result.stdout or ""
+        if result.returncode != 0 and not text.strip():
+            text = result.stderr or ""
+        return text, result.returncode
 
     def submit(self, packet: PromptPacket, *, deadline_s: float,
                kill: Optional[Callable[[], bool]] = None
@@ -1269,12 +1229,15 @@ class CliDelegationAdapter:
                     # could not be proven dead and may still
                     # be running, never a clean kill.
                     return AdapterResult(
-                        code,
+                        "down" if code == "overflow" else code,
                         detail={
                             "killed": "kill switch tripped",
                             "kill_failed": (
                                 "CLI could not be reaped and "
                                 "may still be running"),
+                            "overflow": (
+                                "CLI output exceeded the cap; "
+                                "answer incomplete"),
                         }.get(code, "CLI exceeded deadline"),
                         elapsed_s=time.monotonic() - started)
         except Exception as exc:

@@ -657,6 +657,40 @@ def quarantine_artifacts(root, *, limit: int = 20) -> List[str]:
     return sorted(found)
 
 
+class StoreClosedError(OSError, ValueError):
+    """A profile store was used after close (restart/shutdown
+    racing an in-flight request or daemon tick).
+
+    Both OSError and ValueError so existing route handlers map
+    it to a typed refusal (503/422) instead of an unhandled
+    AttributeError/ProgrammingError 500 with a traceback
+    (prod3-a: closed panel memory/scheduler/cloud all raised
+    'NoneType has no attribute execute')."""
+
+
+class _ClosedConnection:
+    """Stand-in left in a closed store's _conn slot.
+
+    Every operation raises StoreClosedError naming the store
+    state; close() stays a no-op so double-close and panel
+    close-walks remain idempotent. Reopening a store replaces
+    it with a real connection as before.
+    """
+
+    def close(self) -> None:
+        return None
+
+    def __getattr__(self, name):
+        raise StoreClosedError(
+            "profile store is closed (JARVIS is restarting "
+            "or shutting down); retry after restart")
+
+    def __setattr__(self, name, value):
+        raise StoreClosedError(
+            "profile store is closed (JARVIS is restarting "
+            "or shutting down); retry after restart")
+
+
 def close_store(obj) -> bool:
     """Close a store's SQLite connection if it holds one.
 
@@ -664,7 +698,10 @@ def close_store(obj) -> bool:
     connection is open, so restart, upgrade and corrupt-DB
     quarantine all need handles released first; POSIX hides
     this by allowing unlink/rename of open files.  Idempotent;
-    returns True when a connection was closed."""
+    returns True when a connection was closed. The slot is
+    left holding a _ClosedConnection, never None or a dead
+    sqlite3.Connection, so use-after-close is a typed
+    StoreClosedError on every store uniformly."""
     closed = False
     failed = False
     seen = set()
@@ -676,6 +713,9 @@ def close_store(obj) -> bool:
             logger.warning("sqlite close lookup failed (%s)",
                            type(exc).__name__)
             continue
+        if isinstance(conn, _ClosedConnection):
+            closed = True  # already closed: idempotent
+            continue
         if isinstance(conn, sqlite3.Connection):
             if id(conn) not in seen:
                 seen.add(id(conn))
@@ -686,11 +726,12 @@ def close_store(obj) -> bool:
                     failed = True
                     logger.warning("sqlite close failed (%s)",
                                    type(exc).__name__)
-            # Clear every alias, not just the first: a second
+            # Replace every alias, not just the first: a second
             # attribute still pointing at the closed
-            # connection reads as a live store downstream.
+            # connection reads as a live store downstream, and
+            # None crashes use-after-close untyped.
             try:
-                setattr(obj, attr, None)
+                setattr(obj, attr, _ClosedConnection())
             except Exception as exc:  # noqa: BLE001
                 failed = True
                 logger.warning("sqlite close clear failed (%s)",

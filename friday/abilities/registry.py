@@ -130,6 +130,9 @@ class AbilityRegistry:
         self._runner = runner or self._default_runner
         self._version_probe = version_probe or self._dist_version
         self._probe_cache: Dict[tuple, tuple] = {}
+        import threading
+        self._probe_locks: Dict[tuple, Any] = {}
+        self._probe_locks_guard = threading.Lock()
         self.abilities: Dict[str, Ability] = {}
         for ability in default_abilities():
             self.register(ability)
@@ -137,53 +140,26 @@ class AbilityRegistry:
     @staticmethod
     def _default_runner(argv):
         # Bounded streaming probe: a version command that
-        # spews output must not balloon RAM before the timeout.
+        # spews output is killed at the cap instead of
+        # filling the pipe and stalling the full timeout
+        # (prod3-d: 5.07s per spewing probe), gets a scrubbed
+        # environment, and its tree is reaped on timeout.
         try:
             from friday.exc_note import exc_note
         except Exception:
             exc_note = lambda e: type(e).__name__  # noqa: E731
-        proc = None
         try:
-            import threading
-            proc = subprocess.Popen(
-                argv, stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT, text=True,
-                encoding="utf-8", errors="replace")
-            chunks, total = [], [0]
-            def _read():
-                try:
-                    assert proc.stdout is not None
-                    while total[0] <= 65536:
-                        chunk = proc.stdout.read(8192)
-                        if not chunk:
-                            break
-                        chunks.append(chunk)
-                        total[0] += len(chunk)
-                except Exception:
-                    pass
-            reader = threading.Thread(target=_read, daemon=True)
-            reader.start()
-            try:
-                code = proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                try:
-                    proc.wait(timeout=2)
-                except Exception:
-                    pass
-                reader.join(timeout=1)
-                return None, "".join(chunks)[:65536]
-            reader.join(timeout=1)
-            if total[0] > 65536:
-                return None, "".join(chunks)[:65536]
-            return code, "".join(chunks)[:65536]
+            from friday.bounded_subprocess import run_bounded
+            result = run_bounded(
+                argv, timeout_s=5, max_stdout_chars=65536,
+                max_stderr_chars=65536,
+                overflow_kill_chars=65536, eof_grace_s=0.1)
+            out = (result.stdout + result.stderr)[:65536]
+            if result.timed_out or result.overflow_killed \
+                    or result.overflow:
+                return None, out
+            return result.returncode, out
         except Exception as exc:
-            if proc is not None:
-                try:
-                    proc.kill()
-                except Exception:
-                    pass
             return None, exc_note(exc)
 
     @staticmethod
@@ -575,8 +551,18 @@ class AbilityRegistry:
     def _probe(self, argv):
         # Full argv in the key: truncating made distinct long
         # paths collide and inherit another binary's verdict.
+        # Single-flight per key: concurrent status calls share
+        # one version subprocess instead of stampeding it.
         key = tuple(str(a) for a in argv)
-        if key not in self._probe_cache:
+        if key in self._probe_cache:
+            return self._probe_cache[key]
+        import threading
+        with self._probe_locks_guard:
+            lock = self._probe_locks.setdefault(
+                key, threading.Lock())
+        with lock:
+            if key in self._probe_cache:
+                return self._probe_cache[key]
             try:
                 result = self._runner(list(argv))
                 code, out = result
@@ -595,7 +581,7 @@ class AbilityRegistry:
                 self._probe_cache.pop(
                     next(iter(self._probe_cache)), None)
             self._probe_cache[key] = (code, out[:65536])
-        return self._probe_cache[key]
+            return self._probe_cache[key]
 
     def _verify_external(self, ability: Ability, path: str):
         """(version, verified, why_not). A same-named binary on

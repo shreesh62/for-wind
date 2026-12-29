@@ -430,7 +430,18 @@ def _messages_contain_secret(messages, tools=None) -> bool:
 
                 def _transforms(value):
                     yield "".join(value.split())
-                    yield _re.sub(r"\s*([\-/_.])\s*", r"\1",
+                    # Spaces/tabs only around punctuation: a
+                    # newline is a structural boundary (screen
+                    # element lists), and collapsing it glued
+                    # "- button: Accept all cookies" onto the
+                    # next "- textbox: Search" line, fabricating
+                    # a "cookies-textbox:" credential assignment
+                    # that upgraded every cookie-banner replan
+                    # to secret and left no eligible model
+                    # (prod3-c live). A spelled-out secret on
+                    # one line still collapses; a key shape
+                    # split across lines is caught despaced.
+                    yield _re.sub(r"[ \t]*([\-/_.])[ \t]*", r"\1",
                                   value)
                     yield _re.sub(
                         r"(?<![A-Za-z0-9])([A-Za-z0-9])"
@@ -438,7 +449,7 @@ def _messages_contain_secret(messages, tools=None) -> bool:
                         r"(?=[A-Za-z0-9](?![A-Za-z0-9]))",
                         _collapse, value)
                     yield _re.sub(r"(?<=\w)\.(?=\w)", "", value)
-                    yield _re.sub(r"[.\s]+(?=-)|(?<=-)[.\s]+",
+                    yield _re.sub(r"[. \t]+(?=-)|(?<=-)[. \t]+",
                                   "", value)
                     run = []
                     for token in value.split():

@@ -2483,10 +2483,14 @@ class SimulatedCapCutSurface(CapCutSurfaceAdapter):
                  "-c:v", "libx264", "-pix_fmt", "yuv420p",
                  "-r", str(self.fps), "-c:a", "aac",
                  str(target)]
-        proc = subprocess.run(
-            argv, capture_output=True, text=True,
-            encoding="utf-8", errors="replace", timeout=180,
-            env=ffmpeg_env())
+        from friday.bounded_subprocess import run_bounded
+        proc = run_bounded(
+            argv, timeout_s=180, max_stdout_chars=262144,
+            max_stderr_chars=262144, stderr_tail=True,
+            env=ffmpeg_env(), eof_grace_s=0.1)
+        if proc.timed_out:
+            raise MotorRefusal(
+                "simulated export ffmpeg timed out")
         if proc.returncode != 0:
             raise MotorRefusal(
                 "simulated export ffmpeg failed: "

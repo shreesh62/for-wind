@@ -164,14 +164,15 @@ def _windows_backend(title: str, body: str, app_id: str,
     try:
         # Script via stdin, not argv: notification text
         # (even base64) must not sit in the process list.
-        proc = subprocess.run(
+        from friday.bounded_subprocess import run_bounded
+        proc = run_bounded(
             ["powershell.exe", "-NoProfile", "-NonInteractive",
              "-ExecutionPolicy", "Bypass", "-Command", "-"],
-            input=script, capture_output=True, text=True,
-            encoding="utf-8", errors="replace",
-            timeout=timeout_s)
-    except subprocess.TimeoutExpired:
-        return False, "toast subprocess timed out"
+            input_text=script, timeout_s=timeout_s,
+            max_stdout_chars=65536, max_stderr_chars=65536,
+            stderr_tail=True, eof_grace_s=0.1)
+        if proc.timed_out:
+            return False, "toast subprocess timed out"
     except OSError as exc:
         from friday.exc_note import exc_note
         return False, ("toast subprocess unavailable: "

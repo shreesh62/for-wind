@@ -1969,21 +1969,11 @@ class PanelState:
         # (from the pre-first base) silently drops the first
         # update while both report success.
         self._profile_lock = threading.RLock()
-        # Merge-on-save baseline (crazy210): settings/toggles
-        # as this instance last saw them on disk, so a stale
-        # instance's whole-profile save keeps keys another
-        # instance changed instead of clobbering them.
-        self._settings_baseline = dict(
-            self.profile.settings or {})
-        self._toggles_baseline = dict(
-            self.profile.toggle_levels or {})
-        # Identity-field baseline (crazy230): assistant/
-        # wake/language merge like settings; user_name
-        # stays explicit rename, never merged.
-        self._identity_baseline = {
-            fname: getattr(self.profile, fname, "")
-            for fname in ("assistant_name", "wake_phrase",
-                          "language")}
+        # Merge-on-save baselines (crazy210/230, prod3-a):
+        # profile state as this instance last saw it on disk,
+        # so a stale instance's whole-profile save keeps what
+        # another instance changed instead of clobbering it.
+        self._refresh_profile_baselines()
         self._executing_tasks: set = set()
         self._executing_lock = threading.Lock()
         # Short-TTL discovery caches for polled endpoints
@@ -2771,22 +2761,52 @@ class PanelState:
             pass
         self.close_errors = []
         seen = set()
-        stack = list(vars(self).values())
+        # Bounded to the documented depth (prod3-a): direct
+        # stores plus one nesting level. The unbounded walk
+        # traversed the whole reachable object graph (4840
+        # "unwalkable" locks/functions/contextvars recorded as
+        # close errors on a healthy panel, so close_errors
+        # meant nothing) and could close SQLite handles this
+        # panel does not own but merely references.
+        stack = [(obj, 0) for obj in vars(self).values()]
         while stack:
-            obj = stack.pop()
+            obj, depth = stack.pop()
             if id(obj) in seen or isinstance(
-                    obj, (str, bytes, int, float, bool, list,
-                          dict, tuple, set, Path)):
+                    obj, (str, bytes, int, float, bool, Path)):
                 continue
             seen.add(id(obj))
+            if isinstance(obj, (list, tuple, set, frozenset)):
+                if depth < 1:
+                    stack.extend(
+                        (item, depth + 1) for item in obj)
+                continue
+            if isinstance(obj, dict):
+                if depth < 1:
+                    stack.extend(
+                        (item, depth + 1)
+                        for item in obj.values())
+                continue
             if close_store(obj):
                 continue
+            if depth >= 1:
+                continue
             try:
-                stack.extend(vars(obj).values())
+                stack.extend(
+                    (item, depth + 1)
+                    for item in vars(obj).values())
             except Exception as exc:
-                # Unwalkable object may hold an open DB handle
-                # that blocks restart/rename: name it, do not
-                # report a clean close.
+                # A direct panel attribute that cannot be
+                # walked may hold an open DB handle that
+                # blocks restart/rename: name it, do not
+                # report a clean close. Locks/functions/etc.
+                # hold no store in vars by construction.
+                import types as _types
+                if isinstance(obj, _types.ModuleType) or \
+                        callable(obj) or type(obj).__module__ \
+                        in ("threading", "_thread",
+                            "contextvars", "collections",
+                            "queue", "re"):
+                    continue
                 self.close_errors.append(
                     f"{type(obj).__name__}:"
                     f"{type(exc).__name__}")
@@ -5069,16 +5089,51 @@ class PanelState:
         with self._profile_mutation_lock():
             self._save_locked()
 
+    def _refresh_profile_baselines(self) -> None:
+        """Snapshot merge baselines from the live profile.
+
+        Called at construction and after every successful
+        save, so the next save's three-way merge compares
+        against exactly what this instance last persisted.
+        """
+        profile = self.profile
+        self._settings_baseline = dict(profile.settings or {})
+        self._toggles_baseline = dict(
+            profile.toggle_levels or {})
+        # Identity-field baseline (crazy230): assistant/
+        # wake/language merge like settings; user_name
+        # stays explicit rename, never merged.
+        self._identity_baseline = {
+            fname: getattr(profile, fname, "")
+            for fname in ("assistant_name", "wake_phrase",
+                          "language")}
+        # prod3-a: preset, standing rules and onboarded were
+        # outside the merge, so a stale second instance's
+        # unrelated save resurrected a deleted always-allow
+        # rule, reverted the autonomy preset, and could
+        # un-complete onboarding.
+        preset = getattr(profile, "autonomy_preset", "")
+        self._preset_baseline = preset if isinstance(
+            preset, str) else ""
+        rules = getattr(profile, "standing_rules", None)
+        self._rules_baseline = [
+            r.to_dict() for r in rules
+            if hasattr(r, "to_dict")] \
+            if isinstance(rules, list) else []
+        self._onboarded_baseline = (
+            (profile.settings or {}).get("onboarded") is True)
+
     def _merge_disk_profile_locked(self, target_dir) -> None:
-        """Fold another instance's on-disk settings/toggles
+        """Fold another instance's on-disk profile state
         into this save (crazy210 concurrent reload).
 
         A key the disk changed since this instance's
         baseline, and this instance did not change, keeps
         the disk value; a key this instance changed wins;
         deletions by the other instance stick. Assistant/
-        wake/language merge too (crazy230); user_name is
-        not merged: rename stays explicit."""
+        wake/language merge too (crazy230), as do autonomy
+        preset, standing rules and onboarded (prod3-a);
+        user_name is not merged: rename stays explicit."""
         try:
             disk_file = Path(target_dir) / "profile.toml"
             if not disk_file.is_file() or \
@@ -5127,6 +5182,88 @@ class PanelState:
                     local_value == baseline.get(fname) and \
                     isinstance(disk_value, str) and disk_value:
                 setattr(self.profile, fname, disk_value)
+        # Autonomy preset (prod3-a): a stale instance saving
+        # settings reverted another instance's preset switch
+        # (cautious -> balanced) while toggle merge kept the
+        # new toggles, leaving preset and toggles describing
+        # different choices.
+        preset_baseline = getattr(
+            self, "_preset_baseline", None)
+        if isinstance(preset_baseline, str) \
+                and isinstance(disk.autonomy_preset, str) \
+                and disk.autonomy_preset \
+                and disk.autonomy_preset != preset_baseline \
+                and self.profile.autonomy_preset \
+                == preset_baseline:
+            self.profile.autonomy_preset = disk.autonomy_preset
+        # Onboarded (prod3-a): same three-way rule; the
+        # settings loop above deliberately skips the key
+        # because _save_locked stamps it from self.onboarded.
+        onboarded_baseline = getattr(
+            self, "_onboarded_baseline", None)
+        if isinstance(onboarded_baseline, bool):
+            disk_onboarded = (disk.settings or {}).get(
+                "onboarded") is True
+            if disk_onboarded != onboarded_baseline and \
+                    (getattr(self, "onboarded", False) is True) \
+                    == onboarded_baseline:
+                self.onboarded = disk_onboarded
+                self.profile.settings = dict(
+                    self.profile.settings or {})
+                self.profile.settings["onboarded"] = \
+                    disk_onboarded
+        # Standing rules (prod3-a): an always-allow approval
+        # deleted in one instance must never resurrect from a
+        # stale instance's unrelated save. Three-way by rule
+        # id; a disk deletion wins over a local copy/edit of
+        # the same id (permission-safe: re-adding creates a
+        # new id), disk additions/modifications fold in when
+        # this instance did not touch that rule, and local
+        # additions/deletions stand.
+        local_rules = getattr(
+            self.profile, "standing_rules", None)
+        disk_rules = getattr(disk, "standing_rules", None)
+        rules_baseline = getattr(
+            self, "_rules_baseline", None)
+        if isinstance(local_rules, list) and isinstance(
+                disk_rules, list) and isinstance(
+                rules_baseline, list):
+            def _by_id(rules):
+                out = {}
+                for rule in rules:
+                    if hasattr(rule, "to_dict"):
+                        data = rule.to_dict()
+                        rid = data.get("id")
+                        if isinstance(rid, str) and rid:
+                            out[rid] = (rule, data)
+                return out
+            local_by_id = _by_id(local_rules)
+            disk_by_id = _by_id(disk_rules)
+            base_by_id = {
+                d["id"]: d for d in rules_baseline
+                if isinstance(d, dict)
+                and isinstance(d.get("id"), str) and d["id"]}
+            merged = []
+            for rule in local_rules:
+                data = rule.to_dict() if hasattr(
+                    rule, "to_dict") else None
+                rid = data.get("id") if data else None
+                if not isinstance(rid, str) or not rid:
+                    merged.append(rule)  # validate() judges it
+                    continue
+                if rid in base_by_id and rid not in disk_by_id:
+                    continue  # deleted on disk: never resurrect
+                if rid in disk_by_id and rid in base_by_id \
+                        and disk_by_id[rid][1] != base_by_id[rid] \
+                        and data == base_by_id[rid]:
+                    merged.append(disk_by_id[rid][0])
+                else:
+                    merged.append(rule)
+            for rid, (rule, _data) in disk_by_id.items():
+                if rid not in local_by_id \
+                        and rid not in base_by_id:
+                    merged.append(rule)  # added on disk
+            self.profile.standing_rules = merged
 
     def _save_locked(self) -> None:
         # Persist onboarded flag with the profile itself.
@@ -5170,28 +5307,14 @@ class PanelState:
             if self._claims_active(target_dir.name):
                 # Pointer names the folder slug, not the name.
                 self.store.set_active(target_dir.name)
-            self._settings_baseline = dict(
-                self.profile.settings or {})
-            self._toggles_baseline = dict(
-                self.profile.toggle_levels or {})
-            self._identity_baseline = {
-                fname: getattr(self.profile, fname, "")
-                for fname in ("assistant_name",
-                              "wake_phrase", "language")}
+            self._refresh_profile_baselines()
             return
         folder = (target_dir.name if target_dir is not None
                   else self.store.profile_dir(
                       self.profile.user_name or "default").name)
         self.store.save(self.profile,
                         set_active=self._claims_active(folder))
-        self._settings_baseline = dict(
-            self.profile.settings or {})
-        self._toggles_baseline = dict(
-            self.profile.toggle_levels or {})
-        self._identity_baseline = {
-            fname: getattr(self.profile, fname, "")
-            for fname in ("assistant_name", "wake_phrase",
-                          "language")}
+        self._refresh_profile_baselines()
 
     def _profile_mutation_lock(self):
         lock = getattr(self, "_profile_lock", None)

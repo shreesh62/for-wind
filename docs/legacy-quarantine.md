@@ -14,11 +14,11 @@ production wiring.
 
 Entrypoints: main.py, start_jarvis.py, python -m friday.api.server,
 python -m jarvis.api.server, python -m friday.daemon.
-327 production modules (friday/ + jarvis/) **as of 2026-12-29
-(run32-fix re-derivation; friday.process_kill, the shared
-hard-kill tree semantics, landed after the suite26
-count of 326)**:
-312 reachable from production entrypoints, 15
+328 production modules (friday/ + jarvis/) **as of 2026-12-30
+(prod3 re-derivation; friday.bounded_subprocess, the shared
+bounded helper-subprocess semantics, landed after the
+run32-fix count of 327)**:
+313 reachable from production entrypoints, 15
 explicit CLI/packaging-only (benchmarks including
 first-action latency, shell validation,
 overlay/motor evidence harnesses), **zero

@@ -251,7 +251,11 @@ class ChromeBridge:
                 profile_label=DEDICATED_LABEL,
                 is_dedicated_fallback=True)
             return self.session
-        proc = subprocess.Popen(plan["args"])  # noqa: S603 list argv
+        from friday.bounded_subprocess import scrubbed_env
+        proc = subprocess.Popen(  # noqa: S603 list argv
+            plan["args"], stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            env=scrubbed_env())
         self._chrome_proc = proc
         # Bounded poll (dom15): same 50 attempts / 0.2s interval
         # / 9.8s worst case as the hand loop it replaces; the
