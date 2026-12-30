@@ -55,40 +55,68 @@ jobs:
           Get-Content windows-deps.log -Tail 20
           Write-Host "windows-native deps exit: $code"
           exit 0
+      # Probe steps capture and re-exit the probe's own exit
+      # code (run50): "probe > json; cat json" let a failing
+      # probe read green behind cat's success, and merging
+      # stderr into the JSON artifact corrupted the report
+      # exactly when it failed. Stdout is the JSON report,
+      # stderr its own log, exit code is the probe's.
       - name: Windows host probe
-        run: >
-          python scripts/windows_runner_probe.py
-          > windows-probe.json; cat windows-probe.json
         shell: pwsh
+        run: |
+          python scripts/windows_runner_probe.py `
+            > windows-probe.json 2> windows-probe.err.log
+          $code = $LASTEXITCODE
+          Get-Content windows-probe.json
+          Get-Content windows-probe.err.log
+          exit $code
       - name: Panel boot probe (voice off)
-        run: >
-          python scripts/windows_panel_boot_probe.py
-          > panel-boot.json; cat panel-boot.json
         shell: pwsh
+        run: |
+          python scripts/windows_panel_boot_probe.py `
+            > panel-boot.json 2> panel-boot.err.log
+          $code = $LASTEXITCODE
+          Get-Content panel-boot.json
+          Get-Content panel-boot.err.log
+          exit $code
       - name: Install pinned agent-desktop substrate
         shell: pwsh
         run: |
-          npm install -g agent-desktop@1.4.1
-          agent-desktop version
+          # Pinned installer, not npm -g (run50): it verifies
+          # the tarball sha512 and exe sha256 against the
+          # vendor manifest, runs no install scripts, and
+          # places the real exe where find_binary looks --
+          # no npm .cmd shim for the drill/client lanes to
+          # disagree about spawning.
+          python scripts/install_agent_desktop.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python scripts/install_agent_desktop.py --check
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & .\vendor\agent-desktop\agent-desktop-win32-x64.exe version
+          exit $LASTEXITCODE
       - name: Substrate trial behind executor_core
         shell: pwsh
         env:
           JARVIS_REQUIRE_AGENT_DESKTOP: "1"
         run: |
           python scripts/windows_substrate_trial.py `
-            > substrate-trial.json 2>&1
+            > substrate-trial.json 2> substrate-trial.err.log
           $code = $LASTEXITCODE
           Get-Content substrate-trial.json
+          Get-Content substrate-trial.err.log
           exit $code
       - name: Compile all
         run: python -m compileall -q friday jarvis scripts main.py start_jarvis.py
       - name: Installer dry-run
         run: python scripts/build_installer.py --dry-run
       - name: Collect tests
-        run: >
-          python -m pytest --collect-only -q
-          > collect.log 2>&1; tail -5 collect.log
         shell: pwsh
+        run: |
+          python -m pytest --collect-only -q `
+            > collect.log 2>&1
+          $code = $LASTEXITCODE
+          Get-Content collect.log -Tail 5
+          exit $code
       - name: Upload probe artifacts
         if: always()
         uses: actions/upload-artifact@v4
@@ -96,8 +124,11 @@ jobs:
           name: windows-probe
           path: |
             windows-probe.json
+            windows-probe.err.log
             panel-boot.json
+            panel-boot.err.log
             substrate-trial.json
+            substrate-trial.err.log
             windows-deps.log
             collect.log
           if-no-files-found: ignore
