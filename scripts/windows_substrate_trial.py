@@ -33,6 +33,19 @@ the trial when that lane is missing or wrong-version, and
 forces the CLI drill onto agent-desktop (never a Cua or
 builtin-only substitute).
 
+Report coherence (run50): ``ok``/``trial_ok``/
+``substrate_status``/exit code are the overall verdict and
+always agree; ``failure_reasons`` names the failed lanes
+(codes only) and is non-empty exactly when not ok;
+``limitations`` names what an ok trial did not prove; the
+desktop-snapshot evidence verdict is ``desktop_verdict``,
+scoped by name, never a bare ``verdict.ok`` beside a
+failed trial.  The drill spawns through the production
+bounded lane (batch-shim, scrubbed-env, capped output),
+the same semantics as the client lane, and default
+discovery is the absolute-PATH resolver, never cwd-first
+``shutil.which``.
+
 Run7 (real Windows, 1.4.1) proved the client lane
 (list-windows -> snapshot -i --compact --window-id <id>,
 21 elements) while this drill false-failed: it snapshotted
@@ -56,7 +69,6 @@ import argparse
 import json
 import os
 import re
-import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -130,22 +142,81 @@ def discover(which=None, environ=None) -> dict:
     An env override must name the expected binary (basename
     fence) -- it may relocate agent-desktop, never point the
     trial at an arbitrary program.  A rejected override does
-    not silently fall back to PATH."""
-    which = which or shutil.which
+    not silently fall back to PATH.
+
+    Default discovery is the production resolver, not
+    ``shutil.which``: which searches cwd first on Windows,
+    so a planted ``agent-desktop.exe`` in the probe's cwd
+    would be the substrate trialled (and then run), and its
+    PATHEXT spelling need not be the on-disk name.  The
+    resolver searches absolute PATH entries only, skips cwd
+    and UNC entries, and returns on-disk case (run50).  An
+    injected ``which`` (fakes) keeps its own semantics."""
     environ = os.environ if environ is None else environ
     found = {}
     for cli, env_name in _ENV_OVERRIDES.items():
         override = environ.get(env_name)
         if override:
             base = Path(str(override)).name.lower()
-            if base in (cli, cli + ".exe") and \
+            if base in (cli, cli + ".exe", cli + ".cmd") and \
                     "\n" not in str(override):
                 found[cli] = str(override)
             else:
                 found[cli] = None
             continue
-        found[cli] = which(cli) or which(cli + ".exe")
+        if which is not None:
+            found[cli] = which(cli) or which(cli + ".exe")
+            continue
+        try:
+            from friday.bounded_subprocess import (
+                resolve_executable)
+            # A caller environ naming no PATH at all is a
+            # flags dict, not a PATH statement: inherit the
+            # operator PATH rather than searching defpath.
+            env = environ if any(
+                isinstance(k, str) and k.upper() == "PATH"
+                for k in environ) else os.environ
+            found[cli] = resolve_executable(cli, env=env)
+        except Exception:  # noqa: BLE001 - undiscovered
+            found[cli] = None
     return found
+
+
+def _bounded_runner(argv, shell=False, capture_output=True,
+                    text=True, errors="replace", timeout=15):
+    """Default CLI runner: the production bounded lane.
+
+    The drill previously spawned the CLI with raw
+    ``subprocess.run(capture_output=True)`` while the client
+    lane used ``run_bounded`` -- so the two lanes disagreed
+    about the same binary (run50): an npm ``.cmd`` shim is
+    not CreateProcess-able directly and spawn-failed the
+    drill while the client lane ran it through cmd.exe;
+    output was buffered unbounded before the cap check;
+    and the child inherited the full probe environment.
+    ``run_bounded`` is the one semantics: absolute-PATH /
+    explicit-path resolution, batch shims via cmd.exe with
+    unsafe-argument refusal, scrubbed env, capped streaming
+    readers, tree kill on timeout/overflow.  Timeout maps
+    to ``TimeoutExpired`` so ``_run`` records TIMEOUT, and
+    spawn failure stays an ``OSError`` (SPAWN_FAILED)."""
+    if shell:
+        raise ValueError("substrate trial never uses a shell")
+    from types import SimpleNamespace
+
+    from friday.bounded_subprocess import run_bounded
+    result = run_bounded(
+        list(argv), timeout_s=timeout,
+        max_stdout_chars=MAX_OUTPUT_CHARS + 1,
+        max_stderr_chars=65536,
+        overflow_kill_chars=MAX_OUTPUT_CHARS + 1,
+        eof_grace_s=0.1)
+    if result.timed_out:
+        raise subprocess.TimeoutExpired(argv, timeout)
+    return SimpleNamespace(
+        returncode=result.returncode
+        if result.returncode is not None else -1,
+        stdout=result.stdout, stderr=result.stderr)
 
 
 def _run(argv, timeout, runner):
@@ -711,6 +782,96 @@ def _agent_desktop_lane(platform, binary=None, runner=None,
         return {"ok": False, "error": type(exc).__name__}
 
 
+def _safe_code(value) -> str:
+    """A report-safe failure code suffix, or ``""``.
+
+    Snapshot/ref/error codes are already typed tokens in
+    the lanes; anything else (free text, paths, titles)
+    never reaches the report through a reason string."""
+    if isinstance(value, str) and re.fullmatch(
+            r"[A-Za-z][A-Za-z0-9_]{0,63}", value):
+        return ":" + value
+    return ""
+
+
+def _failure_reasons(result, platform, require_cli=False,
+                     require_ad=False, cli_choice="auto"):
+    """Named lanes that failed, derived from the observation.
+
+    Run50's probe printed ``substrate_status=windows_failed``
+    and ``trial_ok=false`` beside a nested desktop-evidence
+    ``verdict.ok=true`` with nothing naming which lane
+    failed -- truthful exit, unreadable report.  Reasons are
+    derived here from the same strict fields the verdict
+    judges: non-empty exactly when the trial is not ok
+    (enforced by the caller), codes only, no titles/paths.
+    A CLI absent without a requirement is a limitation of
+    an otherwise-ok builtin trial, not a failure reason."""
+    if platform != "win32":
+        return ["not_windows"]
+    reasons = []
+    if result.get("plan_ok") is not True:
+        reasons.append("plan_invalid")
+    if result.get("verdict_ok") is not True:
+        reasons.append("desktop_snapshot_unconfirmed"
+                       + _safe_code(
+                           result.get("desktop_error")))
+    substrate = result.get("substrate")
+    substrate = substrate if isinstance(substrate, dict) \
+        else {}
+    for name in ("uiautomation", "pywinauto"):
+        lane = substrate.get(name)
+        if not isinstance(lane, dict) \
+                or lane.get("imported") is not True:
+            reasons.append(f"{name}_import_failed")
+    children = result.get("desktop_children")
+    if isinstance(children, bool) \
+            or not isinstance(children, int) or children < 0:
+        if "desktop_error" not in result:
+            reasons.append("desktop_children_unobserved")
+    elif children > 10000:  # executor_core MAX_SNAPSHOT_REFS
+        reasons.append("desktop_children_out_of_range")
+    cli = result.get("cli")
+    cli = cli if isinstance(cli, dict) else {}
+    if cli_choice == "none":
+        if require_cli or require_ad:
+            reasons.append("cli_disabled_but_required")
+    elif cli.get("discovered") is not True:
+        if require_cli or require_ad:
+            name = cli.get("name")
+            name = name.replace("-", "_") if isinstance(
+                name, str) and re.fullmatch(
+                r"[a-z][a-z0-9-]{0,63}", name) else "cli"
+            reasons.append(f"{name}_not_discovered")
+    elif result.get("cli_ok") is not True:
+        if cli.get("version_ok") is not True:
+            reasons.append("cli_version_failed" + _safe_code(
+                cli.get("snapshot_code")))
+        if cli.get("snapshot_ok") is not True:
+            reasons.append("cli_snapshot_failed" + _safe_code(
+                cli.get("snapshot_code")))
+        if cli.get("ref_read_ok") is not True:
+            reasons.append("cli_ref_read_failed" + _safe_code(
+                cli.get("ref_read_code")
+                or cli.get("snapshot_code")))
+        if cli.get("stale_refused") is not True:
+            reasons.append(
+                "cli_stale_refusal_failed" + _safe_code(
+                    cli.get("stale_code")
+                    or cli.get("bare_code")))
+        if cli.get("ambiguous_refused") is not True:
+            reasons.append("cli_ambiguous_fence_failed")
+    if require_ad:
+        lane = result.get("agent_desktop")
+        lane = lane if isinstance(lane, dict) else {}
+        if lane.get("ok") is not True:
+            reasons.append(
+                "agent_desktop_client_failed" + _safe_code(
+                    lane.get("snapshot_error")
+                    or lane.get("error")))
+    return reasons
+
+
 def build_result(platform, runner=None, which=None,
                  cli_choice="auto", app="", window_id="",
                  pid=None, timeout=15, require_cli=False,
@@ -720,7 +881,7 @@ def build_result(platform, runner=None, which=None,
         EvidenceVerdict, validate_plan)
     from friday.human.routines import RoutineStep
     runner_injected = runner is not None
-    runner = runner or subprocess.run
+    runner = runner or _bounded_runner
     env = os.environ if environ is None else environ
     require_ad = env.get(
         "JARVIS_REQUIRE_AGENT_DESKTOP") == "1"
@@ -814,7 +975,37 @@ def build_result(platform, runner=None, which=None,
         if require_cli or require_ad:
             result["substrate_status"] = "windows_failed"
             ok = False
+    # Report coherence (run50): the nested evidence verdict
+    # judges only the desktop snapshot, so it is named for
+    # that scope -- never a bare ``verdict.ok`` beside a
+    # failed trial -- and the overall fields agree with
+    # each other: ok == trial_ok, failure_reasons non-empty
+    # exactly when not ok, limitations naming what an ok
+    # trial did not prove.
+    reasons = _failure_reasons(
+        result, platform, require_cli=require_cli,
+        require_ad=require_ad, cli_choice=cli_choice)
+    if reasons:
+        ok = False
+        if platform == "win32":
+            result["substrate_status"] = "windows_failed"
+    elif not ok:
+        reasons = ["substrate_trial_failed"]
     result["trial_ok"] = bool(ok)
+    result["ok"] = bool(ok)
+    result["failure_reasons"] = reasons
+    limitations = []
+    if ok and result.get("cli_status") == "unavailable":
+        limitations.append("cli_unavailable_builtin_lane_only")
+    if ok and result.get("cli_status") == "disabled":
+        limitations.append("cli_disabled_builtin_lane_only")
+    cli = result.get("cli") or {}
+    if ok and isinstance(cli, dict) \
+            and cli.get("snapshot_complete") is False:
+        limitations.append("snapshot_incomplete")
+    result["limitations"] = limitations
+    result["desktop_verdict_ok"] = result.pop("verdict_ok")
+    result["desktop_verdict"] = result.pop("verdict")
     return result
 
 

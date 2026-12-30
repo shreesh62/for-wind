@@ -326,7 +326,37 @@ _OTHER_PREF_TRIGGERS = (
     "dislikes", "prefers")
 
 
+# Hash-keyed memo for the preference frame parsers
+# (run50-fix-a): recall runs both over every candidate
+# fact on every memory question although fact text is
+# unchanged between commands.  Pure functions of text;
+# hash keys retain no raw fact, bound clears whole.
+_PREF_PARSE_CACHE = {}
+_PREF_PARSE_CACHE_LOCK = threading.Lock()
+
+
+def _pref_parse_memo(kind, text, compute):
+    if isinstance(text, str) and len(text) <= 2000:
+        import hashlib
+        key = (kind, hashlib.sha256(
+            text.encode("utf-8", "surrogatepass")).digest())
+        with _PREF_PARSE_CACHE_LOCK:
+            if key in _PREF_PARSE_CACHE:
+                return _PREF_PARSE_CACHE[key]
+        result = compute(text)
+        with _PREF_PARSE_CACHE_LOCK:
+            if len(_PREF_PARSE_CACHE) >= 8192:
+                _PREF_PARSE_CACHE.clear()
+            _PREF_PARSE_CACHE[key] = result
+        return result
+    return compute(text)
+
+
 def _pref_parse(text):
+    return _pref_parse_memo("pref", text, _pref_parse_compute)
+
+
+def _pref_parse_compute(text):
     """(object, polarity, strength) for a preference fact.
 
     Polarity is like/dislike/occasional; strength words are
@@ -426,6 +456,11 @@ def _pref_parse(text):
 
 
 def _other_pref_parse(text):
+    return _pref_parse_memo(
+        "other", text, _other_pref_parse_compute)
+
+
+def _other_pref_parse_compute(text):
     """(owner, object, polarity) for another person's
     preference, else None.  Attribution is part of the fact:
     a sister's/mom's/Rahul's like is never the user's, and
@@ -14798,6 +14833,24 @@ def model_classifier(router_adapter) -> Callable:
     def classify(text: str) -> Optional[dict]:
         if not isinstance(text, str) or not text.strip():
             return None
+        # Deterministic action evidence beats a model guess
+        # (live 2026-12-30 prod7-c: "brave kholo aur ...
+        # search karo" classified "answer"). The model is
+        # still consulted (strict-JSON/mutating-intent
+        # contract), but an "answer" suggestion for an
+        # imperative open/search/write compound with no
+        # question shape is corrected to operator_task.
+        _low = text.strip().lower()
+        _action_compound = (
+            not _low.endswith("?") and not re.search(
+                r"\b(why|kyun|kyu|kaise|kasa|kashi|how)\b",
+                _low) and bool(re.search(
+                    r"\b(?:kholo|ughad|ughda|open|launch)\b"
+                    r"[^.!?]{0,80}\b(?:aur|ani|and)\b"
+                    r"[^.!?]{0,80}\b(?:search|shodha|shodh|"
+                    r"khojo|likho|liha|write|type|save)\b"
+                    r"|\b(?:search|shodha|khojo)\s+"
+                    r"(?:karo|kara|kar)\b", _low)))
         from friday.conversation.answers import (
             contains_personal_content, is_personal_question)
         sensitivity = (
@@ -14826,5 +14879,7 @@ def model_classifier(router_adapter) -> Callable:
                 or data.get("intent") \
                 not in _MODEL_CLASSIFIER_INTENTS:
             return None
+        if _action_compound and data["intent"] == "answer":
+            return {"intent": "operator_task"}
         return data
     return classify

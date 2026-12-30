@@ -297,6 +297,16 @@ _POLLUTED_TEXT_RE = re.compile(
     # the same without commas. Quoted dictation exempt.
     r",\s*(?:hold\s+on|correction|ek\s+minute|"
     r"one\s+minute)\b|\bwait\s+no\b|"
+    # Correction interjections before a repeated imperative
+    # (prod7-b): "hello nah/matlab/arre/ruko/thamba/wait
+    # type bye" and "hello, nope/na, type bye" typed the
+    # superseded reading plus the marker. A trailing marker
+    # with no repeated verb ("type hello nah") is dictation
+    # and stays; quoted dictation is exempt at call sites.
+    r"\b(?:nah|nope|na|matlab|arre|arey|arrey|ruko|ruk|"
+    r"thamba|thamb|wait)\s+(?:type|open|click|search|"
+    r"write|kholo|ughad)\b|"
+    r",\s*(?:nope|nah|na|matlab|arre|arey|ruko|thamba)\b|"
     r"\bi\s+mean\b|"
     r"\b(?:ruko|thamba)\s+\w+\s+"
     r"(?:type|kholo|ughad|search|karo|kara)\b|"
@@ -351,6 +361,10 @@ _QUERY_POLLUTED_RE = re.compile(
     r",\s*(?:ruko|ruk|thamba|thamb|wait)\b|"
     r",\s*(?:hold\s+on|correction|ek\s+minute|"
     r"one\s+minute)\b|\bwait\s+no\b|"
+    # Correction interjection inside the query (prod7-b):
+    # "cats nah search dogs" searched the whole correction.
+    r"\b(?:nah|nope|matlab|arre|arey|ruko|thamba)\s+"
+    r"(?:search|type|open|click)\b|"
     # Correction/exclusion swallowed as query (prod2-b):
     # "cats nahi dogs" supersedes cats, "cats but not
     # dogs" excludes dogs; searching either verbatim is a
@@ -382,6 +396,12 @@ _TARGET_FUNCTION_RE = re.compile(
     # "no calculator" beside notepad.
     r"^(?:no|not)\s+\w|"
     r"\b(?:nako|nahi|nahin|mat|never|actually|tum|kya|"
+    # Repeat adverbs swallowed as identity (prod7-b):
+    # "open it again" / "chrome phir se kholo" (second
+    # open target "se") / "क्रोम पुन्हा उघडा" -> "chrome
+    # dubara" opened invented apps. A named target with
+    # no repeat marker stays planned.
+    r"again|dubara|dobara|punha|phir|"
     r"sakte|sakta|sakti|kholna|chahiye|kholo|ughad|dabao|"
     # Hold-on correction swallowed into the target
     # (prod3-b): "open notepad, wait calculator" opened an
@@ -559,7 +579,11 @@ _CONTENTLESS = _PLACEHOLDER | frozenset((
     "the", "a", "an", "app", "the app", "application",
     "the application", "folder", "the folder", "page",
     "the page", "website", "the website", "icon",
-    "the icon"))
+    "the icon",
+    # Repeat-only targets (prod7-b): "phir se kholo" /
+    # "पुन्हा उघडा" name a prior referent, no identity.
+    "se", "again", "phir se", "it again", "dubara",
+    "dobara"))
 # Identity reference as content (prod6-b): "type my name"
 # typed the reference, "search my email" searched it; the
 # value lives in memory/screen, not the goal. Exact shape
@@ -569,7 +593,13 @@ _IDENTITY_CONTENT_RE = re.compile(
     r"^(?:my|his|her|your|mera|meri|mere|majha|majhi|"
     r"majhe|tyacha|ticha|the)\s+(?:name|naam|nav|address|"
     r"pata|email|phone(?:\s+number)?|number|password|"
-    r"details)$", re.IGNORECASE)
+    # Identity nouns (prod7-b): "type my username" /
+    # "mera username type karo" / "type the code" typed
+    # the reference; the value lives in memory/screen.
+    # Longer dictation ("my username is shreesh", "the
+    # code is 1234") carries a value and stays.
+    r"username|user\s+name|code|otp|pin|"
+    r"account(?:\s+number)?|details)$", re.IGNORECASE)
 # "write hello in notepad" / "notepad mein hello likho":
 # the locative names the surface. A plan that only types
 # (wherever focus is) or types the locative itself never
@@ -852,7 +882,18 @@ def _polluted_step_reason(goal: str, steps,
                     and _GENERIC_CLICK_RE.match(target))
                 or (not target.startswith(
                     ("http://", "https://"))
-                    and _TARGET_FUNCTION_RE.search(target))):
+                    and _TARGET_FUNCTION_RE.search(target))
+                # Possessive generic target (prod7-b):
+                # "माझी फाइल उघडा" opened "majhi file",
+                # "open my file" likewise names no file.
+                # A named surface ("my documents", "my
+                # file manager") is not this shape.
+                or re.fullmatch(
+                    r"(?:my|mera|meri|mere|majha|majhi|"
+                    r"majhe|tyacha|ticha|his|her|your)\s+"
+                    r"(?:file|folder|document|page|app|"
+                    r"application|website|photo|video)",
+                    target)):
             return (f"ambiguous {action} target {target!r} "
                     "has no identity; not acting on a guess")
         if action == "open" and target.startswith(
@@ -900,8 +941,10 @@ def _polluted_step_reason(goal: str, steps,
         # browser than the one the goal named is the wrong
         # surface (profile/logins differ); decline whole.
         # The last explicit mention wins (corrections).
-        if action == "open" and target in (
-                "chrome", "brave", "firefox", "edge"):
+        if action == "open" and (target in (
+                "chrome", "brave", "firefox", "edge")
+                or target.startswith(
+                    ("http://", "https://", "www."))):
             _named = re.findall(
                 r"\b(?:open|launch|kholo|ughad|ughda|use|in|"
                 r"mein|madhe|actually|instead)\s+"
@@ -933,12 +976,33 @@ def _polluted_step_reason(goal: str, steps,
                 r"\b(?:actually|instead|no wait|nahi|"
                 r"nahin|nako)\b", goal_text) else set(_named)
             if target in _negated or (
-                    _named and target not in _allowed):
+                    _named and target in (
+                        "chrome", "brave", "firefox", "edge")
+                    and target not in _allowed):
                 return (f"plan opens {target} but the goal "
                         + (f"named {_named[-1]}"
                            if _named else
                            "excluded that browser")
                         + "; not acting on the wrong browser")
+            # URL open bypass (live 2026-12-30 prod7-c):
+            # goal said "in firefox, not chrome", model
+            # opened a google.com/search URL directly --
+            # that lands in the default browser, not the
+            # named vehicle, and the browser-name gate
+            # never fired. A URL open is only the named
+            # browser's work when an earlier step opened
+            # that browser.
+            if _named and target.startswith(
+                    ("http://", "https://", "www.")) and not any(
+                    str(getattr(s, "action", "") or "")
+                    == "open"
+                    and str(getattr(s, "target", "") or "")
+                    .strip().lower() in _allowed
+                    for s in steps[:_index]):
+                return (f"plan opens a URL without opening "
+                        f"{_named[-1]}, the browser the goal "
+                        "named; not acting on the wrong "
+                        "browser")
         # Unasked consequential step / wrong destination
         # (prod6-c probe: a search+save plan that also
         # deleted a file, clicked Send, or wrote other.md
@@ -946,6 +1010,19 @@ def _polluted_step_reason(goal: str, steps,
         # A delete/send/pay/post step needs that category
         # named in the goal itself; prohibition handling
         # upstream only fires when the goal says "do not".
+        # The category vocabulary must cover every spelling
+        # the lanes themselves accept, in both scripts
+        # (suite43: the delete lane plans recycle-bin /
+        # dustbin / kachra destinations and Devanagari
+        # hatao/kadhun, but this gate recognised none of
+        # them and declined the whole legitimate plan).
+        # Disposal-destination nouns name the delete
+        # category just as "trash" already did; bare "bin"
+        # is ambiguous (storage bin), so it counts only in
+        # a disposal construction. No permanent-delete
+        # vocabulary is added (shred and friends): those
+        # goals decline upstream and never become a
+        # recycle step here.
         _consequential = None
         if action in ("delete_file", "delete", "remove_file",
                       "trash_file") or (
@@ -955,7 +1032,12 @@ def _polluted_step_reason(goal: str, steps,
             _consequential = (
                 "delete", r"\b(?:delete|remove|erase|trash|"
                 r"uninstall|wipe|clear|clean|empty|dedupe|"
-                r"duplicate|hata\w*|mita\w*|kadhun)\b")
+                r"duplicate|hata\w*|mita\w*|kadhun|"
+                r"recycle\s+bin|dustbin|kachr\w*|"
+                r"kachara(?:\s+peti)?|kudedaan|koodedaan|"
+                r"kudadaan|koodadaan)\b"
+                r"|\b(?:in|into|to)\s+(?:the\s+)?bin\b"
+                r"|\bbin\s+(?:me|mein|madhe|madhye|la|ko)\b")
         elif action in ("send", "send_message", "email") or (
                 action == "click" and re.match(
                     r"send\b", target)):
@@ -963,7 +1045,7 @@ def _polluted_step_reason(goal: str, steps,
                 "communicate", r"\b(?:send|message|email|"
                 r"mail|reply|dm|text|whatsapp|telegram|"
                 r"compose|draft|tell|say|bol\w*|bhej\w*|"
-                r"pathav\w*)\b")
+                r"pathav\w*|pathva)\b")
         elif action == "click" and re.match(
                 r"(?:buy|checkout|pay|order|subscribe|"
                 r"place order)\b", target):
@@ -976,7 +1058,14 @@ def _polluted_step_reason(goal: str, steps,
                 "post", r"\b(?:post|share|publish|submit|"
                 r"comment)\b")
         if _consequential and not re.search(
-                _consequential[1], goal_text):
+                _consequential[1], goal_text) and not re.search(
+                # Judge the same normalised clause the file
+                # lanes judge: Devanagari function vocabulary
+                # (hatao/kadhun/kachra/dustbin, bhej/pathav)
+                # names the category exactly as its roman
+                # spelling does (suite43).
+                _consequential[1],
+                _devanagari_file_text(goal_text).lower()):
             return (f"plan has an unasked {_consequential[0]} "
                     f"step ({action} {target!r}) the goal "
                     "never named; not acting on it")
@@ -1068,8 +1157,16 @@ def _polluted_step_reason(goal: str, steps,
                         == "read"
                         for s in steps[:_index]) \
                     and re.search(
+                        # compare/check/verify goals are
+                        # read-then-write too (live
+                        # 2026-12-30 prod7-c: "compare two
+                        # ways... save the safer steps"
+                        # accepted a body invented before
+                        # the read, one method only).
                         r"\b(?:search|look up|find|read|"
-                        r"research|shodha|shodh|khojo|"
+                        r"research|compare|check|verify|"
+                        r"investigate|explore|browse|"
+                        r"shodha|shodh|khojo|"
                         r"search karo)\b|शोधा|खोजो|ढूंढो",
                         goal_text):
                 return ("file content was invented before "

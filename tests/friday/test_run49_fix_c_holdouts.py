@@ -229,8 +229,20 @@ def test_interprocess_lock_fd_cache_and_thread_serialise(tmp_path):
                 pass
     finally:
         os.open = real_open
-    # Sidecar opened once, then served from the fd cache.
-    assert len(opens) == 1
+    # POSIX: sidecar opened once, then served from the fd
+    # cache.  Windows: no cache (run50-fix-b2) -- a cached
+    # fd denies delete sharing and kept the sidecar
+    # undeletable between acquisitions (WinError 32 at
+    # teardown/replacement), so each acquisition opens
+    # and closes its own fd.
+    assert len(opens) == (5 if os.name == "nt" else 1)
+    # Either way the sidecar is deletable once no lock is
+    # held, and the next acquisition recreates it.
+    atomic_io.close_cached_locks()
+    (tmp_path / "state.json.lock").unlink()
+    with interprocess_lock(target, timeout_s=2):
+        pass
+    assert (tmp_path / "state.json.lock").is_file()
 
     # Threads of this process still serialise even though
     # they share the cached fd (flock alone would not).

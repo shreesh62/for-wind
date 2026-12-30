@@ -356,11 +356,40 @@ class ProfileStore:
             # Never point the active pointer at a profile that
             # does not exist (next boot boots nobody/wrong one).
             raise ValueError("no such profile to activate")
-        from friday.atomic_io import write_text_atomic
+        from friday.atomic_io import (
+            interprocess_lock, write_text_atomic)
         # Pointer names the folder: a slug-colliding profile
         # lives in its hashed folder, not the shared slug.
+        # Serialised with claim_active: an explicit switch
+        # and a stale save's claim must not interleave.
         folder = self._folder_for_identity(name)
-        write_text_atomic(self.root / ACTIVE_FILE, folder.name)
+        with interprocess_lock(self.root / ACTIVE_FILE):
+            write_text_atomic(
+                self.root / ACTIVE_FILE, folder.name)
+
+    def claim_active(self, folder_name: str) -> bool:
+        """Atomically claim the active pointer for a folder
+        only when it is unset or already points there.
+
+        Saving the booted profile used to check-then-set:
+        a profile switch in another instance landing
+        between the check and the write was silently undone
+        by the unrelated save, and the next restart booted
+        the wrong person (prod7-a). The check and write
+        now hold the same interprocess lock as set_active.
+        Returns whether this folder is the active one."""
+        if not isinstance(folder_name, str) \
+                or not self.exists(folder_name):
+            return False
+        from friday.atomic_io import (
+            interprocess_lock, write_text_atomic)
+        with interprocess_lock(self.root / ACTIVE_FILE):
+            active = self.active_profile()
+            if active is not None and active != folder_name:
+                return False
+            write_text_atomic(
+                self.root / ACTIVE_FILE, folder_name)
+            return True
 
     def list_profiles(self) -> List[str]:
         if not self.root.is_dir():
@@ -397,8 +426,6 @@ class ProfileStore:
                 "invalid profile: " + "; ".join(problems))
         name = profile.user_name or "default"
         path = self.profile_dir(name)
-        claim = make_active if make_active is not None else \
-            self.active_profile() is None
         if self.exists(name) and not overwrite:
             # Slug collision ("A B" vs "a-b"): different person gets
             # a hashed folder instead of merging profiles.
@@ -421,13 +448,24 @@ class ProfileStore:
                 from friday.atomic_io import write_text_atomic
                 write_text_atomic(path / PROFILE_FILE,
                                   dumps_toml(profile.to_dict()))
-                if claim:
+                if make_active is True:
                     self.set_active(path.name)
+                elif make_active is None:
+                    self.claim_active(path.name)
                 return path
             raise FileExistsError(f"profile already exists: {name}")
         path.mkdir(parents=True, exist_ok=True)
         (path / "memory").mkdir(exist_ok=True)
-        self.save(profile, set_active=claim)
+        self.save(profile, set_active=False)
+        folder = self._folder_for_identity(
+            name, for_save=True).name
+        if make_active is True:
+            self.set_active(folder)
+        elif make_active is None:
+            # Fresh-install claim is atomic: two first runs
+            # creating different profiles cannot both steal
+            # the pointer from each other.
+            self.claim_active(folder)
         return path
 
     def save(self, profile: Profile, *,

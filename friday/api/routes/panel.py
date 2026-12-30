@@ -708,6 +708,26 @@ _CONTROL_INTENTS = frozenset(
     ("kill", "kill_reset", "pause", "resume"))
 
 
+def _panel_parse_tz(panel):
+    """Profile timezone for panel-side parses (run50-fix-a).
+
+    The slot check and the routing parse used tz=None while
+    the conversation engine parses with the profile zone, so
+    the parse memo (keyed by tz) missed and every command
+    paid two full parses (~2-7ms each on Linux, several
+    times that on a loaded Windows shard) before any lane
+    ran.  Parsing in the profile zone -- the zone the
+    engine will use for the same text -- makes the three
+    parses one memoised parse; schedule slots also read in
+    the user's zone instead of the default."""
+    try:
+        from friday.conversation.parser import profile_timezone
+        return profile_timezone(getattr(panel, "profile", None))
+    except Exception as exc:
+        _log_swallowed("panel parse timezone", exc)
+        return None
+
+
 def _acquire_command_slot(ctx, panel, text):
     """Bound panel command concurrency by the shared legacy
     command slots: excess work gets an honest busy/409 from
@@ -717,7 +737,8 @@ def _acquire_command_slot(ctx, panel, text):
     for a control bypass.  Only a real True acquires."""
     try:
         from friday.conversation.parser import parse as _parse
-        if _parse(text).intent in _CONTROL_INTENTS:
+        if _parse(text, tz=_panel_parse_tz(panel)).intent \
+                in _CONTROL_INTENTS:
             return None, True
     except Exception as exc:
         _log_swallowed("command slot control parse", exc)
@@ -2870,35 +2891,73 @@ class PanelState:
                 stack.extend((item, depth) for item in obj)
                 continue
             if isinstance(obj, dict):
+                # Keys too: a store used as a mapping key
+                # is still a held handle.
                 stack.extend(
-                    (item, depth) for item in obj.values())
+                    (item, depth)
+                    for pair in obj.items()
+                    for item in pair)
                 continue
             close_store(obj)
             if depth >= 1:
                 continue
+            # vars() plus __slots__ (run50-fix-b2): a
+            # slots component has no vars() but can still
+            # hold a store, and a mixed class can hold
+            # stores in both places.
+            children = []
+            walkable = False
             try:
+                children.extend(vars(obj).values())
+                walkable = True
+            except TypeError:
+                pass
+            for klass in type(obj).__mro__:
+                slots = klass.__dict__.get("__slots__")
+                if isinstance(slots, str):
+                    slots = (slots,)
+                for slot in slots or ():
+                    if slot in ("__dict__", "__weakref__"):
+                        continue
+                    walkable = True
+                    try:
+                        children.append(getattr(obj, slot))
+                    except AttributeError:
+                        pass
+            if walkable:
                 stack.extend(
-                    (item, depth + 1)
-                    for item in vars(obj).values())
-            except Exception as exc:
-                # A direct panel attribute that cannot be
-                # walked may hold an open DB handle that
-                # blocks restart/rename: name it, do not
-                # report a clean close. Locks/functions/etc.
-                # hold no store in vars by construction.
-                import types as _types
-                if isinstance(obj, _types.ModuleType) or \
-                        callable(obj) or type(obj).__module__ \
-                        in ("threading", "_thread",
-                            "contextvars", "collections",
-                            "queue", "re"):
-                    continue
-                if id(obj) not in errored:
-                    errored.add(id(obj))
-                    self.close_errors.append(
-                        f"{type(obj).__name__}:"
-                        f"{type(exc).__name__}")
+                    (item, depth + 1) for item in children)
                 continue
+            # A direct panel attribute that cannot be
+            # walked may hold an open DB handle that
+            # blocks restart/rename: name it, do not
+            # report a clean close. Locks/functions/etc.
+            # hold no store in vars by construction.
+            import types as _types
+            if isinstance(obj, _types.ModuleType) or \
+                    callable(obj) or type(obj).__module__ \
+                    in ("threading", "_thread",
+                        "contextvars", "collections",
+                        "queue", "re"):
+                continue
+            if id(obj) not in errored:
+                errored.add(id(obj))
+                self.close_errors.append(
+                    f"{type(obj).__name__}:TypeError")
+        # Release idle cached interprocess-lock sidecar
+        # fds too (run50-fix-b2): panel commands cache
+        # them (pending-conversation/active-profile
+        # sidecars), and a surviving handle blocks
+        # deleting/replacing the profile tree on Windows
+        # exactly like an open DB.  Idle-only, so a lock
+        # another live panel is holding is untouched and
+        # its next acquisition simply reopens.
+        try:
+            from friday.atomic_io import close_cached_locks
+            close_cached_locks()
+        except Exception as exc:
+            self.close_errors.append(
+                f"close_cached_locks:{type(exc).__name__}")
 
     def _degraded_notices_view(self) -> list:
         """Boot notices plus leftover corrupt-DB artifacts, so
@@ -5167,17 +5226,6 @@ class PanelState:
         from friday.overlay.wiring import current_task_id
         return current_task_id()
 
-    def _claims_active(self, folder_name: str) -> bool:
-        """Saving the booted profile may claim the active
-        pointer only when it is unset or already points here.
-        After an explicit profile switch (restart pending), an
-        unrelated toggle save must not silently undo the switch."""
-        try:
-            active = self.store.active_profile()
-        except Exception:
-            return False
-        return active is None or active == folder_name
-
     def save(self) -> None:
         # Serialise with profile read-modify-write routes:
         # an unrelated save must not persist a half-applied
@@ -5437,16 +5485,16 @@ class PanelState:
             target_dir.mkdir(parents=True, exist_ok=True)
             write_text_atomic(target_dir / "profile.toml",
                               dumps_toml(self.profile.to_dict()))
-            if self._claims_active(target_dir.name):
-                # Pointer names the folder slug, not the name.
-                self.store.set_active(target_dir.name)
+            # Atomic claim: only when unset or already here,
+            # never undoing a switch from another instance.
+            self.store.claim_active(target_dir.name)
             self._refresh_profile_baselines()
             return
         folder = (target_dir.name if target_dir is not None
                   else self.store.profile_dir(
                       self.profile.user_name or "default").name)
-        self.store.save(self.profile,
-                        set_active=self._claims_active(folder))
+        self.store.save(self.profile, set_active=False)
+        self.store.claim_active(folder)
         self._refresh_profile_baselines()
 
     def _profile_mutation_lock(self):
@@ -7879,8 +7927,57 @@ def build_router(ctx, auth) -> APIRouter:
             wiring=wiring),
             "wiring": wiring}
 
+    def _begin_command_progress(text):
+        """Create the command's one progress card at intake.
+
+        Progress first, before slot-acquire parse / match /
+        memory / routing: the card must exist from the first
+        poll, and first observable progress must not wait on
+        a full parse (suite43: reminder first_progress
+        batch_p95 53ms vs the 50ms budget under shard load,
+        because the slot bound full-parsed the command --
+        ~6ms isolated for a schedule phrasing -- before the
+        card was created in the sync body; every other path
+        parsed in <1ms or memo-hit).  Creation is ~0.03ms,
+        safe on the event loop.  Returns (progress_id,
+        progress_error); a capacity refusal returns "" with
+        the reason named, never a fabricated card."""
+        progress_id = ""
+        progress_error = ""
+        try:
+            progress_id = panel.progress.create_task(
+                text, lane="foreground", kind="operator")
+            if not progress_id:
+                # Capacity refusal returns "": no card will
+                # exist for this command, which the result
+                # must say instead of implying one.
+                progress_error = (
+                    "progress tracker at capacity; no "
+                    "progress card for this command")
+        except Exception as exc:
+            progress_error = _log_swallowed(
+                "command progress create", exc)
+        if progress_id:
+            # Note/wake failures must not discard a card
+            # that was created.
+            try:
+                panel.progress.note(progress_id, "Working on it",
+                                    state="planning")
+                panel.overlay.wake()
+            except Exception as exc:
+                progress_error = _log_swallowed(
+                    "command progress note", exc)
+        return progress_id, progress_error
+
     @router.post("/command", dependencies=[Depends(auth)])
     async def submit_command(req: CommandSubmit) -> dict:
+        text = req.text.strip()
+        if not text:
+            raise HTTPException(422, "command must not be empty")
+        # First observable progress before anything that can
+        # be slow (slot parse included); see
+        # _begin_command_progress.
+        progress_id, progress_error = _begin_command_progress(text)
         # Real command preempts background warmup compiles.
         try:
             from friday.warmup import note_foreground_activity
@@ -7890,9 +7987,21 @@ def build_router(ctx, auth) -> APIRouter:
         # Bounded by the shared legacy command slots (excess
         # is an honest busy/409, never an unbounded queue);
         # kill/pause control intents bypass the bound.
-        slots, acquired = _acquire_command_slot(
-            ctx, panel, req.text.strip())
+        slots, acquired = _acquire_command_slot(ctx, panel, text)
         if not acquired:
+            # The intake card must not sit in planning for a
+            # command that never ran: terminalise it with
+            # the same busy reason the caller gets.
+            if progress_id:
+                try:
+                    panel.progress.task_error(
+                        progress_id,
+                        error="busy: too many commands in "
+                              "flight; try again shortly",
+                        state="denied")
+                except Exception as exc:
+                    _log_swallowed(
+                        "command progress busy state", exc)
             raise HTTPException(
                 409, "busy: too many commands in flight; "
                      "try again shortly")
@@ -7902,7 +8011,8 @@ def build_router(ctx, auth) -> APIRouter:
             # reachable).
             from starlette.concurrency import run_in_threadpool
             return await run_in_threadpool(
-                _submit_command_sync, req)
+                _submit_command_sync, req,
+                progress_id, progress_error)
         finally:
             _release_command_slot(slots)
 
@@ -8116,40 +8226,20 @@ def build_router(ctx, auth) -> APIRouter:
                 "detail": panel.surface_status,
                 "progress_id": progress_id}
 
-    def _submit_command_sync(req: CommandSubmit) -> dict:
+    def _submit_command_sync(req: CommandSubmit,
+                             progress_id=None,
+                             progress_error="") -> dict:
         text = req.text.strip()
         if not text:
             raise HTTPException(422, "command must not be empty")
-        # Progress first, before parse/match/memory/routing:
-        # the card must exist from the first poll, not after
-        # planning or a slow bookkeeping write (first_progress
-        # was unmeasured while the command ran for over a
-        # minute).  Every path reuses this one card.
-        progress_id = ""
-        progress_error = ""
-        try:
-            progress_id = panel.progress.create_task(
-                text, lane="foreground", kind="operator")
-            if not progress_id:
-                # Capacity refusal returns "": no card will
-                # exist for this command, which the result
-                # must say instead of implying one.
-                progress_error = (
-                    "progress tracker at capacity; no "
-                    "progress card for this command")
-        except Exception as exc:
-            progress_error = _log_swallowed(
-                "command progress create", exc)
-        if progress_id:
-            # Note/wake failures must not discard a card
-            # that was created.
-            try:
-                panel.progress.note(progress_id, "Working on it",
-                                    state="planning")
-                panel.overlay.wake()
-            except Exception as exc:
-                progress_error = _log_swallowed(
-                    "command progress note", exc)
+        # The route created the one progress card at intake,
+        # before the slot-acquire parse (suite43); every path
+        # reuses it.  progress_id=None means no intake card
+        # was attempted (direct callers): create it here,
+        # still before parse/match/memory/routing.
+        if progress_id is None:
+            progress_id, progress_error = \
+                _begin_command_progress(text)
         try:
             result = _submit_command_inner(text, progress_id)
             result = _finish_command_progress(progress_id, result)
@@ -8265,7 +8355,10 @@ def build_router(ctx, auth) -> APIRouter:
                                   "karke bhejo.",
                         "progress_id": progress_id}
         from friday.conversation.parser import parse as _parse_cmd
-        _parsed = _parse_cmd(text)
+        # Profile zone, matching the slot parse and the
+        # engine's parse of the same text: one memoised
+        # parse per command, not three (run50-fix-a).
+        _parsed = _parse_cmd(text, tz=_panel_parse_tz(panel))
         # Deterministic desktop/media/app routines run before
         # conversational routing: "pause music" is an action,
         # not a clarify-unknown, and "Open Spotify and play ..."

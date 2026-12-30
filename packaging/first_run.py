@@ -376,8 +376,43 @@ def _validate_template(text: str) -> None:
 
 
 
+def _env_lock(env_path: Path):
+    """Cross-process setup lock for one .env file.
+
+    Two setup runs at once (installer + manual wizard, or
+    a double-clicked shortcut) each saw the placeholder,
+    generated a different panel key, and the later write
+    silently invalidated the key the first run had just
+    told the user to use; concurrent _set_env_value calls
+    likewise erased each other's lines (prod7-a). The
+    read-check-write cycle serialises on the same
+    interprocess lock as the runtime state files. If the
+    package is unavailable (standalone copy), setup
+    proceeds unlocked with a warning rather than bricking.
+    """
+    import contextlib
+    try:
+        try:
+            from friday.atomic_io import interprocess_lock
+        except ImportError:
+            project = Path(__file__).resolve().parent.parent
+            if str(project) not in sys.path:
+                sys.path.insert(0, str(project))
+            from friday.atomic_io import interprocess_lock
+        return interprocess_lock(env_path)
+    except Exception:  # noqa: BLE001 - setup must not brick
+        print("[⚠] setup lock unavailable; if another setup "
+              "is running, let it finish first")
+        return contextlib.nullcontext()
+
+
 def ensure_env() -> Path:
     """Create .env from .env.example if it doesn't exist."""
+    with _env_lock(ROOT / ".env"):
+        return _ensure_env_locked()
+
+
+def _ensure_env_locked() -> Path:
     env_path = ROOT / ".env"
     example_path = ROOT / ".env.example"
     if ROOT.is_symlink():
@@ -436,6 +471,12 @@ def _set_env_value(env_path: Path, key: str, value: str) -> None:
         # daemon will never read back.
         raise ValueError("env value must be single-line text "
                          "that round-trips through dotenv")
+    with _env_lock(env_path):
+        _set_env_value_locked(env_path, key, value)
+
+
+def _set_env_value_locked(env_path: Path, key: str,
+                          value: str) -> None:
     lines = _read_env_text(env_path).lstrip(
         "\ufeff").splitlines()
 
@@ -496,6 +537,7 @@ def prompt_keys(env_path: Path, interactive: bool = True) -> bool:
         return True
 
     value = ""
+    generated = False
     if interactive:
         import getpass
         try:
@@ -515,9 +557,32 @@ def prompt_keys(env_path: Path, interactive: bool = True) -> bool:
                   "cannot store safely; generating one instead")
         import secrets as _secrets
         value = _secrets.token_urlsafe(32)
-        print("[✓] Generated REMOTE_API_KEY in .env "
-              "(panel auth box)")
-    _set_env_value(env_path, "REMOTE_API_KEY", value)
+        generated = True
+    with _env_lock(env_path):
+        # A concurrent setup may have set a real key while
+        # this one prompted/generated: keep theirs, never
+        # rotate a key another run just handed the user.
+        try:
+            now_text = _read_env_text(env_path)
+        except OSError as exc:
+            print(f"[!] {exc}")
+            return False
+        now_current = _env_value(now_text, "REMOTE_API_KEY")
+        if not _is_placeholder(now_current):
+            if len(now_current) > 512 or any(
+                    c.isspace() or c in "#\"'`" for c in now_current):
+                print("[!] Existing REMOTE_API_KEY cannot be "
+                      "accepted by the panel (oversized/"
+                      "whitespace); replace it, then run "
+                      "setup again")
+                return False
+            print("[✓] REMOTE_API_KEY already set by another "
+                  "setup run; keeping it")
+            return True
+        _set_env_value(env_path, "REMOTE_API_KEY", value)
+        if generated:
+            print("[✓] Generated REMOTE_API_KEY in .env "
+                  "(panel auth box)")
     print("[i] Model keys: paste a free NVIDIA/OpenRouter key "
           "in the panel, Settings -> Model providers, then Test.")
     return not _is_placeholder(_env_value(

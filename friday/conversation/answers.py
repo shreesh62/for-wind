@@ -619,12 +619,36 @@ _PII_SHAPE = re.compile(
     re.IGNORECASE)
 
 
+# Hash-keyed memo (run50-fix-a): _remember re-judges the
+# command and answer sensitivity on every turn, and status
+# answers repeat verbatim; the verdict is a pure function
+# of text.  Hash keys retain no raw content.
+_PERSONAL_CACHE = {}
+_PERSONAL_CACHE_MAX = 4096
+
+
 def contains_personal_content(text: str) -> bool:
     """True when arbitrary content (a prior answer, memory,
     observation) carries personal data, declarative shapes
     included: "your exam is on 15 March", "address ... hai".
     Sensitivity must be the max over everything actually sent
     to a model, not just the current question."""
+    if isinstance(text, str) and len(text) <= 4000:
+        import hashlib
+        key = hashlib.sha256(
+            text.encode("utf-8", "surrogatepass")).digest()
+        hit = _PERSONAL_CACHE.get(key)
+        if hit is not None:
+            return hit
+        result = _contains_personal_content_compute(text)
+        if len(_PERSONAL_CACHE) >= _PERSONAL_CACHE_MAX:
+            _PERSONAL_CACHE.clear()
+        _PERSONAL_CACHE[key] = result
+        return result
+    return _contains_personal_content_compute(text)
+
+
+def _contains_personal_content_compute(text: str) -> bool:
     if not isinstance(text, str):
         return True
     low = text.lower()
@@ -1299,6 +1323,29 @@ def check_answer_quality(answer: str, language: str, *,
         if scores[sibling] >= 4 and \
                 scores[sibling] > scores[family] + 2:
             problems.append("wrong_language")
+        # Exclusive Devanagari markers (live 2026-12-30
+        # prod7-c): a Marathi question got "नहीं, समुद्रातील
+        # पाणी ... डिग्रीसम्म राहते।" -- Hindi नहीं/सम्म in a
+        # Marathi frame tied the marker scores 2-2 and
+        # shipped as quality []. नहीं/है/हैं/होता/चाहिए are
+        # Hindi-only (Marathi नाही/आहे/होते/पाहिजे) and
+        # नाही/आहे/आहेत/माझे/तुम्ही Marathi-only; one such
+        # marker in a short answer, or two anywhere, is the
+        # wrong language however the shared words score.
+        _exclusive = {
+            "mr-devanagari": ("नहीं", "है", "हैं", "होता",
+                              "होती", "चाहिए", "किया"),
+            "hi-devanagari": ("नाही", "आहे", "आहेत",
+                              "नाहीत", "माझे", "माझी",
+                              "तुम्ही", "आम्ही"),
+        }.get(family, ())
+        if _exclusive and "wrong_language" not in problems:
+            _tokens = re.findall(r"[^\s,.!?।;:'\"()]+", text)
+            _hits = sum(1 for t in _tokens
+                        if t in _exclusive)
+            if _hits >= 2 or (_hits == 1
+                              and len(_tokens) < 12):
+                problems.append("wrong_language")
     if family == "en" and max(scores["hinglish"],
                               scores["mr-roman"]) >= 6:
         problems.append("wrong_language")

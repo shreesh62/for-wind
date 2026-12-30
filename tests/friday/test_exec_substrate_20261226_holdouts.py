@@ -166,7 +166,7 @@ def test_linux_never_false_green_and_never_invokes():
         environ={})
     assert result["substrate_status"] == "not_windows"
     assert result["trial_ok"] is False
-    assert result["verdict_ok"] is False
+    assert result["desktop_verdict_ok"] is False
     assert result["cli"]["discovered"] is False
     assert runner.calls == []
     assert MOD.main([], platform="linux", runner=runner,
@@ -431,8 +431,8 @@ def test_verdict_evidence_tied_to_real_snapshot():
         result = MOD.build_result(
             "win32", runner=FakeRunner(agent_handler()),
             which=lambda name: None, environ={})
-    assert result["verdict_ok"] is True
-    assert "0 children" in result["verdict"]["evidence"]
+    assert result["desktop_verdict_ok"] is True
+    assert "0 children" in result["desktop_verdict"]["evidence"]
     original = MOD._builtin_lane
     MOD._builtin_lane = lambda platform: {
         "substrate": {
@@ -445,7 +445,7 @@ def test_verdict_evidence_tied_to_real_snapshot():
             which=lambda name: None, environ={})
     finally:
         MOD._builtin_lane = original
-    assert broken["verdict_ok"] is False
+    assert broken["desktop_verdict_ok"] is False
     assert broken["trial_ok"] is False
 
 

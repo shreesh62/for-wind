@@ -202,6 +202,20 @@ _IPC_LOCKS: dict = {}  # key -> [thread_id, count, fd]
 # on the registry above because flock on a shared open
 # file description would otherwise let a second thread
 # straight through.  Bounded; evicted fds are closed.
+#
+# POSIX only (run50-fix-b2): a plain Windows open denies
+# delete sharing, so a cached fd kept the sidecar
+# undeletable between acquisitions -- TemporaryDirectory
+# teardown, profile-dir cleanup and sidecar replacement
+# all failed WinError 32/PermissionError while the lock
+# was not even held (memory .json.lock x7, replaced /
+# symlinked sidecar, second-instance profile cleanup).
+# FILE_SHARE_DELETE does not fix it either: the unlinked
+# name stays delete-pending and recreating it fails until
+# the cached handle closes (Python 3.12 os.unlink has no
+# POSIX delete semantics).  On Windows the fd therefore
+# closes on exit, exactly as before the cache; the
+# open/close cost is the price of a deletable sidecar.
 _IPC_FDS: dict = {}  # key -> (pid, fd)
 _IPC_FDS_MAX = 64
 
@@ -211,8 +225,13 @@ def _ipc_lock_path(path: Path) -> Path:
 
 
 def _ipc_try_lock(fd: int) -> bool:
-    """One non-blocking lock attempt; False when held elsewhere."""
-    if _WINDOWS:
+    """One non-blocking lock attempt; False when held elsewhere.
+
+    The locking primitive follows the real platform, not
+    the _WINDOWS seam: tests simulate Windows cache policy
+    on POSIX, where msvcrt does not exist and flock is
+    still the correct arbiter."""
+    if os.name == "nt":
         import msvcrt
         try:
             os.lseek(fd, 0, os.SEEK_SET)
@@ -236,7 +255,7 @@ def _ipc_try_lock(fd: int) -> bool:
 
 def _ipc_unlock(fd: int) -> None:
     try:
-        if _WINDOWS:
+        if os.name == "nt":
             import msvcrt
             os.lseek(fd, 0, os.SEEK_SET)
             msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
@@ -253,6 +272,18 @@ def _ipc_cached_fd(key, lock_path):
     Raises OSError on a symlinked sidecar, exactly as the
     uncached path always has."""
     import stat as _stat
+    if _WINDOWS:
+        # No cache on Windows (see _IPC_FDS): drop any fd
+        # cached before the policy flipped so it cannot
+        # keep the sidecar undeletable.
+        with _IPC_LOCKS_GUARD:
+            entry = _IPC_FDS.pop(key, None)
+        if entry is not None:
+            try:
+                os.close(entry[1])
+            except OSError:
+                pass
+        return None
     with _IPC_LOCKS_GUARD:
         entry = _IPC_FDS.get(key)
     if entry is None:
@@ -293,7 +324,11 @@ def _ipc_cached_fd(key, lock_path):
 def _ipc_cache_fd(key, fd) -> bool:
     """Keep ``fd`` for the next acquisition; False when
     the cache is full of held locks and the caller must
-    close it on exit as before."""
+    close it on exit as before.  Always False on Windows:
+    a cached fd there blocks sidecar deletion between
+    acquisitions (WinError 32 at teardown/replacement)."""
+    if _WINDOWS:
+        return False
     with _IPC_LOCKS_GUARD:
         if key in _IPC_FDS:
             _IPC_FDS[key] = (os.getpid(), fd)
@@ -311,6 +346,44 @@ def _ipc_cache_fd(key, fd) -> bool:
                 pass
         _IPC_FDS[key] = (os.getpid(), fd)
         return True
+
+
+def close_cached_locks(prefix=None) -> int:
+    """Close idle cached sidecar fds; return how many.
+
+    A cached fd is only an optimisation: closing one
+    whose lock is not currently claimed can never split
+    arbitration, the next acquisition simply reopens the
+    sidecar.  Owners shutting down (panel close, profile
+    teardown, restart/upgrade) call this so no sidecar
+    handle outlives them -- on Windows such a handle is
+    exactly what blocks deleting/replacing the profile
+    tree, and even on POSIX a leaked fd per state file
+    is a lifetime bug.  ``prefix`` optionally scopes the
+    release to state files under one directory; claimed
+    (held or being acquired) locks are never touched,
+    because their fd is in use by the claiming thread.
+    """
+    scope = None
+    if prefix is not None:
+        scope = os.path.normcase(
+            os.path.abspath(str(prefix)))
+        if not scope.endswith(os.sep):
+            scope += os.sep
+    with _IPC_LOCKS_GUARD:
+        keys = [k for k in _IPC_FDS
+                if k not in _IPC_LOCKS
+                and (scope is None or k.startswith(scope)
+                     or k == scope.rstrip(os.sep))]
+        entries = [_IPC_FDS.pop(k) for k in keys]
+    closed = 0
+    for _pid, fd in entries:
+        try:
+            os.close(fd)
+            closed += 1
+        except OSError:
+            pass
+    return closed
 
 
 class interprocess_lock:

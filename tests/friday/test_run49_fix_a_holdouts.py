@@ -11,6 +11,12 @@ fakes at surfaces production no longer uses. Windows
 semantics are simulated on this host with os.name="nt"
 plus real files in mixed case; voice off, no PC, no
 network, dry-run via conftest.
+
+Run50: three fixtures here passed that simulation and
+failed on real Windows -- SYSTEM32/System32 are one
+directory there, and a synthetic C:\\Tools hit is a
+missing file there.  Fixtures now use real files and
+on-disk spellings that mean the same on either host.
 """
 from __future__ import annotations
 
@@ -133,7 +139,13 @@ def test_system_tools_prefer_system32_then_syswow64(
     assert resolve_executable("tasklist", env=env) == \
         str(sys_task)
     # Bare and .exe spellings both mean the system PowerShell.
-    ps = _exe(win / "System32" / "WindowsPowerShell" / "v1.0"
+    # The directory is the SYSTEM32 created above: on a real
+    # case-insensitive filesystem "System32" is that same
+    # directory and keeps its on-disk spelling, so the
+    # expected path must spell it as created (run50: this
+    # fixture passed on POSIX, where SYSTEM32 and System32
+    # coexist, and failed on Windows, where they are one).
+    ps = _exe(win / "SYSTEM32" / "WindowsPowerShell" / "v1.0"
               / "PowerShell.EXE")
     assert resolve_executable("powershell", env=env) == str(ps)
     assert resolve_executable("POWERSHELL.EXE", env=env) == \
@@ -259,29 +271,55 @@ def test_resolver_skips_cwd_path_entry_in_any_case(
         str(real / "tool.exe")
 
 
-def test_which_hit_cwd_shadow_case_variants(monkeypatch):
+def test_which_hit_cwd_shadow_case_variants(
+        tmp_path, monkeypatch):
+    # Real files on either host (run50): the old fixture
+    # accepted a synthetic C:\Tools\NPM.CMD, which is a real
+    # hit only where it cannot be stat'ed -- on Windows
+    # itself that file is missing and must refuse, exactly
+    # as the installer missing-variant test asserts.  Case
+    # variants here name real files and must return the
+    # on-disk spelling.
     from friday.bounded_subprocess import acceptable_which_hit
-    real_getcwd = os.getcwd
-    monkeypatch.setattr(os, "getcwd", lambda: r"C:\Repo")
-    try:
-        assert acceptable_which_hit(
-            r"c:\repo\NPM.CMD", "npm") is None
-        assert acceptable_which_hit(
-            r"C:\REPO\npm.exe", "npm") is None
-        assert acceptable_which_hit(
-            r"C:\Tools\NPM.CMD", "npm") == r"C:\Tools\NPM.CMD"
-        assert acceptable_which_hit(
-            r"C:\Windows\System32\notepad.EXE",
-            "notepad") == r"C:\Windows\System32\notepad.EXE"
-        # Wrong program name is not the wanted tool.
-        assert acceptable_which_hit(
-            r"C:\Tools\evil.exe", "npm") is None
-        assert acceptable_which_hit(
-            r"C:\Tools\npm.ps1", "npm") is None
-        assert acceptable_which_hit("npm.cmd", "npm") is None
-        assert acceptable_which_hit(None, "npm") is None
-    finally:
-        monkeypatch.setattr(os, "getcwd", real_getcwd)
+    repo = tmp_path / "Repo"
+    tools = tmp_path / "Tools"
+    sys32 = tmp_path / "Windows" / "System32"
+    _exe(repo / "NPM.CMD")
+    _exe(repo / "npm.exe")
+    _exe(tools / "npm.cmd")
+    _exe(tools / "evil.exe")
+    _exe(tools / "npm.ps1")
+    _exe(sys32 / "notepad.exe")
+    _win(monkeypatch)
+    monkeypatch.setattr(os, "getcwd", lambda: str(repo))
+    variant = lambda path: str(path).swapcase()  # noqa: E731
+    assert acceptable_which_hit(
+        variant(repo / "NPM.CMD"), "npm") is None
+    assert acceptable_which_hit(
+        variant(repo / "npm.exe"), "npm") is None
+    # A .. spelling into cwd is the cwd shadow too.
+    assert acceptable_which_hit(
+        str(tools / ".." / "Repo" / "NPM.CMD"),
+        "npm") is None
+    assert acceptable_which_hit(
+        variant(tools / "NPM.CMD"), "npm") == \
+        str(tools / "npm.cmd")
+    assert acceptable_which_hit(
+        str(tools / "NPM.CMD"), "npm") == \
+        str(tools / "npm.cmd")
+    assert acceptable_which_hit(
+        str(sys32 / "notepad.EXE"), "notepad") == \
+        str(sys32 / "notepad.exe")
+    # Wrong program name is not the wanted tool.
+    assert acceptable_which_hit(
+        str(tools / "evil.exe"), "npm") is None
+    assert acceptable_which_hit(
+        str(tools / "npm.ps1"), "npm") is None
+    # A case variant of a missing file is still missing.
+    assert acceptable_which_hit(
+        str(tmp_path / "Empty" / "NPM.CMD"), "npm") is None
+    assert acceptable_which_hit("npm.cmd", "npm") is None
+    assert acceptable_which_hit(None, "npm") is None
 
 
 def test_installer_which_fallback_case_and_missing_variants(
@@ -295,36 +333,52 @@ def test_installer_which_fallback_case_and_missing_variants(
     broken.resolve_executable = _boom
     monkeypatch.setitem(
         sys.modules, "friday.bounded_subprocess", broken)
+    # Real files on either host (run50, as the which-hit
+    # test above): a synthetic C:\Tools hit is missing on
+    # Windows itself and must refuse there.
+    repo = tmp_path / "Repo"
+    tools = tmp_path / "Tools"
+    _exe(repo / "NPM.CMD")
+    _exe(tools / "npm.cmd")
+    _exe(tools / "evil.exe")
     monkeypatch.chdir(tmp_path)
-    # Cwd shadow in any case spelling, judged as a Windows
-    # path, is still the shadow.
-    real_getcwd = os.getcwd
-    monkeypatch.setattr(os, "getcwd", lambda: r"C:\Repo")
-    try:
-        monkeypatch.setattr(
-            bi.shutil, "which", lambda name: r"c:\repo\NPM.CMD")
-        assert bi._resolve_tool("npm") is None
-        monkeypatch.setattr(
-            bi.shutil, "which", lambda name: r"C:\Tools\NPM.CMD")
-        assert bi._resolve_tool("npm") == r"C:\Tools\NPM.CMD"
-        monkeypatch.setattr(
-            bi.shutil, "which", lambda name: r"C:\Tools\evil.exe")
-        assert bi._resolve_tool("npm") is None
-    finally:
-        monkeypatch.setattr(os, "getcwd", real_getcwd)
-    # On Windows itself a missing drive-letter hit is
-    # missing, not an unstatable spelling to accept.
     _win(monkeypatch)
+    # Cwd shadow in any case spelling, judged as a Windows
+    # path, is still the shadow; a .. spelling into cwd too.
+    monkeypatch.setattr(os, "getcwd", lambda: str(repo))
+    variant = lambda path: str(path).swapcase()  # noqa: E731
     monkeypatch.setattr(
         bi.shutil, "which",
-        lambda name: str(tmp_path / "tools" / "npm.cmd"))
+        lambda name: variant(repo / "NPM.CMD"))
+    assert bi._resolve_tool("npm") is None
+    monkeypatch.setattr(
+        bi.shutil, "which",
+        lambda name: str(tools / ".." / "Repo" / "NPM.CMD"))
+    assert bi._resolve_tool("npm") is None
+    monkeypatch.setattr(
+        bi.shutil, "which",
+        lambda name: variant(tools / "NPM.CMD"))
+    assert bi._resolve_tool("npm") == str(tools / "npm.cmd")
+    monkeypatch.setattr(
+        bi.shutil, "which",
+        lambda name: str(tools / "evil.exe"))
+    assert bi._resolve_tool("npm") is None
+    # On Windows itself a missing drive-letter hit is
+    # missing, not an unstatable spelling to accept.
+    monkeypatch.setattr(
+        bi.shutil, "which",
+        lambda name: str(tmp_path / "missing-tools"
+                         / "npm.cmd"))
     assert bi._resolve_tool("npm") is None
     monkeypatch.setattr(
         bi.shutil, "which", lambda name: r"C:\tools\npm.cmd")
     assert bi._resolve_tool("npm") is None
-    real = _exe(tmp_path / "tools" / "NPM.CMD")
+    real = _exe(tmp_path / "missing-tools" / "NPM.CMD")
     monkeypatch.setattr(
         bi.shutil, "which", lambda name: str(real))
+    assert bi._resolve_tool("npm") == str(real)
+    monkeypatch.setattr(
+        bi.shutil, "which", lambda name: variant(real))
     assert bi._resolve_tool("npm") == str(real)
 
 

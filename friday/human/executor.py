@@ -2252,7 +2252,17 @@ def _expect_scan(haystack: str, expect: str):
                         # अयशस्वी", "भुगतान विफल" contain the
                         # expect but report its failure.
                         "incomplete", "interrupted",
-                        "अयशस्वी", "विफल", "असफल"}
+                        "अयशस्वी", "विफल", "असफल",
+                        # Indic pending/in-progress after
+                        # the noun (prod7-b): "भुगतान
+                        # लंबित", "पैसे पाठवणे बाकी",
+                        # "अपलोड बाकी आहे", "अपलोड सुरू
+                        # आहे", "भुगतान प्रक्रिया में है"
+                        # contain the expect but have not
+                        # landed. Naming the state in the
+                        # expect itself still passes.
+                        "लंबित", "बाकी", "सुरू", "प्रक्रिया",
+                        "baaki", "baki", "lambit"}
                     _tail = after[1:] if after[0] in (
                         "has", "have", "was", "is", "were",
                         "got") else after

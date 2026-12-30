@@ -130,6 +130,19 @@ def _count_value(value: Any) -> Optional[int]:
     return value
 
 
+# Bounded hash-keyed memo for _safe_text (run50-fix-a):
+# status() safe-values the whole loop/tick/event structure
+# on every status question and heartbeat, and every dict
+# key and short label ("state", "running", provider ids)
+# paid the full redaction battery each time (~52 redact
+# calls per status command).  The transform is a pure
+# function of (text, cap); hash-keying retains no raw
+# input, and the cache clears whole at the bound.
+_SAFE_TEXT_CACHE: Dict[tuple, str] = {}
+_SAFE_TEXT_CACHE_LOCK = threading.Lock()
+_SAFE_TEXT_CACHE_MAX = 4096
+
+
 def _safe_text(value: Any, cap: int = 300) -> str:
     """Bounded, redacted text for status/heartbeat/logs.
 
@@ -145,9 +158,23 @@ def _safe_text(value: Any, cap: int = 300) -> str:
         text = text[:200000]
     except Exception:  # noqa: BLE001
         text = f"<{type(value).__name__}>"
+    _cache_key = None
+    if len(text) <= 2000:
+        import hashlib
+        _cache_key = (cap, hashlib.sha256(
+            text.encode("utf-8", "surrogatepass")).digest())
+        with _SAFE_TEXT_CACHE_LOCK:
+            _hit = _SAFE_TEXT_CACHE.get(_cache_key)
+        if _hit is not None:
+            return _hit
     text = redact(text)
     if len(text) > cap:
         text = text[:cap] + " [truncated]"
+    if _cache_key is not None:
+        with _SAFE_TEXT_CACHE_LOCK:
+            if len(_SAFE_TEXT_CACHE) >= _SAFE_TEXT_CACHE_MAX:
+                _SAFE_TEXT_CACHE.clear()
+            _SAFE_TEXT_CACHE[_cache_key] = text
     return text
 
 

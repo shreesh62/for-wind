@@ -154,6 +154,21 @@ _ROW_INVISIBLE_RE = re.compile(
 _ROW_NONPRINTABLE_RE = re.compile(r"[^\x20-\x7e]")
 
 
+# Bounded hash-keyed memo for _safe_row_text (run50-fix-a):
+# recall lists every fact (twice: fact + preference lanes)
+# on every memory question, and each row paid the full
+# secret-redaction battery although its text is unchanged
+# between commands -- 442 redact calls per recall at 201
+# facts.  The transform is a pure function of (text, cap),
+# so a hash of the input keys the redacted output; the raw
+# row text itself is never retained as a key, a forgotten
+# row simply stops being looked up, and the cache clears
+# whole at the bound instead of growing with the store.
+_SAFE_ROW_CACHE: Dict[tuple, str] = {}
+_SAFE_ROW_CACHE_LOCK = threading.Lock()
+_SAFE_ROW_CACHE_MAX = 8192
+
+
 def _safe_row_text(value, cap: int = 5000) -> str:
     """Legacy/corrupt rows on the way out: bounded and
     secret-redacted, whatever was stored before the guards.
@@ -179,6 +194,20 @@ def _safe_row_text(value, cap: int = 5000) -> str:
     split by one never replays as structure either."""
     if not isinstance(value, str):
         return ""
+    # Memo hit: same (text, cap) -> same redacted output.
+    # Only short rows memoise; a long corrupt blob is rare
+    # and hashing it costs as much as scanning it.
+    _cache_key = None
+    if len(value) <= 2000 and isinstance(cap, int) \
+            and not isinstance(cap, bool):
+        import hashlib
+        _cache_key = (cap, hashlib.sha256(
+            value.encode("utf-8", "surrogatepass")
+        ).digest())
+        with _SAFE_ROW_CACHE_LOCK:
+            _hit = _SAFE_ROW_CACHE.get(_cache_key)
+        if _hit is not None:
+            return _hit
     try:
         bounded = value[:20000]
         if bounded.isascii() and not \
@@ -196,10 +225,16 @@ def _safe_row_text(value, cap: int = 5000) -> str:
         # mask, but a code word the user asked JARVIS to
         # remember is recallable by its owner (log/prompt/
         # export lanes use the default and mask it).
-        return _redact_text(
+        result = _redact_text(
             cleaned, keep_code_word_values=True)[:cap]
     except Exception:
         return "[redacted]"
+    if _cache_key is not None:
+        with _SAFE_ROW_CACHE_LOCK:
+            if len(_SAFE_ROW_CACHE) >= _SAFE_ROW_CACHE_MAX:
+                _SAFE_ROW_CACHE.clear()
+            _SAFE_ROW_CACHE[_cache_key] = result
+    return result
 
 
 def _safe_row_id(value, cap: int = 256) -> str:
@@ -427,7 +462,33 @@ _RELATION_POSSESSIVES = (
 _RELATION_COPULAS = r"(?:hai|hain|ahe|ahet|is|है|हैं|आहे|आहेत)"
 
 
+# Hash-keyed memo (run50-fix-a): recall re-judges every
+# stored fact's relation shape on every memory question,
+# and normalise() over unchanged fact text was ~2.5ms of
+# a recall command at 201 facts.  Pure function of text;
+# hash keys retain no raw fact, bound clears whole.
+_RELATION_KEY_CACHE: Dict[bytes, Any] = {}
+_RELATION_KEY_CACHE_LOCK = threading.Lock()
+
+
 def _relation_identity_key(text: str):
+    if isinstance(text, str) and len(text) <= 2000:
+        import hashlib
+        key = hashlib.sha256(
+            text.encode("utf-8", "surrogatepass")).digest()
+        with _RELATION_KEY_CACHE_LOCK:
+            if key in _RELATION_KEY_CACHE:
+                return _RELATION_KEY_CACHE[key]
+        result = _relation_identity_key_compute(text)
+        with _RELATION_KEY_CACHE_LOCK:
+            if len(_RELATION_KEY_CACHE) >= 8192:
+                _RELATION_KEY_CACHE.clear()
+            _RELATION_KEY_CACHE[key] = result
+        return result
+    return _relation_identity_key_compute(text)
+
+
+def _relation_identity_key_compute(text: str):
     """(person, canonical relation) for a relation-identity
     fact ("Rahul mera dost hai", "Rahul is my friend",
     "राहुल माझा मित्र आहे"), else None.
@@ -1223,12 +1284,17 @@ class ProfileMemory:
         with the correction only.  Newest is insertion order
         (rowid), not ts: two writes inside one Windows clock
         tick share a timestamp."""
-        fact_ids = [item.get("id") for item in items
-                    if isinstance(item, dict)
-                    and item.get("kind") == "fact"
-                    and isinstance(item.get("id"), str)
-                    and _relation_identity_key(
-                        item.get("text") or "")]
+        # Relation key computed once per item (run50-fix-a):
+        # it normalises the whole fact text, and the three
+        # passes below each recomputed it for every row of
+        # every recall list.
+        keys = [_relation_identity_key(item.get("text") or "")
+                if isinstance(item, dict)
+                and item.get("kind") == "fact" else None
+                for item in items]
+        fact_ids = [item.get("id")
+                    for item, key in zip(items, keys)
+                    if key and isinstance(item.get("id"), str)]
         if len(fact_ids) < 2:
             return items
         rowids = {}
@@ -1241,11 +1307,7 @@ class ProfileMemory:
                     f"WHERE id IN ({marks})", chunk):
                 rowids[row["id"]] = row["rowid"]
         newest = {}
-        for item in items:
-            if not isinstance(item, dict) \
-                    or item.get("kind") != "fact":
-                continue
-            key = _relation_identity_key(item.get("text") or "")
+        for item, key in zip(items, keys):
             if not key:
                 continue
             order = rowids.get(item.get("id"))
@@ -1256,15 +1318,11 @@ class ProfileMemory:
         if not newest:
             return items
         kept = []
-        for item in items:
-            if isinstance(item, dict) \
-                    and item.get("kind") == "fact":
-                key = _relation_identity_key(
-                    item.get("text") or "")
-                if key and key[0] in newest and \
-                        rowids.get(item.get("id")) != \
-                        newest[key[0]]:
-                    continue
+        for item, key in zip(items, keys):
+            if key and key[0] in newest and \
+                    rowids.get(item.get("id")) != \
+                    newest[key[0]]:
+                continue
             kept.append(item)
         return kept
 

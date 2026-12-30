@@ -221,7 +221,10 @@ _LEGIT_REMAINDER = {
     ('friday/actions/url_resolve.py', 'ValueError', False, True): 2,
     ('friday/api/app.py', 'Exception', True, False): 1,
     ('friday/api/dependencies.py', 'Exception', True, False): 2,
-    ('friday/api/routes/panel.py', 'Exception', True, False): 18,
+    ('friday/api/routes/panel.py', 'Exception', True, False): 17,  # prod7-a atomic profile claim retired one
+    ('friday/api/routes/panel.py', 'AttributeError', False, True): 1,  # run50-b2 unset slot probe
+    ('friday/api/routes/panel.py', 'TypeError', False, True): 1,  # run50-b2 slots-only vars probe
+    ('friday/sqlite_guard.py', 'TypeError', False, True): 1,  # run50-b2 slots-only vars probe
     ('friday/api/routes/status.py', 'Exception', True, False): 1,
     ('friday/api/routes/perception.py', 'Exception', True, False): 1,
     ('friday/api/routes/websocket.py', 'WebSocketDisconnect', False, True): 1,
@@ -230,7 +233,7 @@ _LEGIT_REMAINDER = {
     ('friday/api/server.py', 'Exception', True, True): 1,
     ('friday/api/singular.py', 'Exception', True, False): 2,
     ('friday/api/singular.py', 'Exception', True, True): 1,
-    ('friday/atomic_io.py', 'OSError', False, True): 6,  # prod6 lock + run49-c cached-fd stale/close fail-closed
+    ('friday/atomic_io.py', 'OSError', False, True): 8,  # prod6 lock + run49-c cached-fd + run50-b2 idle-cache close already-closed
     ('friday/benchmarks/capability/domains.py', 'Exception', True, False): 1,
     ('friday/benchmarks/capability/ratchet.py', 'Exception', True, False): 1,
     ('friday/benchmarks/capability/scoring.py', 'Exception', True, False): 1,
@@ -393,7 +396,7 @@ _LEGIT_REMAINDER = {
     ('friday/router/request_router.py', 'TypeError', False, True): 1,
     ('friday/router/routing.py', 'Exception', True, False): 4,
     ('friday/repair/model_lane.py', 'Exception', True, False): 3,
-    ('friday/router/vault.py', 'Exception', True, False): 2,
+    ('friday/router/vault.py', 'Exception', True, False): 3,  # prod7-a cross-process merge unreadable-state recorded
     ('friday/safety/action_gate.py', 'Exception', True, False): 4,
     ('friday/safety/frozen_gates.py', 'Exception', True, False): 1,
     ('friday/safety/permission.py', 'Exception', True, False): 5,

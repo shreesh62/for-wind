@@ -363,6 +363,11 @@ class CredentialBroker:
         self._lock = threading.RLock()
         self._attempts: Dict[str, Dict[str, float]] = {}
         self.last_error: str = ""
+        # Last index state this instance loaded/persisted:
+        # the three-way merge baseline for cross-process
+        # saves (prod7-a). None until attach_index.
+        self._index_baseline = None
+        self._index_sig = None
 
     # -- profile scoping -------------------------------------------------
     @property
@@ -422,6 +427,7 @@ class CredentialBroker:
             -> Optional[CredentialHandle]:
         """Registry entry iff it belongs to this profile and the passed
         object matches it. Fabricated/other-profile handles: None."""
+        self._refresh_index()
         entry = self._handles.get(handle.id)
         if entry is None:
             return None
@@ -540,112 +546,139 @@ class CredentialBroker:
         del self.audit[:-500]
 
     # -- index (metadata only, never values) -----------------------------
+    def _parse_index(self, path):
+        """Validated (handles, attempts) from an index file.
+        Raises on any corruption: loading is all-or-nothing
+        and fully validated, so a crafted index must not
+        relabel a web password api_key (origin exempt),
+        smuggle unbounded/secret-shaped labels, or plant
+        NaN/inf lockout state."""
+        import json
+        from friday.bounded_io import read_bytes_capped
+        raw = read_bytes_capped(path, 1024 * 1024)
+
+        def _reject_duplicates(pairs):
+            obj = {}
+            for key, value in pairs:
+                if key in obj:
+                    raise ValueError(
+                        "duplicate JSON key in index")
+                obj[key] = value
+            return obj
+        data = json.loads(
+            raw.decode("utf-8"),
+            object_pairs_hook=_reject_duplicates)
+        items = data.get("handles", data) \
+            if isinstance(data, dict) else data
+        if not isinstance(items, list) or len(items) > 512:
+            raise ValueError("credential index handles invalid")
+        handles: Dict[str, CredentialHandle] = {}
+        for item in items:
+            if not isinstance(item, dict):
+                raise ValueError("credential handle invalid")
+            fields = {}
+            for name, limit in (("id", 64), ("service", 200),
+                                ("username", 320),
+                                ("origin", 1000),
+                                ("profile", 128),
+                                ("label", 200), ("kind", 32)):
+                value = item.get(name, "" if name not in (
+                    "id", "service", "username") else None)
+                if name == "kind" and value in (None, ""):
+                    value = "password"
+                if not isinstance(value, str) \
+                        or len(value) > limit:
+                    raise ValueError(
+                        "credential handle field invalid")
+                fields[name] = value
+            if not fields["id"] or not fields["service"] \
+                    or not fields["username"] \
+                    or fields["id"] in handles:
+                raise ValueError("credential handle invalid")
+            if fields["kind"] not in ("password", "api_key"):
+                raise ValueError("credential kind invalid")
+            if fields["kind"] == "api_key" and not fields[
+                    "service"].startswith(
+                        API_KEY_SERVICE_PREFIXES):
+                raise ValueError(
+                    "api_key handle for non-provider service")
+            if fields["origin"]:
+                fields["origin"] = validate_origin_set(
+                    fields["origin"])
+            from friday.secrets_text import contains_secret
+            if contains_secret(fields["label"]) or \
+                    contains_secret(fields["username"]):
+                raise ValueError(
+                    "credential label/username secret-shaped")
+            handles[fields["id"]] = CredentialHandle(**fields)
+        attempts: Dict[str, Dict[str, float]] = {}
+        raw_attempts = data.get("attempts") or {} \
+            if isinstance(data, dict) else {}
+        if not isinstance(raw_attempts, dict) \
+                or len(raw_attempts) > 512:
+            raise ValueError("credential attempts invalid")
+        for hid, att in raw_attempts.items():
+            if not isinstance(hid, str) or len(hid) > 64 \
+                    or not isinstance(att, dict):
+                raise ValueError("credential attempts invalid")
+            failures = att.get("failures", 0)
+            locked = att.get("locked_until", 0)
+            for value in (failures, locked):
+                if isinstance(value, bool) or not isinstance(
+                        value, (int, float)):
+                    raise ValueError(
+                        "credential attempts invalid")
+                try:
+                    finite = math.isfinite(float(value))
+                except OverflowError:
+                    finite = False
+                if not finite:
+                    raise ValueError(
+                        "credential attempts invalid")
+            if not (0 <= float(failures) <= 1000) or not (
+                    0 <= float(locked) <= 4102444800):
+                raise ValueError("credential attempts invalid")
+            attempts[hid] = {
+                "failures": float(failures),
+                "locked_until": float(locked)}
+        return handles, attempts
+
+    def _index_snapshot(self, handles=None, attempts=None):
+        handles = self._handles if handles is None else handles
+        attempts = self._attempts if attempts is None else attempts
+        return ({hid: h.to_dict() for hid, h in handles.items()},
+                {hid: dict(att) for hid, att in attempts.items()})
+
+    def _sig_of(self, path):
+        try:
+            st = path.stat()
+        except OSError:
+            return None
+        return (st.st_ino, st.st_mtime_ns, st.st_size)
+
     def attach_index(self, path) -> None:
         """Persist handle metadata (never values) so CRUD survives
         restart; secrets stay in the keychain. A corrupt index is
-        preserved as a .corrupt backup, not silently overwritten.
-        Loading is all-or-nothing and fully validated: a crafted
-        index must not relabel a web password api_key (origin
-        exempt), smuggle unbounded/secret-shaped labels, or plant
-        NaN/inf lockout state."""
-        import json
+        preserved as a .corrupt backup, not silently overwritten."""
         from pathlib import Path
         self._index_path = Path(path)
         if not self._index_path.is_file():
+            self._index_baseline = ({}, {})
+            self._index_sig = None
             return
         try:
-            from friday.bounded_io import read_bytes_capped
-            raw = read_bytes_capped(self._index_path, 1024 * 1024)
-
-            def _reject_duplicates(pairs):
-                obj = {}
-                for key, value in pairs:
-                    if key in obj:
-                        raise ValueError(
-                            "duplicate JSON key in index")
-                    obj[key] = value
-                return obj
-            data = json.loads(
-                raw.decode("utf-8"),
-                object_pairs_hook=_reject_duplicates)
-            items = data.get("handles", data) \
-                if isinstance(data, dict) else data
-            if not isinstance(items, list) or len(items) > 512:
-                raise ValueError("credential index handles invalid")
-            handles: Dict[str, CredentialHandle] = {}
-            for item in items:
-                if not isinstance(item, dict):
-                    raise ValueError("credential handle invalid")
-                fields = {}
-                for name, limit in (("id", 64), ("service", 200),
-                                    ("username", 320),
-                                    ("origin", 1000),
-                                    ("profile", 128),
-                                    ("label", 200), ("kind", 32)):
-                    value = item.get(name, "" if name not in (
-                        "id", "service", "username") else None)
-                    if name == "kind" and value in (None, ""):
-                        value = "password"
-                    if not isinstance(value, str) \
-                            or len(value) > limit:
-                        raise ValueError(
-                            "credential handle field invalid")
-                    fields[name] = value
-                if not fields["id"] or not fields["service"] \
-                        or not fields["username"] \
-                        or fields["id"] in handles:
-                    raise ValueError("credential handle invalid")
-                if fields["kind"] not in ("password", "api_key"):
-                    raise ValueError("credential kind invalid")
-                if fields["kind"] == "api_key" and not fields[
-                        "service"].startswith(
-                            API_KEY_SERVICE_PREFIXES):
-                    raise ValueError(
-                        "api_key handle for non-provider service")
-                if fields["origin"]:
-                    fields["origin"] = validate_origin_set(
-                        fields["origin"])
-                from friday.secrets_text import contains_secret
-                if contains_secret(fields["label"]) or \
-                        contains_secret(fields["username"]):
-                    raise ValueError(
-                        "credential label/username secret-shaped")
-                handles[fields["id"]] = CredentialHandle(**fields)
-            attempts: Dict[str, Dict[str, float]] = {}
-            raw_attempts = data.get("attempts") or {} \
-                if isinstance(data, dict) else {}
-            if not isinstance(raw_attempts, dict) \
-                    or len(raw_attempts) > 512:
-                raise ValueError("credential attempts invalid")
-            for hid, att in raw_attempts.items():
-                if not isinstance(hid, str) or len(hid) > 64 \
-                        or not isinstance(att, dict):
-                    raise ValueError("credential attempts invalid")
-                failures = att.get("failures", 0)
-                locked = att.get("locked_until", 0)
-                for value in (failures, locked):
-                    if isinstance(value, bool) or not isinstance(
-                            value, (int, float)):
-                        raise ValueError(
-                            "credential attempts invalid")
-                    try:
-                        finite = math.isfinite(float(value))
-                    except OverflowError:
-                        finite = False
-                    if not finite:
-                        raise ValueError(
-                            "credential attempts invalid")
-                if not (0 <= float(failures) <= 1000) or not (
-                        0 <= float(locked) <= 4102444800):
-                    raise ValueError("credential attempts invalid")
-                attempts[hid] = {
-                    "failures": float(failures),
-                    "locked_until": float(locked)}
+            handles, attempts = self._parse_index(
+                self._index_path)
+            self._index_baseline = self._index_snapshot(
+                handles, attempts)
+            self._index_sig = self._sig_of(self._index_path)
             self._handles.update(handles)
             self._attempts.update(attempts)
         except Exception as exc:  # noqa: BLE001
             # Corrupt index != no credentials. Type only: the
             # exception text can carry index content.
+            self._index_baseline = ({}, {})
+            self._index_sig = self._sig_of(self._index_path)
             self.last_error = (f"credential index unreadable: "
                                f"{type(exc).__name__}")
             log.warning("%s", self.last_error)
@@ -664,6 +697,49 @@ class CredentialBroker:
                     f"{type(exc2).__name__}")
                 log.warning("%s", self.last_error)
 
+    def _refresh_index(self) -> None:
+        """Adopt another instance's index changes on read.
+
+        Owner + degraded second instance share one index;
+        without this the stale instance kept listing (and
+        injecting against) a credential the owner deleted,
+        and never saw its lockout. Only when memory matches
+        the merge baseline: unsaved local divergence is
+        merged on the next save, never dropped by a read."""
+        path = self._index_path
+        if path is None or self._index_baseline is None:
+            return
+        if self._sig_of(path) == self._index_sig:
+            return
+        with self._lock:
+            if self._sig_of(path) == self._index_sig:
+                return
+            if self._index_snapshot() != self._index_baseline:
+                return
+            from friday.atomic_io import interprocess_lock
+            with interprocess_lock(path):
+                if self._sig_of(path) == self._index_sig:
+                    return
+                if not path.is_file():
+                    self._handles = {}
+                    self._attempts = {}
+                    self._index_baseline = ({}, {})
+                    self._index_sig = None
+                    return
+                try:
+                    handles, attempts = self._parse_index(path)
+                except Exception as exc:  # noqa: BLE001
+                    self.last_error = (
+                        "credential index unreadable: "
+                        f"{type(exc).__name__}")
+                    log.warning("%s", self.last_error)
+                    self._index_sig = self._sig_of(path)
+                    return
+                self._handles = handles
+                self._attempts = attempts
+                self._index_baseline = self._index_snapshot()
+                self._index_sig = self._sig_of(path)
+
     def _save_index_safe(self) -> bool:
         """Persist metadata; failure is recorded, not raised
         over an already-verified secret store (raising would
@@ -681,10 +757,104 @@ class CredentialBroker:
         if self._index_path is None:
             return
         import json
-        from friday.atomic_io import write_text_atomic
-        write_text_atomic(self._index_path, json.dumps({
-            "handles": [h.to_dict() for h in self._handles.values()],
-            "attempts": self._attempts}), mode=0o600)
+        from friday.atomic_io import (
+            interprocess_lock, write_text_atomic)
+        # Serialised three-way merge (prod7-a): a stale
+        # instance saving its boot snapshot whole resurrected
+        # deleted credentials and reset lockout attempts the
+        # other instance had recorded. Disk changes since
+        # our baseline win where we did not change the same
+        # entry; our deletions win outright; concurrent
+        # lockout changes keep the stronger lockout.
+        with interprocess_lock(self._index_path):
+            disk_handles, disk_attempts = {}, {}
+            disk_ok = True
+            if self._index_path.is_file():
+                try:
+                    disk_handles, disk_attempts = \
+                        self._parse_index(self._index_path)
+                except Exception as exc:  # noqa: BLE001
+                    disk_ok = False
+                    self.last_error = (
+                        "credential index unreadable: "
+                        f"{type(exc).__name__}")
+                    log.warning("%s", self.last_error)
+                    try:
+                        backup = self._index_path.with_suffix(
+                            ".json.corrupt")
+                        if not backup.is_symlink() \
+                                and not backup.exists() and \
+                                self._index_path.stat().st_size \
+                                <= 1024 * 1024:
+                            backup.write_bytes(
+                                self._index_path.read_bytes())
+                    except Exception as exc2:  # noqa: BLE001
+                        self.last_error += (
+                            f"; corrupt backup failed: "
+                            f"{type(exc2).__name__}")
+                        log.warning("%s", self.last_error)
+            if disk_ok and self._index_baseline is not None:
+                base_h, base_a = self._index_baseline
+                our_h, our_a = self._index_snapshot()
+                disk_h, disk_a = self._index_snapshot(
+                    disk_handles, disk_attempts)
+                merged_h = {}
+                for hid in set(base_h) | set(our_h) | set(disk_h):
+                    if hid in base_h and hid not in our_h:
+                        continue  # we deleted it: stays deleted
+                    if hid in our_h and our_h[hid] != base_h.get(hid):
+                        merged_h[hid] = self._handles[hid]
+                    elif hid in disk_h:
+                        merged_h[hid] = disk_handles[hid]
+                    elif hid in base_h:
+                        continue  # disk deleted, we unchanged
+                    elif hid in our_h:
+                        merged_h[hid] = self._handles[hid]
+                if len(merged_h) > 512:
+                    # Reload validation caps at 512: keep our
+                    # changed entries, then disk entries.
+                    keep = [hid for hid in merged_h
+                            if our_h.get(hid) != base_h.get(hid)]
+                    keep += [hid for hid in merged_h
+                             if hid not in keep]
+                    merged_h = {hid: merged_h[hid]
+                                for hid in keep[:512]}
+                    self.last_error = (
+                        "credential index over 512 handles; "
+                        "excess handles not persisted")
+                    log.warning("%s", self.last_error)
+                merged_a = {}
+                for hid in set(base_a) | set(our_a) | set(disk_a):
+                    if hid in base_h and hid not in merged_h:
+                        continue  # handle deleted: attempts go
+                    base, our, disk = (base_a.get(hid),
+                                       our_a.get(hid),
+                                       disk_a.get(hid))
+                    if our == base:
+                        chosen = disk
+                    elif disk == base:
+                        chosen = our
+                    elif our is None:
+                        chosen = disk  # reset vs new failure: lock
+                    elif disk is None:
+                        chosen = our
+                    else:
+                        chosen = {
+                            "failures": max(our["failures"],
+                                            disk["failures"]),
+                            "locked_until": max(
+                                our["locked_until"],
+                                disk["locked_until"])}
+                    if chosen is not None:
+                        merged_a[hid] = dict(chosen)
+                self._handles = merged_h
+                self._attempts = merged_a
+            write_text_atomic(self._index_path, json.dumps({
+                "handles": [h.to_dict()
+                            for h in self._handles.values()],
+                "attempts": self._attempts}), mode=0o600)
+            self._index_baseline = self._index_snapshot()
+            self._index_sig = self._sig_of(self._index_path)
 
     # -- CRUD -------------------------------------------------------------
     def store(self, service: str, username: str, secret: str,
@@ -816,6 +986,7 @@ class CredentialBroker:
         if not isinstance(service, str) \
                 or not isinstance(username, str):
             return None
+        self._refresh_index()
         for handle in self._handles.values():
             if handle.profile not in ("", self.profile_slug):
                 continue
@@ -854,6 +1025,7 @@ class CredentialBroker:
     def get_handle(self, handle_id: str) -> Optional[CredentialHandle]:
         if not isinstance(handle_id, str):
             return None
+        self._refresh_index()
         handle = self._handles.get(handle_id)
         if handle is None or handle.profile not in (
                 "", self.profile_slug):
@@ -916,6 +1088,7 @@ class CredentialBroker:
 
     def handles(self) -> List[CredentialHandle]:
         """This profile's opaque handles only. Never values."""
+        self._refresh_index()
         return [h for h in self._handles.values()
                 if h.profile in ("", self.profile_slug)]
 

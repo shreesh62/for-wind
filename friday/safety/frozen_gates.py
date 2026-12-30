@@ -478,6 +478,28 @@ _COMMIT_PHRASES = (
     ("save", "card"),
     ("सदस्यता", "सुरू"), ("सदस्यता", "शुरू"),
     ("स्क्रीन", "शेअर"), ("स्क्रीन", "शेयर"),
+    # lex8 (prod7-b): role grants, device/wallet linking,
+    # bid/offer/invitation acceptance, signing a lease/
+    # NDA/waiver, and Indic location-share / payment-
+    # confirm commits whose head alone is benign ("view"
+    # editors, "linked devices", "bid history", "lease
+    # details", "wallet balance" name no commit verb and
+    # stay clickable).
+    ("make", "editor"), ("make", "viewer"),
+    ("make", "moderator"), ("make", "owner"),
+    ("add", "editor"), ("add", "viewer"),
+    ("add", "moderator"), ("change", "role"),
+    ("link", "device"), ("pair", "device"),
+    ("link", "phone"), ("link", "wallet"),
+    ("connect", "wallet"), ("connect", "bank"),
+    ("place", "bid"), ("place", "offer"),
+    ("accept", "offer"), ("accept", "bid"),
+    ("accept", "invitation"),
+    ("sign", "lease"), ("sign", "nda"),
+    ("sign", "waiver"),
+    ("स्थान", "शेअर"), ("स्थान", "साझा"),
+    ("स्थळ", "शेअर"), ("लोकेशन", "शेअर"),
+    ("लोकेशन", "साझा"), ("भुगतान", "पुष्टि"),
 )
 _SECRET_FIELD_TOKENS = frozenset({
     "password", "passwd", "otp", "pin", "cvv", "credential",
@@ -593,7 +615,10 @@ def _label_tokens(action: PlannedAction) -> Tuple[List[str], bool]:
 # and no content word is ever skipped ("connect bank
 # account" needs its own phrase above).
 _PHRASE_FILLERS = frozenset((
-    "your", "my", "the", "a", "an", "our", "this", "that"))
+    "your", "my", "the", "a", "an", "our", "this", "that",
+    # Indic possessives (prod7-b): "भुगतान की पुष्टि करें"
+    # is the payment-confirm commit with की between.
+    "की", "का", "के", "ची", "चा", "चे"))
 
 
 def _has_phrase(tokens: Sequence[str],
@@ -680,7 +705,26 @@ def classify_v13(action: PlannedAction, scope: Optional[Scope] = None,
                 or (tokens[0] == "share"
                     and "screen" in token_set)
                 or (tokens[0] == "sign" and token_set & {
-                    "document", "agreement", "contract"})):
+                    "document", "agreement", "contract",
+                    "lease", "nda", "waiver"})
+                # Grant/role/link heads with the object a
+                # word or a name away (prod7-b): "grant
+                # camera access", "make Priya an editor",
+                # "pair new device", "link this device".
+                or (tokens[0] in ("grant", "give")
+                    and token_set & {
+                        "access", "permission", "camera",
+                        "microphone", "location", "admin",
+                        "editor", "viewer", "moderator",
+                        "owner"})
+                or (tokens[0] in ("make", "add", "change")
+                    and token_set & {
+                        "editor", "viewer", "moderator",
+                        "owner", "admin", "role"})
+                or (tokens[0] in ("link", "connect", "pair")
+                    and token_set & {
+                        "device", "phone", "wallet", "bank",
+                        "account"})):
             return done(Decision.ASK, ReasonCode.DANGER_LABEL,
                         "1", "commit head with named object")
         head = tokens[0] if tokens else ""

@@ -705,7 +705,32 @@ def close_store(obj) -> bool:
     closed = False
     failed = False
     seen = set()
+    # Every attribute actually holding a connection, not
+    # just the conventional _conn/conn names (run50-fix-b2):
+    # a store keeping its handle as _db/connection/_sqlite
+    # (or in a __slots__ slot) survived the panel
+    # close-walk and Windows teardown then failed
+    # PermissionError/WinError 32 unlinking its DB
+    # (router.db shape).  Scan the object's own storage
+    # without invoking properties; the legacy names are
+    # still probed below for property-backed stores.
+    attrs = []
+    try:
+        attrs.extend(vars(obj))
+    except TypeError:  # slots-only object
+        pass
+    for klass in type(obj).__mro__:
+        slots = klass.__dict__.get("__slots__")
+        if isinstance(slots, str):
+            slots = (slots,)
+        for slot in slots or ():
+            if slot not in ("__dict__", "__weakref__") \
+                    and slot not in attrs:
+                attrs.append(slot)
     for attr in ("_conn", "conn"):
+        if attr not in attrs:
+            attrs.append(attr)
+    for attr in attrs:
         try:
             conn = getattr(obj, attr, None)
         except StoreClosedError:

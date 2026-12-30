@@ -1389,7 +1389,20 @@ def unexpected_screen(text, *, title="", goal="",
             "delete", "remove", "publish", "share", "allow",
             "make", "place", "send", "block", "invite",
             "sign", "change", "start", "grant", "transfer",
-            "close", "cancel", "leave", "join"}
+            "close", "cancel", "leave", "join",
+            # prod7-b: erase/wipe/accept/link/connect/
+            # pair/approve/verify/subscribe/pay/book and
+            # kin are the same commit-question shape;
+            # typing behind "Erase all data?" / "Accept
+            # this offer?" / "Connect your wallet?"
+            # claimed a draft the modal never allowed.
+            "erase", "wipe", "accept", "link", "connect",
+            "pair", "approve", "authorize", "authorise",
+            "verify", "subscribe", "pay", "buy", "book",
+            "reserve", "upgrade", "downgrade", "renew",
+            "revoke", "ban", "report", "unsend", "recall",
+            "broadcast", "format", "reset", "withdraw",
+            "deposit", "install", "uninstall"}
         _interrogative = {
             "how", "what", "why", "when", "where", "who",
             "can", "could", "should", "do", "does", "is",
@@ -1402,6 +1415,16 @@ def unexpected_screen(text, *, title="", goal="",
             if any(w in _commit_heads
                    for w in _words[-6:]):
                 return "confirmation_dialog"
+        # Indic commit-question (prod7-b): "स्थान साझा
+        # करायचे का?" / "डेटा मिटवायचा का?" / "सारा डेटा
+        # मिटाना है?" typed behind them. A commit stem in
+        # a question clause is the same modal; a benign
+        # Indic prompt carries no such stem.
+        if _re_core.search(
+                r"(?:मिटव|मिटा|हटव|हटाना|शेअर|शेयर|साझा|"
+                r"पाठवायच|भेजना|रद्द\s+करायच|सुरू\s+करायच|"
+                r"शुरू\s+करना)[^?\n]{0,40}\?", hay):
+            return "confirmation_dialog"
     # Privacy banner without the word cookie ("We value
     # your privacy" + Accept/Reject) is the same consent
     # modal; require the consent control shape beside it.

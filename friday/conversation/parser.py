@@ -1896,29 +1896,36 @@ def profile_timezone(profile=None) -> str:
                 return str(st["timezone"])
     return DEFAULT_TIMEZONE
 
+# Bounded digit runs (prod7-d): unbounded [0-9,]* made the
+# amount scan quadratic on a long digit/comma paste (4000
+# digits ~3.8s in finditer alone), blowing first-action
+# latency on a pasted number.  Real amounts fit in 18
+# integer characters; the lookbehind stops a longer run
+# being re-read as its own suffix amount.
 _AMOUNT = re.compile(
-    r"([0-9][0-9,]*)\s*(?:rupees|rupaye)\s+"
+    r"(?<![0-9,.])([0-9][0-9,]{0,17})\s*(?:rupees|rupaye)\s+"
     r"([0-9]{1,2})\s*paise"
     # Round10 (crazy277): a k-suffix multiplies the
     # currency amount ("₹1.5k" is 1500, never 1.5); it is
     # judged before the plain currency shape it contains.
     r"|(?:₹|rs\.?|inr|\$|usd)\s*"
-    r"([0-9][0-9,]*(?:\.[0-9]+)?)\s*k\b"
-    r"|(?:₹|rs\.?|inr|\$|usd)\s*([0-9][0-9,]*(?:\.[0-9]+)?)"
+    r"([0-9][0-9,]{0,17}(?:\.[0-9]{1,6})?)\s*k\b"
+    r"|(?:₹|rs\.?|inr|\$|usd)\s*"
+    r"([0-9][0-9,]{0,17}(?:\.[0-9]{1,6})?)"
     # Decimal rupees keep their paise ("0.50 rupees" is
     # 0.50, never the trailing 50); "500/-" and a bare
     # paise figure are amounts too.
-    r"|([0-9][0-9,]*(?:\.[0-9]+)?)\s*"
+    r"|(?<![0-9,.])([0-9][0-9,]{0,17}(?:\.[0-9]{1,6})?)\s*"
     r"(?:rupees|rupaye|rs|dollars|रुपये)"
-    r"|([0-9][0-9,]*(?:\.[0-9]+)?)\s*/-"
+    r"|(?<![0-9,.])([0-9][0-9,]{0,17}(?:\.[0-9]{1,6})?)\s*/-"
     r"|([0-9]{1,2})\s*paise\b"
     # Round11 (crazy294): a bare k-suffix amount
     # ("pay 5k", "2.5k rupees") multiplies like ₹1.5k.
-    r"|([0-9][0-9,]*(?:\.[0-9]+)?)\s*k\b"
+    r"|(?<![0-9,.])([0-9][0-9,]{0,17}(?:\.[0-9]{1,6})?)\s*k\b"
     # Round12 (crazy311): a decimal scaled amount
     # ("1.25 lakh", "2.75 lakh", "5 hazar") multiplies
     # by its scale word, never reads as the bare figure.
-    r"|([0-9][0-9,]*(?:\.[0-9]+)?)\s*"
+    r"|(?<![0-9,.])([0-9][0-9,]{0,17}(?:\.[0-9]{1,6})?)\s*"
     r"(lakh|lac|crore|hazar|hazaar|thousand)\b",
     re.IGNORECASE)
 
@@ -4243,6 +4250,25 @@ _TZ_CITIES = {
     "baghdad": "Asia/Baghdad", "yangon": "Asia/Yangon"}
 
 
+# Precomputed once (run50-fix-a): _explicit_tz_name runs on
+# every schedule parse, and rebuilding the abbreviation
+# alternation plus re-sorting ~150 cities and running three
+# regex searches per city cost ~3ms of a ~7ms reminder parse
+# even when no zone is named at all.
+_TZ_ABBREV_RE = re.compile(
+    r"\b(" + "|".join(_TZ_ABBREV) + r")\b")
+_TZ_CITIES_SORTED = sorted(
+    _TZ_CITIES.items(), key=lambda kv: -len(kv[0]))
+_TZ_REGION_PHRASES = (
+    ("indian time", "Asia/Kolkata"),
+    ("india time", "Asia/Kolkata"),
+    ("bharatiya samay", "Asia/Kolkata"),
+    ("eastern time", "America/New_York"),
+    ("central time", "America/Chicago"),
+    ("mountain time", "America/Denver"),
+    ("pacific time", "America/Los_Angeles"))
+
+
 def _explicit_tz_name(text: str):
     """Timezone named in the schedule text itself, canonical.
 
@@ -4295,29 +4321,30 @@ def _explicit_tz_name(text: str):
             # city checks below, but never silently.
             logger.debug("explicit tz lookup failed (%s)",
                          type(exc).__name__)
-    m = re.search(r"\b(" + "|".join(_TZ_ABBREV) + r")\b", low)
+    m = _TZ_ABBREV_RE.search(low)
     if m:
         return _TZ_ABBREV[m.group(1)]
     # Region-named zone (crazy357): "9am eastern time" /
     # "9 baje bharatiya samay" is a wall time in that
     # region, not the profile zone named in the goal.
-    for _phrase357, _zone357 in (
-            ("indian time", "Asia/Kolkata"),
-            ("india time", "Asia/Kolkata"),
-            ("bharatiya samay", "Asia/Kolkata"),
-            ("eastern time", "America/New_York"),
-            ("central time", "America/Chicago"),
-            ("mountain time", "America/Denver"),
-            ("pacific time", "America/Los_Angeles")):
-        if re.search(r"\b" + re.escape(_phrase357) + r"\b",
-                     low):
+    # Substring prefilter first: the phrase must occur
+    # verbatim for the word-boundary regex to match, so a
+    # miss proves no match without a regex scan
+    # (run50-fix-a; same verdict, cheaper proof).
+    for _phrase357, _zone357 in _TZ_REGION_PHRASES:
+        if _phrase357 in low and re.search(
+                r"\b" + re.escape(_phrase357) + r"\b", low):
             return _zone357
     # City-named zone ("9am London time", "in New York"):
     # silently using the profile zone fires hours off.  Only
     # a time-context mention counts, never a goal about a
     # city ("9am london trip plan" is a trip, not a zone).
-    for _city, _zone in sorted(
-            _TZ_CITIES.items(), key=lambda kv: -len(kv[0])):
+    # Same substring prefilter: ~150 cities x 3 regexes per
+    # schedule parse became ~150 C substring scans, and
+    # only a city actually named pays the regexes.
+    for _city, _zone in _TZ_CITIES_SORTED:
+        if _city not in low:
+            continue
         if re.search(r"\b" + re.escape(_city) +
                      r"\s+(?:time|timezone|tz|velenusar|"
                      r"velene|vel)\b", low) or \
@@ -34049,7 +34076,17 @@ def _parse_impl(text: str, *, now: Optional[float] = None, tz=None) -> Parsed:
         p.consequential = True
     # Amount binds to a payment verb, never a budget/price figure:
     # "plan under Rs 30000" is a budget, not a payment (tough C2).
-    for _am in _AMOUNT.finditer(clean):
+    # Literal gate (prod7-d): every _AMOUNT alternative needs a
+    # currency/scale literal (or a digit-k suffix), so a long
+    # digit paste with none of them cannot match and must not
+    # pay the scan at all.
+    _amount_iter = _AMOUNT.finditer(clean) if (
+        any(_lit in low for _lit in (
+            "rupees", "rupaye", "paise", "₹", "rs", "inr", "$",
+            "usd", "dollars", "रुपये", "/-", "lakh", "lac",
+            "crore", "hazar", "hazaar", "thousand"))
+        or re.search(r"[0-9]\s*k\b", low)) else ()
+    for _am in _amount_iter:
         _win = low[max(0, _am.start() - 45):_am.end() + 45]
         if re.search(r"\b(budget|under|within|upto|up to|max|"
                      r"price|compare|plan|cheaper|total budget)\b",

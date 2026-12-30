@@ -404,6 +404,11 @@ _BENIGN_VALUES = {
     "list", "lists", "dikhao", "show",
     "icon", "section", "setting", "toggle",
     "prompt",
+    # "--password-stdin" names where the credential is read
+    # from, not its value (prod7-d): masking "stdin" also
+    # made contains_secret refuse the safe login form,
+    # while the echoed value before the pipe leaked.
+    "stdin",
     # State words after a prose separator describe the
     # credential, they are not its value ("password is
     # important/missing", "otp galat hai" shapes), and a
@@ -619,8 +624,22 @@ def _bare_sub(pattern, s: str) -> str:
 _BARE = [
     # Case-insensitive: an uppercased key (SK-OR-V1-...) is
     # the same credential shouted, not a different token.
-    re.compile(r"\b(?:sk|nvapi|gh[pousr]|github_pat|xox[baprs]|glpat|dop_v1|pypi|npm|hf|whsec|rk_live|sk_live|xai|pplx|r8|gsk|gocspx)[-_][A-Za-z0-9_\-]{8,}\b",
+    re.compile(r"\b(?:sk|nvapi|gh[pousr]|github_pat|xox[baprs]|glpat|dop_v1|pypi|npm|hf|whsec|(?:sk|rk)_(?:live|test)|xai|pplx|r8|gsk|gocspx|tvly|sq0atp|sq0csp)[-_][A-Za-z0-9_\-]{8,}\b",
                re.IGNORECASE),
+    # Webhook URLs are bearer credentials in URL form
+    # (prod7-d): anyone holding the Slack/Discord webhook
+    # can post as the integration, no label needed.
+    re.compile(r"\bhooks\.slack\.com/services/T[A-Z0-9]{8,}"
+               r"/B[A-Z0-9]{8,}/[A-Za-z0-9]{16,}\b"),
+    re.compile(r"\bdiscord(?:app)?\.com/api/webhooks/"
+               r"\d{17,20}/[A-Za-z0-9_\-]{40,}\b"),
+    # Telegram bot token: <bot-id>:AA<35 chars>.
+    re.compile(r"\b\d{8,10}:AA[A-Za-z0-9_\-]{30,}\b"),
+    # age secret key (the public half is age1...).
+    re.compile(r"\bAGE-SECRET-KEY-1[0-9A-Z]{40,}\b"),
+    # Mailgun / Twilio API key shapes.
+    re.compile(r"\bkey-[0-9a-f]{32}\b"),
+    re.compile(r"\bSK[0-9a-f]{32}\b"),
     re.compile(r"\bSG\.[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}\b"),
     re.compile(r"\bya29\.[A-Za-z0-9_\-]{8,}\b"),
     # AWS access key IDs: AKIA is the long-lived spelling,
@@ -723,8 +742,11 @@ _BARE_GATES = (
     ("sk-", "sk_", "nvapi", "ghp-", "ghp_", "gho-", "gho_",
      "ghu-", "ghu_", "ghs-", "ghs_", "ghr-", "ghr_",
      "github_pat", "xox", "glpat", "dop_v1", "pypi", "npm",
-     "hf-", "hf_", "whsec", "rk_live", "sk_live", "xai",
-     "pplx", "r8-", "r8_", "gsk", "gocspx"),
+     "hf-", "hf_", "whsec", "rk_live", "sk_live", "rk_test",
+     "sk_test", "xai", "pplx", "r8-", "r8_", "gsk", "gocspx",
+     "tvly", "sq0atp", "sq0csp"),
+    ("hooks.slack.com",), ("discord",), (":aa",),
+    ("age-secret-key",), ("key-",), ("sk",),
     ("sg.",), ("ya29.",),
     ("akia", "asia", "abia", "acca", "agpa", "aida", "aipa",
      "anpa", "anva", "apka", "aroa", "asca"),
@@ -1820,28 +1842,67 @@ _CLI_COMMAND = re.compile(
     r"(?i)(?<![\w./\\-])(?P<cmd>mysql|mariadb|mysqldump|"
     r"mariadb-dump|mysqladmin|mysqlcheck|mysqlimport|"
     r"mysqlshow|mysqlslap|htpasswd|useradd|usermod|"
-    r"mkpasswd|net|openssl)(?:\.exe)?(?![\w.-])")
+    r"mkpasswd|net|openssl|docker|podman|nerdctl|buildah|"
+    r"helm|redis-cli|sqlcmd|mongosh|mongo|ldapsearch|"
+    r"ldapadd|ldapmodify|ldapdelete|ldappasswd|zip|unzip|"
+    r"7z|7za|7zr|rar|unrar|keytool|smbclient|aws|gh|"
+    r"vercel|netlify)(?:\.exe)?(?![\w.-])")
 _CLI_TOKEN = re.compile(r"'[^'\n]*'|\"[^\"\n]*\"|[^\s;|&<>]+")
 _CLI_GATE = ("mysql", "mariadb", "htpasswd", "useradd",
-             "usermod", "mkpasswd", "net user", "openssl",
-             "chpasswd")
+             "usermod", "mkpasswd", "net user", "net use",
+             "openssl", "chpasswd", "docker", "podman",
+             "nerdctl", "buildah", "helm", "redis-cli",
+             "sqlcmd", "mongo", "ldap", "zip", "7z", "rar",
+             "keytool", "smbclient", "aws configure",
+             "gh secret", "vercel", "netlify",
+             "password-stdin", "with-token", "token-stdin",
+             "convertto-securestring", "key content",
+             "combination")
 
 
 def _cli_tokens(text: str, start: int):
-    """(token, start, end) for one command segment, bounded."""
-    segment = text[start:start + 8192]
+    """(token, start, end) for one command segment, bounded.
+
+    No segment copy (prod7-d): a paste repeating a command
+    word ("zip " x10000) paid an 8k slice copy per match
+    before tokenising; finditer pos/endpos bounds the
+    same window in place."""
     tokens = []
-    prev_end = 0
-    for m in _CLI_TOKEN.finditer(segment):
-        gap = segment[prev_end:m.start()]
+    prev_end = start
+    for m in _CLI_TOKEN.finditer(
+            text, start, min(len(text), start + 8192)):
+        gap = text[prev_end:m.start()]
         if tokens and any(c in gap for c in "\n;|&"):
             break
-        tokens.append((m.group(0), start + m.start(),
-                       start + m.end()))
+        tokens.append((m.group(0), m.start(), m.end()))
         prev_end = m.end()
         if len(tokens) > 64:
             break
     return tokens
+
+
+# Per-tool literal a credential statement must contain in
+# its segment window (prod7-d): a paste repeating the
+# command word with no flag/subcommand ("zip " x10000,
+# prose naming docker) must not pay full tokenisation
+# per match.  Absence is exact: the branch cannot match.
+_CLI_QUICK_GATE = {
+    "docker": ("login",), "podman": ("login",),
+    "nerdctl": ("login",), "buildah": ("login",),
+    "helm": ("login",), "redis-cli": ("-a", "--pass"),
+    "sqlcmd": ("-p",), "mongo": ("-p", "--password"),
+    "mongosh": ("-p", "--password"),
+    "ldapsearch": ("-w",), "ldapadd": ("-w",),
+    "ldapmodify": ("-w",), "ldapdelete": ("-w",),
+    "ldappasswd": ("-w", "-s", "-a"),
+    "zip": ("-p",), "unzip": ("-p",),
+    "7z": ("-p",), "7za": ("-p",), "7zr": ("-p",),
+    "rar": ("-p",), "unrar": ("-p",),
+    "keytool": ("-storepass", "-keypass"),
+    "smbclient": ("%",), "aws": ("configure",),
+    "gh": ("secret",), "vercel": ("env",),
+    "netlify": ("env",),
+}
 
 
 def _cli_value_span(token):
@@ -1853,6 +1914,80 @@ def _cli_value_span(token):
             or _is_redacted_placeholder(raw):
         return None
     return (start, end)
+
+
+def _cli_flag_spans(args, sep_flags=(), glued_letters="",
+                    equals_flags=()):
+    """Value spans for one tool's credential flags (prod7-d).
+
+    Short credential flags are tool grammar, not labels:
+    docker/helm login -p, redis-cli -a, sqlcmd -P, mongo
+    -p, ldap -w and zip -P take the next token (or a glued
+    -p<value>), while 7z/rar -p<value> is glued only (bare
+    -p prompts).  A following flag token is never the
+    value, so the prompt forms stay usable."""
+    spans = []
+    for i, (raw, start, end) in enumerate(args):
+        if raw in sep_flags:
+            if i + 1 < len(args) \
+                    and not args[i + 1][0].startswith("-"):
+                span = _cli_value_span(args[i + 1])
+                if span:
+                    spans.append(span)
+            continue
+        matched = False
+        for flag in equals_flags:
+            if raw.startswith(flag + "="):
+                value = raw[len(flag) + 1:]
+                span = _cli_value_span(
+                    (value, start + len(flag) + 1, end))
+                if span:
+                    spans.append(span)
+                matched = True
+                break
+        if matched:
+            continue
+        if glued_letters and len(raw) > 2 \
+                and raw[0] == "-" and raw[1] in glued_letters \
+                and not raw.startswith("--"):
+            value, vstart, vend = raw[2:], start + 2, end
+            if len(value) >= 2 and value[0] in "'\"" \
+                    and value[-1] == value[0]:
+                value, vstart, vend = \
+                    value[1:-1], vstart + 1, vend - 1
+            span = _cli_value_span((value, vstart, vend))
+            if span:
+                spans.append(span)
+    return spans
+
+
+# Credential statements with no command-token grammar to
+# parse (prod7-d): an echoed value piped to a stdin-login
+# flag, PowerShell's plaintext SecureString constructor,
+# netsh's revealed Wi-Fi key line, and a spaced physical
+# combination (the label lane's single-token value missed
+# the 2-digit groups whole).
+_CLI_TEXT_PATTERNS = (
+    (("password-stdin", "with-token", "token-stdin"),
+     r"(?i)\becho\s+(?:-[a-z]+\s+)?"
+     r"(?P<val>'[^'\n]{3,}'|\"[^\"\n]{3,}\"|[^\s|]{3,})"
+     r"\s*\|[^\n]*?(?:--password-stdin|--with-token|"
+     r"--token-stdin)\b"),
+    (("password-stdin", "with-token", "token-stdin"),
+     r"(?i)\bprintf\s+(?:'[^'\n]*'|\"[^\"\n]*\")\s+"
+     r"(?P<val>'[^'\n]{3,}'|\"[^\"\n]{3,}\"|[^\s|]{3,})"
+     r"\s*\|[^\n]*?(?:--password-stdin|--with-token|"
+     r"--token-stdin)\b"),
+    (("convertto-securestring",),
+     r"(?i)\bconvertto-securestring\s+"
+     r"(?:-string\s+)?(?P<val>'[^'\n]{3,}'|\"[^\"\n]{3,}\")"),
+    (("key content",),
+     r"(?i)\bkey\s+content\s*:\s*(?P<val>[^\s]{3,})"),
+    (("combination",),
+     r"(?i)\b(?:(?:safe|locker|vault|door|gate)\s+)?"
+     r"combination\s*(?:is|:|=)?\s*"
+     r"(?P<val>\d{1,3}(?:[ -]\d{1,3}){1,3})(?![0-9])"),
+)
 
 
 def _cli_credential_spans(text: str):
@@ -1875,8 +2010,23 @@ def _cli_credential_spans(text: str):
                      m.end("val")))
                 if span:
                     spans.append(span)
+    for gate, pat in _CLI_TEXT_PATTERNS:
+        if not _any_literal(low, gate):
+            continue
+        for m in re.finditer(pat, text):
+            span = _cli_value_span(
+                (m.group("val"), m.start("val"),
+                 m.end("val")))
+            if span:
+                spans.append(span)
     for m in _CLI_COMMAND.finditer(text):
         cmd = m.group("cmd").lower()
+        quick = _CLI_QUICK_GATE.get(cmd)
+        if quick and not any(
+                low.find(lit, m.start(),
+                         m.start() + 8192) >= 0
+                for lit in quick):
+            continue
         tokens = _cli_tokens(text, m.start())
         if len(tokens) < 2:
             continue
@@ -1893,12 +2043,25 @@ def _cli_credential_spans(text: str):
                     if span:
                         spans.append(span)
         elif cmd == "net":
-            if args[0][0].lower() != "user":
+            sub = args[0][0].lower()
+            if sub not in ("user", "use"):
                 continue
             positionals = [t for t in args[1:]
                            if not t[0].startswith("/")]
             options = [t for t in args[1:]
                        if t[0].startswith("/")]
+            if sub == "use":
+                # "net use Z: \\server\share <value>
+                # /user:bob": the third positional is the
+                # password; without it the prompt form
+                # states none (prod7-d).
+                if len(positionals) >= 3 and (
+                        options
+                        or positionals[2] is args[-1]):
+                    span = _cli_value_span(positionals[2])
+                    if span:
+                        spans.append(span)
+                continue
             # "net user bob <value> [/add|/domain]" or the
             # bare set-password form ending the command; a
             # sentence continuing past the value is prose.
@@ -1934,6 +2097,19 @@ def _cli_credential_spans(text: str):
                         spans.append(span)
         elif cmd == "openssl":
             if args[0][0].lower() != "passwd":
+                # pkcs12/enc/req -passin/-passout/-pass
+                # pass:<value> states the password; the
+                # env:/file:/fd: source forms state none
+                # (prod7-d).
+                for i, (raw, start, end) in enumerate(args):
+                    if raw in ("-passin", "-passout", "-pass") \
+                            and i + 1 < len(args):
+                        value, vstart, vend = args[i + 1]
+                        if value.lower().startswith("pass:"):
+                            span = _cli_value_span(
+                                (value[5:], vstart + 5, vend))
+                            if span:
+                                spans.append(span)
                 continue
             rest = args[1:]
             i = 0
@@ -1965,6 +2141,112 @@ def _cli_credential_spans(text: str):
                 if span:
                     spans.append(span)
                 break
+        elif cmd in ("docker", "podman", "nerdctl",
+                     "buildah", "helm"):
+            # Registry login -p <value>; the
+            # --password-stdin form states none here (the
+            # echoed pipe value is judged above).
+            words = [t[0].lower() for t in args]
+            if "login" in words:
+                spans.extend(_cli_flag_spans(
+                    args, sep_flags=("-p", "--password"),
+                    glued_letters="p",
+                    equals_flags=("--password",)))
+        elif cmd == "redis-cli":
+            # -a/--pass is auth; -p is the port.
+            spans.extend(_cli_flag_spans(
+                args, sep_flags=("-a", "--pass"),
+                glued_letters="a",
+                equals_flags=("--pass",)))
+        elif cmd == "sqlcmd":
+            spans.extend(_cli_flag_spans(
+                args, sep_flags=("-P",), glued_letters="P"))
+        elif cmd in ("mongo", "mongosh"):
+            spans.extend(_cli_flag_spans(
+                args, sep_flags=("-p", "--password"),
+                glued_letters="p",
+                equals_flags=("--password",)))
+        elif cmd in ("ldapsearch", "ldapadd", "ldapmodify",
+                     "ldapdelete", "ldappasswd"):
+            letters = "w" + ("sa" if cmd == "ldappasswd"
+                             else "")
+            spans.extend(_cli_flag_spans(
+                args, sep_flags=tuple("-" + c for c in letters),
+                glued_letters=letters))
+        elif cmd in ("zip", "unzip"):
+            spans.extend(_cli_flag_spans(
+                args, sep_flags=("-P",), glued_letters="P"))
+        elif cmd in ("7z", "7za", "7zr", "rar", "unrar"):
+            # Glued -p<value> only: bare -p prompts.
+            spans.extend(_cli_flag_spans(
+                args, glued_letters="p"))
+        elif cmd == "keytool":
+            spans.extend(_cli_flag_spans(
+                args,
+                sep_flags=("-storepass", "-keypass"),
+                equals_flags=("-storepass", "-keypass")))
+        elif cmd == "smbclient":
+            # -U user%<value> / --user=user%<value>.
+            for i, (raw, start, end) in enumerate(args):
+                value = None
+                if raw in ("-U", "--user") \
+                        and i + 1 < len(args):
+                    value = args[i + 1]
+                elif raw.startswith("--user="):
+                    value = (raw[7:], start + 7, end)
+                if value and "%" in value[0]:
+                    head, _, tail = value[0].partition("%")
+                    span = _cli_value_span(
+                        (tail, value[1] + len(head) + 1,
+                         value[2]))
+                    if span:
+                        spans.append(span)
+        elif cmd == "aws":
+            # "aws configure set <credential-key> <value>"
+            # is a positional assignment; region/output
+            # settings state no credential.
+            words = [t[0].lower() for t in args]
+            if words[:2] == ["configure", "set"] \
+                    and len(args) >= 4:
+                key = words[2].rsplit(".", 1)[-1]
+                if key in ("aws_secret_access_key",
+                           "aws_session_token",
+                           "aws_access_key_id",
+                           "aws_secret_key"):
+                    span = _cli_value_span(args[3])
+                    if span:
+                        spans.append(span)
+        elif cmd == "gh":
+            words = [t[0].lower() for t in args]
+            if words[:2] == ["secret", "set"]:
+                spans.extend(_cli_flag_spans(
+                    args, sep_flags=("-b", "--body"),
+                    glued_letters="b",
+                    equals_flags=("--body",)))
+        elif cmd == "vercel":
+            words = [t[0].lower() for t in args]
+            if words[:2] == ["env", "add"]:
+                positionals = [t for t in args[2:]
+                               if not t[0].startswith("-")]
+                if len(positionals) >= 3:
+                    span = _cli_value_span(positionals[2])
+                    if span:
+                        spans.append(span)
+        elif cmd == "netlify":
+            words = [t[0].lower() for t in args]
+            rest = None
+            if words[:1] == ["env:set"]:
+                rest = args[1:]
+            elif words[:2] == ["env", "set"]:
+                rest = args[2:]
+            if rest:
+                positionals = [t for t in rest
+                               if not t[0].startswith("-")]
+                if len(positionals) >= 2 \
+                        and "=" not in positionals[0][0]:
+                    span = _cli_value_span(positionals[1])
+                    if span:
+                        spans.append(span)
     return spans
 
 
@@ -3776,6 +4058,12 @@ def _redact_raw(text: Any, *,
     # Markup first: the label lanes masked the ' value="'
     # join of an attribute pair and left the value visible.
     s = _mask_spans(s, _markup_spans(s))
+    # CLI credential grammar before the label lanes
+    # (prod7-d): "gh secret set API_KEY --body <value>"
+    # had the label lane mask "--body" as the API_KEY
+    # value first, so the CLI lane no longer saw its flag
+    # and the real value stayed visible.
+    s = _mask_spans(s, _cli_credential_spans(s))
     low = s.lower()
     if _any_literal(low, _PHRASE_GATE):
         s = _PHRASE_SECRET.sub(_phrase_sub, s)
@@ -3810,7 +4098,6 @@ def _redact_raw(text: Any, *,
         s, _labelled if s is _labelled_text
         else _labelled_code_spans(s))
     s = _mask_spans(s, _assignment_spans(s))
-    s = _mask_spans(s, _cli_credential_spans(s))
     s = _mask_spans(s, _reverse_code_spans(s))
     s = _mask_spans(s, _near_cred_spans(s))
     def _sub(m: re.Match) -> str:

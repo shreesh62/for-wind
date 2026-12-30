@@ -159,6 +159,19 @@ class KeyVault:
         # None/absent = unknown (assume), False = probed absent.
         self.local_present: Dict[str, bool] = {}
         self.last_error: str = ""
+        # Cross-process merge state (prod7-a): baseline rows
+        # last loaded/persisted, plus disk rows for keys
+        # this instance cannot attach (held, never dropped
+        # by an unrelated persist).
+        self._status_baseline: Dict[str, dict] = {}
+        self._held_rows: Dict[str, dict] = {}
+        self._status_sig = None
+        # Providers whose persisted row this instance
+        # explicitly cleared (key replaced/deleted/tested)
+        # since the baseline: a green row appearing from
+        # another instance in the meantime must not
+        # resurrect onto the new/absent key.
+        self._cleared_pids = set()
         for spec in registry.all():
             if not spec.needs_key:
                 self._status[spec.id] = KeyStatus(
@@ -197,25 +210,29 @@ class KeyVault:
 
         self._load_persisted()
 
-    def _load_persisted(self) -> None:
-        """Restore last test state (no secret) so setup stays
-        green across restart; stale >7d or key gone is ignored."""
+    def _sig(self):
         if not self.state_path:
-            return
+            return None
+        try:
+            st = self.state_path.stat()
+        except OSError:
+            return None
+        return (st.st_ino, st.st_mtime_ns, st.st_size)
+
+    def _parse_persisted(self):
+        """Validated {pid: KeyStatus} green/red rows from
+        disk. Raises on unreadable state; absent file is
+        empty. Stale/future rows are ignored, never green."""
         try:
             from friday.bounded_io import read_text_capped
             data = json.loads(read_text_capped(
                 self.state_path, 1024 * 1024))
         except FileNotFoundError:
-            return
-        except Exception as exc:  # noqa: BLE001
-            self.last_error = (f"key status state unreadable: "
-                               f"{type(exc).__name__}")
-            logger.warning("%s", self.last_error)
-            return
+            return {}
+        out = {}
         for pid, row in (data or {}).items() \
                 if isinstance(data, dict) else []:
-            if pid not in self._handles or not isinstance(row, dict):
+            if not isinstance(pid, str) or not isinstance(row, dict):
                 continue
             try:
                 checked = float(row.get("checked_at") or 0)
@@ -236,7 +253,7 @@ class KeyVault:
                     and 0 <= latency < 3600):
                 latency = None
             if row.get("state") in ("green", "red"):
-                self._status[pid] = KeyStatus(
+                out[pid] = KeyStatus(
                     pid, saved=True, state=row["state"],
                     detail=redact(str(
                         row.get("detail") or ""))[:300],
@@ -273,18 +290,171 @@ class KeyVault:
                     format_warning=redact(str(
                         row.get("format_warning")
                         or ""))[:200])
+        return out
+
+    def _our_rows(self) -> Dict[str, dict]:
+        rows = {pid: dict(row)
+                for pid, row in self._held_rows.items()}
+        for pid, st in list(self._status.items()):
+            if st.state in ("green", "red"):
+                rows[pid] = st.to_dict()
+            elif pid not in self._held_rows:
+                rows.pop(pid, None)
+        return rows
+
+    def _adopt_rows(self, disk_statuses) -> Dict[str, dict]:
+        """Three-way merge disk rows against the baseline.
+        Disk changes win where we did not change the same
+        provider; a deletion/clear on either side wins over
+        a concurrent status change (a deleted or replaced
+        key must never regain its old green); concurrent
+        test results keep the later check, red on a tie."""
+        disk = {pid: st.to_dict()
+                for pid, st in disk_statuses.items()}
+        ours = self._our_rows()
+        base = self._status_baseline
+        merged = {}
+        for pid in set(base) | set(ours) | set(disk):
+            our, their = ours.get(pid), disk.get(pid)
+            if pid in self._cleared_pids and our is None:
+                chosen = None
+            elif our == base.get(pid):
+                chosen = their
+            elif their == base.get(pid):
+                chosen = our
+            elif our is None or their is None:
+                chosen = None  # deleted/cleared beats changed
+            else:
+                def _rank(row):
+                    return (row.get("checked_at") or 0,
+                            row.get("state") == "red")
+                chosen = max((our, their), key=_rank)
+            if chosen is not None:
+                merged[pid] = dict(chosen)
+        for pid, row in merged.items():
+            if disk.get(pid) == row and pid in disk_statuses \
+                    and ours.get(pid) != row:
+                # Adopt only with the key attached: a green
+                # row for a key this instance cannot see is
+                # held for the file, not claimed as ours.
+                if pid in self._handles:
+                    self._status[pid] = disk_statuses[pid]
+                    self._held_rows.pop(pid, None)
+                else:
+                    try:
+                        handle = self.broker.reattach_if_present(
+                            SERVICE_PREFIX + pid, USERNAME)
+                    except Exception:  # noqa: BLE001
+                        handle = None
+                    if handle is not None:
+                        self._handles[pid] = handle
+                        self._status[pid] = disk_statuses[pid]
+                        self._held_rows.pop(pid, None)
+                    else:
+                        self._held_rows[pid] = dict(row)
+            elif ours.get(pid) == row and pid in self._status \
+                    and self._status[pid].state in ("green", "red"):
+                self._held_rows.pop(pid, None)
+        for pid in set(base) | set(ours):
+            if pid not in merged and ours.get(pid) == base.get(pid):
+                # Disk deleted/cleared it and we had not
+                # changed it: adopt the deletion.
+                self._held_rows.pop(pid, None)
+                current = self._status.get(pid)
+                if current is not None and current.state in (
+                        "green", "red"):
+                    self._status[pid] = KeyStatus(
+                        pid, saved=pid in self._handles,
+                        state="saved" if pid in self._handles
+                        else "no_key",
+                        detail="saved in OS keychain; run Test"
+                        if pid in self._handles
+                        else "no key saved yet")
+        self._status_baseline = {
+            pid: dict(row) for pid, row in disk.items()}
+        return merged
+
+    def _refresh_persisted(self) -> None:
+        if not self.state_path:
+            return
+        if self._sig() == self._status_sig:
+            return
+        with self._lock:
+            if self._sig() == self._status_sig:
+                return
+            from friday.atomic_io import interprocess_lock
+            with interprocess_lock(self.state_path):
+                if self._sig() == self._status_sig:
+                    return
+                try:
+                    disk = self._parse_persisted()
+                except Exception as exc:  # noqa: BLE001
+                    self.last_error = (
+                        "key status state unreadable: "
+                        f"{type(exc).__name__}")
+                    logger.warning("%s", self.last_error)
+                    self._status_sig = self._sig()
+                    return
+                self._adopt_rows(disk)
+                self._status_sig = self._sig()
+
+    def _load_persisted(self) -> None:
+        """Restore last test state (no secret) so setup stays
+        green across restart; stale >7d or key gone is ignored."""
+        if not self.state_path:
+            return
+        try:
+            disk = self._parse_persisted()
+        except Exception as exc:  # noqa: BLE001
+            self.last_error = (f"key status state unreadable: "
+                               f"{type(exc).__name__}")
+            logger.warning("%s", self.last_error)
+            self._status_sig = self._sig()
+            return
+        # Boot filter preserved: only keys attached at boot
+        # restore green/red; other rows are held so the
+        # first persist does not erase another instance's
+        # tested status, but they are not claimed here.
+        for pid, status in disk.items():
+            if pid in self._handles:
+                self._status[pid] = status
+            else:
+                self._held_rows[pid] = status.to_dict()
+        self._status_baseline = {
+            pid: st.to_dict() for pid, st in disk.items()}
+        self._status_sig = self._sig()
 
     def _persist(self) -> None:
         if not self.state_path:
             return
         try:
             self.state_path.parent.mkdir(parents=True, exist_ok=True)
-            with self._lock:
-                data = {pid: st.to_dict() for pid, st in
-                        list(self._status.items())
-                        if st.state in ("green", "red")}
-            from friday.atomic_io import write_text_atomic
-            write_text_atomic(self.state_path, json.dumps(data))
+            from friday.atomic_io import (
+                interprocess_lock, write_text_atomic)
+            # Serialised merge, never a stale whole-file
+            # write (prod7-a): testing one provider in the
+            # second instance erased the owner's green for
+            # another, and a stale persist resurrected green
+            # onto a deleted/replaced key.
+            with self._lock, interprocess_lock(self.state_path):
+                try:
+                    disk = self._parse_persisted()
+                except Exception as exc:  # noqa: BLE001
+                    self.last_error = (
+                        "key status state unreadable: "
+                        f"{type(exc).__name__}")
+                    logger.warning("%s", self.last_error)
+                    disk = None
+                data = self._adopt_rows(disk) \
+                    if disk is not None else self._our_rows()
+                write_text_atomic(
+                    self.state_path, json.dumps(data))
+                self._status_baseline = {
+                    pid: dict(row) for pid, row in data.items()}
+                self._status_sig = self._sig()
+                self._cleared_pids = {
+                    pid for pid in self._cleared_pids
+                    if pid in data}
         except Exception as exc:  # noqa: BLE001
             # Green/red state will not survive restart; that
             # is recorded, not silently presented as saved.
@@ -294,6 +464,7 @@ class KeyVault:
 
     # -- storage -------------------------------------------------------
     def store_key(self, provider_id: str, secret: str) -> KeyStatus:
+        self._refresh_persisted()
         with self._lock:
             return self._store_key_locked(provider_id, secret)
 
@@ -362,6 +533,8 @@ class KeyVault:
                 "expected for this provider; saved anyway, Test "
                 "will tell")
         self._status[provider_id] = status
+        self._held_rows.pop(provider_id, None)
+        self._cleared_pids.add(provider_id)
         # A replaced key is untested: clear any persisted
         # green/red from the previous key, or a restart would
         # resurrect it onto this key and setup would lie.
@@ -371,6 +544,7 @@ class KeyVault:
         return self.status(provider_id)
 
     def attach_existing(self, provider_id: str) -> bool:
+        self._refresh_persisted()
         with self._lock:
             return self._attach_existing_locked(provider_id)
 
@@ -397,6 +571,7 @@ class KeyVault:
         return True
 
     def delete_key(self, provider_id: str) -> bool:
+        self._refresh_persisted()
         with self._lock:
             return self._delete_key_locked(provider_id)
 
@@ -419,6 +594,8 @@ class KeyVault:
         if ok:
             self._handles.pop(provider_id, None)
             self._status[provider_id] = KeyStatus(provider_id)
+            self._held_rows.pop(provider_id, None)
+            self._cleared_pids.add(provider_id)
             self._persist()
         else:
             # Delete did not take: keep handle + say the key
@@ -524,6 +701,39 @@ class KeyVault:
 
     def status(self, provider_id: str) -> KeyStatus:
         self.registry.get(provider_id)  # validate
+        self._refresh_persisted()
+        return self._status_row(provider_id)
+
+    def statuses(self) -> List[dict]:
+        return [self.status(p.id).to_dict()
+                for p in self.registry.all()]
+
+    def statuses_by_id(self) -> Dict[str, KeyStatus]:
+        """Every provider's status with one persisted-state
+        refresh (run50-fix-a): providers_view asked status()
+        per provider, and each call stat'ed the state file
+        to check for a cross-process change -- a dozen-plus
+        stats per operator command, each a real filesystem
+        round trip on Windows.  One refresh at the head of
+        the view adopts the same external change the first
+        per-provider call would have; the rest read the
+        refreshed in-memory rows.  Config-error shaping is
+        status()'s own, applied per provider below via the
+        same code path with the refresh already done."""
+        self._refresh_persisted()
+        out = {}
+        for spec in self.registry.all():
+            # status() re-checks the sig (one stat) -- call
+            # the row logic directly instead by temporarily
+            # trusting the refresh just performed: the sig
+            # cannot have changed in a way this view must
+            # adopt mid-iteration, exactly as a single
+            # status() call snapshots one moment.
+            out[spec.id] = self._status_row(spec.id)
+        return out
+
+    def _status_row(self, provider_id: str) -> KeyStatus:
+        self.registry.get(provider_id)  # validate
         with self._lock:
             stored = self._status.get(provider_id,
                                       KeyStatus(provider_id))
@@ -551,10 +761,6 @@ class KeyVault:
                 if status.saved else "no key saved yet",
                 code="")
         return status
-
-    def statuses(self) -> List[dict]:
-        return [self.status(p.id).to_dict()
-                for p in self.registry.all()]
 
     # -- header injection (the only place a value is touched) ---------
     def headers_fn(self, provider_id: str) -> Callable[[], Dict[str, str]]:
@@ -673,6 +879,7 @@ class KeyVault:
                                checked_at=now)
             self._status[provider_id] = status
             return status
+        self._refresh_persisted()
         if provider_id not in self._handles:
             status = KeyStatus(provider_id, state="no_key",
                                detail="no key saved yet",
@@ -895,6 +1102,9 @@ class KeyVault:
         status.detail = redact(detail)
         with self._lock:
             self._status[status.provider] = status
+            self._held_rows.pop(status.provider, None)
+            if status.state not in ("green", "red"):
+                self._cleared_pids.add(status.provider)
             self._persist()
         from dataclasses import replace as _copy
         return _copy(status)

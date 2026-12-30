@@ -109,9 +109,20 @@ class RouterService:
     # -- panel views -----------------------------------------------------
     def providers_view(self) -> List[dict]:
         out = []
+        # One persisted-state refresh for the whole view
+        # (run50-fix-a): status() per provider stat'ed the
+        # vault state file per provider on every operator
+        # command.  Duck-typed vaults without the batch
+        # read keep the per-provider path.
+        _batch = getattr(self.vault, "statuses_by_id", None)
+        _statuses = _batch() if callable(_batch) else None
         for spec in self.registry.all():
             view = spec.to_dict()
-            view["key"] = self.vault.status(spec.id).to_dict()
+            view["key"] = (
+                _statuses[spec.id].to_dict()
+                if _statuses is not None
+                and spec.id in _statuses
+                else self.vault.status(spec.id).to_dict())
             error = self.registry.config_error(spec.id)
             view["config_error"] = error.to_dict() \
                 if error is not None else None

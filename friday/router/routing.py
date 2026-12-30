@@ -370,6 +370,20 @@ def _health_latency(health: Any) -> float:
         getattr(health, "latency_ewma_s", None), 1e6))
 
 
+def _is_image_data_url(value) -> bool:
+    # Inline image bytes are not prose: scanning base64 as
+    # text fabricates secret/PII shapes from the encoding
+    # (live 2026-12-30 prod7-c: a synthetic JPEG button
+    # image upgraded personal vision to secret, where no
+    # model is eligible; wiring.upgrade_sensitivity already
+    # excludes it, the router choke point did not). The
+    # caller's sensitivity governs the image itself;
+    # remote image URLs still scan.
+    return isinstance(value, str) and bool(re.match(
+        r"data:image/(?:png|jpe?g|webp|gif);base64,",
+        value[:64], re.IGNORECASE))
+
+
 def _messages_contain_secret(messages, tools=None) -> bool:
     """Secret-shaped payload scan at the routing choke point.
 
@@ -384,7 +398,8 @@ def _messages_contain_secret(messages, tools=None) -> bool:
         if depth > 6 or len(texts) > 4096:
             return
         if isinstance(value, str):
-            texts.append(value)
+            if not _is_image_data_url(value):
+                texts.append(value)
         elif isinstance(value, dict):
             # Keys cross the wire too: a secret used as a dict
             # key in a message/tool is still sent to provider.
@@ -519,7 +534,8 @@ def _messages_contain_personal(messages, tools=None) -> bool:
         if depth > 6 or len(texts) > 4096:
             return
         if isinstance(value, str):
-            texts.append(value)
+            if not _is_image_data_url(value):
+                texts.append(value)
         elif isinstance(value, dict):
             for key, item in list(value.items())[:256]:
                 collect(key, depth + 1)

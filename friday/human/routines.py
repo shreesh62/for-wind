@@ -305,7 +305,34 @@ class RoutineStore:
         self.load_error = ""
         self.quarantined = ""
         self._quarantine_failed = False
+        self._disk_sig = None
         self._load()
+
+    def _sig(self):
+        try:
+            st = self.path.stat()
+        except OSError:
+            return None
+        return (st.st_ino, st.st_mtime_ns, st.st_size)
+
+    def _refresh_locked(self) -> None:
+        """Adopt another instance's routines before reading
+        or mutating. Owner + degraded second instance share
+        routines.json; each used to save its boot snapshot
+        whole, so a stale instance resurrecting an
+        invalidated routine (replay of a layout already
+        proven broken) or erasing a newly learned one was
+        one unrelated record/mark away (prod7-a). Caller
+        holds _lock; the interprocess lock serialises the
+        reload against the other instance's save."""
+        if self._quarantine_failed:
+            return
+        if self._sig() == self._disk_sig:
+            return
+        from friday.atomic_io import interprocess_lock
+        with interprocess_lock(self.path):
+            if self._sig() != self._disk_sig:
+                self._load()
 
     def _quarantine_corrupt(self, exc: BaseException) -> None:
         self._routines = {}   # corrupt store never blocks JARVIS
@@ -316,6 +343,8 @@ class RoutineStore:
                 f"{int(time.time())}-{_uuid.uuid4().hex[:8]}")
             from friday.atomic_io import replace_atomic
             replace_atomic(self.path, dest)
+            self._quarantine_failed = False
+            self._disk_sig = None
             self.quarantined = dest.name
             self.load_error = (
                 f"routines.json was corrupt "
@@ -332,43 +361,48 @@ class RoutineStore:
                 "refusing to overwrite the corrupt file")
 
     def _load(self) -> None:
-        if self.path.is_file():
+        if not self.path.is_file():
+            self._routines = {}
+            self._disk_sig = None
+            return
+        try:
+            from friday.bounded_io import read_text_capped
+            data = json.loads(read_text_capped(self.path, 4194304))
+        except (ValueError, KeyError, TypeError, OSError) as exc:
+            self._quarantine_corrupt(exc)
+            return
+        if not isinstance(data, dict):
+            self._quarantine_corrupt(
+                ValueError("routines store is not an object"))
+            return
+        # Salvage per routine: one corrupt entry must not
+        # wipe every learned routine.
+        self.load_error = ""
+        routines: Dict[str, Routine] = {}
+        dropped = 0
+        for key, value in list(data.items())[:1000]:
             try:
-                from friday.bounded_io import read_text_capped
-                data = json.loads(read_text_capped(self.path, 4194304))
-            except (ValueError, KeyError, TypeError, OSError) as exc:
-                self._quarantine_corrupt(exc)
-                return
-            if not isinstance(data, dict):
-                self._quarantine_corrupt(
-                    ValueError("routines store is not an object"))
-                return
-            # Salvage per routine: one corrupt entry must not
-            # wipe every learned routine.
-            routines: Dict[str, Routine] = {}
-            dropped = 0
-            for key, value in list(data.items())[:1000]:
-                try:
-                    routine = Routine.from_dict(value)
-                except (ValueError, KeyError, TypeError):
-                    dropped += 1
-                    continue
-                if key != routine.goal_key:
-                    dropped += 1
-                    continue  # poisoned/mismatched identity mapping
-                routines[routine.goal_key] = routine
-            if len(data) > 1000:
-                dropped += len(data) - 1000
-            if dropped:
-                # The next save rewrites the file without the
-                # dropped entries: say so instead of letting
-                # learned routines vanish silently.
-                self.load_error = (
-                    f"{dropped} corrupt routine entr"
-                    f"{'y was' if dropped == 1 else 'ies were'} "
-                    "dropped on load; the remaining "
-                    f"{len(routines)} routine(s) were kept")
-            self._routines = routines
+                routine = Routine.from_dict(value)
+            except (ValueError, KeyError, TypeError):
+                dropped += 1
+                continue
+            if key != routine.goal_key:
+                dropped += 1
+                continue  # poisoned/mismatched identity mapping
+            routines[routine.goal_key] = routine
+        if len(data) > 1000:
+            dropped += len(data) - 1000
+        if dropped:
+            # The next save rewrites the file without the
+            # dropped entries: say so instead of letting
+            # learned routines vanish silently.
+            self.load_error = (
+                f"{dropped} corrupt routine entr"
+                f"{'y was' if dropped == 1 else 'ies were'} "
+                "dropped on load; the remaining "
+                f"{len(routines)} routine(s) were kept")
+        self._routines = routines
+        self._disk_sig = self._sig()
 
     def _save(self) -> None:
         if self._quarantine_failed:
@@ -379,6 +413,7 @@ class RoutineStore:
         write_text_atomic(self.path, json.dumps(
             {k: r.to_dict() for k, r in self._routines.items()},
             indent=1))
+        self._disk_sig = self._sig()
 
     @staticmethod
     def _key(goal: str):
@@ -397,6 +432,7 @@ class RoutineStore:
 
     def get(self, goal: str) -> Optional[Routine]:
         with self._lock:
+            self._refresh_locked()
             key = self._key(goal)
             routine = self._routines.get(key) if key else None
             if routine is None or routine.valid is not True \
@@ -505,48 +541,57 @@ class RoutineStore:
                 optional=getattr(step, "optional", False) is True,
                 selector=selector))
         with self._lock:
-            key = self._key(goal)
-            prior = self._routines.get(key)
-            _evicted = None
-            if key not in self._routines \
-                    and len(self._routines) >= 1000:
-                oldest = min(
-                    self._routines.values(),
-                    key=lambda r: r.updated_at
-                    if isinstance(r.updated_at, (int, float))
-                    and not isinstance(r.updated_at, bool)
-                    and math.isfinite(float(r.updated_at))
-                    else 0.0)
-                _evicted = self._routines.pop(
-                    oldest.goal_key, None)
-            routine = Routine(
-                goal_key=key,
-                toggle=toggle,
-                steps=clean,
-                successes=(min(1000000, prior.successes + 1)
-                           if prior and isinstance(
-                               prior.successes, int)
-                           and not isinstance(
-                               prior.successes, bool)
-                           and prior.successes >= 0 else 1),
-                failures=0)
-            self._routines[routine.goal_key] = routine
-            try:
-                self._save()
-            except Exception:
-                # Disk and memory must not diverge silently.
-                if prior is not None:
-                    self._routines[key] = prior
-                else:
-                    self._routines.pop(key, None)
-                if _evicted is not None:
-                    self._routines[_evicted.goal_key] = _evicted
-                raise
-            return Routine.from_dict(routine.to_dict())
+            from friday.atomic_io import interprocess_lock
+            with interprocess_lock(self.path):
+                self._refresh_locked()
+                return self._record_locked(goal, clean, toggle)
+
+    def _record_locked(self, goal, clean, toggle) -> Routine:
+        key = self._key(goal)
+        prior = self._routines.get(key)
+        _evicted = None
+        if key not in self._routines \
+                and len(self._routines) >= 1000:
+            oldest = min(
+                self._routines.values(),
+                key=lambda r: r.updated_at
+                if isinstance(r.updated_at, (int, float))
+                and not isinstance(r.updated_at, bool)
+                and math.isfinite(float(r.updated_at))
+                else 0.0)
+            _evicted = self._routines.pop(
+                oldest.goal_key, None)
+        routine = Routine(
+            goal_key=key,
+            toggle=toggle,
+            steps=clean,
+            successes=(min(1000000, prior.successes + 1)
+                       if prior and isinstance(
+                           prior.successes, int)
+                       and not isinstance(
+                           prior.successes, bool)
+                       and prior.successes >= 0 else 1),
+            failures=0)
+        self._routines[routine.goal_key] = routine
+        try:
+            self._save()
+        except Exception:
+            # Disk and memory must not diverge silently.
+            if prior is not None:
+                self._routines[key] = prior
+            else:
+                self._routines.pop(key, None)
+            if _evicted is not None:
+                self._routines[_evicted.goal_key] = _evicted
+            raise
+        return Routine.from_dict(routine.to_dict())
 
     def mark(self, goal: str, *, success: bool) -> None:
         with self._lock:
-            return self._mark_locked(goal, success=success)
+            from friday.atomic_io import interprocess_lock
+            with interprocess_lock(self.path):
+                self._refresh_locked()
+                return self._mark_locked(goal, success=success)
 
     def _mark_locked(self, goal: str, *, success: bool) -> None:
         if success is not True and success is not False:
@@ -579,19 +624,27 @@ class RoutineStore:
 
     def invalidate(self, goal: str) -> None:
         with self._lock:
-            key = self._key(goal)
-            routine = self._routines.get(key) if key else None
-            if routine is not None:
-                _snapshot = Routine.from_dict(routine.to_dict())
-                routine.valid = False
-                try:
-                    self._save()
-                except Exception:
-                    self._routines[routine.goal_key] = _snapshot
-                    raise
+            from friday.atomic_io import interprocess_lock
+            with interprocess_lock(self.path):
+                self._refresh_locked()
+                return self._invalidate_locked(goal)
+
+    def _invalidate_locked(self, goal: str) -> None:
+        key = self._key(goal)
+        routine = self._routines.get(key) if key else None
+        if routine is not None:
+            _snapshot = Routine.from_dict(routine.to_dict())
+            routine.valid = False
+            routine.updated_at = time.time()
+            try:
+                self._save()
+            except Exception:
+                self._routines[routine.goal_key] = _snapshot
+                raise
 
     def list(self) -> List[Routine]:
         with self._lock:
+            self._refresh_locked()
             # Copies: callers must not mutate stored routines.
             copies = []
             for r in self._routines.values():

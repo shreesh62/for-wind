@@ -642,7 +642,22 @@ _BARE_KEY_SCAN_SUFFIXES = (
 # and would drop a flags argument.
 _BARE_KEY_SHAPE = re.compile(
     r"(?i)(?:\bsk-(?:or-|ant-|proj-)?[A-Za-z0-9_-]{20,}"
-    r"|\b(?:sk_live|rk_live|whsec)_[A-Za-z0-9]{16,}"
+    r"|\b(?:(?:sk|rk)_(?:live|test)|whsec)_[A-Za-z0-9]{16,}"
+    # Webhook/bot/key shapes kept in step with secrets_text
+    # (prod7-d): a Slack/Discord webhook, Telegram bot
+    # token, Tavily/Square/age/Mailgun/Twilio key in a
+    # code/binary payload shipped clean.
+    r"|\bhooks\.slack\.com/services/T[A-Z0-9]{8,}"
+    r"/B[A-Z0-9]{8,}/[A-Za-z0-9]{16,}\b"
+    r"|\bdiscord(?:app)?\.com/api/webhooks/"
+    r"\d{17,20}/[A-Za-z0-9_-]{40,}\b"
+    r"|\b\d{8,10}:AA[A-Za-z0-9_-]{30,}\b"
+    r"|\bAGE-SECRET-KEY-1[0-9A-Z]{40,}\b"
+    r"|\bkey-[0-9a-f]{32}\b"
+    r"|\bSK[0-9a-f]{32}\b"
+    r"|\b(?:tvly|sq0atp|sq0csp)-[A-Za-z0-9_-]{16,}"
+    r"|\b(?:accountkey|sharedaccesskey|"
+    r"sharedaccesssignature)\s*[:=]\s*[A-Za-z0-9+/]{20,}={0,2}"
     r"|\bnvapi-[A-Za-z0-9_-]{20,}"
     r"|\bgsk_[A-Za-z0-9]{20,}"
     r"|\b(?:AKIA|ASIA|ABIA|ACCA|AGPA|AIDA|AIPA|ANPA|ANVA|"
@@ -668,13 +683,17 @@ _CONTENT_SCAN_MAX_BYTES = 2_000_000
 
 
 def _forbidden_shipped(rel_parts) -> bool:
-    name = rel_parts[-1].lower()
+    # Windows strips trailing dots/spaces from each path
+    # component (prod7-d): ".env ", "prod.env." and a
+    # "memory." dir are the forbidden names they spell.
+    lowered = [part.lower().strip().rstrip(".")
+               for part in rel_parts]
+    name = lowered[-1]
     # The one legitimate .pem in a frozen bundle: certifi's
     # public CA bundle (httpx dependency, PyInstaller hook
     # collects it).  Exact path only, and the content scan
     # below still runs on it, so a private key renamed to
     # cacert.pem is caught by shape, not waved by name.
-    lowered = [part.lower() for part in rel_parts]
     if lowered[-2:] == ["certifi", "cacert.pem"]:
         return False
     if name == ".env" or name.startswith(".env.") \
@@ -689,8 +708,8 @@ def _forbidden_shipped(rel_parts) -> bool:
     # Runtime-state dirs are forbidden at ANY depth: a stale
     # copy nested under _internal/ ships exactly like a
     # top-level one (prod-final-d).
-    return any(part.lower() in _FORBIDDEN_SHIPPED_TOP_DIRS
-               for part in rel_parts[:-1])
+    return any(part in _FORBIDDEN_SHIPPED_TOP_DIRS
+               for part in lowered[:-1])
 
 
 # Placeholder assignment values in shipped templates/docs
@@ -752,29 +771,110 @@ def _decoded_texts(raw: bytes) -> list:
         if raw.startswith(bom):
             texts.append(raw.decode(encoding, errors="ignore"))
             return texts
-    sample = raw[:4096]
-    if len(sample) >= 16 and sample.count(b"\x00") \
-            > len(sample) // 10:
-        even_nuls = sample[0::2].count(b"\x00")
-        odd_nuls = sample[1::2].count(b"\x00")
-        if odd_nuls > len(sample) // 4 and not even_nuls:
-            texts.append(raw.decode("utf-16-le",
-                                     errors="ignore"))
-        elif even_nuls > len(sample) // 4 and not odd_nuls:
-            texts.append(raw.decode("utf-16-be",
-                                     errors="ignore"))
+    # BOM-less UTF-16/32 anywhere in the payload
+    # (prod7-d): the old head-sample NUL ratio missed
+    # UTF-32 whole (its NULs sit on both parities) and a
+    # UTF-16 secret after an ASCII prefix.  A run of
+    # ASCII+NUL units is the encoding's fingerprint
+    # wherever it sits; decode at every alignment the
+    # segment could start on.
+    if b"\x00" in raw:
+        if re.search(rb"(?:[\x20-\x7e]\x00\x00\x00){3,}",
+                     raw):
+            texts.extend(
+                raw[offset:].decode("utf-32-le",
+                                    errors="ignore")
+                for offset in range(4))
+        if re.search(rb"(?:\x00\x00\x00[\x20-\x7e]){3,}",
+                     raw):
+            texts.extend(
+                raw[offset:].decode("utf-32-be",
+                                    errors="ignore")
+                for offset in range(4))
+        if re.search(rb"(?:[\x20-\x7e]\x00){4,}", raw):
+            texts.extend(
+                raw[offset:].decode("utf-16-le",
+                                    errors="ignore")
+                for offset in range(2))
+        if re.search(rb"(?:\x00[\x20-\x7e]){4,}", raw):
+            texts.extend(
+                raw[offset:].decode("utf-16-be",
+                                    errors="ignore")
+                for offset in range(2))
     return texts
 
 
-_ARCHIVE_SUFFIXES = (".zip", ".whl", ".jar", ".nupkg",
-                     ".egg", ".tar", ".tgz", ".tar.gz",
-                     ".tar.bz2", ".tar.xz")
+def _looks_textual(text: str) -> bool:
+    """Mostly-printable rendering (prod7-d): an
+    extensionless / .bin / .dat payload that reads as
+    text is a config/notes file whatever its suffix
+    claims, so the prose scan judges it; a binary
+    payload's rendering is control-character mush and
+    stays bare-key only."""
+    sample = text[:16384]
+    if not sample:
+        return False
+    printable = sum(
+        1 for ch in sample
+        if ch in "\t\n\r" or ch.isprintable())
+    return printable >= len(sample) * 0.95
+
+
+# Container families (prod7-d): compression hid entries
+# from every scan under any suffix, not just .zip -- an
+# office document, app package or single-file gzip
+# carrying a password shipped clean, and formats with no
+# stdlib reader (7z/rar/cab/msi/deb/rpm) are unprovable
+# payload that fails closed like an encrypted archive.
+_ZIP_SUFFIXES = (".zip", ".whl", ".jar", ".nupkg", ".egg",
+                 ".docx", ".xlsx", ".pptx", ".odt", ".ods",
+                 ".odp", ".epub", ".war", ".ear", ".apk",
+                 ".ipa", ".vsix", ".xpi", ".crx", ".cbz")
+_TAR_SUFFIXES = (".tar", ".tgz", ".tar.gz", ".tar.bz2",
+                 ".tar.xz", ".gem")
+_SINGLE_COMPRESSED_SUFFIXES = (".gz", ".bz2", ".xz")
+_UNSCANNABLE_SUFFIXES = (".7z", ".rar", ".cab", ".msi",
+                         ".deb", ".rpm", ".dmg", ".iso",
+                         ".zst", ".lz4", ".cbr")
+_ARCHIVE_SUFFIXES = (_ZIP_SUFFIXES + _TAR_SUFFIXES
+                     + _SINGLE_COMPRESSED_SUFFIXES
+                     + _UNSCANNABLE_SUFFIXES)
 _ARCHIVE_MAX_ENTRIES = 20000
 _ARCHIVE_MAX_TOTAL_BYTES = 256_000_000
+# Code payloads whose label tables legitimately contain
+# credential words as data: bare-key scan only, never the
+# prose scan (prod2-d).  Every other small payload that
+# reads as text gets the prose scan whatever its suffix.
+_CODE_SUFFIXES = (".html", ".htm", ".js", ".ts", ".py")
+_BINARY_SUFFIXES = (
+    ".exe", ".dll", ".so", ".dylib", ".pyc", ".pyo",
+    ".png", ".jpg", ".jpeg", ".gif", ".bmp", ".ico",
+    ".icns", ".woff", ".woff2", ".ttf", ".otf", ".eot",
+    ".mp3", ".mp4", ".wav", ".ogg", ".webm", ".mov",
+    ".avi", ".pdf", ".class", ".o", ".a", ".lib", ".obj",
+    ".wasm", ".node", ".pyd",
+)
 
 
 def _is_archive_name(name: str) -> bool:
-    return name.lower().endswith(_ARCHIVE_SUFFIXES)
+    return name.lower().strip().rstrip(".").endswith(
+        _ARCHIVE_SUFFIXES)
+
+
+def _prose_has_secret(raw: bytes) -> bool:
+    """Prose secret scan over every plausible decoding."""
+    if str(ROOT) not in sys.path:
+        sys.path.insert(0, str(ROOT))
+    try:
+        from friday.secrets_text import contains_secret
+    except Exception:  # noqa: BLE001 - fail closed
+        return True
+    for text in _decoded_texts(raw):
+        text = _PLACEHOLDER_VALUE.sub(
+            r"\1[redacted]", text)
+        if contains_secret(text):
+            return True
+    return False
 
 
 def _entry_has_secret(name: str, raw: bytes,
@@ -793,27 +893,25 @@ def _entry_has_secret(name: str, raw: bytes,
         if depth >= 2:
             return True  # nested past proof: fail closed
         return _archive_bytes_has_secret(raw, name, depth + 1)
-    suffix = Path(name).suffix.lower()
+    suffix = Path(name.strip().rstrip(".")).suffix.lower()
     if suffix in _CONTENT_SCAN_SUFFIXES:
         if len(raw) > _CONTENT_SCAN_MAX_BYTES:
             return True
-        if str(ROOT) not in sys.path:
-            sys.path.insert(0, str(ROOT))
-        try:
-            from friday.secrets_text import contains_secret
-        except Exception:  # noqa: BLE001 - fail closed
+        return _prose_has_secret(raw)
+    # Encoded code/binary entry: a UTF-16 key is
+    # invisible to the raw-bytes shape scan.
+    for text in _decoded_texts(raw)[1:]:
+        if _BARE_KEY_SHAPE.search(text):
             return True
-        for text in _decoded_texts(raw):
-            text = _PLACEHOLDER_VALUE.sub(
-                r"\1[redacted]", text)
-            if contains_secret(text):
-                return True
-    else:
-        # Encoded code/binary entry: a UTF-16 key is
-        # invisible to the raw-bytes shape scan.
-        for text in _decoded_texts(raw)[1:]:
-            if _BARE_KEY_SHAPE.search(text):
-                return True
+    # Text-like entry under any other suffix (prod7-d):
+    # an extensionless or .bin notes entry stating a
+    # password is a text payload, not binary data.
+    if suffix not in _CODE_SUFFIXES \
+            and suffix not in _BINARY_SUFFIXES \
+            and len(raw) <= _CONTENT_SCAN_MAX_BYTES \
+            and any(_looks_textual(text)
+                    for text in _decoded_texts(raw)):
+        return _prose_has_secret(raw)
     return False
 
 
@@ -830,10 +928,32 @@ def _archive_bytes_has_secret(raw: bytes, name: str,
     encrypted or oversized archive is unprovable and
     fails closed, like an oversized text payload."""
     import io
-    lowered = name.lower()
+    lowered = name.lower().strip().rstrip(".")
+    if lowered.endswith(_UNSCANNABLE_SUFFIXES):
+        return True  # no reader: unprovable, fail closed
     try:
-        if lowered.endswith((".zip", ".whl", ".jar",
-                             ".nupkg", ".egg")):
+        if lowered.endswith(_SINGLE_COMPRESSED_SUFFIXES) \
+                and not lowered.endswith(_TAR_SUFFIXES):
+            # Single-file compression (prod7-d): judge the
+            # decompressed payload under its inner name,
+            # bounded like every other archive layer.
+            import bz2
+            import gzip
+            import lzma
+            # Decompress with a hard output bound: a zip
+            # bomb must fail closed, not balloon the build.
+            import io as _io
+            stream_cls = gzip.GzipFile \
+                if lowered.endswith(".gz") else \
+                bz2.BZ2File if lowered.endswith(".bz2") \
+                else lzma.LZMAFile
+            with stream_cls(fileobj=_io.BytesIO(raw)) as fh:
+                entry = fh.read(_ARCHIVE_MAX_TOTAL_BYTES + 1)
+            if len(entry) > _ARCHIVE_MAX_TOTAL_BYTES:
+                return True
+            inner = lowered.rsplit(".", 1)[0]
+            return _entry_has_secret(inner, entry, depth)
+        if lowered.endswith(_ZIP_SUFFIXES):
             import zipfile
             with zipfile.ZipFile(io.BytesIO(raw)) as archive:
                 infos = archive.infolist()
@@ -903,7 +1023,8 @@ def _content_has_secret(path: Path) -> bool:
     never the prose scan their label tables would
     false-positive on (prod2-d); text payloads get both.
     """
-    suffix = path.suffix.lower()
+    suffix = Path(path.name.strip().rstrip(
+        ".")).suffix.lower()
     if _is_archive_name(path.name):
         return _archive_has_secret(path) \
             or _bare_key_in_bytes(path)
@@ -917,15 +1038,38 @@ def _content_has_secret(path: Path) -> bool:
             size = path.stat().st_size
             if size > _CONTENT_SCAN_MAX_BYTES * 2:
                 with path.open("rb") as fh:
-                    head = fh.read(4)
-                return head.startswith(
-                    (b"\xff\xfe", b"\xfe\xff",
-                     b"\x00\x00\xfe\xff"))
+                    head = fh.read(16384)
+                if head.startswith(
+                        (b"\xff\xfe", b"\xfe\xff",
+                         b"\x00\x00\xfe\xff")):
+                    return True
+                # Oversized text-like payload is unprovable
+                # past the scan bound, like an oversized
+                # .txt (prod7-d).
+                return suffix not in _CODE_SUFFIXES \
+                    and suffix not in _BINARY_SUFFIXES \
+                    and _looks_textual(
+                        head.decode("utf-8",
+                                    errors="ignore"))
             raw = path.read_bytes()
         except OSError:
             return True
-        return any(_BARE_KEY_SHAPE.search(text)
-                   for text in _decoded_texts(raw)[1:])
+        if any(_BARE_KEY_SHAPE.search(text)
+               for text in _decoded_texts(raw)[1:]):
+            return True
+        # Text-like payload under any other suffix
+        # (prod7-d): extensionless / .bin / .dat notes
+        # stating a password shipped under the bare-key
+        # scan alone.  Code suffixes keep bare-key only
+        # (label tables); binary suffixes and non-textual
+        # renderings stay bare-key only too.
+        if suffix not in _CODE_SUFFIXES \
+                and suffix not in _BINARY_SUFFIXES \
+                and len(raw) <= _CONTENT_SCAN_MAX_BYTES \
+                and any(_looks_textual(text)
+                        for text in _decoded_texts(raw)):
+            return _prose_has_secret(raw)
+        return False
     if _bare_key_in_bytes(path):
         return True
     try:
@@ -934,17 +1078,7 @@ def _content_has_secret(path: Path) -> bool:
         raw = path.read_bytes()
     except OSError:
         return True
-    if str(ROOT) not in sys.path:
-        sys.path.insert(0, str(ROOT))
-    try:
-        from friday.secrets_text import contains_secret
-    except Exception:  # noqa: BLE001 - unprovable fails closed
-        return True
-    for text in _decoded_texts(raw):
-        text = _PLACEHOLDER_VALUE.sub(r"\1[redacted]", text)
-        if contains_secret(text):
-            return True
-    return False
+    return _prose_has_secret(raw)
 
 
 def _is_pe_executable(path) -> bool:
@@ -1035,7 +1169,9 @@ def _dist_inventory():
                 continue
             hashes[rel_posix] = _sha256_file(path)
             continue
-        if path.suffix.lower() in _CONTENT_SCAN_SUFFIXES:
+        suffix = Path(path.name.strip().rstrip(
+            ".")).suffix.lower()
+        if suffix in _CONTENT_SCAN_SUFFIXES:
             if _content_has_secret(path):
                 forbidden.append(rel_posix)
                 continue
@@ -1046,10 +1182,14 @@ def _dist_inventory():
                 <= _CONTENT_SCAN_MAX_BYTES * 2
         except OSError:
             small = False
-        if small and _content_has_secret(path):
+        if (small or suffix not in _CODE_SUFFIXES
+                and suffix not in _BINARY_SUFFIXES) \
+                and _content_has_secret(path):
             # Small code/binary payloads also get the
             # decoded-rendering scan (UTF-16 key, prod6-d);
-            # large binaries keep the single streamed pass.
+            # large text-like payloads fail closed past
+            # the scan bound (prod7-d); large known
+            # binaries keep the single streamed pass.
             forbidden.append(rel_posix)
             continue
         # Single pass for binary/code payloads: hash and
@@ -1761,6 +1901,82 @@ def real_build(for_distribution: bool = False,
     return {"ok": True, "mode": "real",
             "warnings": manifest["warnings"]}
 
+
+def _lexical_norm_path(path: str) -> str:
+    """``.``/``..`` resolved lexically (standalone copy).
+
+    The which-fallback below runs exactly when the friday
+    resolver cannot be imported, so it cannot borrow
+    bounded_subprocess._lexical_norm_path. Windows directory
+    identity is lexical first: ``C:\\Tools\\..\\Repo`` is
+    ``C:\\Repo`` however spelled, and a Windows spelling
+    judged on POSIX cannot be realpath'ed there (run50).
+    """
+    import os as _os
+    drive, rest = _os.path.splitdrive(path)
+    rooted = rest.startswith(("/", "\\"))
+    parts = []
+    for part in re.split(r"[\\/]+", rest):
+        if not part or part == ".":
+            continue
+        if part == "..":
+            if parts:
+                parts.pop()
+            elif not drive and not rooted:
+                parts.append(part)
+            continue
+        parts.append(part)
+    sep = "\\" if _os.name == "nt" or (
+        len(path) >= 3 and path[1] == ":"
+        and path[2] in "\\/") or path.startswith("\\\\") \
+        else "/"
+    if drive and rooted:
+        prefix = drive + sep
+    elif drive:
+        prefix = drive
+    elif rooted:
+        prefix = sep
+    else:
+        prefix = ""
+    return prefix + sep.join(parts) if parts else (
+        prefix or ".")
+
+
+def _ondisk_case_path(path: str):
+    """Whole path respelled with on-disk case, or None.
+
+    Standalone copy of the resolver's listing walk for the
+    import-broken fallback: exact spelling wins per
+    component, then case-folded variants, so a which hit
+    spelled ``...\\tOOLS\\NPM.CMD`` for the real
+    ``...\\Tools\\npm.cmd`` returns the file as it exists,
+    and a case variant of a missing file stays missing on
+    either host (run50)."""
+    import os as _os
+    candidate = _lexical_norm_path(path)
+    drive, rest = _os.path.splitdrive(candidate)
+    parts = [part for part in re.split(r"[\\/]+", rest)
+             if part and part != "."]
+    if rest.startswith(("/", "\\")):
+        current = drive + _os.sep if drive else _os.sep
+    elif drive:
+        current = drive + _os.sep
+    else:
+        current = _os.getcwd()
+    for part in parts:
+        try:
+            names = _os.listdir(current)
+        except OSError:
+            return None
+        variants = [name for name in names
+                    if name.casefold() == part.casefold()]
+        if not variants:
+            return None
+        variants.sort(key=lambda name: (name != part, name))
+        current = _os.path.join(current, variants[0])
+    return current
+
+
 def _resolve_tool(name: str):
     """Absolute path for a build tool, or None.
 
@@ -1813,9 +2029,22 @@ def _resolve_tool(name: str):
             _cwd = _os.getcwd()
             if re.match(r"^[A-Za-z]:[\\/]", found) \
                     and re.match(r"^[A-Za-z]:[\\/]", _cwd):
-                _same = _found_dir.replace(
-                    "\\", "/").casefold() == _cwd.replace(
+                # Lexical first: Tools\..\Repo is Repo.
+                _same = _lexical_norm_path(
+                    _found_dir).replace(
+                    "\\", "/").casefold() == _lexical_norm_path(
+                    _cwd).replace(
                     "\\", "/").rstrip("/").casefold()
+            elif _os.name == "nt" or re.match(
+                    r"^[A-Za-z]:[\\/]", found):
+                _same = _lexical_norm_path(
+                    _found_dir).replace(
+                    "\\", "/").casefold() == _lexical_norm_path(
+                    _cwd).replace(
+                    "\\", "/").rstrip("/").casefold() or (
+                    _os.path.realpath(
+                        _found_dir or _os.sep).casefold()
+                    == _os.path.realpath(_cwd).casefold())
             else:
                 _key = (lambda _p: _os.path.realpath(
                     _p).casefold()) if _os.name == "nt" else (
@@ -1826,6 +2055,20 @@ def _resolve_tool(name: str):
                 return None
         except OSError:
             return None
+        # On-disk case where listable, as the primary
+        # resolver returns; a spelled directory realpathing
+        # into cwd is the shadow in another spelling.
+        _spelled = _ondisk_case_path(found)
+        if _spelled and _os.path.isfile(_spelled):
+            try:
+                if _os.path.realpath(_os.path.dirname(
+                        _spelled)).casefold() == _os.path.realpath(
+                        _os.getcwd()).casefold() \
+                        and _os.name == "nt":
+                    return None
+            except OSError:
+                return None
+            return _spelled
         if _os.path.isfile(found):
             return found
         if _os.name != "nt" and (

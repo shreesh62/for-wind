@@ -123,6 +123,33 @@ _CODE_LOADING_VARS = frozenset({
     "COR_ENABLE_PROFILING", "COR_PROFILER",
     "OPENSSL_ENGINES", "OPENSSL_MODULES",
     "PYTHONINSPECT", "NODE_EXTRA_CA_CERTS",
+    # Redirection variables (prod7-d): each repoints a
+    # child tool at attacker-chosen state -- another git
+    # dir/object store/exec path, an editor/proxy command
+    # git runs, the SSH agent (sign as the user), a proxy
+    # or CA bundle (MITM the child's network), a package
+    # index/registry (supply-chain the build), a Docker
+    # daemon or kubeconfig (control plane + credentials),
+    # or a credential file.  Same rule as above: an
+    # explicit override a lane chose, never the inherited
+    # value resurrected by extra_keep.
+    "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_COMMON_DIR",
+    "GIT_NAMESPACE", "GIT_EXEC_PATH", "GIT_TEMPLATE_DIR",
+    "GIT_PROXY_COMMAND", "GIT_EDITOR",
+    "GIT_SEQUENCE_EDITOR", "GIT_SSL_NO_VERIFY",
+    "GIT_SSL_CAINFO", "GIT_SSL_CAPATH",
+    "SSH_AUTH_SOCK", "SSH_ASKPASS_REQUIRE", "GNUPGHOME",
+    "GPG_AGENT_INFO", "SSL_CERT_FILE", "SSL_CERT_DIR",
+    "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE",
+    "PIP_INDEX_URL", "PIP_EXTRA_INDEX_URL",
+    "PIP_CONFIG_FILE", "UV_INDEX_URL", "UV_DEFAULT_INDEX",
+    "NPM_CONFIG_REGISTRY", "NPM_CONFIG_USERCONFIG",
+    "DOCKER_HOST", "DOCKER_CONFIG", "DOCKER_CONTEXT",
+    "KUBECONFIG", "GOOGLE_APPLICATION_CREDENTIALS",
+    "AWS_SHARED_CREDENTIALS_FILE", "AWS_CONFIG_FILE",
+    "AZURE_CONFIG_DIR", "VAULT_ADDR",
 })
 
 
@@ -132,7 +159,17 @@ def _code_loading_var(upper: str) -> bool:
          # GIT_CONFIG_KEY_n/VALUE_n inject arbitrary git
          # config (core.sshCommand, protocol.ext.allow)
          # into any git child (prod6-d).
-         "GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_"))
+         "GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_",
+         # GIT_TRACE* writes child traces to a named file.
+         "GIT_TRACE")) or upper.endswith(
+        # Proxy family and secret-named variables
+        # (prod7-d): extra_keep naming one must not hand a
+        # helper the daemon's credentials or network path;
+        # a lane that truly needs a key passes an explicit
+        # override value it chose for that child.
+        ("_PROXY", "_API_KEY", "_TOKEN", "_SECRET",
+         "_PASSWORD", "_PASSWD", "_PRIVATE_KEY",
+         "_ACCESS_KEY", "_CREDENTIALS"))
 
 
 # Only real executable extensions may ride PATHEXT into a
@@ -153,7 +190,11 @@ def _sanitised_path(value: str) -> str:
     entries = []
     for entry in value.split(os.pathsep):
         cleaned = entry.strip().strip('"')
-        if not cleaned or not _is_absolute_path(cleaned):
+        # UNC entries search a network share by bare name
+        # (prod7-d): a planted binary there is the cwd
+        # problem at network distance.
+        if not cleaned or not _is_absolute_path(cleaned) \
+                or cleaned.startswith(("\\\\", "//")):
             continue
         marker = _path_key(cleaned)
         if marker in seen:
@@ -188,10 +229,23 @@ def scrubbed_env(source=None, extra_keep: Iterable[str] = (),
     src = os.environ if source is None else source
     keep = _ENV_KEEP | {str(k).upper() for k in extra_keep or ()}
     env: Dict[str, str] = {}
+    seen_upper = set()
     for key, value in dict(src).items():
         if not isinstance(key, str) or not isinstance(value, str):
             continue
+        # A NUL in a name/value makes Popen raise instead
+        # of spawning; an "=" in a name corrupts the env
+        # block.  Duplicate-case names (Path + PATH) are
+        # one variable on Windows with an undefined winner
+        # in the child, so first spelling wins here and
+        # the duplicate never rides along (prod7-d).
+        if not key or "=" in key or "\x00" in key \
+                or "\x00" in value:
+            continue
         upper = key.upper()
+        if upper in seen_upper:
+            continue
+        seen_upper.add(upper)
         if _code_loading_var(upper):
             continue
         if upper in keep or upper.startswith("LC_"):
@@ -224,14 +278,24 @@ def scrubbed_env(source=None, extra_keep: Iterable[str] = (),
         if upper not in _LOCATOR_VARS:
             continue
         value = env[key].strip().strip('"')
+        # A UNC SYSTEMROOT/WINDIR/COMSPEC/SHELL resolves
+        # the system tool / shell off a network share
+        # (prod7-d), the spoofed-locator problem at
+        # network distance; a SHELL carrying arguments
+        # ("/bin/bash -c ...") is a command, not a path.
+        unc = value.startswith(("\\\\", "//"))
         if upper == "SYSTEMDRIVE":
             ok = bool(len(value) == 2 and value[1] == ":"
                       and value[0].isalpha()) \
-                or _is_absolute_path(value)
+                or (_is_absolute_path(value) and not unc)
         elif upper == "COMSPEC":
-            ok = _is_absolute_path(value) and value.replace(
-                "\\", "/").rsplit("/", 1)[-1].lower() \
+            ok = _is_absolute_path(value) and not unc \
+                and value.replace(
+                    "\\", "/").rsplit("/", 1)[-1].lower() \
                 == "cmd.exe"
+        elif upper in ("SYSTEMROOT", "WINDIR", "SHELL"):
+            ok = _is_absolute_path(value) and not unc \
+                and not re.search(r"\s[-/]", value)
         else:
             ok = _is_absolute_path(value)
         if not ok:
@@ -279,17 +343,56 @@ def _is_windows_spelling(path: str) -> bool:
                 and path[2] in "\\/") or path.startswith("\\\\")
 
 
+def _lexical_norm_path(path: str) -> str:
+    """``path`` with ``.``/``..`` components resolved lexically.
+
+    Windows directory identity is lexical before it is
+    physical: ``C:\\Tools\\..\\Repo`` and ``C:\\Repo\\.`` are
+    the cwd however they are spelled, and a Windows spelling
+    judged on POSIX cannot be realpath'ed there to learn
+    that (run50: a ``..`` spelling walked a cwd shadow past
+    the which-hit fence). ``..`` never climbs above the
+    drive/UNC root, matching Windows resolution.
+    """
+    drive, rest = os.path.splitdrive(path)
+    rooted = rest.startswith(("/", "\\"))
+    parts = []
+    for part in re.split(r"[\\/]+", rest):
+        if not part or part == ".":
+            continue
+        if part == "..":
+            if parts:
+                parts.pop()
+            elif not drive and not rooted:
+                parts.append(part)
+            continue
+        parts.append(part)
+    sep = "\\" if os.name == "nt" \
+        or _is_windows_spelling(path) else "/"
+    if drive and rooted:
+        prefix = drive + sep
+    elif drive:
+        prefix = drive
+    elif rooted:
+        prefix = sep
+    else:
+        prefix = ""
+    return prefix + sep.join(parts) if parts else (
+        prefix or ".")
+
+
 def _path_key(path: str) -> str:
     """Comparison key for directory identity.
 
     Windows paths compare case-insensitively however they are
     spelled (``C:\\Tools`` is ``c:\\tools``, ``System32`` is
-    ``SYSTEM32``), and that holds for a Windows spelling
-    judged on POSIX too. POSIX paths stay case-sensitive.
+    ``SYSTEM32``, ``C:\\Tools\\..\\Repo`` is ``C:\\Repo``),
+    and that holds for a Windows spelling judged on POSIX
+    too. POSIX paths stay case-sensitive.
     """
     if os.name == "nt" or _is_windows_spelling(path):
-        return path.replace("\\", "/").rstrip("/").casefold() \
-            or "/"
+        return _lexical_norm_path(path).replace(
+            "\\", "/").rstrip("/").casefold() or "/"
     return os.path.normcase(path)
 
 
@@ -333,6 +436,8 @@ def _casefold_join(base: str, parts, _cache=None) -> Optional[str]:
 
 def _casefold_path(candidate: str, _cache=None) -> Optional[str]:
     """Whole path respelled with on-disk case per component."""
+    if os.name == "nt" or _is_windows_spelling(candidate):
+        candidate = _lexical_norm_path(candidate)
     drive, rest = os.path.splitdrive(candidate)
     parts = [part for part in re.split(r"[\\/]+", rest)
              if part and part != "."]
@@ -408,7 +513,8 @@ def resolve_executable(name, env=None) -> Optional[str]:
             for root_key in ("SYSTEMROOT", "WINDIR"):
                 system_root = roots.get(root_key, "")
                 if not system_root or not _is_absolute_path(
-                        system_root):
+                        system_root) or system_root.startswith(
+                        ("\\\\", "//")):
                     continue
                 for variant in variants:
                     candidate = os.path.join(system_root, *variant)
@@ -454,7 +560,8 @@ def resolve_executable(name, env=None) -> Optional[str]:
         cwd = ""
     for entry in path_value.split(os.pathsep):
         entry = entry.strip().strip('"')
-        if not entry or not _is_absolute_path(entry):
+        if not entry or not _is_absolute_path(entry) \
+                or entry.startswith(("\\\\", "//")):
             continue
         # An absolute PATH entry that IS the cwd (or a symlink
         # to it) is still the cwd: a planted binary there must
@@ -502,6 +609,11 @@ def acceptable_which_hit(found, wanted) -> Optional[str]:
     that verdict is final, while a Windows drive/UNC
     spelling judged on POSIX cannot be stat'ed there and
     absolute + not-cwd + right name is the verdict available.
+    Where the file can be listed, the returned path carries
+    the on-disk case (``...\\tOOLS\\NPM.CMD`` naming
+    ``...\\Tools\\npm.cmd`` returns the latter), exactly as
+    the resolver does; a case-variant spelling of a missing
+    file is still missing, on either host (run50).
     """
     if isinstance(found, os.PathLike):
         found = os.fspath(found)
@@ -551,6 +663,24 @@ def acceptable_which_hit(found, wanted) -> Optional[str]:
             return None
     except OSError:
         return None
+    # On-disk case where listable: on Windows ``isfile``
+    # already accepts the case variant, on a case-sensitive
+    # host simulating Windows only the listing can prove
+    # the variant names a real file. Exact spelling wins
+    # per component, so coexisting case twins are never
+    # swapped. A spelled directory that realpaths into cwd
+    # (junction/symlink spelling) is the cwd shadow too.
+    spelled = _casefold_path(found)
+    if spelled and os.path.isfile(spelled):
+        spelled_dir = os.path.dirname(spelled)
+        try:
+            if spelled_dir and _path_key(
+                    os.path.realpath(spelled_dir)) == _path_key(
+                    os.path.realpath(cwd)):
+                return None
+        except OSError:
+            return None
+        return spelled
     return found if os.path.isfile(found) else None
 
 

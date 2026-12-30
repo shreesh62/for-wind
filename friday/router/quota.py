@@ -889,15 +889,16 @@ class QuotaLedger:
     def view(self, spec: ProviderSpec,
              now: Optional[float] = None) -> dict:
         now = _finite_now(now)
+        # Computed once (run50-fix-a): the view asked
+        # neurons_used_today twice per provider per command.
+        _neurons = (self.neurons_used_today(spec, now)
+                    if spec.quota.neurons_per_day else None)
         return {
             "provider": spec.id,
             "used_today": self.used_today(spec, now),
             "neurons_used_today": (
-                round(min(self.neurons_used_today(spec, now),
-                          1e12), 1)
-                if _is_finite_number(
-                    self.neurons_used_today(spec, now))
-                else None)
+                round(min(_neurons, 1e12), 1)
+                if _is_finite_number(_neurons) else None)
             if spec.quota.neurons_per_day else None,
             "neurons_per_day": spec.quota.neurons_per_day,
             "rpd": spec.quota.rpd, "rpm": spec.quota.rpm,
@@ -1258,29 +1259,44 @@ class HealthStore:
         self._breakers: Dict[Tuple[str, str], Breaker] = {}
         self._state_path = Path(state_path) if state_path else None
         self.last_error: str = ""
+        # Merge baseline/signature for cross-process state
+        # (prod7-a): owner + second instance share this file.
+        self._breaker_baseline: Dict[str, dict] = {}
+        self._breaker_sig = None
         self._load_breakers()
 
-    def _load_breakers(self) -> None:
+    def _sig(self):
         if self._state_path is None:
-            return
+            return None
         try:
-            import json as _json
-            from friday.bounded_io import read_text_capped
+            st = self._state_path.stat()
+        except OSError:
+            return None
+        return (st.st_ino, st.st_mtime_ns, st.st_size)
+
+    def _rows(self) -> Dict[str, dict]:
+        return {
+            f"{p}|{m}": {
+                "disabled_reason": b.disabled_reason,
+                "disabled_until": b.disabled_until,
+                "opened_at": b.opened_at}
+            for (p, m), b in self._breakers.items()
+            if b.disabled_reason}
+
+    def _parse_breakers(self) -> Dict[str, dict]:
+        """Live quarantine rows from disk, fully validated.
+        Raises on unreadable/corrupt state; absent file is
+        an empty state, not corruption."""
+        import json as _json
+        from friday.bounded_io import read_text_capped
+        try:
             data = _json.loads(read_text_capped(
                 self._state_path, 1024 * 1024))
         except FileNotFoundError:
-            return
-        except Exception as exc:  # noqa: BLE001
-            # Corrupt state must not brick routing, but lost
-            # breaker disablement (dead route retried) is
-            # recorded with its type.
-            self.last_error = ("breaker state unreadable: "
-                               f"{type(exc).__name__}")
-            logger.warning("%s", self.last_error)
-            return
+            return {}
         if not isinstance(data, dict):
-            self.last_error = "breaker state malformed; ignored"
-            return
+            raise ValueError("breaker state malformed")
+        rows: Dict[str, dict] = {}
         now = time.time()
         for key, row in list(data.items())[:4096]:
             if "|" not in key or not isinstance(row, dict):
@@ -1300,31 +1316,132 @@ class HealthStore:
                     or until < 0 or opened < 0 \
                     or until > now + 7 * 86400:
                 continue  # inf/NaN quarantine is corruption
-            if not reason:
-                continue
             if until and until <= now:
                 continue  # quarantine already elapsed
-            breaker = Breaker(state="open",
-                              disabled_reason=reason,
-                              disabled_until=until,
-                              opened_at=opened)
-            self._breakers[self._key(provider, model)] = breaker
+            p_key, m_key = self._key(provider, model)
+            rows[f"{p_key}|{m_key}"] = {
+                "disabled_reason": reason,
+                "disabled_until": until,
+                "opened_at": opened}
+        return rows
+
+    def _adopt_rows(self, rows: Dict[str, dict]) -> Dict[str, dict]:
+        """Merge disk quarantine rows into memory against
+        the baseline: disk changes win where we did not
+        change the same route; concurrent changes keep the
+        stronger quarantine (a reset racing a fresh
+        disablement must not resurrect a dead route)."""
+        ours = self._rows()
+        base = self._breaker_baseline
+        merged = {}
+        for key in set(base) | set(ours) | set(rows):
+            our, disk = ours.get(key), rows.get(key)
+            if our == base.get(key):
+                chosen = disk
+            elif disk == base.get(key):
+                chosen = our
+            elif our is None:
+                chosen = disk
+            elif disk is None:
+                chosen = our
+            else:
+                def _strength(row):
+                    permanent = row["disabled_reason"] in (
+                        "retired", "key_invalid")
+                    return (permanent, row["disabled_until"],
+                            row["opened_at"])
+                chosen = max((our, disk), key=_strength)
+            if chosen is not None:
+                merged[key] = dict(chosen)
+        for key, row in merged.items():
+            provider, model = key.split("|", 1)
+            breaker = self._breakers.setdefault(
+                (provider, model), Breaker())
+            breaker.disabled_reason = row["disabled_reason"]
+            breaker.disabled_until = row["disabled_until"]
+            breaker.opened_at = row["opened_at"]
+            breaker.state = "open"
+        for key in set(base) | set(ours):
+            if key not in merged and ours.get(key) == base.get(key):
+                provider, model = key.split("|", 1)
+                breaker = self._breakers.get((provider, model))
+                if breaker is not None and breaker.disabled_reason:
+                    breaker.disabled_reason = ""
+                    breaker.disabled_until = 0.0
+        self._breaker_baseline = {
+            key: dict(row) for key, row in rows.items()}
+        return merged
+
+    def _refresh_breakers(self) -> None:
+        if self._state_path is None:
+            return
+        if self._sig() == self._breaker_sig:
+            return
+        with self._lock:
+            if self._sig() == self._breaker_sig:
+                return
+            from friday.atomic_io import interprocess_lock
+            with interprocess_lock(self._state_path):
+                if self._sig() == self._breaker_sig:
+                    return
+                try:
+                    rows = self._parse_breakers()
+                except Exception as exc:  # noqa: BLE001
+                    self.last_error = (
+                        "breaker state unreadable: "
+                        f"{type(exc).__name__}")
+                    logger.warning("%s", self.last_error)
+                    self._breaker_sig = self._sig()
+                    return
+                self._adopt_rows(rows)
+                self._breaker_sig = self._sig()
+
+    def _load_breakers(self) -> None:
+        if self._state_path is None:
+            return
+        try:
+            rows = self._parse_breakers()
+        except Exception as exc:  # noqa: BLE001
+            # Corrupt state must not brick routing, but lost
+            # breaker disablement (dead route retried) is
+            # recorded with its type.
+            self.last_error = ("breaker state unreadable: "
+                               f"{type(exc).__name__}")
+            logger.warning("%s", self.last_error)
+            self._breaker_sig = self._sig()
+            return
+        self._adopt_rows(rows)
+        self._breaker_sig = self._sig()
 
     def _persist_breakers(self) -> None:
         if self._state_path is None:
             return
         try:
             import json as _json
-            with self._lock:
-                data = {
-                    f"{p}|{m}": {
-                        "disabled_reason": b.disabled_reason,
-                        "disabled_until": b.disabled_until,
-                        "opened_at": b.opened_at}
-                    for (p, m), b in self._breakers.items()
-                    if b.disabled_reason}
-            from friday.atomic_io import write_text_atomic
-            write_text_atomic(self._state_path, _json.dumps(data))
+            from friday.atomic_io import (
+                interprocess_lock, write_text_atomic)
+            # Serialised merge, never a stale whole-file
+            # write (prod7-a): the second instance observing
+            # one route erased the owner's quarantine of
+            # another, resurrecting a dead/key-invalid route.
+            with self._lock, interprocess_lock(self._state_path):
+                try:
+                    rows = self._parse_breakers()
+                except Exception as exc:  # noqa: BLE001
+                    self.last_error = (
+                        "breaker state unreadable: "
+                        f"{type(exc).__name__}")
+                    logger.warning("%s", self.last_error)
+                    rows = None
+                if rows is not None:
+                    data = self._adopt_rows(rows)
+                else:
+                    data = self._rows()
+                write_text_atomic(
+                    self._state_path, _json.dumps(data))
+                self._breaker_baseline = {
+                    key: dict(row) for key, row in data.items()}
+                self._breaker_sig = self._sig()
         except Exception as exc:  # noqa: BLE001
             self.last_error = ("breaker persist failed: "
                                f"{type(exc).__name__}")
@@ -1361,6 +1478,7 @@ class HealthStore:
 
     def breaker(self, provider: str, model: str) -> Breaker:
         key = self._key(provider, model)
+        self._refresh_breakers()
         with self._lock:
             if key not in self._breakers \
                     and len(self._breakers) >= 8192:
@@ -1385,6 +1503,7 @@ class HealthStore:
                 "failure_free", "ok", "success"))
         # Health + breaker + persist are one observation: a
         # concurrent observe must not interleave half of it.
+        self._refresh_breakers()
         with self._lock:
             self.health(provider, model).observe(
                 ok=ok, latency_s=latency_s, tool_valid=tool_valid,
@@ -1400,6 +1519,7 @@ class HealthStore:
 
     def reset_provider(self, provider: str) -> None:
         """Key changed: 401 disablement clears for that provider."""
+        self._refresh_breakers()
         with self._lock:
             for (p, _m), breaker in self._breakers.items():
                 if p == self._key(provider, "")[0] and \
@@ -1410,6 +1530,7 @@ class HealthStore:
     def view(self) -> dict:
         # Snapshot under the lock without health()/breaker()
         # recreating (or evicting) entries being viewed.
+        self._refresh_breakers()
         with self._lock:
             keys = sorted(set(self._health) | set(self._breakers))
             return {
