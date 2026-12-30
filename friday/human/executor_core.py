@@ -896,7 +896,10 @@ _UNEXPECTED_PHRASES = (
         "aage badhne ke liye login", "phir se login karo",
         "parat login kara", "session khatam ho gaya",
         "session sampala", "session expire zala",
-        "login kelyashivay", "password dalo continue")),
+        "login kelyashivay", "password dalo continue",
+        # prod4-b: expired-password wall is a login wall.
+        "password has expired", "your password expired",
+        "password expired", "पासवर्ड कालबाह्य")),
     ("session_timeout", (
         "session timeout", "you will be signed out in",
         "you'll be signed out in", "are you still there",
@@ -936,7 +939,12 @@ _UNEXPECTED_PHRASES = (
         "microphone access requested",
         "grant permission to", "anumati do", "parvangi dya",
         "camera vapraycha ahe ka",
-        "notifications allow karo", "परवानगी द्या")),
+        "notifications allow karo", "परवानगी द्या",
+        # prod4-b: location/notification grant shapes
+        # without the word allow/permission.
+        "share your location",
+        "enable notifications to continue",
+        "turn on notifications to continue")),
     ("security_prompt", (
         "user account control",
         "allow this app to make changes",
@@ -1007,7 +1015,9 @@ _UNEXPECTED_PHRASES = (
         "delete this item permanently",
         "delete this message permanently",
         "this will delete", "will delete all",
-        "सर्व फाईली हटवल्या जातील")),
+        "सर्व फाईली हटवल्या जातील",
+        # prod4-b: Marathi delete-confirmation question.
+        "फाइल हटवायची का", "फाईल हटवायची का")),
     ("update_restart", (
         "update available", "restart required",
         "restart now to", "update is ready",
@@ -1051,7 +1061,13 @@ _UNEXPECTED_PHRASES = (
         "will be charged", "will be deducted",
         "amount will be deducted",
         "पैसे कापले जातील", "खाते से पैसे कटेंगे",
-        "पैसे कटेंगे")),
+        "पैसे कटेंगे",
+        # prod4-b: purchase/renewal money-about-to-move
+        # and Devanagari payment confirmation.
+        "complete your purchase",
+        "subscription will renew",
+        "will renew automatically",
+        "पेमेंट कन्फर्म करा", "पेमेंट कन्फर्म करो")),
     # Devanagari cookie consent (prod2-b): the consent
     # modal without the Latin word cookie.
     ("cookie_consent", (

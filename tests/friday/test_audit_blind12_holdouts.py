@@ -228,13 +228,36 @@ def test_web_fetch_no_retry_after_request_sent(monkeypatch):
 
 
 # --- chrome / windows unknown ---------------------------------------
-def test_chrome_probe_failure_named(monkeypatch):
+def test_chrome_probe_failure_named(monkeypatch, tmp_path):
+    # Prod3-d: the probe runs through run_bounded (absolute
+    # PATH resolution, scrubbed env), so the failure is
+    # injected at Popen, with a real absolute probe binary.
+    import os
+    import subprocess
+
     from friday.actions import chrome_launcher as cl
-    monkeypatch.setattr(
-        cl.subprocess, "run",
-        lambda *a, **k: (_ for _ in ()).throw(OSError("no ps")))
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    for name in ("pgrep", "tasklist.exe"):
+        tool = bindir / name
+        tool.write_text("#!/bin/sh\n", encoding="utf-8")
+        tool.chmod(0o755)
+    monkeypatch.setenv("PATH", str(bindir))
+    monkeypatch.setenv("NVIDIA_API_KEY", "nvapi-" + "A" * 40)
+    seen = {}
+
+    def boom(argv, **kwargs):
+        seen["argv"] = argv
+        seen.update(kwargs)
+        raise OSError("no ps")
+
+    monkeypatch.setattr(subprocess, "Popen", boom)
+    cl.last_chrome_probe_error = ""
     assert cl.chrome_running_without_debug(None) is False
     assert cl.last_chrome_probe_error == "OSError"
+    assert os.path.isabs(seen["argv"][0])
+    assert os.path.dirname(seen["argv"][0]) == str(bindir)
+    assert "NVIDIA_API_KEY" not in seen["env"]
 
 
 def test_list_windows_failure_named(monkeypatch):

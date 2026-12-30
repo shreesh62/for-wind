@@ -229,6 +229,17 @@ def upgrade_sensitivity(sensitivity: str, messages) -> str:
                 truncated = True
             return
         if isinstance(value, str):
+            # An inline image payload is image bytes, not
+            # personal text: scanning its base64 as prose
+            # upgraded every public vision call to personal
+            # (digit runs in the encoding), where no free
+            # vision model is eligible (live 2026-12-30
+            # prod4-c). The caller's sensitivity still
+            # governs the image itself; remote image URLs
+            # are not data: URLs and keep scanning below.
+            if re.match(r"data:image/(?:png|jpe?g|webp|gif)"
+                        r";base64,", value[:64], re.IGNORECASE):
+                return
             if len(texts) >= 1000:
                 truncated = True
                 return
@@ -300,7 +311,40 @@ def upgrade_sensitivity(sensitivity: str, messages) -> str:
     try:
         from friday.conversation.answers import \
             contains_personal_content
-        if any(contains_personal_content(t) for t in texts):
+
+        def _personal(t):
+            if not contains_personal_content(t):
+                return False
+            # A prohibited surface is not personal data:
+            # "…शोधा…, कोणालाही संदेश पाठवू नका" upgraded to
+            # personal on the bare संदेश mention, where no
+            # free planner is eligible (live 2026-12-30
+            # prod4-c). Only when the negated clause itself
+            # carries no possessive/digit/address shape --
+            # personal content parked in a prohibition
+            # ("do not mention my exam is on 15 March")
+            # stays personal, and the secret scan above
+            # already saw the whole text.
+            try:
+                from friday.planner._constraints import (
+                    positive_text, prohibited_text)
+                negated = prohibited_text(t)
+                if negated and not re.search(
+                        r"\d|@|\b(?:my|mera|meri|majha|maza|"
+                        r"माझा|माझी|मेरा|मेरी)\b", negated,
+                        re.IGNORECASE):
+                    positive = positive_text(t)
+                    if positive.strip():
+                        return contains_personal_content(
+                            positive)
+            except Exception as exc:
+                log.warning(
+                    "positive-text scan failed, treating as "
+                    "personal: %s", exc)
+                return True
+            return True
+
+        if any(_personal(t) for t in texts):
             return "personal"
     except Exception as exc:
         log.warning("personal scan failed, upgrading to "

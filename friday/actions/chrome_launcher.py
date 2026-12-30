@@ -624,7 +624,21 @@ def _ensure_chrome_debug_impl(
     else:
         logger.info("Launching %s", launch_selection.label)
     try:
-        from friday.bounded_subprocess import scrubbed_env
+        from friday.bounded_subprocess import (
+            GUI_ENV_KEEP, is_absolute_executable_path,
+            scrubbed_env)
+        if not args or not is_absolute_executable_path(args[0]):
+            # Bare/relative chrome resolves through cwd first
+            # on Windows; refuse a planted binary.
+            return LaunchResult(
+                ok=False, port=port, chrome_path=chrome,
+                user_data_dir=dedicated_udd or
+                (launch_selection.user_data_dir or ""),
+                used_dedicated_profile=used_dedicated,
+                profile_label=launch_selection.label,
+                profile_mode=launch_selection.mode,
+                error="Chrome executable path is not absolute; "
+                      "refusing to launch")
         subprocess.Popen(
             args,
             stdin=subprocess.DEVNULL,
@@ -632,8 +646,10 @@ def _ensure_chrome_debug_impl(
             stderr=subprocess.DEVNULL,
             # Chrome is JARVIS's browser lane: provider keys
             # in the daemon environment must not ride into
-            # the browser process tree / extensions.
-            env=scrubbed_env(),
+            # the browser process tree / extensions. GUI
+            # session locators stay so the browser can reach
+            # the user's desktop.
+            env=scrubbed_env(extra_keep=GUI_ENV_KEEP),
             creationflags=getattr(subprocess, "DETACHED_PROCESS", 0)
             if sys.platform == "win32" else 0,
         )

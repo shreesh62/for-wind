@@ -12,4 +12,4 @@ from friday.api.server import main
 if __name__ == "__main__":
     print("[legacy] start_friday.py is retired; starting "
           "JARVIS (same as start_jarvis.py).")
-    sys.exit(main())
+    sys.exit(main(sys.argv[1:]))

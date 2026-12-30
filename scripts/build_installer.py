@@ -578,6 +578,10 @@ _FORBIDDEN_SHIPPED_NAMES = {
     # extensionless secrets/credentials/token files shipped
     # unscanned because only suffixed spellings were named.
     "cookies", "local state", "web data", "history",
+    # Credential files by canonical name (prod4-d):
+    # .htpasswd/.git-credentials shipped unscanned.
+    ".htpasswd", ".git-credentials", ".gitconfig",
+    "htpasswd",
     "bookmarks", "top sites", "shortcuts", "favicons",
     "current session", "current tabs", "last session",
     "last tabs", "secrets", "credentials", "token",
@@ -596,6 +600,10 @@ _FORBIDDEN_SHIPPED_SUFFIXES = (
     # the editor had open, unscanned by suffix.
     ".bak", ".old", ".orig", ".tmp", ".temp", ".swp",
     ".swo", ".save", ".rej", "~",
+    # Key material spellings (prod4-d): a DER/PKCS8/GPG/age
+    # private key is not payload however it is named.
+    ".der", ".p8", ".gpg", ".asc", ".age", ".keytab",
+    ".env",
 )
 _FORBIDDEN_SHIPPED_TOP_DIRS = {"memory", "kernel-memory",
                                "profiles", "daemon",
@@ -612,10 +620,16 @@ _CONTENT_SCAN_SUFFIXES = (
     ".cfg", ".md", ".csv", ".xml", ".properties", ".pem",
     ".conf", ".config", ".reg", ".inf", ".list",
     ".jsonl", ".ndjson",
+    # Shell/PowerShell/batch payloads and certs (prod4-d):
+    # an assignment secret in run.ps1/app.sh shipped under
+    # the bare-key-only code scan, yet scripts carry no
+    # credential label tables to false-positive on (repo
+    # scripts scan clean). .html/.js/.py stay bare-key only:
+    # panel.html legitimately contains label data.
+    ".sh", ".ps1", ".bat", ".cmd", ".crt", ".cer",
 )
 _BARE_KEY_SCAN_SUFFIXES = (
-    ".html", ".htm", ".js", ".ts", ".py", ".ps1", ".bat",
-    ".cmd", ".sh", ".dat",
+    ".html", ".htm", ".js", ".ts", ".py", ".dat",
 )
 # Bare key shapes only, word-boundaried and long enough that
 # ordinary hyphenated words / label tables cannot match.
@@ -728,6 +742,34 @@ def _content_has_secret(path: Path) -> bool:
     return bool(contains_secret(text))
 
 
+def _is_pe_executable(path) -> bool:
+    """True when `path` is a non-trivial PE executable.
+
+    Presence/size alone let a zero-byte or text-file
+    jarvis-daemon.exe/Jarvis.exe satisfy the distribution
+    gate (prod4-d): the manifest hashed it, NSIS would
+    ship it, and the installed app would not run. MZ magic
+    plus a PE signature at the header offset is the honest
+    minimum a dry run can prove without executing it."""
+    try:
+        if path.is_symlink() or not path.is_file():
+            return False
+        with path.open("rb") as fh:
+            header = fh.read(4096)
+        if len(header) < 512 or header[:2] != b"MZ":
+            return False
+        pe_offset = int.from_bytes(header[0x3C:0x40], "little")
+        if pe_offset <= 0 or pe_offset + 4 > len(header):
+            # Signature beyond the first page: read it
+            # directly rather than trusting the header.
+            with path.open("rb") as fh:
+                fh.seek(pe_offset)
+                return fh.read(4) == b"PE\x00\x00"
+        return header[pe_offset:pe_offset + 4] == b"PE\x00\x00"
+    except (OSError, ValueError):
+        return False
+
+
 def _distribution_dist_ok(dist_hashes) -> bool:
     """Distribution needs the actual daemon payload hashed.
 
@@ -766,7 +808,15 @@ def _dist_inventory():
                                  and is_junction()):
             symlinks.append(rel_posix)
             continue
+        if path.is_dir():
+            continue
         if not path.is_file():
+            # FIFO/device/socket in the shipped tree
+            # (prod4-d): NSIS File /r would try to package
+            # it and the manifest silently omitted it, so
+            # the hashed inventory did not describe what
+            # ships. Unprovable entry = forbidden.
+            forbidden.append(rel_posix)
             continue
         if _forbidden_shipped(rel.parts):
             forbidden.append(rel_posix)
@@ -1287,16 +1337,17 @@ def dry_run(for_distribution: bool = False,
     # Distribution is a stronger claim than a local owner build:
     # unsigned, placeholder updater key, missing Cargo.lock and
     # GPL components are warnings locally, failures to publish.
-    _dist_ok = _distribution_dist_ok(_dist_hashes)
+    _dist_ok = _distribution_dist_ok(_dist_hashes) \
+        and _is_pe_executable(
+            ROOT / "dist" / "jarvis-daemon"
+            / "jarvis-daemon.exe")
     # NSIS also ships the compiled Tauri shell; a hashed
     # sidecar alone is not a distributable installer
     # (prod2-d).  Absence is normal pre-build locally, so
     # this gates only the distribution claim, not warnings.
     _shell_exe = (ROOT / "shell" / "src-tauri" / "target"
                   / "release" / "Jarvis.exe")
-    _shell_ok = _shell_exe.is_file() \
-        and not _shell_exe.is_symlink() \
-        and _shell_exe.stat().st_size > 0
+    _shell_ok = _is_pe_executable(_shell_exe)
     check("distribution-ready",
           not for_distribution
           or (not all_warnings and _dist_ok and _shell_ok),
@@ -1444,7 +1495,7 @@ def real_build(for_distribution: bool = False,
         build_env = scrubbed_env(
             extra_keep=("CARGO_HOME", "RUSTUP_HOME",
                         "npm_config_cache", "PIP_CACHE_DIR",
-                        "VIRTUAL_ENV", "PYTHONPATH"),
+                        "VIRTUAL_ENV"),
             overrides={"PIP_NO_INPUT": "1", "CI": "1"})
         popen_kwargs = {}
         if sys.platform == "win32":
@@ -1512,7 +1563,25 @@ def _resolve_tool(name: str):
                              or found.startswith("/")
                              or found.startswith("\\\\")):
             return None
-        return found
+        # Same no-cwd rule as the primary resolver: which()
+        # searches cwd first on Windows, so an absolute hit
+        # inside cwd is the planted shadow, not the tool.
+        # A hit that is not a real file is not a tool either.
+        try:
+            if _os.path.normcase(_os.path.realpath(
+                    _os.path.dirname(found))) == _os.path.normcase(
+                    _os.path.realpath(_os.getcwd())):
+                return None
+        except OSError:
+            return None
+        if _os.path.isfile(found):
+            return found
+        # Windows drive/UNC spellings judged on POSIX cannot
+        # be stat'ed here; absolute + not-cwd is the verdict
+        # available on this platform.
+        if re.match(r"^[A-Za-z]:[\\/]", found) or found.startswith("\\\\"):
+            return found
+        return None
 
 
 def _artifact_stat(path):

@@ -16,6 +16,8 @@ Gaps-branch inventory drift, fixed generally:
 """
 from __future__ import annotations
 
+import io
+import os
 import subprocess
 from pathlib import Path
 
@@ -26,35 +28,81 @@ def _boom():
     raise RuntimeError("check exploded")
 
 
-def test_toast_backend_utf8_and_typed_oserror(monkeypatch):
+def test_toast_backend_utf8_and_typed_oserror(
+        monkeypatch, tmp_path):
     from friday import toast
 
+    # Prod3-d semantics: the toast lane runs through
+    # run_bounded, so powershell.exe resolves from absolute
+    # PATH entries only, the env is scrubbed, and utf-8 /
+    # replace is named at the Popen surface. Fake there,
+    # with a real absolute powershell.exe home, and prove
+    # all of it (the old subprocess.run fake no longer
+    # intercepts anything).
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    ps = bindir / "powershell.exe"
+    ps.write_text("#!/bin/sh\n", encoding="utf-8")
+    ps.chmod(0o755)
+    monkeypatch.setenv(
+        "PATH", os.pathsep.join([str(bindir), "/usr/bin", "/bin"]))
+    monkeypatch.setenv("NVIDIA_API_KEY", "nvapi-" + "A" * 40)
     seen = {}
 
     class Proc:
         returncode = 0
-        stdout = ""
-        stderr = ""
+        pid = 4242
 
-    def fake_run(argv, **kwargs):
+        def __init__(self):
+            class _Stdin(io.StringIO):
+                def close(self):
+                    pass  # keep the script readable
+            self.stdin = _Stdin()
+            self.stdout = io.StringIO()
+            self.stderr = io.StringIO()
+
+        def wait(self, timeout=None):
+            return 0
+
+        def poll(self):
+            return 0
+
+    def fake_popen(argv, **kwargs):
+        seen["argv"] = argv
         seen.update(kwargs)
-        return Proc()
+        seen["proc"] = Proc()
+        return seen["proc"]
 
-    monkeypatch.setattr(toast.subprocess, "run", fake_run)
+    monkeypatch.setattr(subprocess, "Popen", fake_popen)
     ok, _detail = toast._windows_backend("t", "b", "app", 5.0)
     assert ok is True
+    assert seen["argv"][0] == str(ps)
     assert seen["encoding"] == "utf-8"
     assert seen["errors"] == "replace"
     assert seen["text"] is True
+    assert "NVIDIA_API_KEY" not in seen["env"]
+    # Script travels on stdin, never in argv / process list.
+    assert "ToastNotificationManager" in \
+        seen["proc"].stdin.getvalue()
+    assert all("ToastNotificationManager" not in a
+               for a in seen["argv"])
 
     def bare_oserror(argv, **kwargs):
         raise OSError()
 
-    monkeypatch.setattr(toast.subprocess, "run", bare_oserror)
+    monkeypatch.setattr(subprocess, "Popen", bare_oserror)
     ok, detail = toast._windows_backend("t", "b", "app", 5.0)
     assert ok is False
     # Bare OSError stringifies to ""; the type must survive.
     assert "OSError" in detail
+
+    # No powershell.exe on absolute PATH: typed refusal,
+    # never a cwd-relative spawn.
+    monkeypatch.setenv("PATH", str(tmp_path / "empty"))
+    monkeypatch.setattr(subprocess, "Popen", fake_popen)
+    ok, detail = toast._windows_backend("t", "b", "app", 5.0)
+    assert ok is False
+    assert "FileNotFoundError" in detail
 
 
 def test_kill_verdict_is_the_leaf():

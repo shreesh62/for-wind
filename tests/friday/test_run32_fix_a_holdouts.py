@@ -20,6 +20,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path, PureWindowsPath
 
@@ -67,9 +68,24 @@ def _simulate_windows(monkeypatch, taskkill):
     Returns the list of taskkill argv lists seen.
     """
     calls = []
+    # Prod3-d/suite40: taskkill resolves by absolute path
+    # only (never bare, cwd-first on Windows) with a
+    # scrubbed env. Give it a real absolute home on PATH.
+    # String paths: this helper may run while a previous
+    # simulation still has os.name="nt" (Path would become
+    # WindowsPath, uninstantiable on POSIX).
+    bindir = tempfile.mkdtemp(prefix="taskkill-bin-")
+    tool = os.path.join(bindir, "taskkill.exe")
+    with open(tool, "w", encoding="utf-8") as fh:
+        fh.write("#!/bin/sh\n")
+    os.chmod(tool, 0o755)
+    monkeypatch.setenv("PATH", bindir)
+    monkeypatch.delenv("SYSTEMROOT", raising=False)
+    monkeypatch.delenv("WINDIR", raising=False)
 
     def fake_run(argv, **kwargs):
-        assert argv[0] == "taskkill", argv
+        assert argv[0] == tool, argv
+        assert "NVIDIA_API_KEY" not in kwargs.get("env", {})
         calls.append(list(argv))
         result = taskkill(argv)
         return subprocess.CompletedProcess(argv, result)
@@ -95,7 +111,10 @@ def test_win_taskkill_success_is_tree_kill(monkeypatch):
     assert outcome.delivered and outcome.tree
     assert outcome.errors == ()
     assert not proc.killed            # tree kill sufficed
-    assert calls == [["taskkill", "/PID", "4242", "/T", "/F"]]
+    assert len(calls) == 1
+    assert os.path.isabs(calls[0][0])
+    assert os.path.basename(calls[0][0]) == "taskkill.exe"
+    assert calls[0][1:] == ["/PID", "4242", "/T", "/F"]
 
 
 def test_win_taskkill_failure_falls_back_to_direct(monkeypatch):
@@ -214,7 +233,8 @@ def test_escalation_reap_actually_kills_when_taskkill_fails(
     spawned = []
 
     def fake_run(argv, **kwargs):
-        if argv and argv[0] == "taskkill":
+        if argv and os.path.basename(
+                str(argv[0])).lower().startswith("taskkill"):
             return subprocess.CompletedProcess(argv, 1)
         return real_run(argv, **kwargs)
 

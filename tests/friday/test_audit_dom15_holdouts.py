@@ -9,6 +9,8 @@ never read as stable; only a hash of the signature is kept.
 from __future__ import annotations
 
 import math
+import os
+import subprocess
 import sys
 import types
 
@@ -493,20 +495,34 @@ def _chrome_bridge(monkeypatch, tmp_path, connect):
     clock = FakeClock()
     monkeypatch.setattr("friday.polling.time.monotonic", clock)
     monkeypatch.setattr("friday.polling.time.sleep", clock.sleep)
+    # Prod3-d: launch argv[0] must be absolute (a bare
+    # chrome.exe resolves through cwd first on Windows) and
+    # the child env is scrubbed of provider keys while GUI
+    # session locators stay.
+    chrome_exe = str(tmp_path / "chrome.exe")
+    monkeypatch.setenv("NVIDIA_API_KEY", "nvapi-" + "A" * 40)
+    monkeypatch.setenv("DISPLAY", ":99")
     monkeypatch.setattr(
-        profiles, "find_chrome_executable", lambda: "chrome.exe")
+        profiles, "find_chrome_executable", lambda: chrome_exe)
     monkeypatch.setattr(
         profiles, "devtools_active_port", lambda path: None)
     monkeypatch.setattr(launcher, "cdp_reachable", lambda port: False)
     monkeypatch.setattr(
         lanes, "dedicated_chrome_command",
         lambda chrome, profile, explicit_fallback: {
-            "status": "ok", "args": ["chrome.exe"]})
+            "status": "ok", "args": [chrome]})
     proc = types.SimpleNamespace(
         pid=4242, returncode=None, terminated=False,
-        poll=lambda: None)
+        poll=lambda: None, spawn_args=None, spawn_kwargs=None)
     proc.terminate = lambda: setattr(proc, "terminated", True)
-    monkeypatch.setattr(subprocess, "Popen", lambda args: proc)
+    proc.wait = lambda timeout=None: 0
+
+    def fake_popen(args, **kwargs):
+        proc.spawn_args = args
+        proc.spawn_kwargs = kwargs
+        return proc
+
+    monkeypatch.setattr(subprocess, "Popen", fake_popen)
     monkeypatch.setattr(
         surfaces.BrowserSurface, "connect_cdp",
         staticmethod(connect))
@@ -531,6 +547,12 @@ def test_chrome_cdp_poll_connects_after_retries(
     assert calls["n"] == 3
     assert clock.slept == [pytest.approx(0.2)] * 2
     assert proc.terminated is False
+    assert os.path.isabs(proc.spawn_args[0])
+    assert proc.spawn_kwargs["stdin"] is subprocess.DEVNULL
+    assert proc.spawn_kwargs["stdout"] is subprocess.DEVNULL
+    assert proc.spawn_kwargs["stderr"] is subprocess.DEVNULL
+    assert "NVIDIA_API_KEY" not in proc.spawn_kwargs["env"]
+    assert proc.spawn_kwargs["env"].get("DISPLAY") == ":99"
 
 
 def test_chrome_cdp_poll_exhausts_50_typed_no_secret(

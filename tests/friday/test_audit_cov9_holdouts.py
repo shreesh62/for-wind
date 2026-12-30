@@ -168,14 +168,28 @@ def test_quarantine_scan_bounds_and_case(tmp_path):
 
 
 def test_close_store_total_and_idempotent(tmp_path):
-    from friday.sqlite_guard import close_store
+    from friday.sqlite_guard import (
+        StoreClosedError, _ClosedConnection, close_store)
 
     path = tmp_path / "s.db"
     _make_db(path)
-    store = NS(_conn=sqlite3.connect(str(path)), conn=None)
+    raw = sqlite3.connect(str(path))
+    store = NS(_conn=raw, conn=None)
     assert close_store(store) is True
-    assert store._conn is None
-    assert close_store(store) is False
+    # Typed closed stand-in, never None or the dead
+    # connection (prod3-a): use-after-close is a typed
+    # StoreClosedError, and the raw handle really closed.
+    assert isinstance(store._conn, _ClosedConnection)
+    assert store._conn is not raw
+    with pytest.raises(sqlite3.ProgrammingError):
+        raw.execute("SELECT 1")
+    with pytest.raises(StoreClosedError):
+        store._conn.execute("SELECT 1")
+    store._conn.close()  # double-close stays a no-op
+    # Idempotent: already-closed still reports closed, and
+    # the typed stand-in survives the second pass.
+    assert close_store(store) is True
+    assert isinstance(store._conn, _ClosedConnection)
     assert close_store(NS()) is False
     assert close_store(None) is False
 

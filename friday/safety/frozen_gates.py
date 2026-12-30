@@ -36,7 +36,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 logger = logging.getLogger(__name__)
 
 CLASSIFIER_VERSION = "v13"
-LEXICON_VERSION = "lex4"
+LEXICON_VERSION = "lex5"
 
 
 class Decision(Enum):
@@ -388,6 +388,27 @@ _COMMIT_PHRASES = (
     ("give", "permission"), ("grant", "permission"),
     ("give", "access"), ("format", "disk"),
     ("format", "drive"),
+    # lex5 (prod4-b): destructive/account/consent phrases
+    # whose head alone is benign ("clear search", "cancel"
+    # a dialog, "close" a tab, "share" a photo) but whose
+    # object commits: powering off, trashing, clearing all
+    # data, cancelling a booking, disabling/closing an
+    # account, agreeing to terms, renewing (money), or
+    # granting location. The vision gate already knew
+    # "Shut down"/"Move to trash"; the frozen gate clicked
+    # them without exact approval.
+    ("shut", "down"), ("power", "off"),
+    ("move", "to", "trash"), ("clear", "browsing", "data"),
+    ("clear", "all"), ("reset", "all"),
+    ("cancel", "booking"), ("cancel", "reservation"),
+    ("cancel", "appointment"), ("cancel", "ticket"),
+    ("cancel", "flight"), ("cancel", "train"),
+    ("cancel", "hotel"), ("disable", "account"),
+    ("suspend", "account"), ("close", "my", "account"),
+    ("close", "account"), ("agree", "and", "continue"),
+    ("accept", "terms"), ("i", "agree"),
+    ("renew", "now"), ("share", "location"),
+    ("share", "your", "location"),
 )
 _SECRET_FIELD_TOKENS = frozenset({
     "password", "passwd", "otp", "pin", "cvv", "credential",

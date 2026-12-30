@@ -51,6 +51,7 @@ Semantics:
 """
 from __future__ import annotations
 
+import collections
 import logging
 import math
 import os
@@ -90,6 +91,55 @@ _WINDOWS_SYSTEM_TOOLS = {
 }
 
 
+# Code-loading variables: naming one in extra_keep must not
+# resurrect it (prod4-d: the installer build kept PYTHONPATH
+# from the operator env into pip/PyInstaller, i.e. arbitrary
+# sitecustomize code in the release build). A lane that
+# genuinely needs one sets an explicit override value it
+# chose, never the inherited one.
+_CODE_LOADING_VARS = frozenset({
+    "PYTHONPATH", "PYTHONHOME", "PYTHONSTARTUP",
+    "PYTHONBREAKPOINT", "NODE_OPTIONS", "RUBYOPT",
+    "RUBYLIB", "PERL5OPT", "PERL5LIB", "JAVA_TOOL_OPTIONS",
+    "_JAVA_OPTIONS", "JDK_JAVA_OPTIONS", "OPENSSL_CONF",
+    "SSLKEYLOGFILE", "GCONV_PATH", "HOSTALIASES",
+    "BASH_ENV", "ENV", "ZDOTDIR", "PROMPT_COMMAND",
+})
+
+
+def _code_loading_var(upper: str) -> bool:
+    return upper in _CODE_LOADING_VARS or upper.startswith(
+        ("LD_", "DYLD_", "_RLD", "LDR_"))
+
+
+# Only real executable extensions may ride PATHEXT into a
+# child or the resolver (prod4-d): .PY/.JS/.VBS/.PS1 entries
+# turn a bare name into script execution via association.
+_PATHEXT_ALLOWED = (".COM", ".EXE", ".BAT", ".CMD")
+
+
+def _sanitised_path(value: str) -> str:
+    """PATH with only absolute entries, order preserved.
+
+    The resolver already searches absolute entries only, but
+    the child inherited the raw PATH (prod4-d): a relative
+    or empty entry (cwd on Windows) let anything the child
+    itself spawned by bare name resolve to a planted binary
+    in the daemon's cwd."""
+    seen = set()
+    entries = []
+    for entry in value.split(os.pathsep):
+        cleaned = entry.strip().strip('"')
+        if not cleaned or not _is_absolute_path(cleaned):
+            continue
+        marker = cleaned.lower() if os.name == "nt" else cleaned
+        if marker in seen:
+            continue
+        seen.add(marker)
+        entries.append(cleaned)
+    return os.pathsep.join(entries) if entries else os.defpath
+
+
 def scrubbed_env(source=None, extra_keep: Iterable[str] = (),
                  overrides: Optional[Dict[str, str]] = None
                  ) -> Dict[str, str]:
@@ -98,7 +148,10 @@ def scrubbed_env(source=None, extra_keep: Iterable[str] = (),
     Key matching is case-insensitive (Windows env names are),
     original spelling is preserved, LC_* locale vars pass, and
     ``extra_keep`` names specific additional variables a lane
-    genuinely needs (build tools, fontconfig). Overrides win.
+    genuinely needs (build tools, fontconfig) -- except
+    code-loading variables, which extra_keep cannot
+    resurrect. PATH is reduced to absolute entries and
+    PATHEXT to executable extensions. Overrides win.
     """
     src = os.environ if source is None else source
     keep = _ENV_KEEP | {str(k).upper() for k in extra_keep or ()}
@@ -107,8 +160,18 @@ def scrubbed_env(source=None, extra_keep: Iterable[str] = (),
         if not isinstance(key, str) or not isinstance(value, str):
             continue
         upper = key.upper()
+        if _code_loading_var(upper):
+            continue
         if upper in keep or upper.startswith("LC_"):
             env[key] = value
+    for key in list(env):
+        if key.upper() == "PATH":
+            env[key] = _sanitised_path(env[key])
+        elif key.upper() == "PATHEXT":
+            exts = [e.upper() for e in env[key].split(";")
+                    if e.strip().upper() in _PATHEXT_ALLOWED]
+            env[key] = ";".join(
+                dict.fromkeys(exts)) or ";".join(_PATHEXT_ALLOWED)
     if not any(k.upper() == "PATH" for k in env):
         env["PATH"] = os.defpath
     if overrides:
@@ -123,6 +186,28 @@ def _is_absolute_path(path: str) -> bool:
     # code is judged on POSIX (build-tool resolution tests).
     return bool(len(path) >= 3 and path[1] == ":"
                 and path[2] in "\\/") or path.startswith("\\\\")
+
+
+# GUI session locators a launched browser/app needs to reach
+# the user's desktop (same set SystemActions._spawn keeps).
+# Paths/addresses, not credentials; everything else stays
+# allowlisted out. Long-lived GUI launches pass these as
+# extra_keep so scrubbing keys does not strand the app
+# without a display.
+GUI_ENV_KEEP = ("DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY",
+                "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS",
+                "XDG_CONFIG_HOME", "XDG_DATA_HOME")
+
+
+def is_absolute_executable_path(path) -> bool:
+    """True for an absolute program path spelling.
+
+    Long-lived launches (Chrome) build argv elsewhere; a bare
+    or relative argv[0] would resolve through cwd first on
+    Windows, so callers refuse it instead of spawning it.
+    """
+    return isinstance(path, str) and bool(path.strip()) \
+        and "\x00" not in path and _is_absolute_path(path.strip())
 
 
 def resolve_executable(name, env=None) -> Optional[str]:
@@ -173,7 +258,9 @@ def resolve_executable(name, env=None) -> Optional[str]:
     if os.name == "nt":
         exts = [e for e in (pathext_value
                             or ".COM;.EXE;.BAT;.CMD").split(";")
-                if e]
+                if e.strip().upper() in _PATHEXT_ALLOWED]
+        if not exts:
+            exts = list(_PATHEXT_ALLOWED)
         # Direct spelling first only when it already carries
         # a PATHEXT extension (shutil.which semantics).
         suffix = os.path.splitext(name)[1].upper()
@@ -182,9 +269,19 @@ def resolve_executable(name, env=None) -> Optional[str]:
             spellings.append(spellings.pop(0))
     else:
         spellings = [name]
+    try:
+        cwd = os.path.normcase(os.path.realpath(os.getcwd()))
+    except OSError:
+        cwd = ""
     for entry in path_value.split(os.pathsep):
         entry = entry.strip().strip('"')
         if not entry or not _is_absolute_path(entry):
+            continue
+        # An absolute PATH entry that IS the cwd (or a symlink
+        # to it) is still the cwd: a planted binary there must
+        # not win just because PATH spells the directory out.
+        if cwd and os.path.normcase(
+                os.path.realpath(entry)) == cwd:
             continue
         for spelling in spellings:
             candidate = os.path.join(entry, spelling)
@@ -290,7 +387,11 @@ def run_bounded(argv: Sequence[str], *,
     # tree kill still reaches helpers after the leader dies.
     pgid = proc.pid if os.name != "nt" else None
 
-    buffers: Dict[str, List[str]] = {"out": [], "err": []}
+    # deque: tail mode pops from the left per chunk, and a
+    # child trickling small writes made list.pop(0) quadratic
+    # in kept chunks (prod4-d).
+    buffers = {"out": collections.deque(),
+               "err": collections.deque()}
     kept = {"out": 0, "err": 0}
     totals = {"out": 0, "err": 0}
     caps = {"out": out_cap, "err": err_cap}
@@ -312,7 +413,7 @@ def run_bounded(argv: Sequence[str], *,
                     excess = kept[key] - cap
                     first = buffers[key][0]
                     if len(first) <= excess:
-                        buffers[key].pop(0)
+                        buffers[key].popleft()
                         kept[key] -= len(first)
                     else:
                         buffers[key][0] = first[excess:]

@@ -2131,7 +2131,8 @@ def _expect_scan(haystack: str, expect: str):
             r"[^\s.!?;:,|/()\[\]{}<>\"']+", clause)
         _negated = False
         for back in range(1, min(4, len(words)) + 1):
-            if words[-back] in _NEG_WORDS and all(
+            if words[-back] in _NEG_WORDS | {"0", "zero"} \
+                    and all(
                     w in _NEG_BRIDGE
                     for w in words[len(words) - back + 1:]):
                 _negated = True
@@ -2196,7 +2197,13 @@ def _expect_scan(haystack: str, expect: str):
         if not _negated:
             after_text = hay[idx + len(exp):
                              idx + len(exp) + 40]
-            if after_text.lstrip().startswith("?"):
+            if after_text.startswith("ing") \
+                    and not exp.endswith("ing"):
+                # Progressive evidence (prod4-b): "uploading
+                # file" contains "upload" but reports a
+                # state still in flight, never landed.
+                _negated = True
+            elif after_text.lstrip().startswith("?"):
                 # Questioned evidence: "order placed?"
                 # asks, it does not report the end state.
                 _negated = True
@@ -2218,12 +2225,24 @@ def _expect_scan(haystack: str, expect: str):
                         "failed", "failure", "denied",
                         "declined", "cancelled", "canceled",
                         "rejected", "error", "unsuccessful",
-                        "invalid", "expired", "blocked"}
+                        "invalid", "expired", "blocked",
+                        # Pending AFTER the expect (prod4-b):
+                        # "payment pending", "payment is
+                        # processing" -- the marker after the
+                        # noun is the same unlanded state as
+                        # before it. Naming it in the expect
+                        # itself still passes (checked below).
+                        "pending", "processing", "queued"}
                     _tail = after[1:] if after[0] in (
                         "has", "have", "was", "is", "were",
                         "got") else after
                     if _tail and _tail[0] in _fail_after \
                             and _tail[0] not in _exp_tokens:
+                        _negated = True
+                    if len(_tail) >= 2 and _tail[0] == "in" \
+                            and _tail[1] == "progress" \
+                            and "progress" not in _exp_tokens:
+                        # "save in progress" (prod4-b).
                         _negated = True
                     # Postposed negation over an auxiliary
                     # (prod3-b): "सेव्ह झाली नाही" / "save
@@ -5467,13 +5486,25 @@ class HumanOperator:
             # and a human lane/kill inside the tail stops the
             # original step instead of retrying around it.
             _replans = getattr(self._ctx, "repair_replans", 0)
-            if replan is not None and attempt == _attempts - 1 \
+            # A scroll that read back unchanged may already
+            # have landed (already at the end, stale read):
+            # repeating the identical scroll moves the end
+            # state past where the user asked to be
+            # (prod4-b, three repeats). It goes straight to
+            # the bounded replan / honest failure instead;
+            # a scroll whose expect is simply absent keeps
+            # the ordinary retry+replan recovery.
+            _scroll_still = step.action == "scroll" and \
+                "no observable change" in evidence
+            _final_attempt = attempt == _attempts - 1 \
+                or _scroll_still
+            if replan is not None and _final_attempt \
                     and _replans >= 3:
                 last_evidence += (
                     "; replan budget exhausted (3 repair "
                     "replans this run); not replanning again")
                 _replan_note = last_evidence
-            if replan is not None and attempt == _attempts - 1 \
+            if replan is not None and _final_attempt \
                     and _replans < 3:
                 self._ctx.repair_replans = _replans + 1
                 self._emit("step_failed",
@@ -5527,6 +5558,9 @@ class HumanOperator:
                             step, False, "cancelled by user",
                             attempt, status="killed"), ""
                     last_evidence = f"replan failed: {_exc_note(exc)}"
+            if step.action == "scroll" and \
+                    "no observable change" in last_evidence:
+                break
         if _replan_note and _replan_note not in last_evidence:
             last_evidence = _replan_note + "; " + last_evidence
         return StepResult(step, False, last_evidence,

@@ -22,6 +22,7 @@ quietly billing someone.
 from __future__ import annotations
 
 import asyncio
+import logging
 import threading
 import time
 import uuid
@@ -34,6 +35,8 @@ from friday.models.router import ModelCapability, ModelResponse, ModelRouter
 from friday.profile.model import Profile
 from friday.exc_note import exc_note
 from friday.verdict import is_finite_number as _is_finite_number
+
+log = logging.getLogger("jarvis.providers")
 
 
 class PrivacyClass(str, Enum):
@@ -86,6 +89,13 @@ _PERSONAL_HINTS = (
     "my file", "my download", "my document", "my photo", "bank",
     "payment", "pay ", "address", "phone", "calendar", "appointment",
     "my account", "login", "otp", "invoice", "salary", "medical",
+    # Devanagari spellings of the same surfaces: without them
+    # "माझा ईमेल शोधा" carried no hint at all and only the
+    # personal default kept it off public providers.
+    "ईमेल", "इनबॉक्स", "पासवर्ड", "व्हाट्सएप", "व्हॉट्सॲप", "संदेश",
+    "बँक", "बैंक", "पगार", "वेतन", "पत्ता", "पता", "फोन",
+    "कॅलेंडर", "कैलेंडर", "खाते", "खाता", "लॉगिन", "इनव्हॉइस",
+    "चालान", "वैद्यकीय", "चिकित्सा", "अपॉइंटमेंट",
 )
 # Public only for clearly public research shapes. A bare "what
 # is" is NOT enough: "what is the deadline / wifi password /
@@ -124,8 +134,30 @@ def classify_privacy(goal: str) -> PrivacyClass:
     # huge plain research stays public).
     full_goal = goal
     goal = goal[:8000]
+    # A prohibited surface is not touched data: "search for
+    # kettle care, save tips, do not send any message" (and
+    # its Hinglish/Hindi/Marathi forms, "कोणालाही संदेश पाठवू
+    # नका") is public research, but the bare message/संदेश
+    # mention upgraded it to personal, where no free
+    # provider is eligible and planning died (live
+    # 2026-12-30 prod4-c). The personal-question and
+    # surface-hint scans therefore see only what is actually
+    # requested; secret/credential/digit/address scans below
+    # still see the whole goal, so personal content parked
+    # in a negated clause cannot ride public either.
+    try:
+        from friday.planner._constraints import positive_text
+        _positive = positive_text(goal)
+    except Exception as exc:
+        # Fail closed: whole-goal scan is the stricter reading.
+        log.warning(
+            "positive-text extraction failed, scanning whole "
+            "goal: %s", exc)
+        _positive = goal
+    if not isinstance(_positive, str) or not _positive.strip():
+        _positive = goal
     from friday.conversation.answers import is_personal_question
-    if is_personal_question(goal):
+    if is_personal_question(_positive):
         return PrivacyClass.PERSONAL
     # Secret/personal CONTENT inside a how-to shape is still
     # personal: "how do I change my password, it is <value>"
@@ -176,14 +208,17 @@ def classify_privacy(goal: str) -> PrivacyClass:
                     return PrivacyClass.PERSONAL
         except Exception:
             return PrivacyClass.PERSONAL
-    text = " " + goal.strip().lower() + " "
+    text = " " + _positive.strip().lower() + " "
     # A street address / where-I-live statement is personal
-    # content even without the word "address".
+    # content even without the word "address", and even in
+    # a negated clause ("do not save where i live ..."):
+    # this scan sees the whole goal, not just the positive.
     if _re0.search(
             r"\b(i live|i stay|my home|home is|residing|"
             r"i reside)\b|\b\d{1,6}[a-z]?\s+(?:[\w]+\s+){0,4}"
             r"(?:road|street|lane|nagar|marg|avenue|society|"
-            r"apartment|flat|building|chowk|wadi)\b", text):
+            r"apartment|flat|building|chowk|wadi)\b",
+            " " + goal.strip().lower() + " "):
         return PrivacyClass.PERSONAL
     if any(h in text for h in _PERSONAL_HINTS):
         # Generic how-to about a personal-domain topic ("how do
@@ -211,6 +246,19 @@ def classify_privacy(goal: str) -> PrivacyClass:
             return PrivacyClass.PUBLIC
         return PrivacyClass.PERSONAL
     if any(h in text for h in _PUBLIC_HINTS):
+        return PrivacyClass.PUBLIC
+    # Imperative research shapes are the same public request
+    # in every supported language: "search for kettle care
+    # and save tips", "cycle care search karo, file me save
+    # karo", "तुलसी की देखभाल खोजो", "छत्रीची काळजी शोधा".
+    # Personal surfaces above already claimed anything
+    # touching the user's accounts/data ("search my inbox",
+    # "माझा ईमेल शोधा"), so a remaining search imperative
+    # is research on a public topic, not personal content.
+    if _re0.search(
+            r"\b(?:search|google|look\s+up|find\s+out)\b"
+            r"|(?:खोजो|खोजें|खोजकर|ढूंढो|ढूँढो|शोधा|शोधून|शोध)"
+            r"|\bsearch\s+(?:karo|kar|karke)\b", text):
         return PrivacyClass.PUBLIC
     # The shared classifier already cleared personal content;
     # a remaining question/research shape is public factual

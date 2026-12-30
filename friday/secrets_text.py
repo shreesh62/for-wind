@@ -18,6 +18,76 @@ re = _GatedRe(re)  # type: ignore[assignment]
 import threading
 from typing import Any
 
+# Bounded-context helpers (prod4-d): per-match verdicts used
+# to copy/split/lower the WHOLE tail (or prefix) for every
+# label match, so a long paste dense with label words was
+# quadratic (96k chars of "password is ... token ..." took
+# ~24s to redact). Anchored tail checks now match at a pos
+# (no copy, exact verdict), next-token checks read only that
+# token, and prefix checks read only the suffix they judge.
+_NEXT_TOKEN_RE = re.compile(r"\S+")
+_NONSPACE_RE = re.compile(r"\S")
+_SCHEMA_TAIL_RE = re.compile(
+    r"\s+(?:integer|int|bigint|smallint|tinyint|"
+    r"text|varchar|char|nvarchar|nchar|real|"
+    r"float|double|numeric|decimal|blob|boolean|"
+    r"bool|datetime|timestamp|date|time|uuid|"
+    r"json|jsonb|serial)(?:\(\d+(?:,\d+)?\))?"
+    r"(?:\s*(?:,|\)|$)|"
+    r"\s+(?:primary|not|unique|default|"
+    r"references|check|null|collate)\b)",
+    re.IGNORECASE)
+_SCHEMA_TAIL_SHORT_RE = re.compile(
+    r"\s+(?:integer|int|bigint|text|real|float|"
+    r"double|numeric|decimal|blob)\b",
+    re.IGNORECASE)
+_NAAM_TAIL_RE = re.compile(
+    r"\s+naam\s+(?:ki|ka|ke)\s+(?:file|folder)\b",
+    re.IGNORECASE)
+_PIN_GROUP_TAIL_RE = re.compile(r"[ \-]\d{3}\b")
+_ASSIGN_NEXT_RE = re.compile(r"[ \t]+([^\s,;'\"]+)")
+
+
+def _next_token(text: str, pos: int):
+    """First whitespace-delimited token at/after pos, or None.
+
+    Exactly ``text[pos:].strip().split()[0]`` without copying
+    or splitting the rest of a long paste per match."""
+    m = _NEXT_TOKEN_RE.search(text, pos)
+    return m.group(0) if m else None
+
+
+# Pure key-name judgements repeat per assignment in a long
+# config/log paste (value=/enabled=/name= x thousands);
+# memoise short names, bounded, RAM only (prod4-d).
+_KEY_MEMO: dict = {}
+_KEY_MEMO_LOCK = threading.Lock()
+
+
+def _key_memo(kind: str, key, compute):
+    if not isinstance(key, str) or len(key) > 128:
+        return compute(key)
+    cache_key = (kind, key)
+    with _KEY_MEMO_LOCK:
+        hit = _KEY_MEMO.get(cache_key)
+    if hit is not None:
+        return hit
+    result = compute(key)
+    with _KEY_MEMO_LOCK:
+        if len(_KEY_MEMO) >= 4096:
+            _KEY_MEMO.clear()
+        _KEY_MEMO[cache_key] = result
+    return result
+
+
+def _prev_nonspace(text: str, pos: int) -> str:
+    """Last non-whitespace char before pos ("" if none):
+    ``text[:pos].rstrip()[-1:]`` without the prefix copy."""
+    i = pos - 1
+    while i >= 0 and text[i].isspace():
+        i -= 1
+    return text[i] if i >= 0 else ""
+
 # label + value forms: password is X, otp: 123456, api key = ...
 _LABEL = (r"(?:passwords?|passwds?|pwd|passcodes?|pass[ _-]codes?|"
           # Separator-spelled / heavier leet labels and
@@ -908,9 +978,9 @@ def _is_hostname_label(text: str, label_start: int,
             r"(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)+"
             r"\.[A-Za-z]{2,}(?:[/?#:]|$)", val):
         return False
-    before = text[:label_start]
-    return before.endswith(("//", "@", ".")) \
-        or not before.strip()
+    return text[max(0, label_start - 2):label_start].endswith(
+        ("//", "@", ".")) or not _NONSPACE_RE.search(
+            text, 0, label_start)
 
 
 def _match_is_benign(m: re.Match) -> bool:
@@ -932,8 +1002,8 @@ def _match_is_benign(m: re.Match) -> bool:
             _is_redacted_placeholder(_candidate):
         # Already redacted: benign unless a credential-
         # shaped token trails it in the same frame.
-        _next = m.string[m.end():].strip().split()
-        return not (_next and _credential_shaped_token(_next[0]))
+        _next = _next_token(m.string, m.end())
+        return not (_next and _credential_shaped_token(_next))
     # "password length: 12": the value token carries the
     # colon that belongs to the metadata noun after it.
     clean = val.lower().strip(",.;:)]}>`#@")
@@ -954,16 +1024,7 @@ def _match_is_benign(m: re.Match) -> bool:
         # credential tail (api_key_value, token_code) is
         # not in the metadata set and stays secret.
         _head = re.split(r"[:=]", clean)[0]
-        if re.match(
-                r"\s+(?:integer|int|bigint|smallint|tinyint|"
-                r"text|varchar|char|nvarchar|nchar|real|"
-                r"float|double|numeric|decimal|blob|boolean|"
-                r"bool|datetime|timestamp|date|time|uuid|"
-                r"json|jsonb|serial)(?:\(\d+(?:,\d+)?\))?"
-                r"(?:\s*(?:,|\)|$)|"
-                r"\s+(?:primary|not|unique|default|"
-                r"references|check|null|collate)\b)",
-                m.string[m.end():], flags=re.IGNORECASE):
+        if _SCHEMA_TAIL_RE.match(m.string, m.end()):
             # Credential-shaped column name in DDL
             # ("tokens_out INTEGER", "session_token TEXT",
             # "api_key VARCHAR(64)"): the segment after the
@@ -981,7 +1042,7 @@ def _match_is_benign(m: re.Match) -> bool:
     if sep == "," and m.group("label").lower() in (
             "pwd", "pin") and re.fullmatch(
             r"[A-Za-z]+:\d+", val.strip(",.;")) and \
-            m.string[:m.start()].rstrip().endswith(":"):
+            _prev_nonspace(m.string, m.start()) == ":":
         # Scope-label list ("env:PWD,cat:0"): PWD names the
         # environment scope, the comma lists the next scope;
         # no credential value is stated.
@@ -1013,9 +1074,9 @@ def _match_is_benign(m: re.Match) -> bool:
         # a credential-shaped token right after it
         # ("password and hunter2fake") is a stated value
         # frame, so contains_secret must still fire.
-        _next = m.string[m.end():].strip().split()
+        _next = _next_token(m.string, m.end())
         if _next:
-            _n = _next[0].strip(",.;:)]}>`#@'\"")
+            _n = _next.strip(",.;:)]}>`#@'\"")
             if any(c.isdigit() for c in _n) \
                     or len(_n) >= 10 \
                     or any(c in _n for c in "._-+/="):
@@ -1036,7 +1097,13 @@ def _match_is_benign(m: re.Match) -> bool:
         # name the concept; no value is stated.  Scoped to
         # word-credentials so "password please" is unchanged.
         return True
-    _tail = m.string[m.end():].strip().lower()
+    # Bounded tail window (prod4-d): frames below judge the
+    # sentence the value sits in; copying+lowering+searching
+    # the whole remainder per match made label-dense pastes
+    # quadratic. 1024 chars is sentence scale; far-away
+    # arrival/credential tokens in later prose no longer
+    # flip this match's verdict either way.
+    _tail = m.string[m.end():m.end() + 1024].strip().lower()
     if sep and sep.lower() in ("matlab", "manje", "mhanje",
             "arth", "\u092e\u0924\u0932\u092c",
             "\u092e\u094d\u0939\u0923\u091c\u0947",
@@ -1174,8 +1241,8 @@ def _match_is_benign(m: re.Match) -> bool:
             (clean == "code" or "code" in _filler_tokens
              and (re.fullmatch(r"\d{6}", clean)
                   or (re.fullmatch(r"\d{3}", clean)
-                      and re.match(r"[ \-]\d{3}\b",
-                                   m.string[m.end():])))):
+                      and _PIN_GROUP_TAIL_RE.match(
+                          m.string, m.end())))):
         # Postal "pin code 411001" / "411 001" (also via
         # the filler lane) names an address field, not a
         # credential; masking only the first group would
@@ -1314,6 +1381,32 @@ def _glued_password_match(text: str):
     return None
 
 
+def _glued_password_spans(text: str):
+    """Every glued-password value span in one pass.
+
+    The redact loop used to mask one match, rebuild the
+    string and rescan from the top per match (prod4-d):
+    O(matches x len) on a paste dense with glued labels.
+    finditer already yields the same non-overlapping
+    left-to-right matches the repeated first-match scan
+    found; masking cannot join a new label across the
+    "[redacted]" brackets."""
+    low = text.lower()
+    if "password" not in low and "passwd" not in low \
+            and "passphrase" not in low:
+        return []
+    spans = []
+    for m in _GLUED_PASSWORD.finditer(text):
+        val = m.group("val").lower()
+        if val in _GLUED_BENIGN_SUFFIX or val.startswith(
+                ("less", "manager")):
+            continue
+        if not (m.group("poss") or m.group("tail").strip()):
+            continue
+        spans.append((m.start("val"), m.end("val")))
+    return spans
+
+
 def _phrase_match_is_secret(m: re.Match) -> bool:
     words = m.group("val").split()
     first = words[0].lower().strip(",.;")
@@ -1415,7 +1508,10 @@ def _labelled_code_spans(text: str):
         minimum = 3 if _CARD_LABEL_RE.match(label) else 4
         if label == "code":
             minimum = 6
-            before = text[:m.start("label")].rstrip().lower()
+            _bend = m.start("label")
+            while _bend > 0 and text[_bend - 1].isspace():
+                _bend -= 1
+            before = text[max(0, _bend - 16):_bend].lower()
             if before.endswith(("pin", "p i n", "postal",
                                 "zip", "area")):
                 continue  # postal/area code, not a credential
@@ -1735,10 +1831,8 @@ def _spaced_and_underscore_value_spans(text: str):
             # DDL rule as the label lane.
             continue
         if m.group("val").lower().strip("_-.,;:") in (
-                "in", "out") and re.match(
-                r"\s+(?:integer|int|bigint|text|real|float|"
-                r"double|numeric|decimal|blob)\b",
-                text[m.end():], flags=re.IGNORECASE):
+                "out") and _SCHEMA_TAIL_SHORT_RE.match(
+                text, m.end()):
             # Directional usage column in DDL
             # ("tokens_out INTEGER"), same rule as the
             # label lane; no schema type after it stays
@@ -1796,7 +1890,7 @@ _UNDERSCORE_RUN_RE = re.compile(r"_+")
 _STEM_DIGITS_RE = re.compile(r"_?\d+$")
 
 
-def _compound_secret_key(key: str) -> bool:
+def _compound_secret_key_raw(key: str) -> bool:
     key = fold_key_name(key) if isinstance(key, str) else ""
     spaced = _CAMEL_LOWER_RE.sub("_", key)
     spaced = _CAMEL_UPPER_RE.sub("_", spaced)
@@ -1827,6 +1921,10 @@ def _compound_secret_key(key: str) -> bool:
                     return True
                 idx = candidate.find(label, idx + 1)
     return False
+
+
+def _compound_secret_key(key) -> bool:
+    return _key_memo('compound', key, _compound_secret_key_raw)
 
 
 def _assignment_spans(text: str):
@@ -1861,12 +1959,11 @@ def _assignment_spans(text: str):
             # token that actually states the value.
             scan_start, scan_end = start, end
             for _ in range(6):
-                nxt = re.match(
-                    r"[ \t]+([^\s,;'\"]+)", text[scan_end:])
+                nxt = _ASSIGN_NEXT_RE.match(text, scan_end)
                 if not nxt:
                     break
-                scan_start = scan_end + nxt.start(1)
-                scan_end = scan_end + nxt.end(1)
+                scan_start = nxt.start(1)
+                scan_end = nxt.end(1)
                 if nxt.group(1).lower() not in (
                         "is", "hai", "are", "the", "my",
                         "your", "mera", "meri", "uska",
@@ -1948,6 +2045,12 @@ _CONFUSABLES = {
 
 
 def _normalised_for_scan(text: str) -> str:
+    if text.isascii():
+        # NFKC is the identity on ASCII, no ASCII char is a
+        # format/variation-selector char, and every
+        # confusable key is non-ASCII (prod4-d: this ran
+        # per assignment key and per unicode-suspect scan).
+        return text
     import unicodedata
     folded = unicodedata.normalize("NFKC", text)
     return "".join(
@@ -1967,7 +2070,9 @@ def fold_key_name(key: Any) -> str:
     Non-str keys fold to ""."""
     if not isinstance(key, str):
         return ""
-    return _normalised_for_scan(key.strip())
+    return _key_memo(
+        "fold", key,
+        lambda k: _normalised_for_scan(k.strip()))
 
 
 # Exfil-lane shapes (crazy49): the same secret leaving through a
@@ -2178,10 +2283,7 @@ def _exfil_spans(text: str, depth: int = 0):
                     and all(part.isalpha()
                             for part in _parts if part):
                 continue
-            if re.match(
-                    r"\s+naam\s+(?:ki|ka|ke)\s+"
-                    r"(?:file|folder)\b",
-                    text[m.end("val"):], re.IGNORECASE):
+            if _NAAM_TAIL_RE.match(text, m.end("val")):
                 # Glued identifier naming a file
                 # ("password123 naam ki file hai") is a
                 # filename, not a disclosed value.
@@ -2811,9 +2913,18 @@ def _mask_spans(s: str, spans) -> str:
                           max(merged[-1][1], b))
         else:
             merged.append((a, b))
-    for a, b in reversed(merged):
-        s = s[:a] + "[redacted]" + s[b:]
-    return s
+    if not merged:
+        return s
+    # Single join pass (prod4-d): rebuilding the string per
+    # span was O(len x spans) on label-dense long pastes.
+    parts = []
+    pos = 0
+    for a, b in merged:
+        parts.append(s[pos:a])
+        parts.append("[redacted]")
+        pos = b
+    parts.append(s[pos:])
+    return "".join(parts)
 
 
 # Code-word values (residuals-a): redact()-only lane.
@@ -3115,6 +3226,30 @@ def _redact_raw(text: Any, *,
             return whole
         return whole[:len(whole) - len(val)] + "[redacted]"
     if _any_literal(low, _LABEL_GATE):
+        # Conjunction frame ("password and hunter2fake",
+        # "otp and 731904"): _match_is_benign rightly calls
+        # it secret because of the token AFTER the
+        # conjunction, but the sub below can only mask the
+        # conjunction itself and left that token visible
+        # (prod4-d). Mask the trailing credential-shaped
+        # token first, same guard criteria as the benign
+        # check.
+        _trailing = []
+        for _m in _SECRET_VALUE.finditer(s):
+            if _m.group("val").lower().strip(
+                    ",.;:)]}>`#@") not in (
+                    "and", "aur", "ani"):
+                continue
+            _tok = _NEXT_TOKEN_RE.search(s, _m.end())
+            if not _tok:
+                continue
+            _n = _tok.group(0).strip(",.;:)]}>`#@'\"")
+            if any(c.isdigit() for c in _n) \
+                    or len(_n) >= 10 \
+                    or any(c in _n for c in "._-+/="):
+                _trailing.append((_tok.start(), _tok.end()))
+        if _trailing:
+            s = _mask_spans(s, _trailing)
         s = _SECRET_VALUE.sub(_sub, s)
     if _any_literal(low, _SPACED_GATE):
         for _pat in (_SPACED_CODE, _SPACED_CARD_CODE):
@@ -3122,11 +3257,7 @@ def _redact_raw(text: Any, *,
                 lambda m: m.group(0)[:len(m.group(0))
                                        - len(m.group("val"))]
                 + "[redacted]", s)
-    _gm = _glued_password_match(s)
-    while _gm:
-        s = (s[:_gm.start("val")] + "[redacted]"
-             + s[_gm.end("val"):])
-        _gm = _glued_password_match(s)
+    s = _mask_spans(s, _glued_password_spans(s))
     # ID shapes before bare shapes: the card digit-run
     # masked the grouped tail of a spaced IBAN first,
     # leaving its country/check prefix visible and the
@@ -3732,7 +3863,7 @@ def _pii_family_key(k: str) -> bool:
         h in _PII_KEY_HEADS for h in heads)
 
 
-def _is_secret_key(key: Any) -> bool:
+def _is_secret_key_raw(key: Any) -> bool:
     # CamelCase keys (accessToken, privateKey, sessionId) are
     # the same credential names as their snake_case twins.
     # Fullwidth/zero-width spellings are too: normalise like
@@ -3796,6 +3927,10 @@ def _is_secret_key(key: Any) -> bool:
         if _stem_is_secret(stem, decorated):
             return True
     return False
+
+
+def _is_secret_key(key) -> bool:
+    return _key_memo('secret', key, _is_secret_key_raw)
 
 
 def is_secret_key(key: Any) -> bool:

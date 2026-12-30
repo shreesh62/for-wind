@@ -85,7 +85,8 @@ def test_sqlite_init_failed_expanded_verdicts():
 
 def test_sqlite_close_store_clears_both_aliases(tmp_path):
     import sqlite3
-    from friday.sqlite_guard import close_store
+    from friday.sqlite_guard import (
+        StoreClosedError, _ClosedConnection, close_store)
     conn = sqlite3.connect(str(tmp_path / "x.db"))
 
     class Store:
@@ -94,8 +95,21 @@ def test_sqlite_close_store_clears_both_aliases(tmp_path):
     store = Store()
     store._conn = conn
     store.conn = conn
-    assert close_store(store)
-    assert store._conn is None and store.conn is None
+    assert close_store(store) is True
+    # Both aliases become the typed closed stand-in, never
+    # None or the dead connection (prod3-a): neither alias
+    # reads as a live store, and either raises typed.
+    assert isinstance(store._conn, _ClosedConnection)
+    assert isinstance(store.conn, _ClosedConnection)
+    assert store._conn is not conn
+    assert store.conn is not conn
+    with pytest.raises(sqlite3.ProgrammingError):
+        conn.execute("SELECT 1")
+    for alias in (store._conn, store.conn):
+        with pytest.raises(StoreClosedError):
+            alias.execute("SELECT 1")
+        alias.close()  # idempotent no-op
+    assert close_store(store) is True
 
 
 def test_heartbeat_tick_contradictory_failure_not_ok():

@@ -22,6 +22,7 @@ Voice off, dry-run, no sends, no real provider calls.
 """
 from __future__ import annotations
 
+import io
 import os
 import signal
 import subprocess
@@ -41,7 +42,8 @@ def _simulate_windows(monkeypatch, taskkill_code=1):
     real_run = subprocess.run
 
     def fake_run(argv, **kwargs):
-        if argv and argv[0] == "taskkill":
+        if argv and os.path.basename(
+                str(argv[0])).lower().startswith("taskkill"):
             return subprocess.CompletedProcess(
                 argv, taskkill_code)
         return real_run(argv, **kwargs)
@@ -95,7 +97,12 @@ def test_kill_failed_when_windows_direct_kill_raises(
 
 
 class _FakeProc:
-    """Child whose communicate always times out."""
+    """Bounded-runner child that never exits on its own.
+
+    Speaks the run_bounded Popen surface (wait/poll/kill and
+    stdin/stdout/stderr pipes), not the old communicate()
+    lane prod3-d replaced.
+    """
 
     pid = 424242
     returncode = None
@@ -103,10 +110,13 @@ class _FakeProc:
     def __init__(self, dies_on_kill):
         self.dies_on_kill = dies_on_kill
         self.kills = 0
+        self.stdin = io.StringIO()
+        self.stdout = io.StringIO()
+        self.stderr = io.StringIO()
 
-    def communicate(self, input=None, timeout=None):
+    def wait(self, timeout=None):
         if self.returncode is not None:
-            return "", ""
+            return self.returncode
         raise subprocess.TimeoutExpired("cli", timeout)
 
     def poll(self):
@@ -124,15 +134,36 @@ class _FakeProc:
     (False, "kill_failed"),   # deadline reap unproven
     (True, "timeout"),        # deadline reap proven dead
 ])
-def test_deadline_lane_reap_honesty(monkeypatch, dies_on_kill,
-                                    want):
+def test_deadline_lane_reap_honesty(monkeypatch, tmp_path,
+                                    dies_on_kill, want):
+    # Prod3-d semantics: a bare CLI name must resolve from
+    # absolute PATH entries before spawn (never cwd), and
+    # the child env is scrubbed. Give vendor-cli a real
+    # absolute home and prove both, not just the verdict.
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    cli = bindir / "vendor-cli"
+    cli.write_text("#!/bin/sh\n", encoding="utf-8")
+    cli.chmod(0o755)
+    monkeypatch.setenv("PATH", str(bindir))
+    monkeypatch.setenv("NVIDIA_API_KEY", "nvapi-" + "A" * 40)
     proc = _FakeProc(dies_on_kill)
+    seen = {}
+
+    def fake_popen(argv, **kwargs):
+        seen["argv"] = argv
+        seen.update(kwargs)
+        return proc
+
     _simulate_windows(monkeypatch, taskkill_code=1)
-    monkeypatch.setattr(
-        subprocess, "Popen", lambda argv, **kw: proc)
+    monkeypatch.setattr(subprocess, "Popen", fake_popen)
     text, result = CliDelegationAdapter._run_cli(
         ["vendor-cli"], "prompt", 0.05, kill=lambda: False)
     assert (text, result) == ("", want)
+    assert seen["argv"][0] == str(cli)
+    assert "NVIDIA_API_KEY" not in seen["env"]
+    assert seen["encoding"] == "utf-8"
+    assert seen["errors"] == "replace"
 
 
 def test_submit_and_escalator_stop_on_kill_failed(monkeypatch):

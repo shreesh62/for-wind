@@ -658,7 +658,10 @@ def run_wizard(interactive: bool = True) -> bool:
     try:
         port = _parse_port(raw_port)
     except ValueError:
-        print(f"[✗] JARVIS_PORT={raw_port!r} is not a valid port")
+        # Never echo the value: a secret pasted into the
+        # wrong variable must not land in setup logs.
+        print("[✗] JARVIS_PORT is not a valid port "
+              "(1-65535); unset it or set a port number")
         return False
     import socket as _socket
     _probe = _socket.socket()
@@ -725,8 +728,10 @@ def run_wizard(interactive: bool = True) -> bool:
 if __name__ == "__main__":
     unknown = [a for a in sys.argv[1:] if a != "--no-input"]
     if unknown:
-        print(f"usage: first_run.py [--no-input] "
-              f"(unknown: {' '.join(unknown)})")
+        # Never echo the values (prod4-a): a secret pasted
+        # on the command line must not land in setup logs.
+        print("usage: first_run.py [--no-input] "
+              "(unknown argument(s))")
         sys.exit(2)
     interactive = "--no-input" not in sys.argv
     success = run_wizard(interactive=interactive)

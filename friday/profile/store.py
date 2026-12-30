@@ -384,6 +384,17 @@ class ProfileStore:
                 and not isinstance(make_active, bool)):
             raise ValueError(
                 "overwrite/make_active must be booleans")
+        # Validate before any mkdir (prod4-a): validation
+        # used to run inside save(), after create() had
+        # already made the profile + memory folders, so
+        # every refused create left orphan folders in the
+        # profiles root.
+        if not isinstance(profile, Profile):
+            raise TypeError("create needs a Profile")
+        problems = profile.validate()
+        if problems:
+            raise ValueError(
+                "invalid profile: " + "; ".join(problems))
         name = profile.user_name or "default"
         path = self.profile_dir(name)
         claim = make_active if make_active is not None else \
@@ -423,6 +434,8 @@ class ProfileStore:
              set_active: bool = True) -> Path:
         if not isinstance(set_active, bool):
             raise ValueError("set_active must be a boolean")
+        if not isinstance(profile, Profile):
+            raise TypeError("save needs a Profile")
         problems = profile.validate()
         if problems:
             raise ValueError("invalid profile: " + "; ".join(problems))

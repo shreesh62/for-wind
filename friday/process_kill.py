@@ -159,9 +159,15 @@ def _kill_tree_step(pid: int, proc, timeout: float):
         # System32 taskkill by absolute path: a bare name
         # resolves through cwd first on Windows, and its
         # output is never read, so it is never buffered.
-        from friday.bounded_subprocess import resolve_executable
-        taskkill = resolve_executable("taskkill.exe") \
-            or "taskkill"
+        from friday.bounded_subprocess import (
+            resolve_executable, scrubbed_env)
+        taskkill = resolve_executable("taskkill.exe")
+        if not taskkill:
+            # Never a bare "taskkill": that resolves through
+            # cwd first on Windows, so the kill lane itself
+            # would run a planted binary. The caller falls
+            # back to the direct proc.kill() instead.
+            return "taskkill: not found on absolute PATH"
         try:
             wait = float(timeout)
         except (TypeError, ValueError, OverflowError):
@@ -176,6 +182,8 @@ def _kill_tree_step(pid: int, proc, timeout: float):
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
+                # No provider keys into the kill helper either.
+                env=scrubbed_env(),
                 timeout=min(wait, 60.0))
         except Exception as exc:  # noqa: BLE001 - missing/hung
             return "taskkill: " + exc_note(exc)

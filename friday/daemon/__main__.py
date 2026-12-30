@@ -155,8 +155,22 @@ def _heartbeat_assessment(state_dir: Path) -> Tuple[dict, int, str]:
     return payload, 1, "fresh"
 
 
+class _NoEchoParser(argparse.ArgumentParser):
+    """Argparse errors must never echo argument values
+    (prod4-a): a secret pasted on the command line landed
+    verbatim in terminal/service logs via "unrecognized
+    arguments: --bogus <secret>" / "invalid choice:
+    '<secret>'", the class prod3-a closed for the server
+    launcher. Usage + a value-free message only."""
+
+    def error(self, message):
+        self.print_usage(sys.stderr)
+        self.exit(2, f"{self.prog}: error: invalid "
+                     "arguments (see usage above)\n")
+
+
 def main(argv=None) -> int:
-    parser = argparse.ArgumentParser(prog="jarvis-daemon")
+    parser = _NoEchoParser(prog="jarvis-daemon")
     # No action = run: the Tauri shell spawns the frozen
     # jarvis-daemon sidecar with no arguments, and autostart
     # passes "run" explicitly. Both must start the daemon.

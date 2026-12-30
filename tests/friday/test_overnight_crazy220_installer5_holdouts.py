@@ -533,14 +533,40 @@ def test_dry_run_licence_british_gpl():
     assert probs
 
 
-def test_dry_run_resolve_tool_absolute_only(monkeypatch):
+def test_dry_run_resolve_tool_absolute_only(
+        monkeypatch, tmp_path):
+    # Prod3-d semantics: resolution searches absolute PATH
+    # entries for a real executable file; shutil.which is
+    # no longer the resolver (it searches cwd first on
+    # Windows and stops at the first hit). Prove with real
+    # files: a planted cwd makensis never wins, a relative
+    # PATH entry never resolves, and a non-executable /
+    # missing absolute hit is not a tool.
     bi = _load("bi220d", "scripts/build_installer.py")
-    monkeypatch.setattr(bi.shutil, "which",
-                        lambda name: "./makensis.exe")
+    planted = tmp_path / "makensis"
+    planted.write_text("#!/bin/sh\n", encoding="utf-8")
+    planted.chmod(0o755)
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    real = bindir / "makensis"
+    real.write_text("#!/bin/sh\n", encoding="utf-8")
+    real.chmod(0o755)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv(
+        "PATH", os.pathsep.join([".", "relative", str(bindir)]))
+    assert bi._resolve_tool("makensis") == str(real)
+    monkeypatch.setenv("PATH", ".")
     assert bi._resolve_tool("makensis") is None
-    monkeypatch.setattr(bi.shutil, "which",
-                        lambda name: "/usr/bin/makensis")
-    assert bi._resolve_tool("makensis") == "/usr/bin/makensis"
+    # Absolute PATH entry that IS cwd is still cwd.
+    monkeypatch.setenv("PATH", str(tmp_path))
+    assert bi._resolve_tool("makensis") is None
+    monkeypatch.setenv("PATH", str(bindir))
+    if os.name != "nt":
+        real.chmod(0o644)
+        assert bi._resolve_tool("makensis") is None
+        real.chmod(0o755)
+    real.unlink()
+    assert bi._resolve_tool("makensis") is None
 
 
 def test_dry_run_nsi_versioncompare_not_detailprint(

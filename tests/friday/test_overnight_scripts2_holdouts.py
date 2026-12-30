@@ -396,11 +396,26 @@ def test_no_bare_reachable_port_claims():
 def test_build_installer_tool_resolution_and_artifact_freshness(
         tmp_path, monkeypatch):
     mod = _load("scripts2_build_installer", "scripts/build_installer.py")
-    monkeypatch.setattr(
-        mod.shutil, "which",
-        lambda name: f"C:\\tools\\{name}.cmd" if name == "npm"
-        else f"C:\\tools\\{name}.exe")
-    assert mod._resolve_tool("npm").endswith("npm.cmd")
+    # Prod3-d: absolute-PATH resolution of a real file, not
+    # shutil.which (cwd-first on Windows). On Windows the
+    # PATHEXT spelling npm.cmd wins; on POSIX the exact
+    # executable name does. A planted cwd npm never wins.
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    for name in ("npm", "npm.cmd"):
+        tool = tools / name
+        tool.write_text("#!/bin/sh\n", encoding="utf-8")
+        tool.chmod(0o755)
+    planted = tmp_path / "npm"
+    planted.write_text("#!/bin/sh\n", encoding="utf-8")
+    planted.chmod(0o755)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv(
+        "PATH", os.pathsep.join([".", str(tools)]))
+    resolved = mod._resolve_tool("npm")
+    assert resolved == str(
+        tools / ("npm.cmd" if os.name == "nt" else "npm"))
+    assert os.path.isabs(resolved)
     assert mod._resolve_tool("") is None
     assert mod._resolve_tool(None) is None
     artifact = tmp_path / "Jarvis.exe"

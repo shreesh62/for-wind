@@ -5259,10 +5259,39 @@ class PanelState:
                     merged.append(disk_by_id[rid][0])
                 else:
                     merged.append(rule)
+            disk_added_ids = set()
             for rid, (rule, _data) in disk_by_id.items():
                 if rid not in local_by_id \
                         and rid not in base_by_id:
                     merged.append(rule)  # added on disk
+                    disk_added_ids.add(rid)
+            # A local rule removed from the live list while
+            # this merge was computing (suite40 race: an
+            # approval rollback un-minting its rule against
+            # a concurrent toggle save) must not be
+            # resurrected by reassigning the stale merged
+            # list. Disk additions are exempt: they were
+            # never in the local list to remove.
+            current_rules = getattr(
+                self.profile, "standing_rules", None)
+            if isinstance(current_rules, list):
+                current_ids = {
+                    r.to_dict().get("id") for r in current_rules
+                    if hasattr(r, "to_dict")}
+                current_obj_ids = {
+                    id(r) for r in current_rules}
+                kept = []
+                for rule in merged:
+                    data = rule.to_dict() if hasattr(
+                        rule, "to_dict") else None
+                    rid = data.get("id") if data else None
+                    if isinstance(rid, str) and rid:
+                        if rid in disk_added_ids or \
+                                rid in current_ids:
+                            kept.append(rule)
+                    elif id(rule) in current_obj_ids:
+                        kept.append(rule)
+                merged = kept
             self.profile.standing_rules = merged
 
     def _save_locked(self) -> None:
@@ -7067,14 +7096,25 @@ def _decide_approval_locked(panel: PanelState, ctx,
         return None
 
     def _rollback_race():
-        if _minted_rule is not None and \
-                id(_minted_rule) not in _prior_rule_ids and \
-                _minted_rule in panel.profile.standing_rules:
-            panel.profile.standing_rules.remove(_minted_rule)
-            try:
-                panel.save()
-            except Exception as exc:  # noqa: BLE001
-                _log_swallowed("standing rule rollback", exc)
+        # Removal + save are atomic under the profile lock
+        # (suite40): unlocked, a concurrent toggle save's
+        # merge-on-save computed its merged rule list before
+        # the removal and reassigned it afterwards,
+        # resurrecting the just-un-minted rule while the
+        # approval went back to pending with a 409 -- a
+        # standing always-allow nobody had granted.
+        with panel._profile_mutation_lock():
+            if _minted_rule is not None and \
+                    id(_minted_rule) not in _prior_rule_ids \
+                    and _minted_rule in \
+                    panel.profile.standing_rules:
+                panel.profile.standing_rules.remove(
+                    _minted_rule)
+                try:
+                    panel.save()
+                except Exception as exc:  # noqa: BLE001
+                    _log_swallowed(
+                        "standing rule rollback", exc)
         approval.status = "pending"
         # Merge-on-persist would resurrect the decided disk
         # copy over this deliberate rollback (crazy195): mark

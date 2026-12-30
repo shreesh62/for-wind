@@ -126,26 +126,46 @@ def load_env() -> None:
         else PROJECT_ROOT / ".env"
     if env_path.is_file():
         try:
-            from dotenv import dotenv_values, load_dotenv
+            from dotenv import dotenv_values
         except ImportError:
-            dotenv_values = load_dotenv = None
-        if dotenv_values is None:
-            global _DOTENV_FALLBACK_WARNED
-            if not _DOTENV_FALLBACK_WARNED:
-                _DOTENV_FALLBACK_WARNED = True
-                print("[⚠] python-dotenv is not installed; "
-                      "using the built-in .env parser. "
-                      "Install with: pip install -r "
-                      "requirements.txt")
+            dotenv_values = None
+        # One parse, applied by us below: load_dotenv()
+        # re-read the file unguarded, so a binary/corrupt
+        # .env crashed boot with a raw UnicodeDecodeError
+        # traceback even though dotenv_values was guarded
+        # (prod4-a). utf-8-sig: a BOM from a Windows editor
+        # must not silently drop the first variable (often
+        # REMOTE_API_KEY). Oversized is corrupt config on
+        # both paths, not an unbounded read at boot.
+        try:
+            oversized = env_path.stat().st_size > 1024 * 1024
+        except OSError:
+            oversized = False
+        if dotenv_values is None or oversized:
+            if dotenv_values is None:
+                global _DOTENV_FALLBACK_WARNED
+                if not _DOTENV_FALLBACK_WARNED:
+                    _DOTENV_FALLBACK_WARNED = True
+                    print("[⚠] python-dotenv is not installed; "
+                          "using the built-in .env parser. "
+                          "Install with: pip install -r "
+                          "requirements.txt")
             file_values = _parse_env_file_fallback(env_path)
         else:
             try:
-                file_values = dotenv_values(env_path)
+                file_values = dotenv_values(
+                    env_path, encoding="utf-8-sig")
             except Exception:
-                file_values = {}
+                # Corrupt/binary .env: the bounded fallback
+                # parser still recovers the readable lines
+                # instead of bricking every launcher.
+                print("[⚠] .env could not be parsed as UTF-8; "
+                      "using the built-in .env parser for "
+                      "the readable lines")
+                file_values = _parse_env_file_fallback(env_path)
         # A stale exported placeholder (change-me from a guide)
         # must not mask the real key first-run generated into
-        # .env: load_dotenv never overrides the environment, so
+        # .env: the file never overrides the environment, so
         # drop placeholder exports the file can replace.  A real
         # exported value still wins over the file.
         for name, file_value in (file_values or {}).items():
@@ -158,12 +178,9 @@ def load_env() -> None:
                     file_value and \
                     not is_placeholder_key(file_value):
                 del os.environ[name]
-        if load_dotenv is not None:
-            load_dotenv(env_path)
-        else:
-            for name, file_value in (file_values or {}).items():
-                if file_value is not None:
-                    os.environ.setdefault(name, file_value)
+        for name, file_value in (file_values or {}).items():
+            if file_value is not None:
+                os.environ.setdefault(name, file_value)
 
 
 def resolve_host_port(host=None, port=None):
@@ -705,9 +722,18 @@ def main(argv=None) -> int:
     of answering or refusing. Unknown arguments are never
     echoed: a secret pasted on the command line must not land
     in terminal logs.
+
+    argv=None means no arguments, never the host process's
+    sys.argv (suite40): a programmatic/embedded call (daemon
+    sidecar, supervisor, test harness) inheriting the host's
+    arguments refused with "unknown argument(s)" and masked
+    the specific env host/port guidance (bad port, occupied
+    port) the caller actually needed. Every CLI launcher
+    passes sys.argv[1:] explicitly, so command-line
+    validation is unchanged through supported entries.
     """
     _line_buffer_stdio()
-    args = list(sys.argv[1:]) if argv is None else argv
+    args = [] if argv is None else argv
     if not isinstance(args, (list, tuple)) or not all(
             isinstance(a, str) for a in args):
         print("JARVIS could not start: invalid arguments.")
@@ -788,4 +814,4 @@ def main(argv=None) -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(main(sys.argv[1:]))

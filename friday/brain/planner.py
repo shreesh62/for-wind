@@ -287,6 +287,7 @@ _POLLUTED_TEXT_RE = re.compile(
     # Hinglish/Marathi hold-on markers are the same correction
     # (prod3-b): "hello, ruko bye" typed the retraction.
     r",\s*(?:actually|wait|no|ruko|ruk|thamba|thamb)\b|"
+    r"\bi\s+mean\b|"
     r"\b(?:ruko|thamba)\s+\w+\s+"
     r"(?:type|kholo|ughad|search|karo|kara)\b|"
     r"\bactually\s+(?:type|open|click|search|send|delete|"
@@ -342,7 +343,7 @@ _QUERY_POLLUTED_RE = re.compile(
     # dogs" excludes dogs; searching either verbatim is a
     # fabricated end state. A title phrase ("do not
     # disturb") carries neither shape and stays content.
-    r"\b\w+\s+nahi\s+\w+\b|\bbut\s+not\b",
+    r"\b\w+\s+nahi\s+\w+\b|\bbut\s+not\b|\bi\s+mean\b",
     re.IGNORECASE)
 # Open/click target identity: a negation or instruction
 # function word inside the target ("notepad nako" opened
@@ -352,6 +353,10 @@ _QUERY_POLLUTED_RE = re.compile(
 # ("blue", "big") is a reference, not an identity: which
 # control it means lives on the screen, not in the goal.
 _TARGET_FUNCTION_RE = re.compile(
+    # Correction remnant (prod4-b): "open notepad, no
+    # calculator" opened an app literally named
+    # "no calculator" beside notepad.
+    r"^(?:no|not)\s+\w|"
     r"\b(?:nako|nahi|nahin|mat|never|actually|tum|kya|"
     r"sakte|sakta|sakti|kholna|chahiye|kholo|ughad|dabao|"
     # Hold-on correction swallowed into the target
@@ -367,7 +372,11 @@ _TARGET_FUNCTION_RE = re.compile(
 # A named identity ("report file", "downloads folder")
 # carries no referential modifier and stays planned.
 _ORDINAL_TARGET_RE = re.compile(
-    r"^(?:the\s+)?(?:first|second|third|fourth|fifth|last|"
+    # Demonstrative prefix (prod4-b): "to dusra", "ti file",
+    # "that file", "ha folder" are the same screen reference
+    # with a pronoun in front; each opened an invented app.
+    r"^(?:(?:the|that|this|woh|yeh|ye|wo|ti|to|ha|he)\s+)?"
+    r"(?:first|second|third|fourth|fifth|last|"
     r"pehla|pahila|dusra|doosra|dusri|dusre|tisra|teesra|"
     r"chautha|pachva|akhri|other|another|top|bottom|"
     r"same|wahi|wohi|teech|toch|tich|tech|"
@@ -377,14 +386,123 @@ _ORDINAL_TARGET_RE = re.compile(
     r"(?:\s+(?:one|wala|wali|vale|vala|waala|file|folder|"
     r"app|window|tab|item|result|link|button|page|"
     r"document|photo|video|song|gaana|gana))?"
-    r"(?:\s+again)?$",
+    r"(?:\s+again)?$|"
+    r"^(?:that|this|woh|yeh|ye|wo|ti|to|ha|he)\s+"
+    r"(?:one|wala|wali|file|folder|app|window|tab|item|"
+    r"result|link|button|page|document|photo|video)$",
     re.IGNORECASE)
+# Transport direction alone as an OPEN target (prod4-b):
+# "magcha vajav" / "previous bajao" opened an app named
+# magcha/previous. A direction is transport or a screen
+# reference, never an app identity. Click targets are
+# exempt: "Next"/"Previous" are real button labels.
+_DIRECTION_TARGET_RE = re.compile(
+    r"^(?:next|previous|prev|agla|agli|agle|pichla|pichli|"
+    r"pichle|pudcha|pudhcha|pudche|pudhche|magcha|magche)"
+    r"(?:\s+(?:gaana|gana|gaane|song|track|video|wala|"
+    r"wali|wale))?$", re.IGNORECASE)
+# Referential typed content (prod4-b): "type it there" /
+# "type wahan" typed the reference itself. Exact-match
+# only: "type hello there" is dictation and stays.
+_REFERENTIAL_CONTENT = frozenset((
+    "it", "it there", "there", "here", "wahan", "yahan",
+    "tithe", "ithe", "usko", "isko", "that", "this"))
 _GENERIC_CLICK_RE = re.compile(
     r"^(?:the\s+)?(?:blue|red|green|yellow|black|white|"
     r"big|small|large|lal|nila|hara|kala|pandhra|"
     r"left|right|top|bottom|upar|neeche|niche|"
     r"bayein|dayein|davya|ujvya)"
     r"(?:\s+(?:one|button|wala|wali))?$", re.IGNORECASE)
+# Search-anchored positional list click (suite40-fix-a):
+# "search for X, then open the first result/video/link"
+# (or the first N results in tabs) is not a bare referent:
+# the search clause in the goal and the search/results
+# navigation earlier in the same plan together name the
+# list the ordinal indexes, and the executor resolves that
+# position on the results screen it just opened. The
+# prod3-b ordinal decline stays whole for everything else:
+# a standalone "click the first result" (no search named,
+# none planned), an open of a referential app/file
+# ("dusri file", "wahi wala", "the same one again"), and
+# same/other/another referents, which point at a prior
+# screen or an exclusion rather than a position in a list
+# this plan creates. A correction/prohibition between the
+# search and the ordinal ("search for cats, wait, open
+# the first result") also stays declined: which search
+# the ordinal belongs to is then genuinely ambiguous.
+_POSITIONAL_ORDINALS = (
+    r"first|second|third|fourth|fifth|sixth|seventh|"
+    r"eighth|ninth|tenth|last|top|bottom|pehla|pahila|"
+    r"dusra|doosra|dusri|dusre|tisra|teesra|chautha|"
+    r"pachva|akhri")
+_LIST_NOUNS = (
+    r"results?|links?|videos?|items?|songs?|tracks?|"
+    r"photos?|documents?|pages?|gaana|gana")
+_POSITIONAL_LIST_CLICK_RE = re.compile(
+    r"^(?:the\s+)?(?:" + _POSITIONAL_ORDINALS + r")\s+(?:"
+    + _LIST_NOUNS + r")$", re.IGNORECASE)
+# A step that navigates to a search/results surface: a
+# search URL in any engine/site shape (query parameter,
+# /search or /results path, Gmail-style #search/<query>),
+# typed into the address bar or opened directly.
+_SEARCH_SURFACE_RE = re.compile(
+    r"(?:[?&](?:q|search_query|query|search|k|keyword)=|"
+    r"/(?:search|results)(?:[/?#]|$)|#search/|\bsearch\?)",
+    re.IGNORECASE)
+_GOAL_SEARCH_RE = re.compile(
+    r"\b(?:search|look\s+up|lookup|shodh\w*|khoj\w*)\b|"
+    r"\bgoogle\s+(?!chrome\b|docs?\b|drive\b|maps?\b|"
+    r"mail\b|gmail\b)\w",
+    re.IGNORECASE)
+_GOAL_POSITIONAL_LIST_RE = re.compile(
+    r"\b(?:" + _POSITIONAL_ORDINALS + r")"
+    r"(?:\s+(?:\d+|one|two|three|four|five|six|seven|"
+    r"eight|nine|ten))?\s+(?:" + _LIST_NOUNS + r")\b",
+    re.IGNORECASE)
+_GOAL_CORRECTION_BETWEEN_RE = re.compile(
+    r"(?:,|;|\bthen\b|\band\b)\s*"
+    r"(?:wait|ruko|ruk|thamba|thamb|actually|no)\b|"
+    r"\bbut\s+not\b|\binstead\b|"
+    r"\b(?:do\s+not|don't|never|mat|nahi|nahin|nako)\b"
+    r"[^,;]*\b(?:open|click|play)\b",
+    re.IGNORECASE)
+
+
+def _search_anchored_list_click(goal_text: str, steps,
+                                index: int,
+                                target: str) -> bool:
+    """True when a positional list click is anchored by a
+    search this same plan performs for a search the goal
+    itself ordered before naming the ordinal position."""
+    if not _POSITIONAL_LIST_CLICK_RE.match(target):
+        return False
+    positional = _GOAL_POSITIONAL_LIST_RE.search(goal_text)
+    if positional is None:
+        return False
+    search = _GOAL_SEARCH_RE.search(
+        goal_text, 0, positional.start())
+    if search is None or _GOAL_CORRECTION_BETWEEN_RE.search(
+            goal_text[search.end():positional.start()]):
+        return False
+    for earlier in steps[:index]:
+        action = str(getattr(earlier, "action", "") or "")
+        earlier_target = str(
+            getattr(earlier, "target", "") or "")
+        earlier_text = str(getattr(earlier, "text", "") or "")
+        if action == "search" and (
+                earlier_target.strip()
+                or earlier_text.strip()):
+            return True
+        if action == "type" and "search" in \
+                earlier_target.lower() and earlier_text.strip():
+            return True
+        if action in ("open", "type") and \
+                _SEARCH_SURFACE_RE.search(
+                    earlier_target + " " + earlier_text):
+            return True
+    return False
+
+
 # Contentless targets/content (prod2-b): "open something",
 # "kuch kholo", "file kholo", "type something" name no
 # identity or content; opening an app literally called
@@ -455,6 +573,26 @@ def _polluted_step_reason(goal: str, steps,
     action. Declining whole is honest; trimming the
     polluted step and running the rest would execute half
     a compound goal as if it were the whole."""
+    def _correction_swallowed(text):
+        # Short "X not Y" / "X nahi Y" (prod4-b): the first
+        # reading is superseded ("dogs not cats" searched
+        # verbatim, "bye not hello" typed verbatim). An
+        # auxiliary before the negation is a title/sentence
+        # ("do not disturb", "i am not happy"), never a
+        # correction; longer dictation is untouched.
+        tokens = re.findall(r"[a-z]+", str(text or "").lower())
+        if not 3 <= len(tokens) <= 6:
+            return False
+        aux = {"do", "does", "did", "is", "are", "was",
+               "were", "am", "be", "been", "can", "could",
+               "will", "would", "should", "have", "has",
+               "had"}
+        return any(
+            tok in ("not", "nahi", "nahin", "nako")
+            and tokens[i - 1] not in aux
+            for i, tok in enumerate(tokens)
+            if 0 < i < len(tokens) - 1)
+
     quoted = re.findall(r'"([^"\n]{1,500})"|\'([^\'\n]{1,500})\'',
                         goal or "")
     quoted_texts = {a or b for a, b in quoted}
@@ -505,7 +643,29 @@ def _polluted_step_reason(goal: str, steps,
                     "never opened by the plan; not typing "
                     "wherever focus happens to be")
         break
-    for step in steps:
+    # Numeric correction (prod4-b): "volume 30 karo, nahi
+    # 50 karo" set the superseded 30. A volume/brightness
+    # step carrying the first value and not the corrected
+    # one executes the retracted reading.
+    _num_fix = re.search(
+        r"\b(\d{1,3})\b[^.!?]{0,40}?"
+        r"\b(?:nahi|nahin|actually|no wait|ruko|thamba)\b"
+        r"[^.!?]{0,40}?\b(\d{1,3})\b", goal_text)
+    if _num_fix and _num_fix.group(1) != _num_fix.group(2):
+        for _s in steps:
+            if str(getattr(_s, "action", "") or "") in (
+                    "volume", "brightness"):
+                _vals = (str(getattr(_s, "target", "") or "")
+                         + " " + str(getattr(_s, "text", "")
+                                     or ""))
+                if re.search(r"\b" + _num_fix.group(1)
+                             + r"\b", _vals) and not re.search(
+                        r"\b" + _num_fix.group(2) + r"\b",
+                        _vals):
+                    return ("numeric correction superseded "
+                            "the planned value; not acting "
+                            "on a polluted plan")
+    for _index, step in enumerate(steps):
         action = str(getattr(step, "action", "") or "")
         target = str(getattr(step, "target", "") or "") \
             .strip().lower()
@@ -563,10 +723,23 @@ def _polluted_step_reason(goal: str, steps,
                                  or "").strip().lower())
                          + r"(?![a-z0-9])", goal_text)
                      for other in steps)))
+        # Search-anchored positional list click: the ordinal
+        # indexes the results list this plan's own earlier
+        # search navigation opens, for a search the goal
+        # ordered before the ordinal (suite40-fix-a). Only
+        # the ordinal decline is lifted; pronoun/contentless/
+        # function-word targets still decline below.
+        _search_anchored = (
+            action == "click"
+            and _search_anchored_list_click(
+                goal_text, steps, _index, target))
         if action in ("open", "click") and not _form_exact and (
                 target in _PRONOUN_TARGETS
                 or target in _CONTENTLESS
-                or _ORDINAL_TARGET_RE.match(target)
+                or (_ORDINAL_TARGET_RE.match(target)
+                    and not _search_anchored)
+                or (action == "open"
+                    and _DIRECTION_TARGET_RE.match(target))
                 or (action == "click"
                     and _GENERIC_CLICK_RE.match(target))
                 or (not target.startswith(
@@ -591,6 +764,7 @@ def _polluted_step_reason(goal: str, steps,
                                 "subject; not searching the "
                                 "instruction itself")
                     if _QUERY_POLLUTED_RE.search(clean) or \
+                            _correction_swallowed(clean) or \
                             _POLLUTED_TEXT_RE.search(clean):
                         return ("instruction clause "
                                 "swallowed as search query; "
@@ -618,6 +792,15 @@ def _polluted_step_reason(goal: str, steps,
             # content; a generic noun is literal dictation
             # or an exact field value ("fill seat type
             # with Window" / "type window", suite35-fix-c).
+            if " ".join(text.strip().lower().split()) in \
+                    _REFERENTIAL_CONTENT:
+                return ("referential placeholder swallowed "
+                        f"as {action} content; not acting "
+                        "on a polluted plan")
+            if _correction_swallowed(text):
+                return ("correction swallowed as "
+                        f"{action} content; not acting on "
+                        "a polluted plan")
             if " ".join(text.strip().lower().split()) in \
                     _PLACEHOLDER:
                 return ("contentless placeholder swallowed "

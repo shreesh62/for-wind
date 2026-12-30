@@ -251,11 +251,22 @@ class ChromeBridge:
                 profile_label=DEDICATED_LABEL,
                 is_dedicated_fallback=True)
             return self.session
-        from friday.bounded_subprocess import scrubbed_env
+        from friday.bounded_subprocess import (
+            GUI_ENV_KEEP, is_absolute_executable_path,
+            scrubbed_env)
+        _args = plan.get("args")
+        if not isinstance(_args, (list, tuple)) or not _args \
+                or not is_absolute_executable_path(_args[0]):
+            # A bare/relative chrome.exe resolves through cwd
+            # first on Windows; never launch a planted binary
+            # wearing the dedicated-profile label.
+            raise SurfaceUnavailable(
+                "dedicated Chrome launch plan has no absolute "
+                "Chrome executable path; refusing to launch")
         proc = subprocess.Popen(  # noqa: S603 list argv
-            plan["args"], stdin=subprocess.DEVNULL,
+            list(_args), stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-            env=scrubbed_env())
+            env=scrubbed_env(extra_keep=GUI_ENV_KEEP))
         self._chrome_proc = proc
         # Bounded poll (dom15): same 50 attempts / 0.2s interval
         # / 9.8s worst case as the hand loop it replaces; the
