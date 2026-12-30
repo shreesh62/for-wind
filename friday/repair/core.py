@@ -3866,7 +3866,13 @@ class AuditTrail:
             raise ValueError(
                 "audit trail path is linked; refusing to "
                 "append through a link")
-        with self._lock:
+        # Cross-process (prod8-a): the per-path lock above is
+        # in-process only; owner + second instance recording
+        # concurrently read the same prev hash and forked the
+        # chain (verify() False forever). Serialise the
+        # read-prev-append cycle across processes too.
+        from friday.atomic_io import interprocess_lock
+        with self._lock, interprocess_lock(self.path):
             # Nested containers redact too: a secret one level
             # down is still written to the audit file. Reserved
             # chain fields cannot be overridden by callers.
@@ -3942,6 +3948,11 @@ class AuditTrail:
 
     def entries(self, limit: int = 5000) -> List[dict]:
         with self._lock:
+            if self.path.is_file() \
+                    and not self.path.is_symlink():
+                from friday.atomic_io import interprocess_lock
+                with interprocess_lock(self.path):
+                    return self._entries_locked(limit)
             return self._entries_locked(limit)
 
     def _entries_locked(self, limit: int = 5000) -> List[dict]:
@@ -3976,6 +3987,11 @@ class AuditTrail:
 
     def verify(self) -> bool:
         with self._lock:
+            if self.path.is_file() \
+                    and not self.path.is_symlink():
+                from friday.atomic_io import interprocess_lock
+                with interprocess_lock(self.path):
+                    return self._verify_locked()
             return self._verify_locked()
 
     def _verify_locked(self) -> bool:

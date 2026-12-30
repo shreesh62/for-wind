@@ -9,12 +9,22 @@ taken over deliberately -- never silently while alive.
 The flock is the arbiter; the holder record is evidence. The
 record is a fixed-size space-padded JSON blob written in one
 write (no truncate-then-write window where a reader sees an
-empty/corrupt record), and on Windows the mandatory byte lock
-sits just past the record so other instances can still read
-who holds it (locking byte 0 made the record unreadable and
-AlreadyRunning carried an empty holder). Unknown liveness
-fails closed; a corrupt record never crashes acquire and
-never proves "no holder" on its own.
+empty/corrupt record). Arbitration lives on a guard sidecar
+(``<lock>.guard``, never unlinked, never read for content),
+never on a byte of the record file itself: on Windows a
+mandatory byte lock just past the record still sat inside
+the read-ahead range of any buffered whole-file read, so
+reading daemon.lock while the owner held it raised
+PermissionError (errno 13, lock violation) instead of
+returning the holder record (run51). With the guard split
+out, the record is readable by any reader at any size while
+held, and a sharing/lock violation at any seam (read, open,
+write, release) is classified as contention -- bounded
+retry, then AlreadyRunning/promotion -- never a raw
+PermissionError crash and never a blind delete of another
+live instance's lock. Unknown liveness fails closed; a
+corrupt record never crashes acquire and never proves
+"no holder" on its own.
 """
 from __future__ import annotations
 
@@ -36,11 +46,52 @@ logger = logging.getLogger(__name__)
 _RECORD_BYTES = 4096
 _MAX_PID = 2 ** 31 - 1
 
+# Seam so tests can observe bounded contention retries
+# without real sleeps (same pattern as friday.atomic_io).
+_sleep = time.sleep
+# Sharing-violation retries are a brief grace for a holder
+# mid-write / an AV scan / a delete-pending name, never a
+# second promotion loop: the caller's promotion retry owns
+# the long wait. Total added latency stays well under 1s.
+_CONTENTION_ATTEMPTS = 4
+_CONTENTION_DELAY_S = 0.02
+
+
+def _is_contention(exc: BaseException) -> bool:
+    """True when ``exc`` is a Windows sharing/lock violation
+    (or its POSIX errno spelling): the file is held by
+    someone else, which for a single-instance lock means
+    "already running", not an IO crash.
+
+    A present winerror decides: 32 (sharing) / 33 (lock
+    violation) are contention; 5 (access denied) is a real
+    permission failure and stays LockUnavailable. Without a
+    winerror, errno EACCES/EPERM/EBUSY/EAGAIN/EDEADLK is how
+    flock/msvcrt contention and simulated Windows holds
+    surface, and failing closed as AlreadyRunning is the
+    safe reading for an ownership lock."""
+    if not isinstance(exc, OSError):
+        return False
+    winerror = getattr(exc, "winerror", None)
+    if winerror is not None:
+        return winerror in (32, 33)
+    return exc.errno in (errno.EACCES, errno.EPERM,
+                         errno.EBUSY, errno.EAGAIN,
+                         errno.EWOULDBLOCK, errno.EDEADLK)
+
 
 class LockUnavailable(RuntimeError):
     """The lock file itself could not be used (permission, disk,
     vanished directory) -- distinct from another live holder, so
-    callers never report 'already running' for an IO failure."""
+    callers never report 'already running' for an IO failure.
+    ``contention`` marks the sharing/lock-violation subset,
+    which acquire converts to AlreadyRunning after bounded
+    retries instead of surfacing as an IO failure."""
+
+    def __init__(self, message: str, *,
+                 contention: bool = False):
+        super().__init__(message)
+        self.contention = contention is True
 
 
 class AlreadyRunning(RuntimeError):
@@ -198,11 +249,18 @@ class SingleInstanceLock:
         self.stale_after_s = bounded_seconds(
             stale_after_s, default=120.0, maximum=86400.0) or 120.0
         self.token = uuid.uuid4().hex
-        self._fh = None
+        self._fh = None        # holder-record handle
+        self._guard_fh = None  # arbitration (flock) handle
         self.holder: Optional[dict] = None
         self.last_error: str = ""
         self.lost = False
         self._mutex = threading.RLock()
+
+    @property
+    def guard_path(self) -> Path:
+        """Arbitration sidecar: flocked, never unlinked,
+        never read for content (see module docstring)."""
+        return self.path.with_name(self.path.name + ".guard")
 
     # -- holder record ------------------------------------------------
     @staticmethod
@@ -226,25 +284,42 @@ class SingleInstanceLock:
         return data
 
     def _read_holder(self) -> dict:
-        try:
-            # Read only the record, unbuffered: on Windows
-            # the mandatory lock byte sits just past it, and
-            # even a buffered read(_RECORD_BYTES) reads ahead
-            # (8192-byte buffer) into that byte and fails
-            # with a sharing violation, hiding the holder
-            # entirely (AlreadyRunning with no pid).
-            with open(self.path, "rb", buffering=0) as fh:
-                raw = fh.read(_RECORD_BYTES).decode(
-                    "utf-8", "replace")
-        except FileNotFoundError:
-            return {}
-        except Exception as exc:  # noqa: BLE001
-            # Corrupt/unreadable holder != no holder. The flock
-            # is the real arbiter in acquire(), but the failure
-            # is recorded so status never claims a clean read.
-            self.last_error = f"holder read failed: {_note(exc)}"
-            logger.warning("daemon lock %s", self.last_error)
-            return {}
+        raw = None
+        for attempt in range(_CONTENTION_ATTEMPTS):
+            try:
+                # Read only the record, unbuffered: a holder
+                # from an older build byte-locked just past
+                # the record, and even a buffered
+                # read(_RECORD_BYTES) reads ahead (8192-byte
+                # buffer) into that byte and fails with a
+                # lock violation, hiding the holder entirely
+                # (AlreadyRunning with no pid).
+                with open(self.path, "rb", buffering=0) as fh:
+                    raw = fh.read(_RECORD_BYTES).decode(
+                        "utf-8", "replace")
+                break
+            except FileNotFoundError:
+                return {}
+            except Exception as exc:  # noqa: BLE001
+                if _is_contention(exc):
+                    # Held by a live instance (or briefly by
+                    # a scanner): retry bounded, then report
+                    # contention so acquire lets the guard
+                    # flock arbitrate instead of treating an
+                    # unreadable record as "no holder".
+                    if attempt + 1 < _CONTENTION_ATTEMPTS:
+                        _sleep(_CONTENTION_DELAY_S
+                               * (attempt + 1))
+                        continue
+                # Corrupt/unreadable holder != no holder. The
+                # flock is the real arbiter in acquire(), but
+                # the failure is recorded so status never
+                # claims a clean read.
+                self.last_error = \
+                    f"holder read failed: {_note(exc)}"
+                logger.warning("daemon lock %s",
+                               self.last_error)
+                return {}
         if not raw.strip("\x00 \t\r\n"):
             self.last_error = ""
             return {}  # cleanly released / never written
@@ -294,7 +369,15 @@ class SingleInstanceLock:
 
     # -- acquire --------------------------------------------------------
     def _open_lock_file(self):
-        if self.path.is_symlink():
+        """Open the holder-record file (never byte-locked)."""
+        return self._open_file(self.path)
+
+    def _open_guard_file(self):
+        """Open the arbitration guard sidecar."""
+        return self._open_file(self.guard_path)
+
+    def _open_file(self, path: Path):
+        if path.is_symlink():
             # Following a symlink and truncating/writing the
             # target would destroy an unrelated file.
             raise LockUnavailable(
@@ -304,12 +387,14 @@ class SingleInstanceLock:
             flags |= os.O_NOFOLLOW
         try:
             if os.name == "nt":
-                fd = self._open_windows_share_delete()
+                fd = self._open_windows_share_delete(path)
             else:
-                fd = os.open(self.path, flags, 0o600)
+                fd = os.open(path, flags, 0o600)
         except OSError as exc:
             self.last_error = f"lock open failed: {_note(exc)}"
-            raise LockUnavailable(self.last_error) from exc
+            raise LockUnavailable(
+                self.last_error,
+                contention=_is_contention(exc)) from exc
         try:
             info = os.fstat(fd)
             if not stat.S_ISREG(info.st_mode):
@@ -328,7 +413,7 @@ class SingleInstanceLock:
                 pass
             raise
 
-    def _open_windows_share_delete(self) -> int:
+    def _open_windows_share_delete(self, path: Path) -> int:
         """CreateFileW with FILE_SHARE_DELETE: like POSIX, the
         lock file can be unlinked/replaced under us, which is
         exactly what heartbeat's still-linked check detects.
@@ -346,7 +431,7 @@ class SingleInstanceLock:
             ctypes.c_void_p, wintypes.DWORD, wintypes.DWORD,
             wintypes.HANDLE]
         handle = kernel32.CreateFileW(
-            str(self.path),
+            str(path),
             0x80000000 | 0x40000000,          # GENERIC_READ|WRITE
             0x00000001 | 0x00000002 | 0x00000004,  # SHARE R|W|DELETE
             None, 4,                          # OPEN_ALWAYS
@@ -354,15 +439,21 @@ class SingleInstanceLock:
             None)
         if not handle or handle == wintypes.HANDLE(-1).value:
             err = ctypes.get_last_error()
-            raise OSError(err, ctypes.FormatError(err),
-                          str(self.path))
+            # Pass the Win32 code as winerror (4th arg), not
+            # errno: OSError(32, ...) claimed errno EPIPE and
+            # hid the sharing violation from every classifier
+            # downstream. With winerror set, Python maps
+            # errno to EACCES as a real sharing failure does.
+            raise OSError(0, ctypes.FormatError(err),
+                          str(path), err)
         import msvcrt
         return msvcrt.open_osfhandle(handle, os.O_RDWR)
 
     def _flock(self, fh) -> None:
+        """Byte-lock the guard sidecar (never the record)."""
         if os.name == "nt":
             import msvcrt
-            fh.seek(_RECORD_BYTES)
+            fh.seek(0)
             msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
         else:
             import fcntl
@@ -371,24 +462,33 @@ class SingleInstanceLock:
     def _funlock(self, fh) -> None:
         if os.name == "nt":
             import msvcrt
-            fh.seek(_RECORD_BYTES)
+            fh.seek(0)
             msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
         else:
             import fcntl
             fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
 
-    def _still_linked(self, fh) -> bool:
-        """False when the lock file was unlinked/replaced
-        under us: our flock then guards an orphan inode and
-        a second instance can lock the new file, so holding
+    def _still_linked(self, fh, path: Optional[Path] = None) -> bool:
+        """False when the file was unlinked/replaced under
+        us: our flock then guards an orphan inode and a
+        second instance can lock the new file, so holding
         it proves nothing."""
         try:
             mine = os.fstat(fh.fileno())
-            theirs = os.stat(self.path)
+            theirs = os.stat(self.path if path is None else path)
         except OSError:
             return False
         return (mine.st_dev, mine.st_ino) == \
             (theirs.st_dev, theirs.st_ino)
+
+    @staticmethod
+    def _close_quietly(fh) -> None:
+        if fh is not None:
+            try:
+                fh.close()
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("daemon lock close ignored: %s",
+                             type(exc).__name__)
 
     def acquire(self, *, force_stale: bool = True) -> dict:
         with self._mutex:
@@ -400,15 +500,38 @@ class SingleInstanceLock:
                          and self._is_stale(holder)):
                 raise AlreadyRunning(holder)
             last_exc: Optional[BaseException] = None
-            for _attempt in range(3):
-                fh = self._open_lock_file()
+            last_contention = False
+            for attempt in range(_CONTENTION_ATTEMPTS + 2):
+                guard_fh = None
+                fh = None
                 try:
-                    self._flock(fh)
+                    guard_fh = self._open_guard_file()
+                except LockUnavailable as exc:
+                    # Open seam: a sharing violation means a
+                    # live holder (or a delete-pending name)
+                    # owns the guard. Bounded retry, then
+                    # AlreadyRunning -- never a raw
+                    # PermissionError, never delete the file
+                    # out from under its holder.
+                    if not exc.contention:
+                        raise
+                    last_exc, last_contention = exc, True
+                    _sleep(_CONTENTION_DELAY_S * (attempt + 1))
+                    continue
                 except OSError as exc:
-                    fh.close()
-                    if exc.errno in (errno.EACCES, errno.EAGAIN,
-                                     errno.EWOULDBLOCK,
-                                     errno.EDEADLK):
+                    if _is_contention(exc):
+                        last_exc, last_contention = exc, True
+                        _sleep(_CONTENTION_DELAY_S
+                               * (attempt + 1))
+                        continue
+                    self.last_error = \
+                        f"lock open failed: {_note(exc)}"
+                    raise LockUnavailable(self.last_error) from exc
+                try:
+                    self._flock(guard_fh)
+                except OSError as exc:
+                    self._close_quietly(guard_fh)
+                    if _is_contention(exc):
                         raise AlreadyRunning(
                             self._read_holder() or holder) from exc
                     # Disk/IO failure is not a live holder.
@@ -416,22 +539,92 @@ class SingleInstanceLock:
                         f"lock acquire failed: {_note(exc)}"
                     raise LockUnavailable(self.last_error) from exc
                 except BaseException as exc:
-                    fh.close()
+                    self._close_quietly(guard_fh)
                     self.last_error = \
                         f"lock acquire failed: {_note(exc)}"
                     raise LockUnavailable(self.last_error) from exc
-                if not self._still_linked(fh):
+                # Materialise the locked byte: Windows
+                # byte-range locking wants a real byte at
+                # offset 0 (same reason atomic_io's sidecar
+                # writes one). Best effort through our own
+                # handle; the flock already arbitrated.
+                try:
+                    if os.fstat(
+                            guard_fh.fileno()).st_size == 0:
+                        guard_fh.seek(0)
+                        guard_fh.write("\0")
+                        guard_fh.flush()
+                except Exception as exc:  # noqa: BLE001
+                    logger.debug(
+                        "daemon lock guard byte ignored: %s",
+                        type(exc).__name__)
+                # Guard is ours. Re-read the record under it:
+                # a holder that became fresh between the first
+                # read and the flock (older build without a
+                # guard, or a just-promoted peer that already
+                # released) must not be stolen from while its
+                # pid is live and heartbeat fresh.
+                current = self._read_holder()
+                if current and \
+                        current.get("token") != self.token and \
+                        not (force_stale is True
+                             and self._is_stale(current)):
+                    try:
+                        self._funlock(guard_fh)
+                    except Exception as exc:  # noqa: BLE001
+                        # Close below frees the guard either
+                        # way; unlock failure here is not the
+                        # acquire verdict.
+                        logger.debug(
+                            "daemon lock unlock ignored: %s",
+                            type(exc).__name__)
+                    self._close_quietly(guard_fh)
+                    raise AlreadyRunning(current)
+                if current:
+                    holder = current
+                try:
+                    fh = self._open_lock_file()
+                except (LockUnavailable, OSError) as exc:
+                    try:
+                        self._funlock(guard_fh)
+                    except Exception as exc:  # noqa: BLE001
+                        # Close below frees the guard either
+                        # way; unlock failure here is not the
+                        # acquire verdict.
+                        logger.debug(
+                            "daemon lock unlock ignored: %s",
+                            type(exc).__name__)
+                    self._close_quietly(guard_fh)
+                    contention = getattr(
+                        exc, "contention", False) or \
+                        _is_contention(exc)
+                    if not contention:
+                        if isinstance(exc, LockUnavailable):
+                            raise
+                        self.last_error = \
+                            f"lock open failed: {_note(exc)}"
+                        raise LockUnavailable(
+                            self.last_error) from exc
+                    last_exc, last_contention = exc, True
+                    _sleep(_CONTENTION_DELAY_S * (attempt + 1))
+                    continue
+                if not self._still_linked(
+                        guard_fh, self.guard_path) or \
+                        not self._still_linked(fh):
                     # Replaced between open and flock: retry
-                    # against the file now at the path.
+                    # against the files now at the paths.
                     last_exc = LockUnavailable(
                         "lock file was replaced during acquire")
+                    last_contention = False
                     try:
-                        self._funlock(fh)
+                        self._funlock(guard_fh)
                     except Exception:  # noqa: BLE001
-                        pass
-                    fh.close()
+                        pass  # close below frees it either way
+                    self._close_quietly(guard_fh)
+                    self._close_quietly(fh)
                     continue
                 self._fh = fh
+                self._guard_fh = guard_fh
                 self.lost = False
                 self.holder = {
                     "pid": os.getpid(),
@@ -442,15 +635,25 @@ class SingleInstanceLock:
                 try:
                     self._write()
                 except Exception as exc:  # noqa: BLE001
-                    # Holding the flock but unable to publish
+                    # Holding the guard but unable to publish
                     # the holder record: other instances
                     # cannot see who holds it. Fail closed
-                    # instead of claiming a clean acquire.
+                    # instead of claiming a clean acquire. A
+                    # sharing violation here is contention
+                    # (promotion path), not an IO crash.
                     self.last_error = \
                         f"holder write failed: {_note(exc)}"
                     self.release()
+                    if _is_contention(exc):
+                        raise AlreadyRunning(
+                            self._read_holder() or holder) from exc
                     raise LockUnavailable(self.last_error) from exc
                 return dict(self.holder)
+            if last_contention:
+                # Still held after the bounded grace: that is
+                # a live instance, by definition of the lock.
+                raise AlreadyRunning(
+                    self._read_holder() or holder)
             self.last_error = str(last_exc)
             raise LockUnavailable(self.last_error)
 
@@ -462,10 +665,22 @@ class SingleInstanceLock:
             raise ValueError("holder record exceeds fixed size")
         # One padded write, no truncate: concurrent readers
         # see the old record or the new one, never an empty
-        # or half-truncated file.
-        self._fh.seek(0)
-        self._fh.write(payload.ljust(_RECORD_BYTES))
-        self._fh.flush()
+        # or half-truncated file. A sharing/lock violation
+        # (a reader/scanner holding the record on Windows)
+        # is retried bounded: rewriting the same payload at
+        # offset 0 is idempotent, and a transient hold must
+        # not fail acquire/heartbeat as a PermissionError.
+        for attempt in range(_CONTENTION_ATTEMPTS):
+            try:
+                self._fh.seek(0)
+                self._fh.write(payload.ljust(_RECORD_BYTES))
+                self._fh.flush()
+                break
+            except OSError as exc:
+                if not _is_contention(exc) or \
+                        attempt + 1 >= _CONTENTION_ATTEMPTS:
+                    raise
+                _sleep(_CONTENTION_DELAY_S * (attempt + 1))
         if self.last_error.startswith("holder fsync failed"):
             self.last_error = ""
         try:
@@ -483,10 +698,13 @@ class SingleInstanceLock:
         or taken over -- never clobber another holder and
         never raise into the heartbeat loop."""
         with self._mutex:
-            if self._fh is None or self.holder is None:
+            if self._fh is None or self._guard_fh is None \
+                    or self.holder is None:
                 return False
             try:
-                if not self._still_linked(self._fh):
+                if not self._still_linked(self._fh) or \
+                        not self._still_linked(
+                            self._guard_fh, self.guard_path):
                     self.lost = True
                     self.last_error = (
                         "lock file replaced/unlinked; "
@@ -514,45 +732,90 @@ class SingleInstanceLock:
                 return False
 
     def release(self) -> bool:
-        """Release; True only when clear+unlock+close all worked."""
+        """Release; True only when clear+unlock+close all worked.
+
+        Never unlinks the record or the guard: deleting a
+        lock file another instance may already have open
+        splits arbitration across inodes (and on Windows
+        raises sharing violations while held). A sharing
+        violation during clear/unlock is retried bounded,
+        then recorded -- cleanup never raises, and the guard
+        close still frees arbitration for promotion."""
         with self._mutex:
-            if self._fh is None:
+            if self._fh is None and self._guard_fh is None:
                 # Not held because the lock was LOST is not a
                 # clean release.
                 return not self.lost
-            fh = self._fh
             ok = True
-            try:
-                # Only clear our own record, verified through
-                # our own handle (see _read_own_record).
-                if self._read_own_record().get("token") == self.token:
-                    fh.seek(0)
-                    fh.write(" " * _RECORD_BYTES)
-                    fh.flush()
-            except Exception as exc:  # noqa: BLE001
-                ok = False
-                self.last_error = \
-                    f"holder clear failed: {_note(exc)}"
-                logger.warning("daemon lock %s", self.last_error)
-            try:
-                self._funlock(fh)
-            except Exception as exc:  # noqa: BLE001
-                ok = False
-                self.last_error = f"unlock failed: {_note(exc)}"
-                logger.warning("daemon lock %s", self.last_error)
-            try:
-                fh.close()
-            except Exception as exc:  # noqa: BLE001
-                ok = False
-                self.last_error = \
-                    f"lock close failed: {_note(exc)}"
-                logger.warning("daemon lock %s", self.last_error)
-                # Keep the handle: claiming "not held" while
-                # the fd may still hold the flock would let a
-                # re-acquire collide with ourselves. A retry
-                # of release() can finish the job.
-                return False
-            self._fh = None
+            if self._fh is not None:
+                fh = self._fh
+                try:
+                    # Only clear our own record, verified
+                    # through our own handle.
+                    if self._read_own_record().get(
+                            "token") == self.token:
+                        for attempt in range(
+                                _CONTENTION_ATTEMPTS):
+                            try:
+                                fh.seek(0)
+                                fh.write(" " * _RECORD_BYTES)
+                                fh.flush()
+                                break
+                            except OSError as exc:
+                                if not _is_contention(exc) or \
+                                        attempt + 1 >= \
+                                        _CONTENTION_ATTEMPTS:
+                                    raise
+                                _sleep(_CONTENTION_DELAY_S
+                                       * (attempt + 1))
+                except Exception as exc:  # noqa: BLE001
+                    ok = False
+                    self.last_error = \
+                        f"holder clear failed: {_note(exc)}"
+                    logger.warning("daemon lock %s",
+                                   self.last_error)
+                try:
+                    fh.close()
+                except Exception as exc:  # noqa: BLE001
+                    self.last_error = \
+                        f"lock close failed: {_note(exc)}"
+                    logger.warning("daemon lock %s",
+                                   self.last_error)
+                    # Keep both handles (guard still locked):
+                    # claiming "not held" while a handle may
+                    # still hold the flock would let a
+                    # re-acquire collide with ourselves. A
+                    # retry of release() can finish the job.
+                    return False
+                self._fh = None
+            if self._guard_fh is not None:
+                guard_fh = self._guard_fh
+                for attempt in range(_CONTENTION_ATTEMPTS):
+                    try:
+                        self._funlock(guard_fh)
+                        break
+                    except Exception as exc:  # noqa: BLE001
+                        if not _is_contention(exc) or \
+                                attempt + 1 >= \
+                                _CONTENTION_ATTEMPTS:
+                            ok = False
+                            self.last_error = \
+                                f"unlock failed: {_note(exc)}"
+                            logger.warning(
+                                "daemon lock %s",
+                                self.last_error)
+                            break
+                        _sleep(_CONTENTION_DELAY_S
+                               * (attempt + 1))
+                try:
+                    guard_fh.close()
+                except Exception as exc:  # noqa: BLE001
+                    self.last_error = \
+                        f"lock close failed: {_note(exc)}"
+                    logger.warning("daemon lock %s",
+                                   self.last_error)
+                    return False
+                self._guard_fh = None
             self.holder = None
             self.lost = False
             return ok
@@ -567,6 +830,7 @@ class SingleInstanceLock:
 
     @property
     def held(self) -> bool:
-        # A handle closed behind our back holds no flock.
-        return self._fh is not None and not getattr(
-            self._fh, "closed", False)
+        # The guard handle is the arbitration proof; a
+        # handle closed behind our back holds no flock.
+        return self._guard_fh is not None and not getattr(
+            self._guard_fh, "closed", False)

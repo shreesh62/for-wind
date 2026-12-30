@@ -57,6 +57,7 @@ import math
 import os
 import re
 import subprocess
+import sys
 import threading
 import time
 from dataclasses import dataclass
@@ -150,6 +151,34 @@ _CODE_LOADING_VARS = frozenset({
     "KUBECONFIG", "GOOGLE_APPLICATION_CREDENTIALS",
     "AWS_SHARED_CREDENTIALS_FILE", "AWS_CONFIG_FILE",
     "AZURE_CONFIG_DIR", "VAULT_ADDR",
+    # Compiler/wrapper/option variables (prod8-d): each
+    # names code a child build tool runs (a compiler or
+    # rustc wrapper is arbitrary execution, JVM *_OPTS can
+    # carry -javaagent, GOFLAGS -toolexec, ELECTRON_RUN_AS
+    # _NODE turns an app binary into a Node interpreter),
+    # repoints a credential/config store (netrc/curl/wget
+    # config, Kerberos cache, cloud config dirs, browser
+    # executable substitution), or redirects a package
+    # fetch (Go proxy/sumdb).  Same rule as above.
+    "PYTHONEXECUTABLE", "MAVEN_OPTS", "GRADLE_OPTS",
+    "ANT_OPTS", "SBT_OPTS", "JAVA_OPTS", "RUSTC_WRAPPER",
+    "RUSTC_WORKSPACE_WRAPPER", "CARGO_BUILD_RUSTC_WRAPPER",
+    "CC", "CXX", "AR", "LD", "AS", "NM", "RANLIB",
+    "STRIP", "OBJCOPY", "LESS", "LESSKEY", "INPUTRC",
+    "CDPATH", "IFS", "PSMODULEPATH",
+    "ELECTRON_RUN_AS_NODE", "ELECTRON_NO_ASAR",
+    "CHROME_EXECUTABLE", "PUPPETEER_EXECUTABLE_PATH",
+    "PLAYWRIGHT_BROWSERS_PATH", "WEBDRIVER_CHROME_DRIVER",
+    "GOPROXY", "GONOSUMDB", "GONOSUMCHECK", "GOSUMDB",
+    "GOPRIVATE", "GOFLAGS", "GIT_SSL_KEY", "GIT_SSL_CERT",
+    "DENO_CERT", "NETRC", "CURL_HOME", "WGETRC",
+    "KRB5_CONFIG", "KRB5CCNAME", "AWS_PROFILE",
+    "CLOUDSDK_CONFIG", "HELM_HOME", "MINIKUBE_HOME",
+    # Connection-string / bearer names with no secret
+    # suffix to catch them (prod8-d): a database URL
+    # carries its password inline exactly like a token.
+    "BEARER", "AUTH", "DATABASE_URL", "REDIS_URL",
+    "MONGO_URI", "MONGODB_URI", "CONNECTION_STRING",
 })
 
 
@@ -169,7 +198,12 @@ def _code_loading_var(upper: str) -> bool:
         # override value it chose for that child.
         ("_PROXY", "_API_KEY", "_TOKEN", "_SECRET",
          "_PASSWORD", "_PASSWD", "_PRIVATE_KEY",
-         "_ACCESS_KEY", "_CREDENTIALS"))
+         "_ACCESS_KEY", "_CREDENTIALS",
+         # Session/cookie/webhook/seed families (prod8-d):
+         # a session cookie or webhook URL is a bearer
+         # credential, a wallet seed/mnemonic is the key.
+         "_COOKIE", "_WEBHOOK", "_SEED", "_MNEMONIC",
+         "_SESSION", "_JWT", "_DSN"))
 
 
 # Only real executable extensions may ride PATHEXT into a
@@ -194,7 +228,8 @@ def _sanitised_path(value: str) -> str:
         # (prod7-d): a planted binary there is the cwd
         # problem at network distance.
         if not cleaned or not _is_absolute_path(cleaned) \
-                or cleaned.startswith(("\\\\", "//")):
+                or cleaned.startswith(("\\\\", "//")) \
+                or any(ord(c) < 32 for c in cleaned):
             continue
         marker = _path_key(cleaned)
         if marker in seen:
@@ -240,7 +275,14 @@ def scrubbed_env(source=None, extra_keep: Iterable[str] = (),
         # in the child, so first spelling wins here and
         # the duplicate never rides along (prod7-d).
         if not key or "=" in key or "\x00" in key \
-                or "\x00" in value:
+                or "\x00" in value \
+                or any(ord(c) < 32 and c != "\t"
+                       for c in value):
+            # Control characters (prod8-d): a newline in a
+            # kept value forges log/config lines in any
+            # child that records its environment, and a
+            # PATH/locator spelling carrying one is never
+            # the plain path it claims to be.
             continue
         upper = key.upper()
         if upper in seen_upper:
@@ -297,7 +339,13 @@ def scrubbed_env(source=None, extra_keep: Iterable[str] = (),
             ok = _is_absolute_path(value) and not unc \
                 and not re.search(r"\s[-/]", value)
         else:
-            ok = _is_absolute_path(value)
+            # Every locator, not just the system ones
+            # (prod8-d): a UNC HOME/APPDATA points vendor
+            # CLIs at a network-share config/credential
+            # store, a UNC TEMP puts child temp files (and
+            # anything that later executes from them) on
+            # the share.  Same network-distance spoof.
+            ok = _is_absolute_path(value) and not unc
         if not ok:
             del env[key]
     if not any(k.upper() == "PATH" for k in env):
@@ -381,6 +429,118 @@ def _lexical_norm_path(path: str) -> str:
         prefix or ".")
 
 
+# An 8.3 alias component (``RUNNER~1``, ``PYTHON~1.EXE``):
+# stored uppercase, and not a case variant of the long name
+# it aliases (``runneradmin``), so a listing walk matching
+# case-folded names alone can never respell it (run51: a
+# which hit under ``C:\\Users\\runner~1\\...`` fell through
+# the walk and returned the raw short/upper spelling).
+_SHORT_COMPONENT = re.compile(
+    r"[^.\\/]{1,8}~\d+(?:\.[^.\\/]{1,3})?\Z")
+
+
+def _long_path_name(path: str) -> Optional[str]:
+    """Long form of an 8.3 short path, or None (seam).
+
+    ``GetLongPathNameW`` via ctypes on real Windows only:
+    ``sys.platform`` gates the call, not ``os.name``, which
+    tests fake to simulate Windows semantics on POSIX --
+    those tests monkeypatch this seam with a short->long
+    mapping instead. Any failure (missing path, no kernel32,
+    UNC, which could block on a network share) is None and
+    callers fall back to the spelling they were given. A
+    missing final component still expands its parent, so
+    directory identity is decidable for a not-yet-existing
+    leaf under a short directory.
+    """
+    if sys.platform != "win32" or not isinstance(path, str) \
+            or not path or "\x00" in path \
+            or path.startswith(("\\\\", "//")):
+        return None
+    try:
+        import ctypes
+        get_long = ctypes.windll.kernel32.GetLongPathNameW
+        get_long.argtypes = [ctypes.c_wchar_p,
+                             ctypes.c_wchar_p, ctypes.c_uint]
+        get_long.restype = ctypes.c_uint
+
+        def _call(candidate: str) -> Optional[str]:
+            size = get_long(candidate, None, 0)
+            for _ in range(2):
+                if not size:
+                    return None
+                buffer = ctypes.create_unicode_buffer(size)
+                written = get_long(candidate, buffer, size)
+                if not written:
+                    return None
+                if written < size:
+                    return buffer.value
+                size = written + 1
+            return None
+
+        spelled = path.replace("/", "\\") \
+            if _is_windows_spelling(path) else path
+        result = _call(spelled)
+        if result is None:
+            parent, _, leaf = spelled.rpartition("\\")
+            if parent and leaf:
+                expanded_parent = _call(parent)
+                if expanded_parent:
+                    result = expanded_parent.rstrip("\\") \
+                        + "\\" + leaf
+        if result and result.startswith("\\\\?\\UNC\\"):
+            result = "\\\\" + result[8:]
+        elif result and result.startswith("\\\\?\\"):
+            result = result[4:]
+        return result or None
+    except (OSError, AttributeError, TypeError,
+            ValueError):  # seam must never break resolution
+        return None
+
+
+def _expanded_path(path: str) -> str:
+    """``path`` with 8.3 components expanded, else as given.
+
+    Only under Windows semantics (real or simulated): a
+    POSIX path on a POSIX host is never rewritten. The seam
+    is consulted defensively -- a failing expansion is the
+    identity, never an exception into resolution.
+    """
+    if os.name != "nt" and not _is_windows_spelling(path):
+        return path
+    if path.startswith(("\\\\", "//")):
+        return path
+    try:
+        expanded = _long_path_name(_lexical_norm_path(path))
+    except (OSError, AttributeError, TypeError,
+            ValueError):  # see _long_path_name
+        expanded = None
+    if isinstance(expanded, str) and expanded.strip() \
+            and "\x00" not in expanded:
+        return expanded
+    return path
+
+
+def _canonical_short_case(path: str) -> str:
+    """8.3 components uppercased, the rest as spelled.
+
+    The short alias is a real on-disk spelling and the form
+    PATH/TEMP supplied, so resolution preserves it (callers
+    comparing against the directory they named keep
+    matching); only its case canonicalises, exactly as a
+    long component respells to its on-disk case.
+    """
+    if os.name != "nt" and not _is_windows_spelling(path):
+        return path
+    drive, rest = os.path.splitdrive(path)
+    if drive:
+        drive = drive.upper()
+    parts = re.split(r"([\\/]+)", rest)
+    parts = [part.upper() if _SHORT_COMPONENT.match(part)
+             else part for part in parts]
+    return drive + "".join(parts)
+
+
 def _path_key(path: str) -> str:
     """Comparison key for directory identity.
 
@@ -388,10 +548,15 @@ def _path_key(path: str) -> str:
     spelled (``C:\\Tools`` is ``c:\\tools``, ``System32`` is
     ``SYSTEM32``, ``C:\\Tools\\..\\Repo`` is ``C:\\Repo``),
     and that holds for a Windows spelling judged on POSIX
-    too. POSIX paths stay case-sensitive.
+    too. An 8.3 spelling is the same directory as its long
+    form (``C:\\Users\\RUNNER~1`` is
+    ``C:\\Users\\runneradmin``), so the key expands short
+    components before folding: a cwd shadow spelled short
+    must not slip past the fence by looking like another
+    directory. POSIX paths stay case-sensitive.
     """
     if os.name == "nt" or _is_windows_spelling(path):
-        return _lexical_norm_path(path).replace(
+        return _lexical_norm_path(_expanded_path(path)).replace(
             "\\", "/").rstrip("/").casefold() or "/"
     return os.path.normcase(path)
 
@@ -424,14 +589,39 @@ def _ondisk_variants(directory: str, wanted: str, _cache=None):
 
 
 def _casefold_join(base: str, parts, _cache=None) -> Optional[str]:
-    """``base`` + ``parts`` with on-disk case per component."""
-    current = base
+    """``base`` + ``parts`` with on-disk case per component.
+
+    Display and filesystem spellings walk separately: an
+    8.3 component (``runner~1``) names the long directory
+    (``runneradmin``) for listing purposes, but the returned
+    path keeps the short alias in its canonical uppercase
+    (``RUNNER~1``), the spelling PATH/TEMP supplied. A
+    component with no case variant and no short expansion
+    into a listed name is missing, however it is spelled.
+    """
+    display = _canonical_short_case(base)
+    current = _expanded_path(base)
     for part in parts:
         variants = _ondisk_variants(current, part, _cache)
+        if variants:
+            display = os.path.join(display, variants[0])
+            current = os.path.join(current, variants[0])
+            continue
+        # No case variant listed: an 8.3 alias expands to a
+        # listed long name, or the component is missing.
+        expanded = _expanded_path(os.path.join(current, part))
+        long_part = re.split(r"[\\/]+", expanded)[-1]
+        if long_part.casefold() == part.casefold():
+            return None
+        variants = _ondisk_variants(current, long_part, _cache)
         if not variants:
             return None
+        display = os.path.join(
+            display,
+            part.upper() if _SHORT_COMPONENT.match(part)
+            else variants[0])
         current = os.path.join(current, variants[0])
-    return current
+    return display
 
 
 def _casefold_path(candidate: str, _cache=None) -> Optional[str]:
@@ -487,9 +677,15 @@ def resolve_executable(name, env=None) -> Optional[str]:
             # (``...\\SYSTEM32\\NOTEPAD.EXE``): Windows opens
             # it, so resolution must too, with on-disk case.
             spelled = _casefold_path(candidate, _listing_cache)
-            if spelled and os.path.isfile(spelled):
+            if spelled and (os.path.isfile(spelled)
+                            or os.path.isfile(
+                                _expanded_path(spelled))):
                 return spelled
-        return candidate if os.path.isfile(candidate) else None
+        if os.path.isfile(candidate) or (
+                os.name == "nt" and os.path.isfile(
+                    _expanded_path(candidate))):
+            return _canonical_short_case(candidate)
+        return None
     src = os.environ if env is None else env
     if os.name == "nt":
         roots = {}
@@ -520,10 +716,14 @@ def resolve_executable(name, env=None) -> Optional[str]:
                     candidate = os.path.join(system_root, *variant)
                     spelled = _casefold_join(
                         system_root, variant, _listing_cache)
-                    if spelled and os.path.isfile(spelled):
+                    if spelled and (os.path.isfile(spelled)
+                                    or os.path.isfile(
+                                        _expanded_path(
+                                            spelled))):
                         return spelled
-                    if os.path.isfile(candidate):
-                        return candidate
+                    if os.path.isfile(candidate) or os.path.isfile(
+                            _expanded_path(candidate)):
+                        return _canonical_short_case(candidate)
     path_value = ""
     pathext_value = ""
     for key, value in dict(src).items():
@@ -566,33 +766,54 @@ def resolve_executable(name, env=None) -> Optional[str]:
         # An absolute PATH entry that IS the cwd (or a symlink
         # to it) is still the cwd: a planted binary there must
         # not win just because PATH spells the directory out,
-        # in whatever case Windows would spell it.
+        # in whatever case Windows would spell it -- or in
+        # its 8.3 short form, which _path_key expands.
         if cwd and _path_key(os.path.realpath(entry)) == cwd:
             continue
+        # Search the expanded entry (a short PATH entry names
+        # the long directory) but return the entry spelling
+        # supplied, short components canonicalised, with the
+        # on-disk filename case.
+        fs_entry = _expanded_path(entry) \
+            if os.name == "nt" else entry
+        display_entry = _canonical_short_case(entry)
         for spelling in spellings:
-            candidate = os.path.join(entry, spelling)
+            candidate = os.path.join(fs_entry, spelling)
             if os.path.isfile(candidate) and (
                     os.name == "nt"
                     or os.access(candidate, os.X_OK)):
                 if os.name != "nt":
-                    return candidate
+                    return os.path.join(entry, spelling)
                 for variant in _ondisk_variants(
-                        entry, spelling, _listing_cache):
-                    spelled = os.path.join(entry, variant)
+                        fs_entry, spelling, _listing_cache):
+                    spelled = os.path.join(fs_entry, variant)
                     if os.path.isfile(spelled):
-                        return spelled
-                return candidate
+                        return os.path.join(
+                            display_entry, variant)
+                return os.path.join(display_entry, spelling)
             if os.name == "nt":
                 # Case-variant on disk (``Tool.Exe`` for the
                 # ``tool.EXE`` spelling) in PATHEXT order,
-                # before any later spelling is tried.
-                for variant in _ondisk_variants(
-                        entry, spelling, _listing_cache):
+                # before any later spelling is tried. An 8.3
+                # filename alias expands to the wanted name
+                # the same way.
+                variants = _ondisk_variants(
+                    fs_entry, spelling, _listing_cache)
+                if not variants:
+                    expanded = _expanded_path(candidate)
+                    long_part = re.split(
+                        r"[\\/]+", expanded)[-1]
+                    if long_part.casefold() \
+                            != spelling.casefold():
+                        variants = _ondisk_variants(
+                            fs_entry, long_part, _listing_cache)
+                for variant in variants:
                     if variant == spelling:
                         continue
-                    spelled = os.path.join(entry, variant)
+                    spelled = os.path.join(fs_entry, variant)
                     if os.path.isfile(spelled):
-                        return spelled
+                        return os.path.join(
+                            display_entry, variant)
     return None
 
 
@@ -629,14 +850,23 @@ def acceptable_which_hit(found, wanted) -> Optional[str]:
     if not wanted_base or not found_base:
         return None
     wanted_fold = wanted_base.casefold()
-    found_fold = found_base.casefold()
+    # An 8.3 filename alias (``PYTHON~1.EXE``) is named for
+    # the long program it expands to; the extension policy
+    # judges the expanded name, so a short alias cannot
+    # smuggle a disallowed extension past PATHEXT either.
+    expanded_base = re.split(
+        r"[\\/]+", _expanded_path(found))[-1]
+    found_folds = {found_base.casefold(),
+                   expanded_base.casefold()}
     suffix = os.path.splitext(wanted_fold)[1].upper()
     if suffix in _PATHEXT_ALLOWED:
-        named = found_fold == wanted_fold
+        named = wanted_fold in found_folds
     else:
-        named = found_fold == wanted_fold or any(
-            found_fold == wanted_fold + ext.lower()
-            for ext in _PATHEXT_ALLOWED)
+        named = any(
+            fold == wanted_fold or any(
+                fold == wanted_fold + ext.lower()
+                for ext in _PATHEXT_ALLOWED)
+            for fold in found_folds)
     if not named:
         return None
     found_dir = found[:len(found) - len(found_base)].rstrip("\\/")
@@ -671,17 +901,23 @@ def acceptable_which_hit(found, wanted) -> Optional[str]:
     # swapped. A spelled directory that realpaths into cwd
     # (junction/symlink spelling) is the cwd shadow too.
     spelled = _casefold_path(found)
-    if spelled and os.path.isfile(spelled):
+    if spelled and (os.path.isfile(spelled)
+                    or os.path.isfile(_expanded_path(spelled))):
         spelled_dir = os.path.dirname(spelled)
         try:
-            if spelled_dir and _path_key(
-                    os.path.realpath(spelled_dir)) == _path_key(
-                    os.path.realpath(cwd)):
+            if spelled_dir and (
+                    _path_key(spelled_dir) == _path_key(cwd)
+                    or _path_key(
+                        os.path.realpath(spelled_dir))
+                    == _path_key(os.path.realpath(cwd))):
                 return None
         except OSError:
             return None
         return spelled
-    return found if os.path.isfile(found) else None
+    if os.path.isfile(found) or os.path.isfile(
+            _expanded_path(found)):
+        return _canonical_short_case(found)
+    return None
 
 
 @dataclass(frozen=True)

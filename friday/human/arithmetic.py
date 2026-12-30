@@ -1403,6 +1403,13 @@ def semantic_arithmetic(text, today=None, dates_only=False):
     a calculation shape can never swallow a command."""
     if not isinstance(text, str) or not text.strip():
         return None
+    # Long digit/comma run (prod8-d): same bound as the
+    # parser arithmetic lane -- an operand past 19 digits
+    # is not float-exact everyday arithmetic, and the
+    # number-token shapes partition such a run
+    # ambiguously.  Refuse whole, never truncate.
+    if re.search(r"[0-9][0-9,]{18,}[0-9]", text):
+        return None
     low = " ".join(text.strip().lower().split()).strip(" .?!")
     if re.search(r"\b(remind|reminder|schedule|kharido|"
                  r"kharidna|bhej|bhejo|send|open|kholo|"

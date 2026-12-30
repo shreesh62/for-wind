@@ -2262,7 +2262,16 @@ def _expect_scan(haystack: str, expect: str):
                         # landed. Naming the state in the
                         # expect itself still passes.
                         "लंबित", "बाकी", "सुरू", "प्रक्रिया",
-                        "baaki", "baki", "lambit"}
+                        "baaki", "baki", "lambit",
+                        # Ongoing/progressive after the noun
+                        # (prod8-b): "अपलोड जारी आहे",
+                        # "भुगतान जारी है", "अपलोड प्रगतीवर
+                        # आहे", "संदेश पाठवत आहे", "अपलोड
+                        # होत आहे" contain the expect but
+                        # have not landed. Naming the state
+                        # in the expect itself still passes.
+                        "जारी", "प्रगतीवर", "प्रगति", "पाठवत",
+                        "होत", "jaari", "jari"}
                     _tail = after[1:] if after[0] in (
                         "has", "have", "was", "is", "were",
                         "got") else after
@@ -2289,6 +2298,13 @@ def _expect_scan(haystack: str, expect: str):
                                 "रहा", "रही", "रहे"))
                             or (_tail[0] == "हो" and _tail[1]
                                 in ("रहा", "रही", "रहे"))
+                            # Verb participle before जा रहा
+                            # (prod8-b): "संदेश भेजा जा रहा
+                            # है" with expect संदेश.
+                            or (len(_tail) >= 3
+                                and _tail[1] == "जा"
+                                and _tail[2] in (
+                                    "रहा", "रही", "रहे"))
                             or _tail[0] == "चालू"):
                         # Indic progressive (prod5-b):
                         # "भेजा जा रहा है" is still sending,

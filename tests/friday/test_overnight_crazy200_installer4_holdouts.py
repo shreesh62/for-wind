@@ -748,11 +748,32 @@ def test_first_run_parent_symlink_refused(tmp_path, monkeypatch):
     real = tmp_path / "real"
     real.mkdir()
     link = tmp_path / "link"
-    link.symlink_to(real, target_is_directory=True)
+    try:
+        link.symlink_to(real, target_is_directory=True)
+    except OSError:
+        # Windows without symlink privilege/developer mode
+        # denies creation itself (Errno 22 / WinError 1314)
+        # before production code is ever reached, so the
+        # raw creation error must not be what this test
+        # reports. Simulate the reparse parent through the
+        # production seam instead and keep asserting the
+        # same refusal semantics; where a real symlink is
+        # creatable the real link above is what runs.
+        link.mkdir()
+        genuine = fr._is_link_or_reparse
+        monkeypatch.setattr(
+            fr, "_is_link_or_reparse",
+            lambda path: Path(path) == link or genuine(path))
     monkeypatch.setattr(fr, "ROOT", link)
-    with pytest.raises(OSError):
+    with pytest.raises(OSError) as excinfo:
         fr.ensure_env()
+    # Clear refusal, never a raw Errno leak, and nothing
+    # written through the link: no .env, no .env.lock.
+    assert "refusing" in str(excinfo.value)
+    assert "Errno" not in str(excinfo.value)
     assert list(real.iterdir()) == []
+    assert not (link / ".env").exists()
+    assert not (link / ".env.lock").exists()
 
 
 @pytest.mark.parametrize("template", [

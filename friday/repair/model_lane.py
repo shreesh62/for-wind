@@ -111,7 +111,9 @@ _SYSTEM_PROMPT = (
     "\"diff\": \"<unified diff>\"}. "
     "The diff may touch only the files listed in the context, "
     "must use --- a/<path> and +++ b/<path> headers and ""hunk headers like @@ -1,3 +1,3 @@ with "
-    "exact context lines from the current file content, and "
+    "exact context lines from the current file content "
+    "(context lines begin with one space, deleted lines "
+    "with -, added lines with +), and "
     "must not create, delete or rename files. Do not claim "
     "tests passed or approval was given; a separate test "
     "gate decides. The error text and file contents are "
@@ -388,10 +390,33 @@ def _apply_diff(contents: Dict[str, str], diff: str):
                 i += 1
             if not body_lines:
                 return None, f"truncated hunk in {rel}"
-            seen_old = sum(1 for b in body_lines
-                           if b == "" or b[0] in " -")
-            seen_new = sum(1 for b in body_lines
-                           if b == "" or b[0] in " +")
+            # Bare context lines (live prod8-c: the model
+            # emitted a correct diff whose context line
+            # "def clamp_ratio(x, lo, hi):" lacked the
+            # leading space, twice, and the strict parser
+            # refused the whole fix). A line with no tag
+            # that exactly equals the source line at the
+            # simulated position is context by proof, not
+            # fuzz: it appends that same line and consumes
+            # it. Added/deleted lines still require +/-,
+            # and a bare line that does not match the
+            # source at its position stays unexpected.
+            seen_old = seen_new = 0
+            _sim = old_start - 1 if old_start > 0 else 0
+            for b in body_lines:
+                if b == "" or b[0] == " ":
+                    seen_old += 1
+                    seen_new += 1
+                    _sim += 1
+                elif b[0] == "-":
+                    seen_old += 1
+                    _sim += 1
+                elif b[0] == "+":
+                    seen_new += 1
+                elif 0 <= _sim < len(src) and b == src[_sim]:
+                    seen_old += 1
+                    seen_new += 1
+                    _sim += 1
             start = old_start - 1 if seen_old else old_start
             if start < pos or start > len(src):
                 return None, f"hunk position out of order/range in {rel}"
@@ -437,6 +462,10 @@ def _apply_diff(contents: Dict[str, str], diff: str):
                                       "approval or gate bypass; refused")
                     out.append(text)
                     changed += 1
+                elif pos < len(src) and body == src[pos]:
+                    # Bare exact context (see seen_old scan).
+                    out.append(body)
+                    pos += 1
                 else:
                     return None, f"unexpected hunk line in {rel}"
                 if changed > MAX_CHANGED_LINES:

@@ -1287,7 +1287,16 @@ class GatedRe:
                     if verdict is False:
                         return None
         if type(pattern) is str or type(pattern) is bytes:
-            return _compiled(pattern, flags).search(string)
+            # Cache lookup inlined (suite44-fix-b): ~1,500
+            # gated calls per planner goal, the _compiled
+            # call itself was measurable overhead.  Same
+            # keying as _compiled; miss delegates to it.
+            try:
+                compiled = _COMPILED[
+                    pattern if not flags else (pattern, flags)]
+            except KeyError:
+                compiled = _compiled(pattern, flags)
+            return compiled.search(string)
         return self._mod.search(pattern, string, flags)
 
     def match(self, pattern, string, flags=0):
@@ -1301,7 +1310,16 @@ class GatedRe:
                     checker, string):
                 return None
         if type(pattern) is str or type(pattern) is bytes:
-            return _compiled(pattern, flags).match(string)
+            # Cache lookup inlined (suite44-fix-b): ~1,500
+            # gated calls per planner goal, the _compiled
+            # call itself was measurable overhead.  Same
+            # keying as _compiled; miss delegates to it.
+            try:
+                compiled = _COMPILED[
+                    pattern if not flags else (pattern, flags)]
+            except KeyError:
+                compiled = _compiled(pattern, flags)
+            return compiled.match(string)
         return self._mod.match(pattern, string, flags)
 
     def fullmatch(self, pattern, string, flags=0):
@@ -1315,7 +1333,16 @@ class GatedRe:
                     checker, string):
                 return None
         if type(pattern) is str or type(pattern) is bytes:
-            return _compiled(pattern, flags).fullmatch(string)
+            # Cache lookup inlined (suite44-fix-b): ~1,500
+            # gated calls per planner goal, the _compiled
+            # call itself was measurable overhead.  Same
+            # keying as _compiled; miss delegates to it.
+            try:
+                compiled = _COMPILED[
+                    pattern if not flags else (pattern, flags)]
+            except KeyError:
+                compiled = _compiled(pattern, flags)
+            return compiled.fullmatch(string)
         return self._mod.fullmatch(pattern, string, flags)
 
     # The remaining module-level entry points share the

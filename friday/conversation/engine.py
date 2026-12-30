@@ -14835,11 +14835,15 @@ def model_classifier(router_adapter) -> Callable:
             return None
         # Deterministic action evidence beats a model guess
         # (live 2026-12-30 prod7-c: "brave kholo aur ...
-        # search karo" classified "answer"). The model is
-        # still consulted (strict-JSON/mutating-intent
-        # contract), but an "answer" suggestion for an
-        # imperative open/search/write compound with no
-        # question shape is corrected to operator_task.
+        # search karo" classified "answer"; prod8-c: "opera
+        # ughad ani udyacha havaaman shodha" classified
+        # "status"). The model is still consulted
+        # (strict-JSON/mutating-intent contract), but any
+        # non-operator suggestion for an imperative
+        # open/search/write compound with no question shape
+        # is corrected to operator_task: status/help/list
+        # intents are no more compatible with an ordered
+        # compound action than "answer" is.
         _low = text.strip().lower()
         _action_compound = (
             not _low.endswith("?") and not re.search(
@@ -14879,7 +14883,8 @@ def model_classifier(router_adapter) -> Callable:
                 or data.get("intent") \
                 not in _MODEL_CLASSIFIER_INTENTS:
             return None
-        if _action_compound and data["intent"] == "answer":
+        if _action_compound and \
+                data["intent"] != "operator_task":
             return {"intent": "operator_task"}
         return data
     return classify

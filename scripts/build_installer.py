@@ -861,6 +861,45 @@ def _is_archive_name(name: str) -> bool:
         _ARCHIVE_SUFFIXES)
 
 
+def _archive_magic_kind(head: bytes):
+    """Container family by magic bytes, or None (prod8-d).
+
+    Archive detection was suffix-only, so a zip/tar/gzip
+    renamed .dat/.bin/.txt (or extensionless) shipped its
+    entries unscanned -- compression hid them exactly as
+    it did under .zip before prod6-d.  Magic at offset 0
+    is the container's own spelling whatever the name
+    claims; a clean renamed archive still scans clean
+    and ships, an unscannable family fails closed."""
+    if head.startswith((b"PK\x03\x04", b"PK\x05\x06",
+                        b"PK\x07\x08")):
+        return "zip"
+    if head.startswith(b"\x1f\x8b"):
+        return "gz"
+    if len(head) > 3 and head[:3] == b"BZh" \
+            and head[3:4].isdigit():
+        return "bz2"
+    if head.startswith(b"\xfd7zXZ\x00"):
+        return "xz"
+    if head.startswith((b"7z\xbc\xaf'\x1c",
+                        b"Rar!\x1a\x07", b"MSCF",
+                        b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1",
+                        b"\x28\xb5\x2f\xfd",
+                        b"\x04\x22\x4d\x18")):
+        return "unscannable"
+    if len(head) > 262 and head[257:262] == b"ustar":
+        return "tar"
+    return None
+
+
+def _path_archive_magic(path: Path):
+    try:
+        with path.open("rb") as fh:
+            return _archive_magic_kind(fh.read(512))
+    except OSError:
+        return "unscannable"  # unreadable: fail closed
+
+
 def _prose_has_secret(raw: bytes) -> bool:
     """Prose secret scan over every plausible decoding."""
     if str(ROOT) not in sys.path:
@@ -889,7 +928,8 @@ def _entry_has_secret(name: str, raw: bytes,
     if _BARE_KEY_SHAPE.search(
             raw.decode("latin-1", errors="ignore")):
         return True
-    if _is_archive_name(name):
+    if _is_archive_name(name) \
+            or _archive_magic_kind(raw[:512]):
         if depth >= 2:
             return True  # nested past proof: fail closed
         return _archive_bytes_has_secret(raw, name, depth + 1)
@@ -929,11 +969,21 @@ def _archive_bytes_has_secret(raw: bytes, name: str,
     fails closed, like an oversized text payload."""
     import io
     lowered = name.lower().strip().rstrip(".")
-    if lowered.endswith(_UNSCANNABLE_SUFFIXES):
+    # Magic decides the family when the name lies
+    # (prod8-d): a zip renamed .dat is judged as a zip,
+    # a 7z renamed .txt fails closed as unscannable.
+    kind = _archive_magic_kind(raw[:512])
+    if kind == "unscannable" or (
+            kind is None
+            and lowered.endswith(_UNSCANNABLE_SUFFIXES)):
         return True  # no reader: unprovable, fail closed
     try:
-        if lowered.endswith(_SINGLE_COMPRESSED_SUFFIXES) \
-                and not lowered.endswith(_TAR_SUFFIXES):
+        if (kind in ("gz", "bz2", "xz")
+                and not lowered.endswith(_TAR_SUFFIXES)) or (
+                kind is None
+                and lowered.endswith(
+                    _SINGLE_COMPRESSED_SUFFIXES)
+                and not lowered.endswith(_TAR_SUFFIXES)):
             # Single-file compression (prod7-d): judge the
             # decompressed payload under its inner name,
             # bounded like every other archive layer.
@@ -944,16 +994,24 @@ def _archive_bytes_has_secret(raw: bytes, name: str,
             # bomb must fail closed, not balloon the build.
             import io as _io
             stream_cls = gzip.GzipFile \
-                if lowered.endswith(".gz") else \
-                bz2.BZ2File if lowered.endswith(".bz2") \
+                if kind == "gz" or (
+                    kind is None
+                    and lowered.endswith(".gz")) else \
+                bz2.BZ2File if kind == "bz2" or (
+                    kind is None
+                    and lowered.endswith(".bz2")) \
                 else lzma.LZMAFile
             with stream_cls(fileobj=_io.BytesIO(raw)) as fh:
                 entry = fh.read(_ARCHIVE_MAX_TOTAL_BYTES + 1)
             if len(entry) > _ARCHIVE_MAX_TOTAL_BYTES:
                 return True
-            inner = lowered.rsplit(".", 1)[0]
+            inner = lowered.rsplit(".", 1)[0] \
+                if lowered.endswith(
+                    _SINGLE_COMPRESSED_SUFFIXES) else lowered
             return _entry_has_secret(inner, entry, depth)
-        if lowered.endswith(_ZIP_SUFFIXES):
+        if kind == "zip" or (
+                kind is None
+                and lowered.endswith(_ZIP_SUFFIXES)):
             import zipfile
             with zipfile.ZipFile(io.BytesIO(raw)) as archive:
                 infos = archive.infolist()
@@ -1025,7 +1083,8 @@ def _content_has_secret(path: Path) -> bool:
     """
     suffix = Path(path.name.strip().rstrip(
         ".")).suffix.lower()
-    if _is_archive_name(path.name):
+    if _is_archive_name(path.name) \
+            or _path_archive_magic(path):
         return _archive_has_secret(path) \
             or _bare_key_in_bytes(path)
     if suffix not in _CONTENT_SCAN_SUFFIXES:
@@ -1160,10 +1219,14 @@ def _dist_inventory():
         if _forbidden_shipped(rel.parts):
             forbidden.append(rel_posix)
             continue
-        if _is_archive_name(path.name):
+        if _is_archive_name(path.name) \
+                or _path_archive_magic(path):
             # Archive entries judged like loose files
             # (prod6-d): compression hid a shipped .env
-            # from every name/content scan.
+            # from every name/content scan.  Magic too
+            # (prod8-d): a large renamed archive under a
+            # binary suffix skipped the content scan in
+            # the streamed-hash branch below.
             if _content_has_secret(path):
                 forbidden.append(rel_posix)
                 continue
@@ -1942,6 +2005,111 @@ def _lexical_norm_path(path: str) -> str:
         prefix or ".")
 
 
+# Standalone copies of bounded_subprocess's 8.3 handling
+# (run51): the fallback below runs exactly when the friday
+# resolver cannot be imported, so it cannot borrow the
+# primary logic. Keep both correct together.
+_SHORT_COMPONENT = re.compile(
+    r"[^.\\/]{1,8}~\d+(?:\.[^.\\/]{1,3})?\Z")
+
+
+def _is_windows_spelling(path: str) -> bool:
+    return bool(len(path) >= 3 and path[1] == ":"
+                and path[2] in "\\/") \
+        or path.startswith("\\\\")
+
+
+def _long_path_name(path: str):
+    """Long form of an 8.3 short path, or None (seam).
+
+    ``GetLongPathNameW`` via ctypes on real Windows only
+    (``sys.platform`` gates, not the ``os.name`` tests fake
+    to simulate Windows on POSIX; those monkeypatch this
+    seam). Failure is None, never an exception; a missing
+    leaf still expands its parent. UNC is not expanded:
+    it could block on a network share."""
+    import os as _os  # noqa: F401 - parity with resolver
+    if sys.platform != "win32" or not isinstance(path, str) \
+            or not path or "\x00" in path \
+            or path.startswith(("\\\\", "//")):
+        return None
+    try:
+        import ctypes
+        get_long = ctypes.windll.kernel32.GetLongPathNameW
+        get_long.argtypes = [ctypes.c_wchar_p,
+                             ctypes.c_wchar_p, ctypes.c_uint]
+        get_long.restype = ctypes.c_uint
+
+        def _call(candidate: str):
+            size = get_long(candidate, None, 0)
+            for _ in range(2):
+                if not size:
+                    return None
+                buffer = ctypes.create_unicode_buffer(size)
+                written = get_long(candidate, buffer, size)
+                if not written:
+                    return None
+                if written < size:
+                    return buffer.value
+                size = written + 1
+            return None
+
+        spelled = path.replace("/", "\\") \
+            if _is_windows_spelling(path) else path
+        result = _call(spelled)
+        if result is None:
+            parent, _, leaf = spelled.rpartition("\\")
+            if parent and leaf:
+                expanded_parent = _call(parent)
+                if expanded_parent:
+                    result = expanded_parent.rstrip("\\") \
+                        + "\\" + leaf
+        if result and result.startswith("\\\\?\\UNC\\"):
+            result = "\\\\" + result[8:]
+        elif result and result.startswith("\\\\?\\"):
+            result = result[4:]
+        return result or None
+    except Exception:  # noqa: BLE001 - seam must never break
+        return None
+
+
+def _expanded_path(path: str) -> str:
+    """``path`` with 8.3 components expanded, else as given."""
+    import os as _os
+    if _os.name != "nt" and not _is_windows_spelling(path):
+        return path
+    if path.startswith(("\\\\", "//")):
+        return path
+    try:
+        expanded = _long_path_name(_lexical_norm_path(path))
+    except Exception:  # noqa: BLE001 - see _long_path_name
+        expanded = None
+    if isinstance(expanded, str) and expanded.strip() \
+            and "\x00" not in expanded:
+        return expanded
+    return path
+
+
+def _canonical_short_case(path: str) -> str:
+    """8.3 components uppercased, the rest as spelled."""
+    import os as _os
+    if _os.name != "nt" and not _is_windows_spelling(path):
+        return path
+    drive, rest = _os.path.splitdrive(path)
+    if drive:
+        drive = drive.upper()
+    parts = re.split(r"([\\/]+)", rest)
+    parts = [part.upper() if _SHORT_COMPONENT.match(part)
+             else part for part in parts]
+    return drive + "".join(parts)
+
+
+def _dir_key(path: str) -> str:
+    """Directory identity: lexical, 8.3-expanded, folded."""
+    return _lexical_norm_path(_expanded_path(path)).replace(
+        "\\", "/").rstrip("/").casefold() or "/"
+
+
 def _ondisk_case_path(path: str):
     """Whole path respelled with on-disk case, or None.
 
@@ -1951,18 +2119,22 @@ def _ondisk_case_path(path: str):
     spelled ``...\\tOOLS\\NPM.CMD`` for the real
     ``...\\Tools\\npm.cmd`` returns the file as it exists,
     and a case variant of a missing file stays missing on
-    either host (run50)."""
+    either host (run50). An 8.3 component lists through its
+    long expansion but returns in canonical uppercase short
+    form, the spelling PATH/TEMP supplied (run51)."""
     import os as _os
     candidate = _lexical_norm_path(path)
     drive, rest = _os.path.splitdrive(candidate)
     parts = [part for part in re.split(r"[\\/]+", rest)
              if part and part != "."]
     if rest.startswith(("/", "\\")):
-        current = drive + _os.sep if drive else _os.sep
+        base = drive + _os.sep if drive else _os.sep
     elif drive:
-        current = drive + _os.sep
+        base = drive + _os.sep
     else:
-        current = _os.getcwd()
+        base = _os.getcwd()
+    display = _canonical_short_case(base)
+    current = _expanded_path(base)
     for part in parts:
         try:
             names = _os.listdir(current)
@@ -1970,11 +2142,27 @@ def _ondisk_case_path(path: str):
             return None
         variants = [name for name in names
                     if name.casefold() == part.casefold()]
+        if variants:
+            variants.sort(key=lambda name: (name != part, name))
+            display = _os.path.join(display, variants[0])
+            current = _os.path.join(current, variants[0])
+            continue
+        expanded = _expanded_path(_os.path.join(current, part))
+        long_part = re.split(r"[\\/]+", expanded)[-1]
+        if long_part.casefold() == part.casefold():
+            return None
+        variants = [name for name in names
+                    if name.casefold() == long_part.casefold()]
         if not variants:
             return None
-        variants.sort(key=lambda name: (name != part, name))
+        variants.sort(
+            key=lambda name: (name != long_part, name))
+        display = _os.path.join(
+            display,
+            part.upper() if _SHORT_COMPONENT.match(part)
+            else variants[0])
         current = _os.path.join(current, variants[0])
-    return current
+    return display
 
 
 def _resolve_tool(name: str):
@@ -2017,60 +2205,66 @@ def _resolve_tool(name: str):
                              or found.startswith("/")
                              or found.startswith("\\\\")):
             return None
-        _base = re.split(r"[\\/]+", found)[-1].casefold()
+        # An 8.3 filename alias is named for its long
+        # expansion; the extension policy judges that name.
+        _bases = {
+            re.split(r"[\\/]+", found)[-1].casefold(),
+            re.split(r"[\\/]+",
+                     _expanded_path(found))[-1].casefold(),
+        }
         _want = name.casefold()
-        if _base != _want and not any(
+        if not any(_base == _want or any(
                 _base == _want + _ext
-                for _ext in (".com", ".exe", ".bat", ".cmd")):
+                for _ext in (".com", ".exe", ".bat", ".cmd"))
+                for _base in _bases):
             return None
         try:
             _found_dir = found[:len(found) - len(
                 re.split(r"[\\/]+", found)[-1])].rstrip("\\/")
             _cwd = _os.getcwd()
-            if re.match(r"^[A-Za-z]:[\\/]", found) \
-                    and re.match(r"^[A-Za-z]:[\\/]", _cwd):
-                # Lexical first: Tools\..\Repo is Repo.
-                _same = _lexical_norm_path(
-                    _found_dir).replace(
-                    "\\", "/").casefold() == _lexical_norm_path(
-                    _cwd).replace(
-                    "\\", "/").rstrip("/").casefold()
-            elif _os.name == "nt" or re.match(
-                    r"^[A-Za-z]:[\\/]", found):
-                _same = _lexical_norm_path(
-                    _found_dir).replace(
-                    "\\", "/").casefold() == _lexical_norm_path(
-                    _cwd).replace(
-                    "\\", "/").rstrip("/").casefold() or (
-                    _os.path.realpath(
-                        _found_dir or _os.sep).casefold()
-                    == _os.path.realpath(_cwd).casefold())
+            if _os.name == "nt" or _is_windows_spelling(found):
+                # Lexical, case-folded and 8.3-expanded:
+                # Tools\..\Repo is Repo, and a cwd shadow
+                # spelled short (RUNNER~1) is still cwd.
+                _same = _dir_key(_found_dir or _os.sep) \
+                    == _dir_key(_cwd) or (
+                        _dir_key(_os.path.realpath(
+                            _found_dir or _os.sep))
+                        == _dir_key(_os.path.realpath(_cwd)))
             else:
-                _key = (lambda _p: _os.path.realpath(
-                    _p).casefold()) if _os.name == "nt" else (
-                    lambda _p: _os.path.normcase(
-                        _os.path.realpath(_p)))
-                _same = _key(_found_dir or _os.sep) == _key(_cwd)
+                _same = _os.path.normcase(_os.path.realpath(
+                    _found_dir or _os.sep)) == _os.path.normcase(
+                        _os.path.realpath(_cwd))
             if _same:
                 return None
         except OSError:
             return None
         # On-disk case where listable, as the primary
-        # resolver returns; a spelled directory realpathing
-        # into cwd is the shadow in another spelling.
+        # resolver returns; a spelled directory that is cwd
+        # under any spelling (case, .., 8.3, realpath) is
+        # the shadow in another spelling.
         _spelled = _ondisk_case_path(found)
-        if _spelled and _os.path.isfile(_spelled):
+        if _spelled and (_os.path.isfile(_spelled)
+                         or _os.path.isfile(
+                             _expanded_path(_spelled))):
             try:
-                if _os.path.realpath(_os.path.dirname(
-                        _spelled)).casefold() == _os.path.realpath(
-                        _os.getcwd()).casefold() \
-                        and _os.name == "nt":
+                _spelled_dir = _os.path.dirname(_spelled)
+                if _spelled_dir and (
+                        _os.name == "nt"
+                        or _is_windows_spelling(found)) and (
+                        _dir_key(_spelled_dir)
+                        == _dir_key(_os.getcwd())
+                        or _dir_key(_os.path.realpath(
+                            _spelled_dir))
+                        == _dir_key(_os.path.realpath(
+                            _os.getcwd()))):
                     return None
             except OSError:
                 return None
             return _spelled
-        if _os.path.isfile(found):
-            return found
+        if _os.path.isfile(found) or _os.path.isfile(
+                _expanded_path(found)):
+            return _canonical_short_case(found)
         if _os.name != "nt" and (
                 re.match(r"^[A-Za-z]:[\\/]", found)
                 or found.startswith("\\\\")):

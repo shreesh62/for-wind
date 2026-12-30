@@ -11904,10 +11904,13 @@ def _arith_gate_open_impl(low: str) -> bool:
 
 _ARITH_CACHE = {}
 _ARITH_CACHE_MAX = 256
+_ARITH_LONG_CACHE = {}
+_ARITH_LONG_CACHE_MAX = 8
 
 
 def _arithmetic_cache_clear():
     _ARITH_CACHE.clear()
+    _ARITH_LONG_CACHE.clear()
 
 
 def _semantic_probe(clean: str, today):
@@ -11959,11 +11962,41 @@ def _arithmetic(clean: str, today=None):
         return _arithmetic(_prem.group(3), today=today)
     if not _arith_gate_open(clean.lower()):
         return None
-    # Only short commands are memoised: a cache of 256 huge
-    # pasted texts would itself be the memory problem.
+    # Long digit/comma run (prod8-d): the legacy chain's
+    # number token ([0-9][0-9,]*\.?[0-9]*) partitions a
+    # digit run ambiguously, so every one of its hundreds
+    # of shapes backtracks cubically -- "calculate" plus
+    # 30 digits took ~1.4s warm, 100 digits hung, and
+    # "pay 1,1,1,... rupees" (1500 groups) never finished
+    # inside the panel's 4000-char cap.  A stated operand
+    # past 19 digits is not a float-exact everyday amount
+    # anyway; refusing the deterministic lane whole (the
+    # model/operator lane still sees the command) is the
+    # honest bound, never a truncated operand.
+    if re.search(r"[0-9][0-9,]{18,}[0-9]", clean):
+        return None
+    # Long pastes memoise by digest in a tiny cache
+    # (prod8-d): parse probes arithmetic ~3x per command
+    # and the >512 bypass re-ran the whole legacy chain
+    # each time (a repeated-dates paste paid ~0.65s x3).
+    # Keys are digests, never the pasted text itself, and
+    # eight entries bound the retained results.
     if len(clean) > 512:
-        return _arithmetic_impl(clean, today=today) \
+        import hashlib as _hashlib
+        _key = (_hashlib.sha256(
+            clean.encode("utf-8", "surrogatepass")
+        ).digest(), str(today))
+        if _key in _ARITH_LONG_CACHE:
+            _hit = _ARITH_LONG_CACHE[_key]
+            return dict(_hit) if _hit is not None else None
+        _result = _arithmetic_impl(clean, today=today) \
             if today is not None else _arithmetic_impl(clean)
+        if len(_ARITH_LONG_CACHE) >= _ARITH_LONG_CACHE_MAX:
+            _ARITH_LONG_CACHE.pop(
+                next(iter(_ARITH_LONG_CACHE)), None)
+        _ARITH_LONG_CACHE[_key] = \
+            dict(_result) if _result is not None else None
+        return _result
     semantic = _semantic_probe(clean, today)
     if semantic is not None:
         return semantic

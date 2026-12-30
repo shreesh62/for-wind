@@ -67,6 +67,10 @@ _PARSE_SHAPES = (
     # be paste-length: a short money line never reaches the
     # arithmetic lane that derives those gates.
     "rs 500 and $20 and 10 percent discount " * 48,
+    # Long dates paste (prod8-d): operator-adjacent digits
+    # open the arithmetic lane and its span gates derive
+    # on first use; pre-pay them like the money paste.
+    "12/12/2026 " * 55,
     # Messaging / settings-toggle / compound level lanes:
     # their planner alternations are the widest in the
     # system and the first real command paid ~0.7s of

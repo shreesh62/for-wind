@@ -1402,7 +1402,13 @@ def unexpected_screen(text, *, title="", goal="",
             "reserve", "upgrade", "downgrade", "renew",
             "revoke", "ban", "report", "unsend", "recall",
             "broadcast", "format", "reset", "withdraw",
-            "deposit", "install", "uninstall"}
+            "deposit", "install", "uninstall",
+            # prod8-b: consent/member-removal questions
+            # ("Agree to terms?", "Kick Priya from the
+            # group?") typed behind them.
+            "agree", "kick", "expel", "confirm",
+            "complete", "checkout", "unsubscribe",
+            "deactivate", "terminate", "discard"}
         _interrogative = {
             "how", "what", "why", "when", "where", "who",
             "can", "could", "should", "do", "does", "is",
@@ -1423,7 +1429,13 @@ def unexpected_screen(text, *, title="", goal="",
         if _re_core.search(
                 r"(?:मिटव|मिटा|हटव|हटाना|शेअर|शेयर|साझा|"
                 r"पाठवायच|भेजना|रद्द\s+करायच|सुरू\s+करायच|"
-                r"शुरू\s+करना)[^?\n]{0,40}\?", hay):
+                r"शुरू\s+करना|"
+                # prod8-b: confirm-purchase/payment/consent
+                # questions ("खरेदी निश्चित करायची का?",
+                # "भुगतान करना है?", "अटी मान्य करायच्या
+                # का?", "शर्तें स्वीकार करनी हैं?").
+                r"निश्चित\s+कर|भुगतान\s+कर|मान्य\s+कर|"
+                r"स्वीकार\s+कर)[^?\n]{0,40}\?", hay):
             return "confirmation_dialog"
     # Privacy banner without the word cookie ("We value
     # your privacy" + Accept/Reject) is the same consent

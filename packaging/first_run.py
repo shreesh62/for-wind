@@ -236,14 +236,68 @@ def _env_value(text: str, key: str) -> str:
     return value
 
 
+_FILE_ATTRIBUTE_REPARSE_POINT = 0x400
+
+
+def _is_link_or_reparse(path) -> bool:
+    """True when path itself is a symlink, junction or any
+    other reparse point.
+
+    Path.is_symlink() alone misses Windows junctions: a
+    junction carries the mount-point reparse tag, not the
+    symlink tag, so setup wrote .env/.env.lock into the
+    real folder behind a junction ROOT. The reparse
+    attribute from lstat (st_file_attributes on win32)
+    covers symlink, junction and every other reparse
+    flavour; POSIX lstat has no such attribute and the
+    symlink check carries there. A path that cannot be
+    lstat'ed for a reason other than absence counts as
+    refused: setup must not write through a path whose
+    identity it could not establish, and must say so
+    plainly instead of leaking a raw Errno to the user."""
+    try:
+        if Path(path).is_symlink():
+            return True
+        isjunction = getattr(os.path, "isjunction", None)
+        if isjunction is not None and isjunction(path):
+            return True
+    except OSError:
+        return True
+    try:
+        attrs = getattr(os.lstat(path),
+                        "st_file_attributes", 0)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    return bool(attrs
+                and attrs & _FILE_ATTRIBUTE_REPARSE_POINT)
+
+
+def _has_link_ancestor(path: Path) -> bool:
+    """True when any ancestor component of path is a
+    symlink/junction/reparse point.
+
+    Checking only the immediate parent let link/sub/.env
+    write into real/sub through the grandparent link, so
+    the whole chain is checked (the resolved production
+    ROOT has no link components to trip over)."""
+    return any(_is_link_or_reparse(parent)
+               for parent in path.parents)
+
+
+_has_symlink_ancestor = _has_link_ancestor
+
+
 def _write_env(env_path: Path, text: str) -> None:
     """Atomic .env write (temp + replace), restricted after.
 
     A symlinked .env is never followed for writing: writing
     through a link could overwrite an unrelated file."""
-    if env_path.is_symlink() or env_path.parent.is_symlink():
-        raise OSError(f"{env_path} is a symlink; refusing to "
-                      "write through it")
+    if _is_link_or_reparse(env_path) \
+            or _has_link_ancestor(env_path):
+        raise OSError(f"{env_path} is a symlink/junction; "
+                      "refusing to write through it")
     if env_path.is_dir():
         raise OSError(
             f"{env_path} is a folder, not a file; rename that "
@@ -390,6 +444,18 @@ def _env_lock(env_path: Path):
     package is unavailable (standalone copy), setup
     proceeds unlocked with a warning rather than bricking.
     """
+    # Validate before the lock file exists: acquiring the
+    # lock creates .env.lock beside .env, so locking first
+    # and refusing second still wrote into the real folder
+    # behind a symlinked setup path (crazy200). Callers
+    # preflight their own refusals too; this guard keeps
+    # any present or future caller from creating the lock
+    # through a link.
+    if _is_link_or_reparse(env_path) \
+            or _has_link_ancestor(env_path):
+        raise OSError(f"{env_path} is a symlink/junction; "
+                      "refusing to create the setup lock "
+                      "through it")
     import contextlib
     try:
         try:
@@ -406,29 +472,38 @@ def _env_lock(env_path: Path):
         return contextlib.nullcontext()
 
 
-def ensure_env() -> Path:
-    """Create .env from .env.example if it doesn't exist."""
-    with _env_lock(ROOT / ".env"):
-        return _ensure_env_locked()
+def _validate_ensure_env():
+    """Refusal / no-op half of ensure_env, lock-free.
 
-
-def _ensure_env_locked() -> Path:
+    Returns the .env path when setup is already settled
+    (existing or symlinked .env: nothing to create, so no
+    lock is taken and no .env.lock appears), or None when
+    .env still has to be created under the lock. Raises
+    the same OSError the locked path would, but before any
+    lock file is created: locking first left .env.lock in
+    the real folder behind a symlinked ROOT even though
+    setup then refused (crazy200). Run again under the
+    lock, because the folder can change between the
+    preflight and lock acquisition."""
     env_path = ROOT / ".env"
     example_path = ROOT / ".env.example"
-    if ROOT.is_symlink():
+    if _is_link_or_reparse(ROOT) \
+            or _has_link_ancestor(ROOT):
         raise OSError(
-            "setup folder is a symlink; refusing to write "
-            ".env through it")
+            "setup folder is a symlink/junction; refusing "
+            "to write .env through it")
 
-    if example_path.is_symlink():
+    if _is_link_or_reparse(example_path):
         # A planted template link is a setup integrity failure
         # even when .env already exists: the next fresh setup
         # would copy whatever it points at into .env.
         raise OSError(
-            ".env.example is a symlink; refusing to copy it "
+            ".env.example is a symlink/junction; refusing "
+            "to copy it "
             "into .env")
-    if env_path.is_symlink():
-        print(f"[⚠] .env is a symlink at {env_path}; leaving "
+    if _is_link_or_reparse(env_path):
+        print(f"[⚠] .env is a symlink/junction at "
+              f"{env_path}; leaving "
               "it untouched")
         return env_path
     if env_path.is_dir():
@@ -436,11 +511,50 @@ def _ensure_env_locked() -> Path:
             f"{env_path} is a folder, not a file; rename that "
             "folder, then run setup again")
     if env_path.exists():
+        if not env_path.is_file():
+            raise OSError(
+                f"{env_path} is not a regular file; replace "
+                "it with a real file, then run setup again")
         print(f"[✓] .env exists at {env_path}")
         _restrict(env_path)
         return env_path
 
     if example_path.exists():
+        if not example_path.is_file():
+            raise OSError(
+                ".env.example is not a regular file; "
+                "refusing to copy it into .env")
+        if example_path.stat().st_size > 1_000_000:
+            raise OSError(".env.example is implausibly large")
+        # Template identity is settled before the lock too:
+        # a refused template must leave the folder exactly
+        # as it was, .env.lock included.
+        _validate_template(_read_env_text(example_path))
+    return None
+
+
+def ensure_env() -> Path:
+    """Create .env from .env.example if it doesn't exist."""
+    settled = _validate_ensure_env()
+    if settled is not None:
+        return settled
+    with _env_lock(ROOT / ".env"):
+        return _ensure_env_locked()
+
+
+def _ensure_env_locked() -> Path:
+    settled = _validate_ensure_env()
+    if settled is not None:
+        return settled
+    env_path = ROOT / ".env"
+    example_path = ROOT / ".env.example"
+    if example_path.exists():
+        if _is_link_or_reparse(example_path) \
+                or not example_path.is_file():
+            raise OSError(
+                ".env.example is a symlink/junction or not "
+                "a regular "
+                "file; refusing to copy it into .env")
         if example_path.stat().st_size > 1_000_000:
             raise OSError(".env.example is implausibly large")
         _template = _read_env_text(example_path)
@@ -471,12 +585,49 @@ def _set_env_value(env_path: Path, key: str, value: str) -> None:
         # daemon will never read back.
         raise ValueError("env value must be single-line text "
                          "that round-trips through dotenv")
+    # Path identity before lock creation, same rule as
+    # ensure_env: a refused target (symlink chain, folder,
+    # missing, non-regular, non-UTF-8) must not gain a
+    # .env.lock on its way to the refusal.
+    _validate_env_file(env_path)
     with _env_lock(env_path):
         _set_env_value_locked(env_path, key, value)
 
 
+def _validate_env_file(env_path: Path) -> None:
+    """Existing-.env identity, checked before any lock.
+
+    Re-run under the lock: the file can be swapped between
+    preflight and lock acquisition."""
+    if _is_link_or_reparse(env_path) \
+            or _has_link_ancestor(env_path):
+        raise OSError(f"{env_path} is a symlink/junction; "
+                      "refusing to write through it")
+    if env_path.is_dir():
+        raise OSError(
+            f"{env_path} is a folder, not a file; rename that "
+            "folder, then run setup again")
+    if not env_path.exists():
+        raise FileNotFoundError(
+            f"{env_path} does not exist; run setup again")
+    if not env_path.is_file():
+        raise OSError(
+            f"{env_path} is not a regular file; replace it "
+            "with a real file, then run setup again")
+    _read_env_text(env_path)
+
+
+def _env_path_refused(env_path: Path) -> bool:
+    """Symlink (file or any ancestor) or not a regular file:
+    setup never reads, locks or writes through such a path."""
+    return _is_link_or_reparse(env_path) \
+        or _has_link_ancestor(env_path) \
+        or not env_path.is_file()
+
+
 def _set_env_value_locked(env_path: Path, key: str,
                           value: str) -> None:
+    _validate_env_file(env_path)
     lines = _read_env_text(env_path).lstrip(
         "\ufeff").splitlines()
 
@@ -504,10 +655,11 @@ def prompt_keys(env_path: Path, interactive: bool = True) -> bool:
     to the OS keychain."""
     if type(interactive) is not bool:
         raise TypeError("interactive must be a bool")
-    if env_path.is_symlink() or not env_path.is_file():
+    if _env_path_refused(env_path):
         # Never read (or report ready from) a symlinked .env:
         # ensure_env leaves it untouched for the owner to fix.
-        print("[!] .env is a symlink or not a regular file; "
+        print("[!] .env is a symlink/junction or not a "
+              "regular file; "
               "replace it with a real file, then run setup again")
         return False
     if env_path.stat().st_size > 1_000_000:
@@ -558,7 +710,28 @@ def prompt_keys(env_path: Path, interactive: bool = True) -> bool:
         import secrets as _secrets
         value = _secrets.token_urlsafe(32)
         generated = True
+    # Re-validate before lock creation: the path may have
+    # been swapped for a symlink while prompting, and the
+    # lock file must not land in the real folder behind it.
+    if _env_path_refused(env_path):
+        print("[!] .env is a symlink/junction or not a "
+              "regular file; "
+              "replace it with a real file, then run setup again")
+        return False
     with _env_lock(env_path):
+        if _env_path_refused(env_path):
+            print("[!] .env is a symlink/junction or not a "
+                  "regular "
+                  "file; replace it with a real file, then "
+                  "run setup again")
+            return False
+        try:
+            if env_path.stat().st_size > 1_000_000:
+                print("[!] .env is implausibly large; "
+                      "refusing to parse it")
+                return False
+        except OSError:
+            return False
         # A concurrent setup may have set a real key while
         # this one prompted/generated: keep theirs, never
         # rotate a key another run just handed the user.
@@ -585,6 +758,8 @@ def prompt_keys(env_path: Path, interactive: bool = True) -> bool:
                   "(panel auth box)")
     print("[i] Model keys: paste a free NVIDIA/OpenRouter key "
           "in the panel, Settings -> Model providers, then Test.")
+    if _env_path_refused(env_path):
+        return False
     return not _is_placeholder(_env_value(
         _read_env_text(env_path), "REMOTE_API_KEY"))
 
@@ -599,7 +774,7 @@ def test_connectivity() -> dict:
     ROOT/.env, not whatever .env is in the caller's cwd."""
     env_path = ROOT / ".env"
     text = ""
-    if env_path.is_file() and not env_path.is_symlink() \
+    if not _env_path_refused(env_path) \
             and env_path.stat().st_size <= 1_000_000:
         try:
             text = _read_env_text(env_path)

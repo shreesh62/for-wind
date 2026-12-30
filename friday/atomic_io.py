@@ -56,6 +56,13 @@ def _stripe_for(path: Path) -> threading.Lock:
     return _STRIPES[hash(key) % len(_STRIPES)]
 
 
+def _is_sharing_violation(exc: BaseException) -> bool:
+    """Windows sharing/lock violation (winerror 32/33), the
+    held-by-another-process signal at open/replace seams."""
+    return isinstance(exc, OSError) and \
+        getattr(exc, "winerror", None) in (32, 33)
+
+
 def _is_transient(exc: OSError) -> bool:
     winerror = getattr(exc, "winerror", None)
     if winerror is not None:
@@ -238,8 +245,10 @@ def _ipc_try_lock(fd: int) -> bool:
             msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
             return True
         except OSError as exc:
-            if exc.errno in (errno.EACCES, errno.EAGAIN,
-                             errno.EDEADLK):
+            if getattr(exc, "winerror", None) in (32, 33) or \
+                    exc.errno in (errno.EACCES, errno.EPERM,
+                                  errno.EBUSY, errno.EAGAIN,
+                                  errno.EDEADLK):
                 return False
             raise
     import fcntl
@@ -247,8 +256,10 @@ def _ipc_try_lock(fd: int) -> bool:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         return True
     except OSError as exc:
-        if exc.errno in (errno.EACCES, errno.EAGAIN,
-                         errno.EWOULDBLOCK):
+        if getattr(exc, "winerror", None) in (32, 33) or \
+                exc.errno in (errno.EACCES, errno.EPERM,
+                              errno.EBUSY, errno.EAGAIN,
+                              errno.EWOULDBLOCK):
             return False
         raise
 
@@ -455,16 +466,41 @@ class interprocess_lock:
         delay = 0.005
         while True:
             if fd is None:
-                if lock_path.is_symlink():
-                    raise OSError(
-                        f"{lock_path} is a symlink; "
-                        "refusing to lock through it")
-                lock_path.parent.mkdir(
-                    parents=True, exist_ok=True)
-                flags = os.O_RDWR | os.O_CREAT
-                if hasattr(os, "O_NOFOLLOW"):
-                    flags |= os.O_NOFOLLOW
-                fd = os.open(str(lock_path), flags, 0o600)
+                try:
+                    if lock_path.is_symlink():
+                        raise OSError(
+                            f"{lock_path} is a symlink; "
+                            "refusing to lock through it")
+                    lock_path.parent.mkdir(
+                        parents=True, exist_ok=True)
+                    flags = os.O_RDWR | os.O_CREAT
+                    if hasattr(os, "O_NOFOLLOW"):
+                        flags |= os.O_NOFOLLOW
+                    fd = os.open(str(lock_path), flags, 0o600)
+                except OSError as exc:
+                    # Windows: opening a sidecar another
+                    # process holds without share-write (or a
+                    # delete-pending name) raises sharing
+                    # violation instead of reaching the lock
+                    # attempt. That is contention, not a
+                    # crash: wait within the same deadline,
+                    # then the honest TimeoutError.
+                    if not _is_sharing_violation(exc):
+                        raise
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError(
+                            f"state lock for "
+                            f"{self._path.name} held by "
+                            f"another process for over "
+                            f"{self._timeout:.0f}s; refusing "
+                            "to write from a stale snapshot"
+                        ) from exc
+                    _sleep(min(
+                        delay + random.uniform(0, delay),
+                        remaining))
+                    delay = min(delay * 2, 0.05)
+                    continue
                 try:
                     if os.fstat(fd).st_size == 0:
                         # Windows byte-range locking wants

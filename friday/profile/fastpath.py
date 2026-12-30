@@ -406,13 +406,28 @@ _BUILTIN: List[tuple] = [
 ]
 
 
+_BUILTIN_COMPILED: Optional[tuple] = None
+
+
 class FastPathRouter:
     def __init__(self, *, with_builtins: bool = True) -> None:
         self._rules: List[_Rule] = []
         # Strict: "false"/1 is not an opt-in to builtins.
         if with_builtins is True:
-            for pattern, routine in _BUILTIN:
-                self.add(pattern, routine)
+            # Compiled once, shared (suite44-fix-b): every
+            # router construction recompiled all builtin
+            # patterns, thrashing the stdlib 512-entry re
+            # cache the planner lanes also depend on.
+            # Patterns are immutable; each router still gets
+            # its own rule list/objects for add().
+            global _BUILTIN_COMPILED
+            if _BUILTIN_COMPILED is None:
+                _BUILTIN_COMPILED = tuple(
+                    (re.compile(pattern, re.IGNORECASE), routine)
+                    for pattern, routine in _BUILTIN)
+            self._rules = [
+                _Rule(pattern, routine)
+                for pattern, routine in _BUILTIN_COMPILED]
 
     def add(self, pattern: str, routine: str,
             handler: Optional[Callable[[Dict[str, Any]], Any]] = None) -> None:

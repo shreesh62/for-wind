@@ -152,9 +152,14 @@ def set_configured_profile(
             or len(selection) > 500 or any(
                 ord(c) < 0x20 or ord(c) == 0x7f for c in selection):
         raise ValueError("profile selection must be a clean string")
-    data = _load(environ, config_dir)
-    data["chrome_profile"] = selection.strip()
-    _save(data, environ, config_dir)
+    # Cross-process (prod8-a): load-modify-save serialised,
+    # or a concurrent user-data-dir setter's write (panel +
+    # CLI) silently erased the profile selection.
+    from friday.atomic_io import interprocess_lock
+    with interprocess_lock(_config_path(environ, config_dir)):
+        data = _load(environ, config_dir)
+        data["chrome_profile"] = selection.strip()
+        _save(data, environ, config_dir)
 
 
 def get_configured_user_data_dir(
@@ -192,9 +197,11 @@ def set_configured_user_data_dir(
     if not isinstance(path, str) or not path.strip() \
             or len(path) > 2000 or any(ord(c) < 0x20 or ord(c) == 0x7f for c in path):
         raise ValueError("user data dir must be a clean string")
-    data = _load(environ, config_dir)
-    data["chrome_user_data_dir"] = path.strip()
-    _save(data, environ, config_dir)
+    from friday.atomic_io import interprocess_lock
+    with interprocess_lock(_config_path(environ, config_dir)):
+        data = _load(environ, config_dir)
+        data["chrome_user_data_dir"] = path.strip()
+        _save(data, environ, config_dir)
 
 
 def _configured_value_corrupt(env, config_dir) -> bool:

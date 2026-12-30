@@ -334,7 +334,7 @@ _COMMIT_HEADS = frozenset({
     "पाठवा", "पाठव", "भेजो", "भेजें", "सेंड",
     "hatao", "hata", "mitva", "mitava", "kadha",
     "हटाओ", "हटवा", "हटव", "मिटाओ", "मिटवा", "काढा", "डिलीट",
-    "kharedi", "kharidi", "खरेदी", "खरीदो",
+    "kharedi", "kharidi", "खरेदी", "खरीदो", "खरीदें",
     "प्रकाशित", "पेमेंट",
     # lex3 (prod2-b): the same commit families in their
     # remaining common label shapes. Discard/deposit/
@@ -500,6 +500,29 @@ _COMMIT_PHRASES = (
     ("स्थान", "शेअर"), ("स्थान", "साझा"),
     ("स्थळ", "शेअर"), ("लोकेशन", "शेअर"),
     ("लोकेशन", "साझा"), ("भुगतान", "पुष्टि"),
+    # lex9 (prod8-b): Indic pay/confirm-purchase/order/
+    # subscribe imperatives, sharing-start, kick/expel
+    # member, and agree/accept-and-continue consent
+    # commits clicked without approval. Benign neighbours
+    # (sharing settings, kick settings, member settings,
+    # payment/subscription details) carry no commit verb
+    # shape and stay clickable.
+    ("भुगतान", "करा"), ("भुगतान", "करें"),
+    ("भुगतान", "करो"), ("रक्कम", "भरा"),
+    ("रक्कम", "भरो"), ("पैसे", "दो"),
+    ("खरीद", "निश्चित"), ("खरेदी", "निश्चित"),
+    ("खरीद", "पुष्टि"), ("ऑर्डर", "निश्चित"),
+    ("ऑर्डर", "पुष्टि"), ("ऑर्डर", "करें"),
+    ("सदस्यता", "घ्या"), ("सबस्क्राइब", "करा"),
+    ("सबस्क्राइब", "करें"),
+    ("start", "sharing"), ("start", "live", "sharing"),
+    ("शेअरिंग", "सुरू"), ("साझाकरण", "शुरू"),
+    ("शेयरिंग", "शुरू"),
+    ("kick", "member"), ("kick", "user"),
+    ("kick", "out"), ("expel", "member"),
+    ("expel", "user"),
+    ("agree", "to", "terms"), ("agree", "terms"),
+    ("accept", "and", "continue"),
 )
 _SECRET_FIELD_TOKENS = frozenset({
     "password", "passwd", "otp", "pin", "cvv", "credential",

@@ -94,16 +94,38 @@ def write_control_request(state_dir: Path, action: str, *,
         # outside the profile daemon dir; refuse, never follow.
         raise OSError("control queue path is a symlink; "
                       "refusing to follow it")
-    queue.mkdir(parents=True, exist_ok=True)
-    if queue.is_symlink() or not queue.is_dir():
-        raise OSError("control queue path is not a directory")
-    cid = uuid.uuid4().hex
-    path = queue / f"{int(stamp * 1000):013d}-{cid}.json"
-    _atomic_write_json(path, {
-        "action": action,
-        "source": _safe_text(source, cap=80) or "cli",
-        "ts": stamp, "id": cid})
-    return path
+    # Bounded sharing-violation retry (run51): concurrent
+    # CLI writers plus the daemon's claim rename on Windows
+    # can surface PermissionError (winerror 32/33, errno 13)
+    # at mkdir/replace while another process momentarily
+    # holds the queue dir or a sibling file. The command
+    # file only appears at the atomic replace, so retrying
+    # cannot queue a duplicate; a real permission failure
+    # still raises after the bounded window.
+    import errno as _errno
+    delay = 0.02
+    for attempt in range(5):
+        try:
+            queue.mkdir(parents=True, exist_ok=True)
+            if queue.is_symlink() or not queue.is_dir():
+                raise OSError(
+                    "control queue path is not a directory")
+            cid = uuid.uuid4().hex
+            path = queue / \
+                f"{int(stamp * 1000):013d}-{cid}.json"
+            _atomic_write_json(path, {
+                "action": action,
+                "source": _safe_text(source, cap=80) or "cli",
+                "ts": stamp, "id": cid})
+            return path
+        except OSError as exc:
+            sharing = getattr(exc, "winerror", None) in (
+                32, 33) or exc.errno in (
+                _errno.EACCES, _errno.EBUSY)
+            if not sharing or attempt == 4:
+                raise
+            time.sleep(delay)
+            delay = min(delay * 2, 0.2)
 
 
 def _finite_float(value: Any) -> Optional[float]:

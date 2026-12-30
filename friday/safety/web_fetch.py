@@ -350,6 +350,12 @@ def _embedded_ipv4(ip):
         return ip.teredo[1]
     if ip in ipaddress.ip_network("64:ff9b::/96"):
         return ipaddress.IPv4Address(int(ip) & 0xFFFFFFFF)
+    if (int(ip) >> 32) & 0xFFFFFFFF == 0x00005EFE:
+        # ISATAP interface identifier 0000:5efe:a.b.c.d
+        # (prod8-d): the embedded IPv4 is the tunnel
+        # endpoint a stack with ISATAP enabled reaches,
+        # while ipaddress judges the spelling global.
+        return ipaddress.IPv4Address(int(ip) & 0xFFFFFFFF)
     if ip in ipaddress.ip_network("::ffff:0:0:0/96") or (
             ip in ipaddress.ip_network("::/96")
             and int(ip) > 1):

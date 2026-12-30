@@ -37,7 +37,9 @@ import hashlib
 import math
 import json
 import re
+import threading
 import time
+import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence
@@ -257,97 +259,210 @@ class CleanupLedger:
         self.corrupt = False
         self._loaded = False
         self._seq = 0
+        self.last_save_error = ""
+        # Cross-process (prod8-a): owner + second instance
+        # each hold a ledger on the same profile file and
+        # load() used to run once, so every later save wrote
+        # the boot snapshot over the other instance's
+        # ownership proof (or resurrected closed/deleted
+        # entries). Mutations now refresh under the
+        # interprocess lock; reads refresh on signature
+        # change.
+        self._lock = threading.RLock()
+        self._signature = None
+        self._dirty = False
+        self._quarantine_failed = False
 
     # -- persistence ------------------------------------------------
-    def load(self) -> None:
-        if self._loaded:
-            return
-        self._loaded = True
-        if self._path is None:
-            return
+    def _sig(self):
         try:
-            from friday.bounded_io import read_text_capped
-            data = json.loads(read_text_capped(
-                self._path, 1048576))
-            if not isinstance(data, dict):
-                raise ValueError("ledger not an object")
-            raw = data.get("entries", [])
-            if not isinstance(raw, list):
-                raise ValueError("entries not a list")
-            clean = []
-            if len(raw) > MAX_LEDGER_ENTRIES:
-                self.corrupt = True  # truncated proof inventory
-            for e in raw[-MAX_LEDGER_ENTRIES:]:
-                if not isinstance(e, dict) or e.get("kind") not in (
-                        "file", "tab", "window", "launch"):
-                    self.corrupt = True
-                    continue
-                state = e.get("state")
-                if state not in ("open", "closed", "deleted",
-                                 "tombstone"):
-                    self.corrupt = True
-                    continue
-                if any(isinstance(e.get(k), str)
-                       and len(e[k]) > cap
-                       for k, cap in (("path", 4096),
-                                      ("basename", 500),
-                                      ("process", 256),
-                                      ("app", 256))):
-                    self.corrupt = True
-                    continue  # truncated identity proves nothing
-                if isinstance(e.get("id"), str) \
-                        and len(e["id"]) > 128:
-                    self.corrupt = True
-                    continue  # truncated id collides entries
-                entry = {
-                    "id": e.get("id")
-                    if isinstance(e.get("id"), str) else "",
-                    "kind": e["kind"], "state": state,
-                    "created_ts": _valid_ts(e.get("created_ts")),
-                    "updated_ts": _valid_ts(e.get("updated_ts")),
-                    "proof": _safe_proof(e.get("proof")),
-                }
-                for key, cap in (("path", 4096),
-                                 ("basename", 500),
-                                 ("process", 256), ("app", 256)):
-                    if isinstance(e.get(key), str):
-                        entry[key] = e[key][:cap]
-                if e["kind"] in ("file", "tab") \
-                        and not entry.get("path"):
-                    self.corrupt = True
-                    continue
-                if entry["id"] and any(
-                        c["id"] == entry["id"] for c in clean):
-                    self.corrupt = True
-                    continue  # duplicate identity proves neither
-                entry["sha256"] = _valid_sha(e.get("sha256"))
-                entry["hwnd"] = max(0, _safe_int(e.get("hwnd")))
-                entry["pid"] = max(0, _safe_int(e.get("pid")))
-                clean.append(entry)
-            self.entries = clean
-        except FileNotFoundError:
-            self.entries = []
-        except Exception:
-            # Fail safe: a corrupt ledger proves nothing, so
-            # recovery closes nothing unproven.  The corrupt
-            # file is left in place until the next successful
-            # save replaces it atomically.
-            self.entries = []
-            self.corrupt = True
+            st = self._path.stat()
+        except OSError:
+            return None
+        return (st.st_ino, st.st_mtime_ns, st.st_size)
+
+    def _mutation_lock(self):
+        """Thread + interprocess lock for one
+        refresh-mutate-save cycle (both reentrant)."""
+        from contextlib import ExitStack, contextmanager
+
+        @contextmanager
+        def _held():
+            with ExitStack() as stack:
+                stack.enter_context(self._lock)
+                if self._path is not None:
+                    from friday.atomic_io import \
+                        interprocess_lock
+                    stack.enter_context(
+                        interprocess_lock(self._path))
+                yield
+        return _held()
+
+    def _quarantine_copy(self) -> bool:
+        try:
+            dest = self._path.with_name(
+                f"{self._path.name}.corrupt-"
+                f"{int(time.time())}-{uuid.uuid4().hex[:8]}")
+            from friday.bounded_io import read_bytes_capped
+            data = read_bytes_capped(self._path, 16777216)
+            from friday.atomic_io import write_text_atomic
+            write_text_atomic(dest, data.decode(
+                "utf-8", "surrogateescape"), mode=0o600)
+            return True
+        except Exception:  # noqa: BLE001
+            return False
+
+    def load(self) -> None:
+        """Load, and refresh when the file changed under us
+        (the other instance saved). Unchanged: memory stands,
+        including unsaved in-memory entries."""
+        with self._lock:
+            if self._path is None:
+                self._loaded = True
+                return
+            if self._loaded and self._sig() == self._signature:
+                return
+            first = not self._loaded
+            self._loaded = True
+            memory = list(self.entries)
+            was_dirty = self._dirty
+            corrupt = False
+            try:
+                from friday.bounded_io import read_text_capped
+                data = json.loads(read_text_capped(
+                    self._path, 1048576))
+                if not isinstance(data, dict):
+                    raise ValueError("ledger not an object")
+                raw = data.get("entries", [])
+                if not isinstance(raw, list):
+                    raise ValueError("entries not a list")
+                clean = []
+                if len(raw) > MAX_LEDGER_ENTRIES:
+                    corrupt = True  # truncated proof inventory
+                for e in raw[-MAX_LEDGER_ENTRIES:]:
+                    if not isinstance(e, dict) \
+                            or e.get("kind") not in (
+                                "file", "tab", "window",
+                                "launch"):
+                        corrupt = True
+                        continue
+                    state = e.get("state")
+                    if state not in ("open", "closed",
+                                     "deleted", "tombstone"):
+                        corrupt = True
+                        continue
+                    if any(isinstance(e.get(k), str)
+                           and len(e[k]) > cap
+                           for k, cap in (("path", 4096),
+                                          ("basename", 500),
+                                          ("process", 256),
+                                          ("app", 256))):
+                        corrupt = True
+                        continue  # truncated identity
+                    if isinstance(e.get("id"), str) \
+                            and len(e["id"]) > 128:
+                        corrupt = True
+                        continue  # truncated id collides
+                    entry = {
+                        "id": e.get("id")
+                        if isinstance(e.get("id"), str) else "",
+                        "kind": e["kind"], "state": state,
+                        "created_ts": _valid_ts(
+                            e.get("created_ts")),
+                        "updated_ts": _valid_ts(
+                            e.get("updated_ts")),
+                        "proof": _safe_proof(e.get("proof")),
+                    }
+                    for key, cap in (("path", 4096),
+                                     ("basename", 500),
+                                     ("process", 256),
+                                     ("app", 256)):
+                        if isinstance(e.get(key), str):
+                            entry[key] = e[key][:cap]
+                    if e["kind"] in ("file", "tab") \
+                            and not entry.get("path"):
+                        corrupt = True
+                        continue
+                    if entry["id"] and any(
+                            c["id"] == entry["id"]
+                            for c in clean):
+                        corrupt = True
+                        continue  # duplicate proves neither
+                    entry["sha256"] = _valid_sha(e.get("sha256"))
+                    entry["hwnd"] = max(
+                        0, _safe_int(e.get("hwnd")))
+                    entry["pid"] = max(0, _safe_int(e.get("pid")))
+                    clean.append(entry)
+                disk_entries = clean
+            except FileNotFoundError:
+                disk_entries = []
+            except Exception:
+                # Fail safe: a corrupt ledger proves nothing,
+                # so recovery closes nothing unproven.
+                disk_entries = []
+                corrupt = True
+            self.corrupt = corrupt
+            if corrupt and self._path.exists() \
+                    and not self._quarantine_copy():
+                # The only copy could not be preserved: a
+                # save must not overwrite it.
+                self._quarantine_failed = True
+            elif not corrupt:
+                self._quarantine_failed = False
+            if was_dirty and not first:
+                # Our last save failed and the other instance
+                # wrote meanwhile: union by id, newer
+                # updated_ts wins, so neither side's proof
+                # is silently erased.
+                merged = {e["id"]: e for e in disk_entries
+                          if e.get("id")}
+                order = [e["id"] for e in disk_entries
+                         if e.get("id")]
+                anonymous = [e for e in disk_entries
+                             if not e.get("id")]
+                for entry in memory:
+                    eid = entry.get("id")
+                    if not eid:
+                        if entry not in anonymous:
+                            anonymous.append(entry)
+                        continue
+                    current = merged.get(eid)
+                    if current is None:
+                        merged[eid] = entry
+                        order.append(eid)
+                    elif _valid_ts(entry.get("updated_ts")) \
+                            > _valid_ts(
+                                current.get("updated_ts")):
+                        merged[eid] = entry
+                self.entries = [merged[eid] for eid in order] \
+                    + anonymous
+            else:
+                self.entries = disk_entries
+            self._signature = self._sig()
 
     def save(self) -> None:
         if self._path is None:
             return
-        try:
-            from friday.atomic_io import write_text_atomic
-            write_text_atomic(self._path, json.dumps(
-                {"version": 1, "entries": self.entries}))
-            self.corrupt = False
-            self.last_save_error = ""
-        except Exception as exc:
-            # Ledger not persisted: recovery after restart
-            # cannot prove ownership from it.
-            self.last_save_error = type(exc).__name__
+        with self._mutation_lock():
+            if self._quarantine_failed:
+                self.last_save_error = "QuarantineFailed"
+                self._dirty = True
+                return
+            try:
+                from friday.atomic_io import write_text_atomic
+                write_text_atomic(self._path, json.dumps(
+                    {"version": 1, "entries": self.entries}),
+                    mode=0o600)
+                self.corrupt = False
+                self.last_save_error = ""
+                self._dirty = False
+                self._signature = self._sig()
+            except Exception as exc:
+                # Ledger not persisted: recovery after restart
+                # cannot prove ownership from it.
+                self.last_save_error = type(exc).__name__
+                self._dirty = True
+
 
     # -- recording --------------------------------------------------
     def _now(self) -> float:
@@ -357,113 +472,123 @@ class CleanupLedger:
             return time.time()
 
     def _add(self, kind: str, **fields: Any) -> Dict[str, Any]:
-        self.load()
-        now = self._now()
-        self._seq += 1
-        entry = {
-            "id": f"{int(now * 1000)}-{self._seq}",
-            "kind": kind, "state": "open",
-            "created_ts": now, "updated_ts": now,
-        }
-        entry.update(fields)
-        self.entries.append(entry)
-        # Bounded: oldest closed/deleted entries drop first,
-        # then oldest overall.  Open proof is kept longest.
-        while len(self.entries) > MAX_LEDGER_ENTRIES:
-            drop = next(
-                (e for e in self.entries
-                 if e.get("state") != "open"),
-                self.entries[0])
-            self.entries.remove(drop)
-        self.save()
-        return entry
+        with self._mutation_lock():
+            self.load()
+            now = self._now()
+            self._seq += 1
+            entry = {
+                # Unique across processes too: timestamp+seq
+            # collided between instances in the same
+            # millisecond and load dropped one as a
+            # duplicate identity (prod8-a).
+            "id": f"{int(now * 1000)}-{self._seq}-"
+                  f"{uuid.uuid4().hex[:8]}",
+                "kind": kind, "state": "open",
+                "created_ts": now, "updated_ts": now,
+            }
+            entry.update(fields)
+            self.entries.append(entry)
+            # Bounded: oldest closed/deleted entries drop first,
+            # then oldest overall.  Open proof is kept longest.
+            while len(self.entries) > MAX_LEDGER_ENTRIES:
+                drop = next(
+                    (e for e in self.entries
+                     if e.get("state") != "open"),
+                    self.entries[0])
+                self.entries.remove(drop)
+            self.save()
+            return entry
 
     def record_file(self, path: str, sha256: str = "",
                     proof: str = "created") -> Dict[str, Any]:
-        if not isinstance(path, str) or not path.strip() \
-                or len(path) > 4096:
-            raise ValueError("invalid ledger file path")
-        sha256 = _valid_sha(sha256)
-        proof = _safe_proof(proof) or "created"
-        existing = self.file_entry(path)
-        if existing is not None:
-            existing["sha256"] = sha256 or existing.get(
-                "sha256", "")
-            existing["state"] = "open"
-            existing["updated_ts"] = self._now()
-            self.save()
-            return existing
-        return self._add(
-            "file", path=path, basename=_basename(path),
-            sha256=sha256, proof=proof)
+        with self._mutation_lock():
+            if not isinstance(path, str) or not path.strip() \
+                    or len(path) > 4096:
+                raise ValueError("invalid ledger file path")
+            sha256 = _valid_sha(sha256)
+            proof = _safe_proof(proof) or "created"
+            existing = self.file_entry(path)
+            if existing is not None:
+                existing["sha256"] = sha256 or existing.get(
+                    "sha256", "")
+                existing["state"] = "open"
+                existing["updated_ts"] = self._now()
+                self.save()
+                return existing
+            return self._add(
+                "file", path=path, basename=_basename(path),
+                sha256=sha256, proof=proof)
 
     def record_tab(self, path: str, process: str = "",
                    proof: str = "opened-tab") -> Dict[str, Any]:
-        if not isinstance(path, str) or not path.strip() \
-                or len(path) > 4096:
-            raise ValueError("invalid ledger tab path")
-        return self._add(
-            "tab", path=path, basename=_basename(path),
-            process=process[:256].lower()
-            if isinstance(process, str) else "",
-            proof=_safe_proof(proof) or "opened-tab")
+        with self._mutation_lock():
+            if not isinstance(path, str) or not path.strip() \
+                    or len(path) > 4096:
+                raise ValueError("invalid ledger tab path")
+            return self._add(
+                "tab", path=path, basename=_basename(path),
+                process=process[:256].lower()
+                if isinstance(process, str) else "",
+                proof=_safe_proof(proof) or "opened-tab")
 
     def record_launch(self, app: str, process: str = "",
                       hwnd: int = 0, pid: int = 0,
                       proof: str = "launched") -> Dict[str, Any]:
-        app = app[:256] if isinstance(app, str) else ""
-        process = process[:256] \
-            if isinstance(process, str) else ""
-        proof = _safe_proof(proof) or "launched"
-        hwnd = hwnd if isinstance(hwnd, int) \
-            and not isinstance(hwnd, bool) and hwnd > 0 else 0
-        pid = pid if isinstance(pid, int) \
-            and not isinstance(pid, bool) and pid > 0 else 0
-        # One open entry per exact window: relaunch/refocus of
-        # the same hwnd refreshes instead of stacking proof.
-        self.load()
-        for entry in self.entries:
-            if entry.get("kind") in ("launch", "window") \
-                    and hwnd and _safe_int(entry.get("hwnd")) \
-                    == _safe_int(hwnd) \
-                    and _safe_int(entry.get("pid")) \
-                    == _safe_int(pid):
-                old_process = str(
-                    entry.get("process") or "").lower()
-                new_process = str(process or "").lower()
-                if old_process and new_process and \
-                        old_process != new_process:
-                    # hwnd+pid were reused by another app:
-                    # the old proof must not transfer.
-                    entry["state"] = "closed"
+        with self._mutation_lock():
+            app = app[:256] if isinstance(app, str) else ""
+            process = process[:256] \
+                if isinstance(process, str) else ""
+            proof = _safe_proof(proof) or "launched"
+            hwnd = hwnd if isinstance(hwnd, int) \
+                and not isinstance(hwnd, bool) and hwnd > 0 else 0
+            pid = pid if isinstance(pid, int) \
+                and not isinstance(pid, bool) and pid > 0 else 0
+            # One open entry per exact window: relaunch/refocus of
+            # the same hwnd refreshes instead of stacking proof.
+            self.load()
+            for entry in self.entries:
+                if entry.get("kind") in ("launch", "window") \
+                        and hwnd and _safe_int(entry.get("hwnd")) \
+                        == _safe_int(hwnd) \
+                        and _safe_int(entry.get("pid")) \
+                        == _safe_int(pid):
+                    old_process = str(
+                        entry.get("process") or "").lower()
+                    new_process = str(process or "").lower()
+                    if old_process and new_process and \
+                            old_process != new_process:
+                        # hwnd+pid were reused by another app:
+                        # the old proof must not transfer.
+                        entry["state"] = "closed"
+                        entry["updated_ts"] = self._now()
+                        continue
+                    entry["state"] = "open"
+                    if new_process:
+                        entry["process"] = new_process
+                    if app:
+                        entry["app"] = app
                     entry["updated_ts"] = self._now()
-                    continue
-                entry["state"] = "open"
-                if new_process:
-                    entry["process"] = new_process
-                if app:
-                    entry["app"] = app
-                entry["updated_ts"] = self._now()
-                self.save()
-                return entry
-        return self._add(
-            "launch", app=app,
-            process=process.lower(),
-            hwnd=hwnd, pid=pid,
-            proof=proof)
+                    self.save()
+                    return entry
+            return self._add(
+                "launch", app=app,
+                process=process.lower(),
+                hwnd=hwnd, pid=pid,
+                proof=proof)
 
     def _set_state(self, predicate, state: str) -> int:
-        self.load()
-        changed = 0
-        for entry in self.entries:
-            if predicate(entry) \
-                    and entry.get("state") != state:
-                entry["state"] = state
-                entry["updated_ts"] = self._now()
-                changed += 1
-        if changed:
-            self.save()
-        return changed
+        with self._mutation_lock():
+            self.load()
+            changed = 0
+            for entry in self.entries:
+                if predicate(entry) \
+                        and entry.get("state") != state:
+                    entry["state"] = state
+                    entry["updated_ts"] = self._now()
+                    changed += 1
+            if changed:
+                self.save()
+            return changed
 
     def mark_file_state(self, path: str, state: str) -> int:
         if state not in ("open", "closed", "deleted",
@@ -573,50 +698,51 @@ class CleanupLedger:
 
     def reconcile(self, existing_paths: Sequence[str],
                   live_windows: Sequence[Dict[str, Any]]) -> dict:
-        """Startup reconcile: ledger vs actual files/windows.
-        Open window entries whose hwnd+pid are gone are closed
-        (stale proof must not close a reused hwnd later); file
-        entries are reported missing/existing, never deleted."""
-        self.load()
-        if not isinstance(existing_paths, (list, tuple)) \
-                or not isinstance(live_windows, (list, tuple)):
-            # Unknown inventory is not empty inventory: close
-            # nothing and report the gap.
-            return {"windows_closed": 0, "files_missing": 0,
+        with self._mutation_lock():
+            """Startup reconcile: ledger vs actual files/windows.
+            Open window entries whose hwnd+pid are gone are closed
+            (stale proof must not close a reused hwnd later); file
+            entries are reported missing/existing, never deleted."""
+            self.load()
+            if not isinstance(existing_paths, (list, tuple)) \
+                    or not isinstance(live_windows, (list, tuple)):
+                # Unknown inventory is not empty inventory: close
+                # nothing and report the gap.
+                return {"windows_closed": 0, "files_missing": 0,
+                        "entries": len(self.entries),
+                        "corrupt": self.corrupt,
+                        "error": "inventory_unknown"}
+            if len(live_windows) > 10000 \
+                    or len(existing_paths) > 10000 \
+                    or any(not isinstance(w, dict)
+                           for w in live_windows) \
+                    or any(not isinstance(p, str)
+                           for p in existing_paths):
+                return {"windows_closed": 0, "files_missing": 0,
+                        "entries": len(self.entries),
+                        "corrupt": self.corrupt,
+                        "error": "inventory_unknown"}
+            live = {(_safe_int(w.get("hwnd")),
+                     _safe_int(w.get("pid")))
+                    for w in live_windows if isinstance(w, dict)}
+            closed = self._set_state(
+                lambda e: e.get("kind") in ("launch", "window")
+                and e.get("state") == "open"
+                and _safe_int(e.get("hwnd"))
+                and (_safe_int(e.get("hwnd")),
+                     _safe_int(e.get("pid"))) not in live,
+                "closed")
+            existing = {_norm_path(p) for p in existing_paths
+                        if isinstance(p, str)}
+            missing = [
+                e for e in self.entries
+                if e.get("kind") == "file"
+                and e.get("state") in ("open", "tombstone")
+                and _norm_path(e.get("path", "")) not in existing]
+            return {"windows_closed": closed,
+                    "files_missing": len(missing),
                     "entries": len(self.entries),
-                    "corrupt": self.corrupt,
-                    "error": "inventory_unknown"}
-        if len(live_windows) > 10000 \
-                or len(existing_paths) > 10000 \
-                or any(not isinstance(w, dict)
-                       for w in live_windows) \
-                or any(not isinstance(p, str)
-                       for p in existing_paths):
-            return {"windows_closed": 0, "files_missing": 0,
-                    "entries": len(self.entries),
-                    "corrupt": self.corrupt,
-                    "error": "inventory_unknown"}
-        live = {(_safe_int(w.get("hwnd")),
-                 _safe_int(w.get("pid")))
-                for w in live_windows if isinstance(w, dict)}
-        closed = self._set_state(
-            lambda e: e.get("kind") in ("launch", "window")
-            and e.get("state") == "open"
-            and _safe_int(e.get("hwnd"))
-            and (_safe_int(e.get("hwnd")),
-                 _safe_int(e.get("pid"))) not in live,
-            "closed")
-        existing = {_norm_path(p) for p in existing_paths
-                    if isinstance(p, str)}
-        missing = [
-            e for e in self.entries
-            if e.get("kind") == "file"
-            and e.get("state") in ("open", "tombstone")
-            and _norm_path(e.get("path", "")) not in existing]
-        return {"windows_closed": closed,
-                "files_missing": len(missing),
-                "entries": len(self.entries),
-                "corrupt": self.corrupt}
+                    "corrupt": self.corrupt}
 
 
 # ------------------------------------------------------------- inventory

@@ -366,8 +366,12 @@ def _acquire_instance_lock():
             return lock, ""
         except AlreadyRunning as exc:
             return None, exc_note(exc)
-    except Exception as exc:  # lock is best-effort pre-guard;
-        # daemon lifespan still enforces single scheduler.
+    except Exception as exc:
+        # Ownership unproven (sharing violation, IO failure,
+        # corrupt storage): the caller serves degraded and
+        # the daemon lifespan promotion loop retries, rather
+        # than attaching a second surface/voice/kernel on
+        # the guess that nobody else owns the profile.
         return None, f"instance lock unavailable: {exc_note(exc)}"
 
 
@@ -394,9 +398,15 @@ def _build_kernel(panel, singular_memory):
     from friday.kernel.memory_sink import MemorySink
     from friday.operator import Operator
 
-    kernel = CognitiveKernel()
     kernel_dir = Path(panel.profile_dir) / "kernel-memory"
     kernel_dir.mkdir(parents=True, exist_ok=True)
+    # Profile-scoped event log (prod8-a): the kernel default
+    # (~/.friday/events/session.jsonl) is global, so every
+    # profile/person on the machine shared one event log and
+    # checkpoint set, contradicting the profile-memory claim
+    # and leaking goal history across profiles.
+    kernel = CognitiveKernel(
+        store_path=str(kernel_dir / "events.jsonl"))
     bounded = {}
 
     def _reactive():
@@ -529,8 +539,11 @@ def create_app():
 
     # Instance lock BEFORE PanelState side effects.
     instance_lock, lock_error = _acquire_instance_lock()
-    second_instance = bool(lock_error) and \
-        "already running" in lock_error
+    # Any lock failure (already running, Windows sharing
+    # violation, lock IO failure) means single-instance
+    # ownership is unproven: serve degraded with promotion
+    # retry instead of crashing or double-attaching.
+    second_instance = bool(lock_error)
     if lock_error:
         print(f"[⚠] Instance lock: {lock_error}")
 

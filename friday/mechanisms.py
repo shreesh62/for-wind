@@ -652,7 +652,16 @@ class TaskLedger:
             raise ValueError(
                 "task ledger path is linked; refusing to "
                 "append through a link")
-        with self._lock:
+        # Cross-process (prod8-a): owner + second instance
+        # each hold a TaskLedger on the same profile file;
+        # the in-process lock alone let both read the same
+        # prev hash and fork the chain (verify() False
+        # forever), and torn-tail recovery could truncate
+        # the other process's in-flight append. The whole
+        # recover-read-append cycle serialises on the
+        # interprocess lock.
+        from friday.atomic_io import interprocess_lock
+        with self._lock, interprocess_lock(self.path):
             prefix = self._recover_torn_tail() \
                 if self.path.is_file() else ""
             prev = ""
@@ -708,6 +717,11 @@ class TaskLedger:
     def entries(self, limit: int = 50) -> List[dict]:
         if not self.path.is_file():
             return []
+        from friday.atomic_io import interprocess_lock
+        with interprocess_lock(self.path):
+            return self._entries_locked(limit)
+
+    def _entries_locked(self, limit: int = 50) -> List[dict]:
         from friday.bounded_io import tail_lines
         if isinstance(limit, bool) or not isinstance(limit, int):
             limit = 50
@@ -733,6 +747,13 @@ class TaskLedger:
         return entries
 
     def verify(self) -> bool:
+        if self.path.is_file() and not self.path.is_symlink():
+            from friday.atomic_io import interprocess_lock
+            with interprocess_lock(self.path):
+                return self._verify_locked()
+        return self._verify_locked()
+
+    def _verify_locked(self) -> bool:
         # Streamed line by line: verifying the chain inherently
         # visits every entry, but never materialises the file.
         from friday.bounded_io import iter_lines_capped

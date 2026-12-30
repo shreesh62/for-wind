@@ -160,7 +160,12 @@ class EventStore:
                           separators=(",", ":"), allow_nan=False)
         if len(line.encode("utf-8")) > _MAX_LINE_BYTES:
             raise ValueError("event too large to append")
-        with self._lock:
+        # Cross-process (prod8-a): two kernels on one log
+        # could interleave the torn-tail newline + line
+        # writes and fuse/corrupt events; serialise append
+        # (and replay below) across processes.
+        from friday.atomic_io import interprocess_lock
+        with self._lock, interprocess_lock(self._path):
             existed = self._path.exists()
             needs_newline = False
             if existed and self._path.stat().st_size > 0:
@@ -237,7 +242,13 @@ class EventStore:
         events = []
         skipped = 0
         seen_ids = set()
-        with self._lock:
+        from contextlib import ExitStack
+        with ExitStack() as stack:
+            stack.enter_context(self._lock)
+            if self._path.exists():
+                from friday.atomic_io import interprocess_lock
+                stack.enter_context(
+                    interprocess_lock(self._path))
             if self._path.exists():
                 from friday.bounded_io import iter_lines_capped
                 for raw in iter_lines_capped(

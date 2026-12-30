@@ -306,6 +306,19 @@ _POLLUTED_TEXT_RE = re.compile(
     r"\b(?:nah|nope|na|matlab|arre|arey|arrey|ruko|ruk|"
     r"thamba|thamb|wait)\s+(?:type|open|click|search|"
     r"write|kholo|ughad)\b|"
+    # Retraction/hold-on markers before a repeated
+    # imperative (prod8-b): "hello oops/ek minute/
+    # correction/bhool jao/chhodo/jaane do/sodun de/
+    # instead/rather/badal ke type bye" typed the
+    # superseded reading plus the marker. A trailing
+    # marker with no repeated verb ("type hello oops",
+    # "type instead we go") is dictation and stays.
+    r"\b(?:oops\w*|correction|instead|rather|"
+    r"ek\s+(?:minute|min|second)|"
+    r"one\s+(?:minute|second)|bhool\s+ja\w*|bhul\s+ja\w*|"
+    r"chhodo|jaane\s+do|sodun\s+de|visar\w*|"
+    r"badal\s+ke|badlun|बदला|replace\s+that)\s+"
+    r"(?:type|open|click|search|write|kholo|ughad)\b|"
     r",\s*(?:nope|nah|na|matlab|arre|arey|ruko|thamba)\b|"
     r"\bi\s+mean\b|"
     r"\b(?:ruko|thamba)\s+\w+\s+"
@@ -557,6 +570,42 @@ def _search_anchored_list_click(goal_text: str, steps,
     return False
 
 
+# Named-browser identity (suite44-fix-a): every spelling of
+# a browser the goal can name maps to one vehicle, and
+# every launch target that IS that browser maps back to
+# the same name. The prod7 URL guard recognised chrome/
+# brave/firefox/edge in the goal, but the planner only
+# built a vehicle for comma-led chrome/brave, so "in
+# chrome open wikipedia, search for monsoon, ..." planned
+# a bare search URL and the guard rightly declined the
+# whole goal. Planner and guard now share this table:
+# msedge is Edge's launch name, never a fifth browser.
+_BROWSER_ALIASES = {
+    "chrome": "chrome", "google chrome": "chrome",
+    "brave": "brave", "brave browser": "brave",
+    "firefox": "firefox",
+    "edge": "edge", "microsoft edge": "edge",
+    "msedge": "edge",
+}
+_BROWSER_EXPECT = {"chrome": "Chrome", "brave": "Brave",
+                   "firefox": "Firefox", "edge": "Edge"}
+_BROWSER_NAME_RE = (
+    r"google\s+chrome|microsoft\s+edge|brave\s+browser|"
+    r"chrome|brave|firefox|edge")
+
+
+def _browser_vehicle(name, opened: bool = False,
+                     profile_arg: str = ""):
+    """Vehicle dict for a named browser, or None."""
+    app = _BROWSER_ALIASES.get(
+        " ".join(str(name or "").lower().split()))
+    if app is None:
+        return None
+    return {"app": app, "opened": opened,
+            "profile_arg": profile_arg,
+            "expect": _BROWSER_EXPECT[app]}
+
+
 # Contentless targets/content (prod2-b): "open something",
 # "kuch kholo", "file kholo", "type something" name no
 # identity or content; opening an app literally called
@@ -599,6 +648,12 @@ _IDENTITY_CONTENT_RE = re.compile(
     # Longer dictation ("my username is shreesh", "the
     # code is 1234") carries a value and stays.
     r"username|user\s+name|code|otp|pin|"
+    # Referent nouns (prod8-b): "type the message/reply/
+    # answer", "type your reply", "type my secret/token"
+    # typed the reference; the content lives on screen/in
+    # memory. Exact shape only: "the message is ready"
+    # and "my secret recipe" carry content and stay.
+    r"message|reply|answer|jawab|uttar|secret|token|"
     r"account(?:\s+number)?|details)$", re.IGNORECASE)
 # "write hello in notepad" / "notepad mein hello likho":
 # the locative names the surface. A plan that only types
@@ -871,6 +926,22 @@ def _polluted_step_reason(goal: str, steps,
             # A named title carries no demonstrative.
             return ("demonstrative song has no title "
                     "identity; not acting on a guess")
+        if action == "open" and target in (
+                "account", "app", "application", "page",
+                "website", "file", "folder", "document",
+                "photo", "video") and re.search(
+                r"\b(?:my|your|our|their|his|her|mera|"
+                r"meri|mere|majha|majhi|majhe|tumhara|"
+                r"aapka)\s+" + re.escape(target) + r"\b",
+                goal_text):
+            # Possessive generic surface (prod8-b): "open
+            # my account" / "mera account kholo" opened a
+            # guessed "account" app; which account/surface
+            # lives on screen. Named surfaces ("my
+            # documents", "my chrome") are not this shape.
+            return (f"possessive generic open target "
+                    f"{target!r} has no identity; not "
+                    "acting on a guess")
         if action in ("open", "click") and not _form_exact and (
                 target in _PRONOUN_TARGETS
                 or target in _CONTENTLESS
@@ -893,7 +964,21 @@ def _polluted_step_reason(goal: str, steps,
                     r"majhe|tyacha|ticha|his|her|your)\s+"
                     r"(?:file|folder|document|page|app|"
                     r"application|website|photo|video)",
-                    target)):
+                    target)
+                # Bare possessive target (prod8-b): the
+                # grammar strips the generic noun, so
+                # "open my/your/our/their app" opened an
+                # app named "my"/"your" and "mera/
+                # tumhara/aapka app kholo" opened "mera".
+                # A possessive alone names no identity;
+                # a named surface ("my chrome", "mera
+                # chrome") keeps its name as target.
+                or target in (
+                    "my", "your", "our", "their", "his",
+                    "her", "mera", "meri", "mere", "majha",
+                    "majhi", "majhe", "tumhara", "tumhari",
+                    "aapka", "aapki", "tumcha", "tumchi",
+                    "tyacha", "ticha")):
             return (f"ambiguous {action} target {target!r} "
                     "has no identity; not acting on a guess")
         if action == "open" and target.startswith(
@@ -941,15 +1026,20 @@ def _polluted_step_reason(goal: str, steps,
         # browser than the one the goal named is the wrong
         # surface (profile/logins differ); decline whole.
         # The last explicit mention wins (corrections).
-        if action == "open" and (target in (
-                "chrome", "brave", "firefox", "edge")
+        # Launch-target aliases are the same browser
+        # (suite44-fix-a): a plan opening msedge IS opening
+        # Edge, so it satisfies an Edge goal and violates a
+        # Chrome one; the bare-name check saw neither.
+        _target_browser = _BROWSER_ALIASES.get(target)
+        if action == "open" and (_target_browser
                 or target.startswith(
                     ("http://", "https://", "www."))):
             _named = re.findall(
                 r"\b(?:open|launch|kholo|ughad|ughda|use|in|"
                 r"mein|madhe|actually|instead)\s+"
-                r"(?:the\s+)?(?:google\s+)?"
-                r"(chrome|brave|firefox|edge)\b"
+                r"(?:the\s+)?(?:google\s+|microsoft\s+)?"
+                r"(chrome|brave|firefox|edge)"
+                r"(?:\s+browser)?\b"
                 r"|\b(chrome|brave|firefox|edge)\s+"
                 r"(?:kholo|ughad|ughda|open|launch|madhe|"
                 r"madhye|mein|me)\b",
@@ -964,7 +1054,9 @@ def _polluted_step_reason(goal: str, steps,
             _negated = {
                 a or b for a, b in re.findall(
                     r"\b(?:not|no|nahi|nahin|nako)\s+"
-                    r"(?:the\s+)?(chrome|brave|firefox|edge)\b"
+                    r"(?:the\s+)?(?:google\s+|microsoft\s+)?"
+                    r"(chrome|brave|firefox|edge)"
+                    r"(?:\s+browser)?\b"
                     r"|\b(chrome|brave|firefox|edge)\s+"
                     r"(?:nako|nahi|nahin)\b", goal_text)}
             _named = [n for n in _named if n not in _negated]
@@ -975,10 +1067,9 @@ def _polluted_step_reason(goal: str, steps,
             _allowed = {_named[-1]} if _named and re.search(
                 r"\b(?:actually|instead|no wait|nahi|"
                 r"nahin|nako)\b", goal_text) else set(_named)
-            if target in _negated or (
-                    _named and target in (
-                        "chrome", "brave", "firefox", "edge")
-                    and target not in _allowed):
+            if _target_browser in _negated or (
+                    _named and _target_browser
+                    and _target_browser not in _allowed):
                 return (f"plan opens {target} but the goal "
                         + (f"named {_named[-1]}"
                            if _named else
@@ -996,8 +1087,9 @@ def _polluted_step_reason(goal: str, steps,
                     ("http://", "https://", "www.")) and not any(
                     str(getattr(s, "action", "") or "")
                     == "open"
-                    and str(getattr(s, "target", "") or "")
-                    .strip().lower() in _allowed
+                    and _BROWSER_ALIASES.get(
+                        str(getattr(s, "target", "") or "")
+                        .strip().lower()) in _allowed
                     for s in steps[:_index]):
                 return (f"plan opens a URL without opening "
                         f"{_named[-1]}, the browser the goal "
@@ -1386,9 +1478,13 @@ class GoalPlanner:
             response.text if isinstance(
                 getattr(response, "text", None), str) else "")
         if not steps:
-            return Plan(goal, toggle, [], "none", privacy,
-                        "model returned no usable steps; not acting "
-                        "on a guess", needs_model=True)
+            return Plan(
+                goal, toggle, [], "none", privacy,
+                rationale if rationale.startswith(
+                    "model declined:")
+                else "model returned no usable steps; "
+                     "not acting on a guess",
+                needs_model=True)
         # A model plan that does what the goal prohibits is not a
         # plan to trim and run partially (dropping the send click
         # could still leave a composed draft one click from sent);
@@ -2279,7 +2375,14 @@ class GoalPlanner:
             "read step right after it. If you cannot plan the "
             "whole goal, reply {\"decline\": true, \"reason\": "
             "\"...\"} with no steps instead of a partial plan "
-            "or prose refusal. "
+            "or prose refusal. A goal naming a browser and a "
+            "search/compare topic already has its starting "
+            "point (open that browser, then search), and a "
+            "goal naming a save file (for example notes.md) "
+            "already names the destination: write_file "
+            "target is that filename, no folder clarification "
+            "is needed, so never decline for a missing folder "
+            "or starting point in that shape. "
             "Never include passwords or secrets in steps. "
             "Never invent a URL or domain: if the exact official "
             "site is not known from the goal, memory, or screen, "
@@ -2398,7 +2501,25 @@ class GoalPlanner:
                 and _is_claim(k) for k in data) or \
                 refusal_prose(text[:match.start()] + " "
                               + text[match.end():]):
-            return [], ""
+            # Surface the model's own decline reason
+            # (live prod8-c: two declines named a missing
+            # folder/starting point the goal had in fact
+            # supplied, but the caller reported only "no
+            # usable steps", so the actionable mismatch
+            # was invisible). Bounded + redacted; the plan
+            # still declines whole.
+            _reason = ""
+            for _k, _v in data.items():
+                if isinstance(_k, str) and _canon(_k) in (
+                        "reason", "decline_reason",
+                        "refusal_reason", "message",
+                        "explanation") and \
+                        isinstance(_v, str) and _v.strip():
+                    _reason = redact(
+                        " ".join(_v.split()))[:300]
+                    break
+            return [], (f"model declined: {_reason}"
+                        if _reason else "")
         raw_steps = next(
             (v for k, v in data.items()
              if _canon(k) == "steps"), [])
@@ -3903,93 +4024,22 @@ _TOGGLE_SPOKEN = (r"(wi[\s-]?fi|bluetooth|airplane\s+mode|"
                   r"dnd|notifications?)")
 
 
-def _plan_settings_toggle(clause: str):
-    # Devanagari toggle frames speak the same grammar
-    # (crazy113): canonicalise command tokens here, scoped
-    # to the toggle matcher so file/search text elsewhere
-    # is never rewritten.
-    from friday.conversation.parser import (
-        canonicalise_command_tokens)
-    clause = canonicalise_command_tokens(clause)
-    low = " ".join(clause.lower().split())
-    # Polite prefix (crazy215): "krupaya wifi chalu kara" /
-    # "jara wifi band kar" is the same set-state command.
-    low = re.sub(
-        r"^(?:please|jara|zara|krupaya|kripya)\s+", "", low)
-    want = None
-    name = None
-    m = re.fullmatch(
-        r"(?:turn|switch)\s+(on|off)\s+(?:the\s+)?"
-        + _TOGGLE_SPOKEN, low) or re.fullmatch(
-        r"(?:turn|switch)\s+(?:the\s+)?" + _TOGGLE_SPOKEN
-        + r"\s+(on|off)", low)
-    if m:
-        groups = [g for g in m.groups() if g]
-        want = next(g for g in groups if g in ("on", "off"))
-        name = next(g for g in groups if g not in ("on", "off"))
-    if want is None:
-        # "keep wifi on" is a set-state command; the surface
-        # reads before clicking, so already-on stays no-click.
-        m = re.fullmatch(
-            r"keep\s+(?:the\s+)?" + _TOGGLE_SPOKEN
-            + r"\s+(on|off)", low)
-        if m:
-            name, want = m.group(1), m.group(2)
-    if want is None:
-        m = re.fullmatch(
-            r"(enable|disable)\s+(?:the\s+)?" + _TOGGLE_SPOKEN,
-            low)
-        if m:
-            want = "on" if m.group(1) == "enable" else "off"
-            name = m.group(2)
-    if want is None:
-        # Hindi/Marathi verb-final: "wifi band karo",
-        # "bluetooth chalu kar", "dark mode on karo",
-        # "night light suru kar".
-        m = re.fullmatch(
-            _TOGGLE_SPOKEN
-            # Marathi la frame and trailing na softener
-            # (crazy197): "wifi la band kara" / "wifi on kar
-            # do na" are the same set-state command.
-            # A trailing "mode" names the same toggle
-            # ("do not disturb mode on karo"), never a
-            # different settings concept.
-            + r"(?:\s+mode)?(?:\s+(?:ko|la))?\s+"
-            r"(on|off|bandh?|chalu|suru|shuru|start|"
-            r"enable|disable)"
-            r"(?:\s+(?:karo|kar|kara|kar\s+do|thev|theva|rakho|"
-            r"karun\s+(?:thev|theva|rakho|taka|tak|de)|"
-            r"karaycha\s+ahe|karna(?:\s+hai)?))?"
-            r"(?:\s+(?:na|ना))?", low)
-        if m:
-            name = m.group(1)
-            want = "off" if m.group(2) in (
-                "off", "band", "bandh", "disable") else "on"
-    if want is None:
-        # Round14 mode-value theva (crazy358): naming the
-        # mode itself with keep/set is the radio value.
-        m = re.fullmatch(
-            r"(dark|light)\s+(?:mode|theme)\s+"
-            r"(?:theva|thev|rakho|kara|karo|kar)", low)
-        if m:
-            name = "dark mode"
-            want = "on" if m.group(1) == "dark" else "off"
-    if want is None:
-        # Theme set-state (crazy136): "system theme dark
-        # karo" / "windows theme light karo" is the dark-mode
-        # radio with the value named, not an on/off word.
-        m = re.fullmatch(
-            r"(?:system|windows)\s+theme\s+(dark|light)"
-            r"(?:\s+(?:karo|kara|kar\s+do|theva|rakho))?", low)
-        if m:
-            name = "dark mode"
-            want = "on" if m.group(1) == "dark" else "off"
-    if want is None or name is None:
-        # Unsupported toggle landing (crazy215): hotspot/
-        # vpn/location/battery-saver/clipboard have no
-        # verified toggle spec, so the exact page opens for
-        # the gated operator -- never a fake flip.
-        _unsup215 = {
+_SETTINGS_TOGGLE_TABLES = None
+
+
+def _settings_toggle_tables():
+    """Static settings-toggle tables + giant-alternation
+    patterns, built once (suite44-fix-b profiling: the
+    unsupported-concept dict, the ambiguous set and the
+    1,295-key filter with startswith/endswith per key were
+    rebuilt on every clause, ~0.8ms of the ~5ms planner
+    overhead for a novel goal, three calls per plan).
+    Content is byte-identical to the inline literals it
+    replaces; the tables are never mutated by callers."""
+    global _SETTINGS_TOGGLE_TABLES
+    tables = _SETTINGS_TOGGLE_TABLES
+    if tables is None:
+        unsup = {
             "hotspot": "ms-settings:network-mobilehotspot",
             "vpn": "ms-settings:network-vpn",
             "location": "ms-settings:privacy-location",
@@ -4463,14 +4513,53 @@ def _plan_settings_toggle(clause: str):
             "wifi sense": "ms-settings:network-wifi",
             "workplace account": "ms-settings:workplace",
         }
-        # Round13 neighbour guard (crazy340): alt-tab
-        # kara is the fixed chord lane below, never the
-        # multitasking page; alt-tab badla stays gated.
-        if low in ("alt tab kara", "alt tab karo",
-                   "alt tab kar do", "alt tab kar"):
-            return None
-        _um215 = re.fullmatch(
-            r"(" + _alt_for(tuple(_unsup215),
+        amb = {
+            "search", "phone", "tablet", "face", "hello",
+            "delivery",
+            # Quiet-hours absence (crazy358): the feature
+            # does not exist; never land its page as if
+            # enabling it were gated work.
+            "quiet hours",
+            # Bare action/capability/permission identities
+            # keep their own lanes, never a settings page
+            # open dressed as doing it: sleep/hibernate/
+            # shutdown/restart are gated power work,
+            # sign-in is the auth human lane, bare scan is
+            # document-or-defender ambiguous (explicit
+            # defender/full/quick scan concepts still land
+            # their page), email/messaging access is the
+            # JARVIS capability toggle identity (crazy83),
+            # and a bare permission band/allow is gated
+            # operator work with no proven surface
+            # (browser vs Windows), never a page planned
+            # blind.  Compound concepts (sleep timeout,
+            # restart options, sign in options, camera
+            # permission settings kholo) still land
+            # through their own frames.
+            "sleep", "hibernate", "shutdown", "restart",
+            "sign in", "sign-in", "scan",
+            "email access", "messaging access",
+            "camera permission", "camera permissions",
+            "mic permission", "microphone permission",
+            "location permission",
+            "location permissions",
+        }
+        from friday.human.fast_steps import (
+            _SETTINGS_PAGES as pages)
+        keys = [k for k in pages
+                    if k not in amb
+                    # Clipboard clear/voice/level identities
+                    # keep their own lanes (crazy215/251).
+                    and not k.startswith("clipboard")
+                    and k not in ("awaaz", "awaz", "mic")
+                    # Device-permission changes are the
+                    # permission-dialog human lane (browser
+                    # allow/deny identity is unproven here);
+                    # opening a privacy page is not turning
+                    # a permission off.
+                    and not k.endswith(
+                        (" permission", " permissions"))]
+        unsup_pattern = (r"(" + _alt_for(tuple(unsup),
                             spaced=True) + r")\s+"
             r"(?:on|off|bandh?|chalu|suru|enable|disable|"
             r"badla|badlo|badal|pause|pin|"
@@ -4510,7 +4599,124 @@ def _plan_settings_toggle(clause: str):
             r"(?:\s+(?:divas|minute|tas|second|takke))?"
             r"(?:\s+(?:chalu|band))?"
             r"(?:\s+(?:karo|kar|kara|kar\s+do|theva|rakho))?"
-            r"(?:\s+na)?", low)
+            r"(?:\s+na)?")
+        pm_pattern = (r"(" + _alt_for(tuple(keys),
+                            spaced=True) + r")"
+            r"(?:\s+(?:settings|mode))?\s+"
+            r"(?:on|off|bandh?|chalu|suru|shuru|enable|"
+            r"disable|badla|badlo|badal|kara|karo|kar|"
+            r"saaf|rikama|kadha|delete|reset|install|"
+            r"setup|fix|sync|add|pin|pause|visra|scan|"
+            r"download|vadhav|badhao|kami|kam|motha|"
+            r"lahan|ulta|swap|lapva|theva|thev|rakho|"
+            r"taka|banva|automatic|manual|basic|never|"
+            r"always|portrait|landscape|private|public|"
+            r"left|right|center|centre|top|bottom|"
+            r"chrome|edge|firefox|brave|dakhav|dikhao|"
+            r"\d+(?:hz|p|takke|percent|%)?|"
+            r"kadhun\s+(?:taka|tak|de)|kar\s+do)"
+            r"(?:\s+(?:karo|kar|kara|kar\s+do|theva|thev|"
+            r"rakho|taka))?(?:\s+na)?")
+        tables = (unsup, pages, unsup_pattern, pm_pattern)
+        _SETTINGS_TOGGLE_TABLES = tables
+    return tables
+
+
+def _plan_settings_toggle(clause: str):
+    # Devanagari toggle frames speak the same grammar
+    # (crazy113): canonicalise command tokens here, scoped
+    # to the toggle matcher so file/search text elsewhere
+    # is never rewritten.
+    from friday.conversation.parser import (
+        canonicalise_command_tokens)
+    clause = canonicalise_command_tokens(clause)
+    low = " ".join(clause.lower().split())
+    # Polite prefix (crazy215): "krupaya wifi chalu kara" /
+    # "jara wifi band kar" is the same set-state command.
+    low = re.sub(
+        r"^(?:please|jara|zara|krupaya|kripya)\s+", "", low)
+    want = None
+    name = None
+    m = re.fullmatch(
+        r"(?:turn|switch)\s+(on|off)\s+(?:the\s+)?"
+        + _TOGGLE_SPOKEN, low) or re.fullmatch(
+        r"(?:turn|switch)\s+(?:the\s+)?" + _TOGGLE_SPOKEN
+        + r"\s+(on|off)", low)
+    if m:
+        groups = [g for g in m.groups() if g]
+        want = next(g for g in groups if g in ("on", "off"))
+        name = next(g for g in groups if g not in ("on", "off"))
+    if want is None:
+        # "keep wifi on" is a set-state command; the surface
+        # reads before clicking, so already-on stays no-click.
+        m = re.fullmatch(
+            r"keep\s+(?:the\s+)?" + _TOGGLE_SPOKEN
+            + r"\s+(on|off)", low)
+        if m:
+            name, want = m.group(1), m.group(2)
+    if want is None:
+        m = re.fullmatch(
+            r"(enable|disable)\s+(?:the\s+)?" + _TOGGLE_SPOKEN,
+            low)
+        if m:
+            want = "on" if m.group(1) == "enable" else "off"
+            name = m.group(2)
+    if want is None:
+        # Hindi/Marathi verb-final: "wifi band karo",
+        # "bluetooth chalu kar", "dark mode on karo",
+        # "night light suru kar".
+        m = re.fullmatch(
+            _TOGGLE_SPOKEN
+            # Marathi la frame and trailing na softener
+            # (crazy197): "wifi la band kara" / "wifi on kar
+            # do na" are the same set-state command.
+            # A trailing "mode" names the same toggle
+            # ("do not disturb mode on karo"), never a
+            # different settings concept.
+            + r"(?:\s+mode)?(?:\s+(?:ko|la))?\s+"
+            r"(on|off|bandh?|chalu|suru|shuru|start|"
+            r"enable|disable)"
+            r"(?:\s+(?:karo|kar|kara|kar\s+do|thev|theva|rakho|"
+            r"karun\s+(?:thev|theva|rakho|taka|tak|de)|"
+            r"karaycha\s+ahe|karna(?:\s+hai)?))?"
+            r"(?:\s+(?:na|ना))?", low)
+        if m:
+            name = m.group(1)
+            want = "off" if m.group(2) in (
+                "off", "band", "bandh", "disable") else "on"
+    if want is None:
+        # Round14 mode-value theva (crazy358): naming the
+        # mode itself with keep/set is the radio value.
+        m = re.fullmatch(
+            r"(dark|light)\s+(?:mode|theme)\s+"
+            r"(?:theva|thev|rakho|kara|karo|kar)", low)
+        if m:
+            name = "dark mode"
+            want = "on" if m.group(1) == "dark" else "off"
+    if want is None:
+        # Theme set-state (crazy136): "system theme dark
+        # karo" / "windows theme light karo" is the dark-mode
+        # radio with the value named, not an on/off word.
+        m = re.fullmatch(
+            r"(?:system|windows)\s+theme\s+(dark|light)"
+            r"(?:\s+(?:karo|kara|kar\s+do|theva|rakho))?", low)
+        if m:
+            name = "dark mode"
+            want = "on" if m.group(1) == "dark" else "off"
+    if want is None or name is None:
+        # Unsupported toggle landing (crazy215): hotspot/
+        # vpn/location/battery-saver/clipboard have no
+        # verified toggle spec, so the exact page opens for
+        # the gated operator -- never a fake flip.
+        (_unsup215, _pages358, _unsup_pattern,
+         _pm_pattern) = _settings_toggle_tables()
+        # Round13 neighbour guard (crazy340): alt-tab
+        # kara is the fixed chord lane below, never the
+        # multitasking page; alt-tab badla stays gated.
+        if low in ("alt tab kara", "alt tab karo",
+                   "alt tab kar do", "alt tab kar"):
+            return None
+        _um215 = re.fullmatch(_unsup_pattern, low)
         if _um215 and re.fullmatch(
                 # Bare change with no named value ("default
                 # browser badal") has no target identity;
@@ -4539,75 +4745,12 @@ def _plan_settings_toggle(clause: str):
         # restart/phone/face/hello...) are excluded: their
         # compound concepts still land, the bare word keeps
         # its own lane.
-        from friday.human.fast_steps import (
-            _SETTINGS_PAGES as _pages358)
         if low in ("restart kara", "restart karo",
                    "restart kar", "search kara",
                    "search karo", "delivery kara",
                    "delivery karo"):
             return None
-        _amb358 = {
-            "search", "phone", "tablet", "face", "hello",
-            "delivery",
-            # Quiet-hours absence (crazy358): the feature
-            # does not exist; never land its page as if
-            # enabling it were gated work.
-            "quiet hours",
-            # Bare action/capability/permission identities
-            # keep their own lanes, never a settings page
-            # open dressed as doing it: sleep/hibernate/
-            # shutdown/restart are gated power work,
-            # sign-in is the auth human lane, bare scan is
-            # document-or-defender ambiguous (explicit
-            # defender/full/quick scan concepts still land
-            # their page), email/messaging access is the
-            # JARVIS capability toggle identity (crazy83),
-            # and a bare permission band/allow is gated
-            # operator work with no proven surface
-            # (browser vs Windows), never a page planned
-            # blind.  Compound concepts (sleep timeout,
-            # restart options, sign in options, camera
-            # permission settings kholo) still land
-            # through their own frames.
-            "sleep", "hibernate", "shutdown", "restart",
-            "sign in", "sign-in", "scan",
-            "email access", "messaging access",
-            "camera permission", "camera permissions",
-            "mic permission", "microphone permission",
-            "location permission",
-            "location permissions",
-        }
-        _keys358 = [k for k in _pages358
-                    if k not in _amb358
-                    # Clipboard clear/voice/level identities
-                    # keep their own lanes (crazy215/251).
-                    and not k.startswith("clipboard")
-                    and k not in ("awaaz", "awaz", "mic")
-                    # Device-permission changes are the
-                    # permission-dialog human lane (browser
-                    # allow/deny identity is unproven here);
-                    # opening a privacy page is not turning
-                    # a permission off.
-                    and not k.endswith(
-                        (" permission", " permissions"))]
-        _pm358 = re.fullmatch(
-            r"(" + _alt_for(tuple(_keys358),
-                            spaced=True) + r")"
-            r"(?:\s+(?:settings|mode))?\s+"
-            r"(?:on|off|bandh?|chalu|suru|shuru|enable|"
-            r"disable|badla|badlo|badal|kara|karo|kar|"
-            r"saaf|rikama|kadha|delete|reset|install|"
-            r"setup|fix|sync|add|pin|pause|visra|scan|"
-            r"download|vadhav|badhao|kami|kam|motha|"
-            r"lahan|ulta|swap|lapva|theva|thev|rakho|"
-            r"taka|banva|automatic|manual|basic|never|"
-            r"always|portrait|landscape|private|public|"
-            r"left|right|center|centre|top|bottom|"
-            r"chrome|edge|firefox|brave|dakhav|dikhao|"
-            r"\d+(?:hz|p|takke|percent|%)?|"
-            r"kadhun\s+(?:taka|tak|de)|kar\s+do)"
-            r"(?:\s+(?:karo|kar|kara|kar\s+do|theva|thev|"
-            r"rakho|taka))?(?:\s+na)?", low)
+        _pm358 = re.fullmatch(_pm_pattern, low)
         if _pm358 and " ".join(
                 _pm358.group(1).split()).startswith(
                     "clipboard") \
@@ -15176,9 +15319,12 @@ def _plan_clause(text: str, context: str = "", vehicle=None,
                 _steps += [_wait(1.0), RoutineStep(
                     "click", _mr_site.group(2), expect="YouTube")]
             return planned[0], _steps, "site search routine"
-    m = re.match(r"(?:in\s+(brave|chrome|google\s+chrome)\s*,?\s*)?"
-                 r"(?:search|google)(?:\s+for)?\s+(.+)$", clause,
+    m = re.match(r"(?:search|google)\s+in\s+(" +
+                 _BROWSER_NAME_RE + r")\s+for\s+(.+)$", clause,
                  flags=re.IGNORECASE) or re.match(
+        r"(?:in\s+(" + _BROWSER_NAME_RE + r")\s*,?\s*)?"
+        r"(?:search|google)(?:\s+for)?\s+(.+)$", clause,
+        flags=re.IGNORECASE) or re.match(
         r"(.+?)\s+search\s+(?:kara|kar|karo)$", clause,
         flags=re.IGNORECASE) or re.match(
         r"(.+?)\s+google\s+(?:kara|kar|karo)$", clause,
@@ -15198,6 +15344,14 @@ def _plan_clause(text: str, context: str = "", vehicle=None,
             browser, query = m.group(1), _clean_clause(m.group(2))
         else:
             browser, query = None, _clean_clause(m.group(1))
+        if browser and not vehicle:
+            # A browser named on the search clause itself
+            # ("in chrome search for X") is the vehicle for
+            # every navigation below; dropping it planned a
+            # bare search URL for the default browser and
+            # the prod7 guard declined the whole goal
+            # (suite44-fix-a). Brave alone had a GUI lane.
+            vehicle = _browser_vehicle(browser)
         from friday.secrets_text import contains_secret
         from friday.actions.browser_controller import _pii_query
         if contains_secret(query) or _pii_query(query):
@@ -15261,6 +15415,19 @@ def _plan_clause(text: str, context: str = "", vehicle=None,
                        flags=re.IGNORECASE)
         query = re.sub(r"^(?:google|the\s+web|web|internet)\s+"
                        r"for\s+", "", query, flags=re.IGNORECASE)
+        # Trailing browser scope ("search for cats in
+        # chrome") is the vehicle, not query text: the
+        # guard already reads it as the named browser and
+        # declined the bare URL the planner emitted
+        # (suite44-fix-a).
+        _browser_trail = re.match(
+            r"(.+?)\s+(?:in|on|using)\s+(" +
+            _BROWSER_NAME_RE + r")$", query,
+            flags=re.IGNORECASE)
+        if _browser_trail and not vehicle:
+            query = _clean_clause(_browser_trail.group(1))
+            vehicle = _browser_vehicle(
+                _browser_trail.group(2))
         _engine_url = {
             "bing": "https://www.bing.com/search?q=",
             "duckduckgo": "https://duckduckgo.com/html/?q=",
@@ -15458,11 +15625,12 @@ def _plan_clause(text: str, context: str = "", vehicle=None,
                            if _shop == _shop_q.group(1).lower()
                            else _shop_q.group(1))
             _shop_url = _direct259[_shop]
-            return ("browser", [RoutineStep(
-                "open", _shop_url + quote_plus(
-                    _clean_clause(_shop_query)),
-                expect=_shop_query.split()[0])],
-                "shop search routine")
+            planned = _vehicle_url_steps(vehicle, ("browser", [
+                RoutineStep(
+                    "open", _shop_url + quote_plus(
+                        _clean_clause(_shop_query)),
+                    expect=_shop_query.split()[0])]))
+            return planned[0], planned[1], "shop search routine"
         # "search youtube for X" / "search gmail for X" /
         # "search for X on youtube"
         site_q = re.match(r"(youtube|gmail|github|reddit|maps)\s+"
@@ -15495,26 +15663,14 @@ def _plan_clause(text: str, context: str = "", vehicle=None,
             return ("browser", _navigate_steps(
                 vehicle, _engine_url + quote_plus(query),
                 query.split()[0]), "vehicle web search routine")
-        if browser and browser.lower() == "brave" \
-                and not _engine:
-            return ("browser", [
-                RoutineStep("open", "brave", expect="Brave"),
-                _wait(0.8), RoutineStep("key", "ctrl+t"),
-                _wait(0.4), RoutineStep("type", "", text=query),
-                RoutineStep("key", "enter",
-                            expect=query.split()[0]),
-            ], "Brave GUI search routine")
         return ("browser", [RoutineStep(
             "open", _engine_url + quote_plus(query),
             expect=query.split()[0])], "web search routine")
-    m = re.match(r"in\s+(brave|chrome)\s*,?\s*open\s+(.+)$", clause,
+    m = re.match(r"in\s+(" + _BROWSER_NAME_RE +
+                 r")\s*,?\s*open\s+(.+)$", clause,
                  flags=re.IGNORECASE)
     if m:
-        _veh = vehicle or {
-            "app": m.group(1).lower(), "opened": False,
-            "profile_arg": "",
-            "expect": "Brave" if m.group(1).lower() == "brave"
-            else "Chrome"}
+        _veh = vehicle or _browser_vehicle(m.group(1))
         planned = _plan_open_list(
             "open " + m.group(2), preferred_apps=preferred_apps,
             vehicle=_veh)
@@ -15860,11 +16016,16 @@ def _is_negated_clause(clause: str) -> bool:
         low = re.sub(
             r"(?:,\s*\w+\s+nako|\s+submit\s+karu\s+nako"
             r"|\s+\w+\s+nako)\s*$", "", low)
-    if _plan_settings_toggle(_clean_clause(clause)):
-        return False  # "do not disturb ..." toggle name
-    return bool(re.match(
-        r"(?:do\s+not|don\'t|dont|never|mat|nako)\b", low)
-        or re.search(r"\bnako\b", low))
+    if not (re.match(
+            r"(?:do\s+not|don\'t|dont|never|mat|nako)\b", low)
+            or re.search(r"\bnako\b", low)):
+        # No negation marker: not negated whatever the
+        # toggle grammar says, so skip that whole matcher
+        # (suite44-fix-b: it ran twice per novel goal here
+        # alone).  The exemption below only ever flips a
+        # marker-bearing clause ("do not disturb ...").
+        return False
+    return not _plan_settings_toggle(_clean_clause(clause))
 
 
 def _open_one(name: str, preferred_apps=None, vehicle=None):
@@ -16003,12 +16164,9 @@ def _head_context(head: str):
         return "", None
     name = " ".join(m.group(1).lower().split())
     name = re.sub(r"\s+folder$", "", name)
-    if name in ("chrome", "google chrome", "brave"):
-        app = "brave" if name == "brave" else "chrome"
-        return app, {"app": app, "opened": True,
-                     "profile_arg": "",
-                     "expect": "Brave" if app == "brave"
-                     else "Chrome"}
+    _vehicle = _browser_vehicle(name, opened=True)
+    if _vehicle:
+        return _vehicle["app"], _vehicle
     return name, None
 
 
@@ -16450,32 +16608,39 @@ def _plan_goal_clauses(text: str, preferred_apps=None,
     # the vehicle for every navigation that follows, not a
     # clause of its own.  Splitting it as a clause ("In Brave")
     # planned nothing and the whole goal fell to the model lane
-    # and errored pre-cursor (fix87).
+    # and errored pre-cursor (fix87). The comma is optional
+    # when a clause verb follows ("in chrome open wikipedia,
+    # search for monsoon, open the first link"): without it
+    # the vehicle was dropped, the search planned a bare URL
+    # for the default browser, and the prod7 named-browser
+    # guard declined the whole goal (suite44-fix-a). Every
+    # browser the guard names is a vehicle here, not only
+    # chrome/brave; a bare noun after the browser ("in
+    # chrome settings ...", "in edge cases ...") is content,
+    # never a vehicle, so the comma-less shape requires a
+    # clause-starter verb.
     _veh = re.match(
-        r"in\s+(brave|chrome|google\s+chrome)\s*,\s*(.+)$",
+        r"in\s+(" + _BROWSER_NAME_RE + r")"
+        r"(?:\s*,\s*|\s+(?=(?:open|launch|search|google|"
+        r"go\s+to|navigate\s+to|play|click|scroll|press|"
+        r"type|write|close|reload|refresh|switch|bookmark|"
+        r"zoom|find|show|tell)\b))(.+)$",
         text, flags=re.IGNORECASE)
     if _veh:
-        _app = "brave" if "brave" in _veh.group(1).lower() \
-            else "chrome"
-        vehicle = {"app": _app, "opened": False,
-                   "profile_arg": "",
-                   "expect": "Brave" if _app == "brave"
-                   else "Chrome"}
+        vehicle = _browser_vehicle(_veh.group(1))
         text = _veh.group(2).strip()
     # Two-browser search: "search for cats in Chrome and dogs
     # in Brave" is two vehicle searches, never one query.
     _two = re.match(
-        r"(?:search|google)(?:\s+for)?\s+(.+?)\s+in\s+"
-        r"(chrome|brave)\s+and\s+(.+?)\s+in\s+(chrome|brave)$",
+        r"(?:search|google)(?:\s+for)?\s+(.+?)\s+in\s+(" +
+        _BROWSER_NAME_RE + r")\s+and\s+(.+?)\s+in\s+(" +
+        _BROWSER_NAME_RE + r")$",
         text, flags=re.IGNORECASE)
     if _two:
         _steps: List[RoutineStep] = []
         for _q, _b in ((_two.group(1), _two.group(2)),
                        (_two.group(3), _two.group(4))):
-            _veh2 = {"app": _b.lower(), "opened": False,
-                     "profile_arg": "",
-                     "expect": "Brave" if _b.lower() == "brave"
-                     else "Chrome"}
+            _veh2 = _browser_vehicle(_b)
             _steps += _navigate_steps(
                 _veh2,
                 "https://www.google.com/search?q="
@@ -16502,14 +16667,12 @@ def _plan_goal_clauses(text: str, preferred_apps=None,
             planned = _site_steps(app, query)
             if planned:
                 return planned[0], planned[1], "site search routine"
-        if app.lower() in ("brave", "chrome", "google chrome"):
+        _vehicle = _browser_vehicle(app)
+        if _vehicle:
             # A browser search is address-bar navigation in
-            # that vehicle, never ctrl+f find-in-page.
-            _app = "brave" if app.lower() == "brave" else "chrome"
-            _vehicle = {"app": _app, "opened": False,
-                        "profile_arg": "",
-                        "expect": "Brave" if _app == "brave"
-                        else "Chrome"}
+            # that vehicle, never ctrl+f find-in-page
+            # (firefox/edge fell through to ctrl+f before
+            # suite44-fix-a).
             return ("browser", _navigate_steps(
                 _vehicle,
                 "https://www.google.com/search?q="
@@ -16636,20 +16799,19 @@ def _plan_goal_clauses(text: str, preferred_apps=None,
             name = re.sub(r"\.(?:com|in|org|net)$", "", name)
             if name in _SITES or name in (
                     "whatsapp", "instagram", "gmail", "youtube",
-                    "spotify", "notepad", "chrome", "brave"):
+                    "spotify", "notepad") \
+                    or name in _BROWSER_ALIASES:
                 context = name
-            if name in ("chrome", "google chrome", "brave"):
-                _app = "brave" if name == "brave" else "chrome"
-                _prof = re.search(
-                    r"\bprofile\s+(\d{1,3})\b", _clean,
-                    flags=re.IGNORECASE)
-                vehicle = {
-                    "app": _app, "opened": True,
-                    "profile_arg": (
-                        f"--profile-directory=Profile "
-                        f"{int(_prof.group(1))}" if _prof else ""),
-                    "expect": "Brave" if _app == "brave"
-                    else "Chrome"}
+            _prof = re.search(
+                r"\bprofile\s+(\d{1,3})\b", _clean,
+                flags=re.IGNORECASE)
+            _vehicle = _browser_vehicle(
+                name, opened=True,
+                profile_arg=(
+                    f"--profile-directory=Profile "
+                    f"{int(_prof.group(1))}" if _prof else ""))
+            if _vehicle:
+                vehicle = _vehicle
     if steps and steps[-1].action == "wait":
         steps.pop()
     if not steps or len(steps) > 64:

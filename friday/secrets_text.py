@@ -1155,9 +1155,13 @@ def _match_is_benign(m: re.Match) -> bool:
     if _is_redacted_placeholder(val) or \
             _is_redacted_placeholder(_candidate):
         # Already redacted: benign unless a credential-
-        # shaped token trails it in the same frame.
+        # shaped token trails it in the same frame.  A
+        # following flag ("-password [redacted] -out
+        # c.p12") is command grammar, not a trailing
+        # credential (prod8-d).
         _next = _next_token(m.string, m.end())
-        return not (_next and _credential_shaped_token(_next))
+        return not (_next and not _next.startswith("-")
+                    and _credential_shaped_token(_next))
     # "password length: 12": the value token carries the
     # colon that belongs to the metadata noun after it.
     clean = val.lower().strip(",.;:)]}>`#@")
@@ -1846,7 +1850,12 @@ _CLI_COMMAND = re.compile(
     r"helm|redis-cli|sqlcmd|mongosh|mongo|ldapsearch|"
     r"ldapadd|ldapmodify|ldapdelete|ldappasswd|zip|unzip|"
     r"7z|7za|7zr|rar|unrar|keytool|smbclient|aws|gh|"
-    r"vercel|netlify)(?:\.exe)?(?![\w.-])")
+    r"vercel|netlify|plink|putty|psexec|paexec|az|nuget|"
+    r"choco|doctl|mc|rclone|restic|etcdctl|rabbitmqctl|"
+    r"dscl|security|ssh-keygen|schtasks|sqlplus|isql|"
+    r"osql|bcp|cqlsh|influx|ansible-vault|jarsigner|"
+    r"signtool|certutil|npm|yarn|pnpm|mariadb-admin)"
+    r"(?:\.exe)?(?![\w.-])")
 _CLI_TOKEN = re.compile(r"'[^'\n]*'|\"[^\"\n]*\"|[^\s;|&<>]+")
 _CLI_GATE = ("mysql", "mariadb", "htpasswd", "useradd",
              "usermod", "mkpasswd", "net user", "net use",
@@ -1857,28 +1866,20 @@ _CLI_GATE = ("mysql", "mariadb", "htpasswd", "useradd",
              "gh secret", "vercel", "netlify",
              "password-stdin", "with-token", "token-stdin",
              "convertto-securestring", "key content",
-             "combination")
+             "combination", "plink", "putty", "psexec",
+             "paexec", "az ", "nuget", "choco", "doctl",
+             "mc alias", "mc config", "rclone", "restic",
+             "etcdctl", "rabbitmqctl", "dscl",
+             "security add-", "security set-keychain",
+             "ssh-keygen", "schtasks", "sqlplus", "isql",
+             "osql", "bcp", "cqlsh", "influx",
+             "ansible-vault", "jarsigner", "signtool",
+             "certutil", "npm config", "yarn config",
+             "pnpm config", "mariadb-admin",
+             "identified by", "alter user",
+             "create user")
 
 
-def _cli_tokens(text: str, start: int):
-    """(token, start, end) for one command segment, bounded.
-
-    No segment copy (prod7-d): a paste repeating a command
-    word ("zip " x10000) paid an 8k slice copy per match
-    before tokenising; finditer pos/endpos bounds the
-    same window in place."""
-    tokens = []
-    prev_end = start
-    for m in _CLI_TOKEN.finditer(
-            text, start, min(len(text), start + 8192)):
-        gap = text[prev_end:m.start()]
-        if tokens and any(c in gap for c in "\n;|&"):
-            break
-        tokens.append((m.group(0), m.start(), m.end()))
-        prev_end = m.end()
-        if len(tokens) > 64:
-            break
-    return tokens
 
 
 # Per-tool literal a credential statement must contain in
@@ -1889,7 +1890,8 @@ def _cli_tokens(text: str, start: int):
 _CLI_QUICK_GATE = {
     "docker": ("login",), "podman": ("login",),
     "nerdctl": ("login",), "buildah": ("login",),
-    "helm": ("login",), "redis-cli": ("-a", "--pass"),
+    "helm": ("login",),
+    "redis-cli": ("-a", "--pass", "config"),
     "sqlcmd": ("-p",), "mongo": ("-p", "--password"),
     "mongosh": ("-p", "--password"),
     "ldapsearch": ("-w",), "ldapadd": ("-w",),
@@ -1898,10 +1900,32 @@ _CLI_QUICK_GATE = {
     "zip": ("-p",), "unzip": ("-p",),
     "7z": ("-p",), "7za": ("-p",), "7zr": ("-p",),
     "rar": ("-p",), "unrar": ("-p",),
-    "keytool": ("-storepass", "-keypass"),
+    "keytool": ("-storepass", "-keypass",
+                "-srcstorepass", "-deststorepass"),
     "smbclient": ("%",), "aws": ("configure",),
     "gh": ("secret",), "vercel": ("env",),
     "netlify": ("env",),
+    "plink": ("-pw",), "putty": ("-pw",),
+    "psexec": ("-p",), "paexec": ("-p",),
+    "az": ("login",), "nuget": ("setapikey", "apikey",
+                              "api-key"),
+    "choco": ("apikey",), "doctl": ("auth",),
+    "mc": ("alias", "config"), "rclone": ("config",),
+    "restic": ("--password-command",),
+    "etcdctl": ("user",), "rabbitmqctl": ("user",
+                                          "password"),
+    "dscl": ("-passwd", "password"),
+    "security": ("add-", "set-keychain"),
+    "ssh-keygen": ("-p", "-n"),
+    "schtasks": ("/rp",), "sqlplus": ("/",),
+    "isql": ("-p",), "osql": ("-p",), "bcp": ("-p",),
+    "cqlsh": ("-p", "--password"),
+    "influx": ("password",),
+    "ansible-vault": ("encrypt_string",),
+    "jarsigner": ("-storepass", "-keypass"),
+    "signtool": ("/p",), "certutil": ("-p",),
+    "npm": ("config",), "yarn": ("config",),
+    "pnpm": ("config",),
 }
 
 
@@ -1928,6 +1952,8 @@ def _cli_flag_spans(args, sep_flags=(), glued_letters="",
     value, so the prompt forms stay usable."""
     spans = []
     for i, (raw, start, end) in enumerate(args):
+        if not raw.startswith("-"):
+            continue  # every credential flag spelling
         if raw in sep_flags:
             if i + 1 < len(args) \
                     and not args[i + 1][0].startswith("-"):
@@ -1987,7 +2013,71 @@ _CLI_TEXT_PATTERNS = (
      r"(?i)\b(?:(?:safe|locker|vault|door|gate)\s+)?"
      r"combination\s*(?:is|:|=)?\s*"
      r"(?P<val>\d{1,3}(?:[ -]\d{1,3}){1,3})(?![0-9])"),
+    # SQL credential statements (prod8-d): the quoted
+    # value after PASSWORD/IDENTIFIED BY in a user
+    # statement, echoed in a migration/log.
+    (("identified by",),
+     r"(?i)\bidentified\s+by\s+(?:password\s*)?"
+     r"(?P<val>'[^'\n]{3,}'|\"[^\"\n]{3,}\")"),
+    (("alter user", "create user"),
+     r"(?i)\b(?:alter|create)\s+user\b[^;\n]{0,80}?"
+     r"\bpassword\s*(?:\(|=)?\s*"
+     r"(?P<val>'[^'\n]{3,}'|\"[^\"\n]{3,}\")"),
 )
+
+
+def _cli_match_tokens(text: str, matches):
+    """Argument tokens per command match, tokenised once.
+
+    Per-match tokenisation (prod8-d) re-scanned up to 64
+    tokens for every repeated command word, so a paste
+    repeating "docker login -p " paid the token regex
+    ~64x per repetition.  Overlapping command windows
+    merge and tokenise once; each match then slices its
+    own segment (same 64-token / 8192-char / separator
+    bounds applied per match before)."""
+    import bisect
+    result = [None] * len(matches)
+    windows = []
+    for i, m in enumerate(matches):
+        start, end = m.start(), min(len(text),
+                                    m.start() + 8192)
+        if windows and start <= windows[-1][1]:
+            windows[-1][1] = max(windows[-1][1], end)
+            windows[-1][2].append(i)
+        else:
+            windows.append([start, end, [i]])
+    for wstart, wend, idxs in windows:
+        tokens = []
+        breaks = []
+        prev_end = None
+        for tm in _CLI_TOKEN.finditer(text, wstart, wend):
+            if prev_end is not None:
+                gap = text[prev_end:tm.start()]
+                if any(c in gap for c in "\n;|&"):
+                    breaks.append(len(tokens))
+            tokens.append((tm.group(0), tm.start(),
+                           tm.end()))
+            prev_end = tm.end()
+        starts = [t[1] for t in tokens]
+        for i in idxs:
+            m = matches[i]
+            j = bisect.bisect_right(starts, m.start()) - 1
+            if j < 0 or tokens[j][2] <= m.start():
+                j += 1
+                head = (m.group(0), m.start(), m.end())
+                first = j
+            else:
+                head = tokens[j]
+                first = j + 1
+            limit = min(first + 64, len(tokens),
+                        bisect.bisect_left(
+                            starts, m.start() + 8192))
+            k = bisect.bisect_left(breaks, first)
+            if k < len(breaks):
+                limit = min(limit, breaks[k])
+            result[i] = [head] + tokens[first:limit]
+    return result
 
 
 def _cli_credential_spans(text: str):
@@ -2002,7 +2092,7 @@ def _cli_credential_spans(text: str):
                 r"(?<![\w.-])[A-Za-z_][\w.-]*:"
                 r"(?P<val>[^\s'\":;|]{3,})(?=['\"]?\s*\|"
                 r"[^\n]*\bchpasswd\b)",
-                r"\bchpasswd\b[^\n]*?<<<['\"]?"
+                r"\bchpasswd\b[^\n]*?<<<\s*['\"]?"
                 r"[A-Za-z_][\w.-]*:(?P<val>[^\s'\":;|]{3,})"):
             for m in re.finditer(pat, text, re.IGNORECASE):
                 span = _cli_value_span(
@@ -2019,27 +2109,65 @@ def _cli_credential_spans(text: str):
                  m.end("val")))
             if span:
                 spans.append(span)
-    for m in _CLI_COMMAND.finditer(text):
+    matches = list(_CLI_COMMAND.finditer(text))
+    # Quick-gate literal positions indexed once (prod8-d):
+    # a per-match find() over the 8192-char window is
+    # quadratic when the flag never occurs ("zip " x10000
+    # rescanned 8192 chars per match).  Positions per
+    # literal are one linear pass, then a bisect.
+    import bisect as _bisect
+    _lit_positions = {}
+
+    def _quick_ok(quick, start):
+        for lit in quick:
+            positions = _lit_positions.get(lit)
+            if positions is None:
+                positions = []
+                at = low.find(lit)
+                while at >= 0:
+                    positions.append(at)
+                    at = low.find(lit, at + 1)
+                _lit_positions[lit] = positions
+            k = _bisect.bisect_left(positions, start)
+            if k < len(positions) \
+                    and positions[k] < start + 8192:
+                return True
+        return False
+
+    # Quick-gate filter before tokenising: a paste
+    # repeating a flagless command word pays no
+    # tokenisation at all (prod8-d).
+    matches = [m for m in matches
+               if not _CLI_QUICK_GATE.get(
+                   m.group("cmd").lower())
+               or _quick_ok(
+                   _CLI_QUICK_GATE[m.group("cmd").lower()],
+                   m.start())]
+    match_tokens = _cli_match_tokens(text, matches) \
+        if matches else []
+    for m, tokens in zip(matches, match_tokens):
         cmd = m.group("cmd").lower()
-        quick = _CLI_QUICK_GATE.get(cmd)
-        if quick and not any(
-                low.find(lit, m.start(),
-                         m.start() + 8192) >= 0
-                for lit in quick):
-            continue
-        tokens = _cli_tokens(text, m.start())
         if len(tokens) < 2:
             continue
         args = tokens[1:]
         if cmd in ("mysql", "mariadb", "mysqldump",
                    "mariadb-dump", "mysqladmin", "mysqlcheck",
-                   "mysqlimport", "mysqlshow", "mysqlslap"):
-            for raw, start, end in args:
+                   "mysqlimport", "mysqlshow", "mysqlslap",
+                   "mariadb-admin"):
+            for i, (raw, start, end) in enumerate(args):
                 # Glued -p<value> only: bare -p prompts, -P
                 # is the port, --password prompts too.
                 if re.fullmatch(r"-p[^\s'\"]{3,}", raw):
                     span = _cli_value_span(
                         (raw[2:], start + 2, end))
+                    if span:
+                        spans.append(span)
+                # mysqladmin ... password <new-value>
+                # states it positionally (prod8-d).
+                if cmd in ("mysqladmin", "mariadb-admin") \
+                        and raw.lower() == "password" \
+                        and i + 1 < len(args):
+                    span = _cli_value_span(args[i + 1])
                     if span:
                         spans.append(span)
         elif cmd == "net":
@@ -2102,7 +2230,8 @@ def _cli_credential_spans(text: str):
                 # env:/file:/fd: source forms state none
                 # (prod7-d).
                 for i, (raw, start, end) in enumerate(args):
-                    if raw in ("-passin", "-passout", "-pass") \
+                    if raw in ("-passin", "-passout", "-pass",
+                               "-password") \
                             and i + 1 < len(args):
                         value, vstart, vend = args[i + 1]
                         if value.lower().startswith("pass:"):
@@ -2146,8 +2275,7 @@ def _cli_credential_spans(text: str):
             # Registry login -p <value>; the
             # --password-stdin form states none here (the
             # echoed pipe value is judged above).
-            words = [t[0].lower() for t in args]
-            if "login" in words:
+            if any(t[0].lower() == "login" for t in args):
                 spans.extend(_cli_flag_spans(
                     args, sep_flags=("-p", "--password"),
                     glued_letters="p",
@@ -2158,6 +2286,16 @@ def _cli_credential_spans(text: str):
                 args, sep_flags=("-a", "--pass"),
                 glued_letters="a",
                 equals_flags=("--pass",)))
+            # CONFIG SET requirepass/masterauth <value>
+            # states the new password positionally.
+            words = [t[0].lower() for t in args]
+            for i in range(len(words) - 3):
+                if words[i:i + 2] == ["config", "set"] \
+                        and words[i + 2] in (
+                            "requirepass", "masterauth"):
+                    span = _cli_value_span(args[i + 3])
+                    if span:
+                        spans.append(span)
         elif cmd == "sqlcmd":
             spans.extend(_cli_flag_spans(
                 args, sep_flags=("-P",), glued_letters="P"))
@@ -2180,11 +2318,14 @@ def _cli_credential_spans(text: str):
             # Glued -p<value> only: bare -p prompts.
             spans.extend(_cli_flag_spans(
                 args, glued_letters="p"))
-        elif cmd == "keytool":
+        elif cmd in ("keytool", "jarsigner"):
+            _pass_flags = (
+                "-storepass", "-keypass", "-srcstorepass",
+                "-deststorepass", "-srckeypass",
+                "-destkeypass")
             spans.extend(_cli_flag_spans(
-                args,
-                sep_flags=("-storepass", "-keypass"),
-                equals_flags=("-storepass", "-keypass")))
+                args, sep_flags=_pass_flags,
+                equals_flags=_pass_flags))
         elif cmd == "smbclient":
             # -U user%<value> / --user=user%<value>.
             for i, (raw, start, end) in enumerate(args):
@@ -2205,7 +2346,7 @@ def _cli_credential_spans(text: str):
             # "aws configure set <credential-key> <value>"
             # is a positional assignment; region/output
             # settings state no credential.
-            words = [t[0].lower() for t in args]
+            words = [t[0].lower() for t in args[:8]]
             if words[:2] == ["configure", "set"] \
                     and len(args) >= 4:
                 key = words[2].rsplit(".", 1)[-1]
@@ -2217,14 +2358,14 @@ def _cli_credential_spans(text: str):
                     if span:
                         spans.append(span)
         elif cmd == "gh":
-            words = [t[0].lower() for t in args]
+            words = [t[0].lower() for t in args[:8]]
             if words[:2] == ["secret", "set"]:
                 spans.extend(_cli_flag_spans(
                     args, sep_flags=("-b", "--body"),
                     glued_letters="b",
                     equals_flags=("--body",)))
         elif cmd == "vercel":
-            words = [t[0].lower() for t in args]
+            words = [t[0].lower() for t in args[:8]]
             if words[:2] == ["env", "add"]:
                 positionals = [t for t in args[2:]
                                if not t[0].startswith("-")]
@@ -2233,7 +2374,7 @@ def _cli_credential_spans(text: str):
                     if span:
                         spans.append(span)
         elif cmd == "netlify":
-            words = [t[0].lower() for t in args]
+            words = [t[0].lower() for t in args[:8]]
             rest = None
             if words[:1] == ["env:set"]:
                 rest = args[1:]
@@ -2245,6 +2386,255 @@ def _cli_credential_spans(text: str):
                 if len(positionals) >= 2 \
                         and "=" not in positionals[0][0]:
                     span = _cli_value_span(positionals[1])
+                    if span:
+                        spans.append(span)
+        elif cmd in ("plink", "putty"):
+            # -pw <value> (PuTTY/plink password flag).
+            for i, (raw, start, end) in enumerate(args):
+                if raw == "-pw" and i + 1 < len(args) \
+                        and not args[i + 1][0].startswith("-"):
+                    span = _cli_value_span(args[i + 1])
+                    if span:
+                        spans.append(span)
+                elif raw.startswith("-pw") and len(raw) > 3:
+                    span = _cli_value_span(
+                        (raw[3:], start + 3, end))
+                    if span:
+                        spans.append(span)
+        elif cmd in ("psexec", "paexec"):
+            spans.extend(_cli_flag_spans(
+                args, sep_flags=("-p",), glued_letters="p"))
+        elif cmd == "az":
+            if any(t[0].lower() == "login" for t in args):
+                spans.extend(_cli_flag_spans(
+                    args, sep_flags=("-p", "--password"),
+                    glued_letters="p",
+                    equals_flags=("--password",)))
+        elif cmd in ("nuget", "choco"):
+            words = [t[0].lower() for t in args[:8]]
+            if cmd == "nuget" and words[:1] == ["setapikey"]:
+                positionals = [t for t in args[1:]
+                               if not t[0].startswith("-")]
+                if positionals:
+                    span = _cli_value_span(positionals[0])
+                    if span:
+                        spans.append(span)
+            for i, (raw, start, end) in enumerate(args):
+                low_raw = raw.lower()
+                if low_raw in ("-apikey", "--api-key",
+                               "-api-key", "--apikey",
+                               "-k", "--key") \
+                        and i + 1 < len(args):
+                    span = _cli_value_span(args[i + 1])
+                    if span:
+                        spans.append(span)
+                elif "=" in raw and low_raw.split(
+                        "=", 1)[0] in (
+                            "-apikey", "--api-key",
+                            "-api-key", "--apikey",
+                            "--key"):
+                    head = raw.split("=", 1)[0]
+                    span = _cli_value_span(
+                        (raw[len(head) + 1:],
+                         start + len(head) + 1, end))
+                    if span:
+                        spans.append(span)
+        elif cmd == "doctl":
+            words = [t[0].lower() for t in args[:8]]
+            if words[:2] == ["auth", "init"]:
+                spans.extend(_cli_flag_spans(
+                    args, sep_flags=("-t", "--access-token"),
+                    glued_letters="t",
+                    equals_flags=("--access-token",)))
+        elif cmd == "mc":
+            # mc alias set <alias> <url> <access> <secret>
+            # (and the older config host add spelling):
+            # the fourth positional is the secret key.
+            words = [t[0].lower() for t in args[:8]]
+            rest = None
+            if words[:2] == ["alias", "set"]:
+                rest = args[2:]
+            elif words[:3] == ["config", "host", "add"]:
+                rest = args[3:]
+            if rest:
+                positionals = [t for t in rest
+                               if not t[0].startswith("-")]
+                if len(positionals) >= 4:
+                    span = _cli_value_span(positionals[3])
+                    if span:
+                        spans.append(span)
+        elif cmd == "rclone":
+            # rclone config create/update <name> <type>
+            # key value ...: secret-named keys state
+            # their value as the next token.
+            words = [t[0].lower() for t in args[:8]]
+            if words[:1] == ["config"]:
+                secret_keys = {
+                    "secret_access_key", "password", "pass",
+                    "token", "client_secret", "access_token",
+                    "refresh_token", "api_key", "apikey",
+                    "key", "secret", "auth_token"}
+                for i, (raw, start, end) in enumerate(args):
+                    if raw.lower() in secret_keys \
+                            and i + 1 < len(args):
+                        span = _cli_value_span(args[i + 1])
+                        if span:
+                            spans.append(span)
+        elif cmd == "restic":
+            # --password-command 'echo <value>': the
+            # echoed word inside the command is the
+            # password; a file/env source states none.
+            for i, (raw, start, end) in enumerate(args):
+                value = None
+                if raw == "--password-command" \
+                        and i + 1 < len(args):
+                    value = args[i + 1]
+                elif raw.startswith("--password-command="):
+                    value = (raw.split("=", 1)[1],
+                             start + len(
+                                 "--password-command="), end)
+                if value:
+                    inner = re.search(
+                        r"\b(?:echo|printf)\s+(?:-\w+\s+)?"
+                        r"(?P<val>'[^'\n]{3,}'|"
+                        r"\"[^\"\n]{3,}\"|[^\s'\"]{3,})",
+                        value[0])
+                    if inner:
+                        span = _cli_value_span((
+                            inner.group("val"),
+                            value[1] + inner.start("val"),
+                            value[1] + inner.end("val")))
+                        if span:
+                            spans.append(span)
+        elif cmd == "etcdctl":
+            words = [t[0].lower() for t in args[:8]]
+            if words[:2] == ["user", "add"]:
+                for raw, start, end in args[2:]:
+                    if ":" in raw and not raw.startswith("-"):
+                        head, _, tail = raw.partition(":")
+                        span = _cli_value_span(
+                            (tail, start + len(head) + 1,
+                             end))
+                        if span:
+                            spans.append(span)
+                        break
+                spans.extend(_cli_flag_spans(
+                    args, sep_flags=("--password",),
+                    equals_flags=("--password",)))
+        elif cmd == "rabbitmqctl":
+            words = [t[0].lower() for t in args[:8]]
+            if words[:1] in (["add_user"],
+                             ["change_password"]):
+                positionals = [t for t in args[1:]
+                               if not t[0].startswith("-")]
+                if len(positionals) >= 2:
+                    span = _cli_value_span(positionals[1])
+                    if span:
+                        spans.append(span)
+        elif cmd == "dscl":
+            # dscl . -passwd <path> <value>; -create
+            # <path> Password <value>.
+            for i, (raw, start, end) in enumerate(args):
+                if raw == "-passwd" \
+                        and i + 2 < len(args):
+                    span = _cli_value_span(args[i + 2])
+                    if span:
+                        spans.append(span)
+                elif raw == "Password" \
+                        and i + 1 < len(args):
+                    span = _cli_value_span(args[i + 1])
+                    if span:
+                        spans.append(span)
+        elif cmd == "security":
+            words = [t[0].lower() for t in args[:8]]
+            if words[:1] in (["add-generic-password"],
+                             ["add-internet-password"]):
+                spans.extend(_cli_flag_spans(
+                    args, sep_flags=("-w",),
+                    glued_letters="w"))
+            elif words[:1] == ["set-keychain-password"]:
+                spans.extend(_cli_flag_spans(
+                    args, sep_flags=("-p",),
+                    glued_letters="p"))
+        elif cmd == "ssh-keygen":
+            # -P old / -N new passphrase.
+            spans.extend(_cli_flag_spans(
+                args, sep_flags=("-P", "-N"),
+                glued_letters="PN"))
+        elif cmd == "schtasks":
+            for i, (raw, start, end) in enumerate(args):
+                if raw.lower() == "/rp" \
+                        and i + 1 < len(args):
+                    span = _cli_value_span(args[i + 1])
+                    if span:
+                        spans.append(span)
+                elif raw.lower().startswith("/rp:"):
+                    span = _cli_value_span(
+                        (raw[4:], start + 4, end))
+                    if span:
+                        spans.append(span)
+        elif cmd == "sqlplus":
+            # sqlplus user/<value>@db (or user/<value>).
+            for raw, start, end in args:
+                if raw.startswith("-") or "/" not in raw:
+                    continue
+                head, _, tail = raw.partition("/")
+                if not head or not tail:
+                    continue
+                value = tail.split("@", 1)[0]
+                span = _cli_value_span(
+                    (value, start + len(head) + 1,
+                     start + len(head) + 1 + len(value)))
+                if span:
+                    spans.append(span)
+                break
+        elif cmd in ("isql", "osql", "bcp"):
+            spans.extend(_cli_flag_spans(
+                args, sep_flags=("-P",), glued_letters="P"))
+        elif cmd == "cqlsh":
+            spans.extend(_cli_flag_spans(
+                args, sep_flags=("-p", "--password"),
+                glued_letters="p",
+                equals_flags=("--password",)))
+        elif cmd == "influx":
+            spans.extend(_cli_flag_spans(
+                args,
+                sep_flags=("-password", "--password"),
+                equals_flags=("-password", "--password")))
+        elif cmd == "ansible-vault":
+            words = [t[0].lower() for t in args[:8]]
+            if words[:1] == ["encrypt_string"]:
+                positionals = [t for t in args[1:]
+                               if not t[0].startswith("-")]
+                if positionals:
+                    span = _cli_value_span(positionals[0])
+                    if span:
+                        spans.append(span)
+        elif cmd == "signtool":
+            for i, (raw, start, end) in enumerate(args):
+                if raw.lower() == "/p" \
+                        and i + 1 < len(args):
+                    span = _cli_value_span(args[i + 1])
+                    if span:
+                        spans.append(span)
+                elif raw.lower().startswith("/p:"):
+                    span = _cli_value_span(
+                        (raw[3:], start + 3, end))
+                    if span:
+                        spans.append(span)
+        elif cmd == "certutil":
+            spans.extend(_cli_flag_spans(
+                args, sep_flags=("-p",), glued_letters="p"))
+        elif cmd in ("npm", "yarn", "pnpm"):
+            # config set <secret-named key> <value>
+            words = [t[0].lower() for t in args[:8]]
+            if words[:2] == ["config", "set"] \
+                    and len(args) >= 4:
+                key = words[2]
+                if any(word in key for word in (
+                        "token", "password", "secret",
+                        "auth", "apikey", "api-key")):
+                    span = _cli_value_span(args[3])
                     if span:
                         spans.append(span)
     return spans
@@ -3564,15 +3954,14 @@ _ID_SHAPES = [
     re.compile(r"\b(?:bank\s+account|account|a/c|acct)\b"
                r"(?:\s*(?:no\.?|number|num|#|:|-))?\s*"
                r"(?:\d[\s-]?){6,18}\b", re.IGNORECASE),
-    # UPI handle: known PSP suffixes, or any handle beside a
-    # UPI/VPA label (unseen PSPs still caught by the label).
-    re.compile(r"[\w.\-]{2,}@(?:ok\w+|paytm|ybl|ibl|axl|upi|"
-               r"apl|fbl|jio|freecharge|airtel|axisbank|"
-               r"hdfcbank|icici|sbi|kotak|yesbank|idfcbank|"
-               r"indus|boi|cbin|cnrb|mahb|psb|uco|unionbank|"
-               r"barodampay|gpay|phonepe)\b", re.IGNORECASE),
+    # UPI handle beside a UPI/VPA label (unseen PSPs still
+    # caught by the label); the bare known-PSP shape is
+    # _upi_handle_spans below, not a regex (prod8-d).
+    # Bounded runs: an unbounded local part partitions
+    # quadratically on a long word-char paste.
     re.compile(r"\b(?:upi|vpa)\b[^@]{0,24}?"
-               r"[\w.\-]{2,}@[\w.\-]{2,}\b", re.IGNORECASE),
+               r"[\w.\-]{2,64}@[\w.\-]{2,64}\b",
+               re.IGNORECASE),
     # IBAN / SSN, labelled (bare shapes collide with
     # ordinary product/order codes too often to mask).
     re.compile(r"\biban\b(?:[^A-Za-z0-9]{0,8}|"
@@ -3588,7 +3977,7 @@ _ID_SHAPES = [
 # IBAN/account number, leaving its tail groups visible and
 # the labelled shape unable to match what remained.
 _ID_SHAPES = [_ID_SHAPES[i] for i in
-              (1, 4, 5, 6, 7, 9, 10, 11, 0, 2, 3, 8)]
+              (1, 4, 5, 6, 7, 8, 9, 10, 0, 2, 3)]
 # Labelled phone / Devanagari account shapes (crazy249):
 # a mobile number beside its label, grouped 5-5 or whole,
 # and a Marathi/Hindi account-number label + digit run are
@@ -3651,7 +4040,6 @@ _ID_GATES = [
     (("<digits4>",),),                          # aadhaar grouped
     (("<digits4>",),),                          # PAN
     (("0",),),                                  # IFSC
-    (("@",),),                                  # UPI handle
     (("mobile", "phone", "cell"),),             # phone label
     (("मोबाइल", "मोबाईल", "फोन"),),        # Devanagari phone
     (("खाता", "खाते"),),                    # Devanagari account
@@ -3700,6 +4088,44 @@ def _iban_spans(text: str):
             for c in rearranged)
         if int(numeric) % 97 == 1:
             spans.append((m.start(), m.end()))
+    return spans
+
+
+# Bare UPI handle (prod8-d): the regex form
+# "[\w.\-]{2,}@(?:ok\w+|paytm|...)" is quadratic on a
+# long word-char run before an "@" whose suffix is not a
+# PSP ("aaa...a@example.com", a URL password): every
+# start position re-expands to the "@" and backtracks,
+# ~3.5s at 20k chars in contains_secret and ~15s in
+# redact at 50k, on memory/log/installer paths.  Anchor
+# on the "@" instead: walk back over the local-part run
+# (each character walked once -- the walk stops at the
+# previous "@" or separator) and match the PSP suffix
+# forward.  Same spans the regex produced.
+_UPI_SUFFIX = re.compile(
+    r"(?:ok\w+|paytm|ybl|ibl|axl|upi|apl|fbl|jio|"
+    r"freecharge|airtel|axisbank|hdfcbank|icici|sbi|"
+    r"kotak|yesbank|idfcbank|indus|boi|cbin|cnrb|mahb|"
+    r"psb|uco|unionbank|barodampay|gpay|phonepe)\b",
+    re.IGNORECASE)
+
+
+def _upi_handle_spans(text: str):
+    spans = []
+    pos = text.find("@")
+    while pos >= 0:
+        start = pos
+        while start > 0:
+            ch = text[start - 1]
+            if ch in "._-" or ch == "_" or ch.isalnum():
+                start -= 1
+            else:
+                break
+        if pos - start >= 2:
+            m = _UPI_SUFFIX.match(text, pos + 1)
+            if m:
+                spans.append((start, m.end()))
+        pos = text.find("@", pos + 1)
     return spans
 
 
@@ -3755,12 +4181,14 @@ def contains_sensitive_id(text: Any) -> bool:
     s = str(text or "")
     if not _id_shape_possible(s):
         return False
-    if _iban_spans(s) or _id_any_search(s):
+    if _iban_spans(s) or _upi_handle_spans(s) \
+            or _id_any_search(s):
         return True
     if _unicode_suspect(s):
         normalised = _normalised_for_scan(s)
         if normalised != s:
-            return _id_any_search(normalised)
+            return bool(_upi_handle_spans(normalised)) \
+                or _id_any_search(normalised)
     return False
 
 
@@ -4143,6 +4571,8 @@ def _redact_raw(text: Any, *,
     # can mask only its middle groups (prod6-d).
     if _id_shape_possible(s):
         s = _mask_spans(s, _iban_spans(s))
+        # Bare UPI handle whole, @-anchored (prod8-d).
+        s = _mask_spans(s, _upi_handle_spans(s))
     # ID shapes before bare shapes: the card digit-run
     # masked the grouped tail of a spaced IBAN first,
     # leaving its country/check prefix visible and the

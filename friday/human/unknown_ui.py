@@ -25,6 +25,7 @@ from __future__ import annotations
 import json
 import math
 import re
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -226,6 +227,11 @@ class UnknownUiHook:
         self._spent: dict = {}   # per-process budget keys, capped
         self._cache_cap = 512
         self._spent_cap = 1024
+        self._lock = threading.RLock()
+        self._cache_signature = None
+        self._quarantine_failed = False
+        self.last_load_error = ""
+        self.last_save_error = ""
         self._load()
 
     def _now(self) -> float:
@@ -236,58 +242,141 @@ class UnknownUiHook:
         return now if math.isfinite(now) and now > 0 else time.time()
 
     # -- cache ------------------------------------------------------
+    # Cross-process (prod8-a): owner + degraded second instance
+    # each build a hook on the same profile cache file. Saves
+    # merge the on-disk cache under the interprocess lock
+    # (newer learned_at wins per key) and write atomically, so
+    # a stale instance neither erases the other's learned
+    # screens nor tears the file mid-write; a corrupt cache is
+    # quarantine-copied before any save may replace it.
+    def _cache_sig(self):
+        try:
+            st = self._cache_path.stat()
+        except OSError:
+            return None
+        return (st.st_ino, st.st_mtime_ns, st.st_size)
+
+    def _parse_cache(self):
+        """(entries, dropped) from disk; raises on corrupt
+        shape. Missing file is an empty cache."""
+        if not self._cache_path.exists():
+            return {}, False
+        from friday.bounded_io import read_text_capped
+        data = json.loads(read_text_capped(
+            self._cache_path, 1048576))
+        if not isinstance(data, dict):
+            raise TypeError("cache is not a dict")
+        entries: dict = {}
+        dropped = len(data) > 4096
+        for key, row in list(data.items())[:4096]:
+            if not isinstance(row, dict):
+                dropped = True
+                continue
+            try:
+                learned_at = float(row.get("learned_at", 0))
+            except (TypeError, ValueError, OverflowError):
+                dropped = True
+                continue
+            now = self._now()
+            if not math.isfinite(learned_at) \
+                    or learned_at > now \
+                    or now - learned_at > self._ttl:
+                continue  # expired/future: not corruption
+            if not isinstance(row.get("candidate", ""), str) \
+                    or not isinstance(
+                        row.get("suggestion", ""), str):
+                dropped = True
+                continue  # corrupt label shape proves nothing
+            if _SENSITIVE.search(row.get("candidate", "")) \
+                    or _SENSITIVE.search(
+                        row.get("suggestion", "")):
+                dropped = True
+                continue  # poisoned cache never replays secrets
+            if len(str(key)) > 512 or len(str(
+                    row.get("candidate", ""))) > 256 or len(str(
+                    row.get("suggestion", ""))) > 256:
+                dropped = True
+                continue  # truncated identity is a different
+                # label/key; skip rather than replay a prefix
+            raw_sources = row.get("sources") or ()
+            if isinstance(raw_sources, str):
+                raw_sources = (raw_sources,)
+            elif not isinstance(raw_sources, (list, tuple)):
+                raw_sources = ()
+            entries[str(key)] = _CacheEntry(
+                candidate=str(row.get("candidate", "")),
+                suggestion=str(row.get("suggestion", "")),
+                sources=tuple(
+                    cleaned for cleaned in (
+                        _clean_source(x)
+                        for x in raw_sources[:16])
+                    if cleaned),
+                learned_at=learned_at)
+        return entries, dropped
+
+    def _quarantine_copy(self) -> bool:
+        """Preserve the original bytes beside the cache.
+        False: a save must not overwrite the only copy."""
+        try:
+            import uuid as _uuid
+            dest = self._cache_path.with_name(
+                f"{self._cache_path.name}.corrupt-"
+                f"{int(time.time())}-{_uuid.uuid4().hex[:8]}")
+            from friday.bounded_io import read_bytes_capped
+            data = read_bytes_capped(
+                self._cache_path, 16777216)
+            from friday.atomic_io import write_text_atomic
+            write_text_atomic(dest, data.decode(
+                "utf-8", "surrogateescape"), mode=0o600)
+            return True
+        except Exception:  # noqa: BLE001
+            return False
+
     def _load(self) -> None:
         if not self._cache_path:
             return
         try:
-            from friday.bounded_io import read_text_capped
-            data = json.loads(read_text_capped(
-                self._cache_path, 1048576))
-            if not isinstance(data, dict):
-                raise TypeError("cache is not a dict")
-            for key, row in list(data.items())[:4096]:
-                if not isinstance(row, dict):
-                    continue
-                try:
-                    learned_at = float(row.get("learned_at", 0))
-                except (TypeError, ValueError, OverflowError):
-                    continue
-                now = self._now()
-                if not math.isfinite(learned_at) \
-                        or learned_at > now \
-                        or now - learned_at > self._ttl:
-                    continue
-                if not isinstance(row.get("candidate", ""), str) \
-                        or not isinstance(
-                            row.get("suggestion", ""), str):
-                    continue  # corrupt label shape proves nothing
-                if _SENSITIVE.search(row.get("candidate", "")) \
-                        or _SENSITIVE.search(
-                            row.get("suggestion", "")):
-                    continue  # poisoned cache never replays secrets
-                if len(str(key)) > 512 or len(str(
-                        row.get("candidate", ""))) > 256 or len(str(
-                        row.get("suggestion", ""))) > 256:
-                    continue  # truncated identity is a different
-                    # label/key; skip rather than replay a prefix
-                raw_sources = row.get("sources") or ()
-                if isinstance(raw_sources, str):
-                    raw_sources = (raw_sources,)
-                elif not isinstance(raw_sources, (list, tuple)):
-                    raw_sources = ()
-                self._cache[str(key)] = _CacheEntry(
-                    candidate=str(row.get("candidate", "")),
-                    suggestion=str(row.get("suggestion", "")),
-                    sources=tuple(
-                        cleaned for cleaned in (
-                            _clean_source(x)
-                            for x in raw_sources[:16])
-                        if cleaned),
-                    learned_at=learned_at)
-            self._trim_cache()
+            entries, dropped = self._parse_cache()
         except Exception as exc:
             self._cache = {}
             self.last_load_error = type(exc).__name__
+            if self._cache_path.exists() \
+                    and not self._quarantine_copy():
+                self._quarantine_failed = True
+            self._cache_signature = self._cache_sig()
+            return
+        self._cache = entries
+        self._trim_cache()
+        if dropped and not self._quarantine_copy():
+            self._quarantine_failed = True
+        self._cache_signature = self._cache_sig()
+
+    def _refresh_locked(self) -> None:
+        """Merge the other instance's learned entries into
+        memory; caller holds _lock (+ interprocess lock for
+        save cycles). Newer learned_at wins per key."""
+        if not self._cache_path:
+            return
+        if self._cache_sig() == self._cache_signature:
+            return
+        try:
+            entries, dropped = self._parse_cache()
+        except Exception as exc:  # noqa: BLE001
+            self.last_load_error = type(exc).__name__
+            if self._cache_path.exists() \
+                    and not self._quarantine_copy():
+                self._quarantine_failed = True
+            self._cache_signature = self._cache_sig()
+            return
+        for key, entry in entries.items():
+            current = self._cache.get(key)
+            if current is None or entry.learned_at \
+                    >= current.learned_at:
+                self._cache[key] = entry
+        self._trim_cache()
+        if dropped and not self._quarantine_copy():
+            self._quarantine_failed = True
+        self._cache_signature = self._cache_sig()
 
     def _trim_cache(self) -> None:
         """Cap the cache (memory + persisted file) at the most
@@ -305,20 +394,38 @@ class UnknownUiHook:
                 del self._cache[oldest]
 
     def _save(self) -> None:
+        """Merge + atomic persist; caller holds _lock."""
         if not self._cache_path:
             return
+        if self._quarantine_failed:
+            self.last_save_error = "QuarantineFailed"
+            return
         try:
-            self._cache_path.parent.mkdir(parents=True,
-                                          exist_ok=True)
-            self._cache_path.write_text(json.dumps({
-                k: {"candidate": v.candidate,
-                    "suggestion": v.suggestion,
-                    "sources": list(v.sources),
-                    "learned_at": v.learned_at}
-                for k, v in self._cache.items()}),
-                encoding="utf-8")
+            from friday.atomic_io import (
+                interprocess_lock, write_text_atomic)
+            with interprocess_lock(self._cache_path):
+                self._refresh_locked()
+                if self._quarantine_failed:
+                    self.last_save_error = "QuarantineFailed"
+                    return
+                now = self._now()
+                self._cache = {
+                    k: v for k, v in self._cache.items()
+                    if now - v.learned_at <= self._ttl}
+                self._trim_cache()
+                write_text_atomic(
+                    self._cache_path, json.dumps({
+                        k: {"candidate": v.candidate,
+                            "suggestion": v.suggestion,
+                            "sources": list(v.sources),
+                            "learned_at": v.learned_at}
+                        for k, v in self._cache.items()}),
+                    mode=0o600)
+                self._cache_signature = self._cache_sig()
+                self.last_save_error = ""
         except Exception as exc:
             self.last_save_error = type(exc).__name__
+
 
     # -- research ---------------------------------------------------
     def _research(self, query: str):
@@ -416,42 +523,47 @@ class UnknownUiHook:
                 r"|हटवा|मिटाएँ|मिटाओ|पाठवा|भेजें|खरेदी|खरीदें",
                 label))
 
-        entry = self._cache.get(key)
-        if entry and isinstance(entry.learned_at, (int, float)) \
-                and not isinstance(entry.learned_at, bool) \
-                and math.isfinite(float(entry.learned_at)) \
-                and 0 <= self._now() - entry.learned_at <= self._ttl \
-                and isinstance(entry.candidate, str) \
-                and len(entry.candidate) <= 256 \
-                and isinstance(entry.suggestion, str) \
-                and len(entry.suggestion) <= 256 \
-                and not _SENSITIVE.search(entry.candidate) \
-                and not _SENSITIVE.search(entry.suggestion):
-            cand = labels.get(_norm(entry.candidate), "")
-            if cand and _unsafe_candidate(cand):
-                # A cache learned before the scope judgement
-                # (or poisoned) never replays the wider action.
-                cand, entry_suggestion = "", cand
-            else:
-                entry_suggestion = entry.suggestion
-            _sources = entry.sources if isinstance(
-                entry.sources, (list, tuple)) else ()
-            return UnknownUiResult(
-                researched=True, candidate=cand,
-                suggestion="" if cand else entry_suggestion,
-                sources=tuple(
-                    cleaned for cleaned in (
-                        _clean_source(x) for x in _sources[:16])
-                    if cleaned),
-                from_cache=True,
-                note="unknown-UI cache hit")
-        if key in self._spent:
-            return UnknownUiResult(
-                note="unknown-UI research budget spent for this "
-                     "screen; asking instead of re-searching")
-        self._spent[key] = None
-        while len(self._spent) > self._spent_cap:
-            self._spent.pop(next(iter(self._spent)))
+        with self._lock:
+            # A screen the other instance learned since
+            # boot is a cache hit here too, not a second
+            # research round (prod8-a).
+            self._refresh_locked()
+            entry = self._cache.get(key)
+            if entry and isinstance(entry.learned_at, (int, float)) \
+                    and not isinstance(entry.learned_at, bool) \
+                    and math.isfinite(float(entry.learned_at)) \
+                    and 0 <= self._now() - entry.learned_at <= self._ttl \
+                    and isinstance(entry.candidate, str) \
+                    and len(entry.candidate) <= 256 \
+                    and isinstance(entry.suggestion, str) \
+                    and len(entry.suggestion) <= 256 \
+                    and not _SENSITIVE.search(entry.candidate) \
+                    and not _SENSITIVE.search(entry.suggestion):
+                cand = labels.get(_norm(entry.candidate), "")
+                if cand and _unsafe_candidate(cand):
+                    # A cache learned before the scope judgement
+                    # (or poisoned) never replays the wider action.
+                    cand, entry_suggestion = "", cand
+                else:
+                    entry_suggestion = entry.suggestion
+                _sources = entry.sources if isinstance(
+                    entry.sources, (list, tuple)) else ()
+                return UnknownUiResult(
+                    researched=True, candidate=cand,
+                    suggestion="" if cand else entry_suggestion,
+                    sources=tuple(
+                        cleaned for cleaned in (
+                            _clean_source(x) for x in _sources[:16])
+                        if cleaned),
+                    from_cache=True,
+                    note="unknown-UI cache hit")
+            if key in self._spent:
+                return UnknownUiResult(
+                    note="unknown-UI research budget spent for this "
+                         "screen; asking instead of re-searching")
+            self._spent[key] = None
+            while len(self._spent) > self._spent_cap:
+                self._spent.pop(next(iter(self._spent)))
         query = build_query(app, action, target)
         try:
             researched = self._research(query)
@@ -539,11 +651,13 @@ class UnknownUiHook:
             # this target: a suggestion to ask about, never
             # a candidate to click.
             suggestion = _on_screen[0]
-        self._cache[key] = _CacheEntry(
-            candidate=candidate, suggestion=suggestion,
-            sources=tuple(sources or ()), learned_at=self._now())
-        self._trim_cache()
-        self._save()
+        with self._lock:
+            self._cache[key] = _CacheEntry(
+                candidate=candidate, suggestion=suggestion,
+                sources=tuple(sources or ()),
+                learned_at=self._now())
+            self._trim_cache()
+            self._save()
         return UnknownUiResult(
             researched=True, candidate=candidate,
             suggestion="" if candidate else suggestion,

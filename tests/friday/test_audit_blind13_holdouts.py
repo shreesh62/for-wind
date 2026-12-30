@@ -300,13 +300,13 @@ _LEGIT_REMAINDER = {
     ('friday/hardening/core.py', 'Exception', True, False): 2,
     ('friday/hardening/core.py', 'OSError', False, True): 3,
     ('friday/hardening/import_health.py', 'Exception', True, False): 1,
-    ('friday/human/desktop_awareness.py', 'Exception', True, False): 4,
+    ('friday/human/desktop_awareness.py', 'Exception', True, False): 5,  # prod8-a cleanup-ledger refresh/quarantine
     ('friday/human/desktop_routines.py', 'Exception', True, False): 6,
     ('friday/human/executor.py', 'Exception', True, False): 2,
     ('friday/human/file_mutation.py', 'OSError', False, True): 2,
     ('friday/human/lanes.py', 'Exception', True, False): 3,
     ('friday/human/perception.py', 'Exception', True, False): 2,
-    ('friday/human/unknown_ui.py', 'Exception', True, False): 1,
+    ('friday/human/unknown_ui.py', 'Exception', True, False): 2,  # prod8-a refresh/quarantine typed last_load_error
     ('friday/human/vision_loop.py', 'Exception', True, False): 1,
     ('friday/human/vision_loop.py', 'FileNotFoundError', False, True): 1,
     ('friday/kernel/execution.py', 'Exception', True, False): 6,
@@ -408,6 +408,7 @@ _LEGIT_REMAINDER = {
     # toast.py entry retired residuals-C: governor reads
     # consolidated into one typed handler, backend
     # failure names its exception type.
+    ('friday/toast.py', 'Exception', True, True): 1,  # prod8-a deferred_count wedged-lock read fallback
     ('friday/terminal/runner.py', 'Exception', True, False): 1,
     ('friday/verdict.py', 'Exception', True, False): 2,
     ('friday/verification/evidence.py', 'Exception', True, False): 3,
