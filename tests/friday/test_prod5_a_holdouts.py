@@ -341,7 +341,18 @@ def test_second_instance_promotes_and_concurrent_cli(tmp_path):
     finally:
         for proc, _port in [(owner, owner_port)] + waiters:
             if proc.poll() is None:
-                proc.terminate()
+                if os.name == "nt":
+                    # TerminateProcess kills only the leader;
+                    # children it spawned survive holding
+                    # profile DBs (router.db WinError 32 at
+                    # tmp teardown, run49).  Kill the tree
+                    # while the leader is still alive to be
+                    # identified by taskkill /T.
+                    from friday.process_kill import (
+                        hard_kill_tree)
+                    hard_kill_tree(proc, timeout=30)
+                else:
+                    proc.terminate()
                 try:
                     proc.wait(timeout=30)
                 except subprocess.TimeoutExpired:

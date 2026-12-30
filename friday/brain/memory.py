@@ -26,6 +26,16 @@ import uuid
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
+from friday.re_gate import GatedRe as _GatedRe
+
+# Shared compiled-pattern cache + long-text gates (see
+# friday/re_gate.py), same as parser/desktop/secrets:
+# plain re.* thrashes the stdlib 512-entry cache across
+# the panel command lanes' combined pattern inventory,
+# and recall re-checks every candidate row per command
+# (run49-fix-c).
+re = _GatedRe(re)  # type: ignore[assignment]
+
 KINDS = ("event", "fact", "preference")
 from friday.secrets_text import contains_secret as _contains_secret
 from friday.secrets_text import redact as _redact_text
@@ -128,6 +138,22 @@ def _row_text(value) -> str:
     return value if isinstance(value, str) else ""
 
 
+# _safe_row_text strip classes, compiled once instead of
+# through the stdlib cache per candidate row.
+_ROW_FLATTEN_RE = re.compile(
+    r"[\x00-\x1f\x7f-\x9f\u00a0\u1680"
+    r"\u2000-\u200a\u2028\u2029\u202f\u205f"
+    r"\u3000]")
+_ROW_INVISIBLE_RE = re.compile(
+    r"[\u00ad\u034f\u061c\u115f\u1160\u17b4"
+    r"\u17b5\u180e\u200b-\u200f\u202a-\u202e"
+    r"\u2060-\u206f\u3164\ufe00-\ufe0f\ufeff"
+    r"\uffa0\ufff9-\ufffc"
+    r"\U000e0000-\U000e007f"
+    r"\U000e0100-\U000e01ef]")
+_ROW_NONPRINTABLE_RE = re.compile(r"[^\x20-\x7e]")
+
+
 def _safe_row_text(value, cap: int = 5000) -> str:
     """Legacy/corrupt rows on the way out: bounded and
     secret-redacted, whatever was stored before the guards.
@@ -154,19 +180,18 @@ def _safe_row_text(value, cap: int = 5000) -> str:
     if not isinstance(value, str):
         return ""
     try:
-        cleaned = re.sub(
-            r"[\x00-\x1f\x7f-\x9f\u00a0\u1680"
-            r"\u2000-\u200a\u2028\u2029\u202f\u205f"
-            r"\u3000]", " ",
-            value[:20000])
-        cleaned = re.sub(
-            r"[\u00ad\u034f\u061c\u115f\u1160\u17b4"
-            r"\u17b5\u180e\u200b-\u200f\u202a-\u202e"
-            r"\u2060-\u206f\u3164\ufe00-\ufe0f\ufeff"
-            r"\uffa0\ufff9-\ufffc"
-            r"\U000e0000-\U000e007f"
-            r"\U000e0100-\U000e01ef]", "",
-            cleaned)
+        bounded = value[:20000]
+        if bounded.isascii() and not \
+                _ROW_NONPRINTABLE_RE.search(bounded):
+            # Both strip classes are non-printable /
+            # non-ASCII only, so on printable ASCII they
+            # are exact no-ops; recall pays them per
+            # candidate row per command (run49-fix-c).
+            # The secret redaction below still runs.
+            cleaned = bounded
+        else:
+            cleaned = _ROW_FLATTEN_RE.sub(" ", bounded)
+            cleaned = _ROW_INVISIBLE_RE.sub("", cleaned)
         # Owner-facing memory read: credentials/PII still
         # mask, but a code word the user asked JARVIS to
         # remember is recallable by its owner (log/prompt/
@@ -1276,24 +1301,33 @@ class ProfileMemory:
             # list/export (crazy152) and oversized legacy
             # rows leave bounded at the fact cap, never as
             # a multi-KB blob in recall.
-            items = [{"kind": kind,
-                     "id": _safe_row_id(r["id"], 256),
-                     "text": _safe_row_text(
-                         r["text"], MAX_FACT_CHARS),
-                     "ts": _safe_ts(r["ts"]),
-                     "source": _safe_row_text(r["source"], 256)}
-                    for r in rows
-                    if isinstance(r["text"], str)
-                    and _safe_row_text(
-                        r["text"], MAX_FACT_CHARS).strip()
-                    and _meta_plausible(
-                        r["id"], r["source"],
-                        r["norm"] if kind == "fact"
-                        else r["meta"])
-                    and _row_plausible(
-                        r["ts"],
-                        r["confidence"]
-                        if kind == "fact" else None)]
+            # Safe text computed once per row: the list
+            # comprehension form redacted every candidate
+            # twice (filter + item), and recall lists up
+            # to 1000 rows per command (run49-fix-c).
+            items = []
+            for r in rows:
+                if not isinstance(r["text"], str):
+                    continue
+                safe_text = _safe_row_text(
+                    r["text"], MAX_FACT_CHARS)
+                if not safe_text.strip() \
+                        or not _meta_plausible(
+                            r["id"], r["source"],
+                            r["norm"] if kind == "fact"
+                            else r["meta"]) \
+                        or not _row_plausible(
+                            r["ts"],
+                            r["confidence"]
+                            if kind == "fact" else None):
+                    continue
+                items.append({
+                    "kind": kind,
+                    "id": _safe_row_id(r["id"], 256),
+                    "text": safe_text,
+                    "ts": _safe_ts(r["ts"]),
+                    "source": _safe_row_text(
+                        r["source"], 256)})
             if kind == "fact":
                 items = self._newest_relation_only(items)
             return items
@@ -1337,9 +1371,11 @@ class ProfileMemory:
             row = self._conn.execute(
                 f"SELECT id, ts, text, source{_conf} FROM {table}"
                 " WHERE id=?", (ref,)).fetchone()
-            if row is None or not isinstance(row["text"], str) \
-                    or not _safe_row_text(
-                        row["text"], MAX_FACT_CHARS).strip() \
+            if row is None or not isinstance(row["text"], str):
+                return None
+            safe_text = _safe_row_text(
+                row["text"], MAX_FACT_CHARS)
+            if not safe_text.strip() \
                     or not _meta_plausible(
                         row["id"], row["source"],
                         row["norm"] if kind == "fact"
@@ -1351,8 +1387,7 @@ class ProfileMemory:
                 return None
             return {"kind": kind,
                     "id": _safe_row_id(row["id"], 256),
-                    "text": _safe_row_text(
-                        row["text"], MAX_FACT_CHARS),
+                    "text": safe_text,
                     "ts": _safe_ts(row["ts"]),
                     "source": _safe_row_text(row["source"], 256)}
 

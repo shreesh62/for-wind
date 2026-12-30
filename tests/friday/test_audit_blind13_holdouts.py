@@ -230,7 +230,7 @@ _LEGIT_REMAINDER = {
     ('friday/api/server.py', 'Exception', True, True): 1,
     ('friday/api/singular.py', 'Exception', True, False): 2,
     ('friday/api/singular.py', 'Exception', True, True): 1,
-    ('friday/atomic_io.py', 'OSError', False, True): 2,
+    ('friday/atomic_io.py', 'OSError', False, True): 6,  # prod6 lock + run49-c cached-fd stale/close fail-closed
     ('friday/benchmarks/capability/domains.py', 'Exception', True, False): 1,
     ('friday/benchmarks/capability/ratchet.py', 'Exception', True, False): 1,
     ('friday/benchmarks/capability/scoring.py', 'Exception', True, False): 1,
@@ -247,7 +247,7 @@ _LEGIT_REMAINDER = {
     ('friday/brain/planner.py', 'Exception', True, False): 1,
     ('friday/brain/providers.py', 'Exception', True, False): 3,
     ('friday/brain/providers.py', 'TypeError', False, True): 1,
-    ('friday/brain/scheduler.py', 'Exception', True, False): 4,
+    ('friday/brain/scheduler.py', 'Exception', True, False): 5,  # prod6 superseded lease release, logged
     ('friday/bounded_subprocess.py', 'subprocess.TimeoutExpired', False, True): 1,
     ('friday/bridge.py', 'Exception', True, False): 15,
     ('friday/browser_unknown.py', 'Exception', True, False): 3,

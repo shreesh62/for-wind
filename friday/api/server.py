@@ -699,8 +699,14 @@ def start_server(host: str = None, port: int = None):
     try:
         app = create_app()
     except OSError as exc:
+        # No strerror (bare OSError, message-only OSError):
+        # the fallback diagnostic is the typed, redacted,
+        # bounded exc_note, never the raw message alone --
+        # a bare exception stringifies to "" (which layer
+        # failed is erased) and a message-only one can carry
+        # secrets/paths into the wrapped error's text.
         wrapped = _BootStorageError(
-            exc.errno, exc.strerror or str(exc),
+            exc.errno, exc.strerror or exc_note(exc),
             exc.filename)
         wrapped.original = exc
         raise wrapped from exc

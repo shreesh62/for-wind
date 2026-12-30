@@ -343,11 +343,80 @@ def preferred_apps_from_settings(settings) -> Dict[str, str]:
     return result
 
 
+# Bounded memo for the desktop matcher (run49-fix-c):
+# the matcher is a pure function of (text, preferred
+# apps, chrome directory) -- no clock, no surface, no
+# profile state beyond those arguments -- but one panel
+# command runs it up to twice (panel lane + operator
+# lane) at ~1000 anchored regexes a time, and everyday
+# commands repeat verbatim ("open notepad").  Same
+# contract as the parser memo: secret-shaped text is
+# never cached, callers get a deep copy so mutating a
+# plan's args/steps cannot poison the next command, and
+# the cache is bounded FIFO so it cannot grow or retain
+# caller text without limit.
+_MATCH_MEMO: Dict[tuple, Optional[DesktopPlan]] = {}
+_MATCH_MEMO_MAX = 256
+import threading as _match_memo_threading
+_MATCH_MEMO_LOCK = _match_memo_threading.Lock()
+
+
+def _match_memo_key(text, preferred_apps,
+                    primary_chrome_directory):
+    if not isinstance(text, str) or not text \
+            or len(text) > 600:
+        return None
+    if preferred_apps is None:
+        pref_key = None
+    elif isinstance(preferred_apps, str):
+        pref_key = ("str", preferred_apps)
+    elif isinstance(preferred_apps, dict) and all(
+            isinstance(k, str) and isinstance(v, str)
+            for k, v in preferred_apps.items()):
+        pref_key = ("dict",
+                    tuple(sorted(preferred_apps.items())))
+    else:
+        return None
+    if not isinstance(primary_chrome_directory, str):
+        primary_chrome_directory = ""
+    from friday.secrets_text import contains_secret
+    if contains_secret(text):
+        return None
+    return (text, pref_key, primary_chrome_directory)
+
+
 def match_desktop_command(text: str,
                           preferred_apps=None,
                           primary_chrome_directory: str = ""
                           ) -> Optional[DesktopPlan]:
     """Match a basic desktop/media/app/file command, or None."""
+    key = _match_memo_key(text, preferred_apps,
+                          primary_chrome_directory)
+    if key is None:
+        return _match_desktop_command_uncached(
+            text, preferred_apps=preferred_apps,
+            primary_chrome_directory=primary_chrome_directory)
+    import copy as _copy
+    with _MATCH_MEMO_LOCK:
+        if key in _MATCH_MEMO:
+            hit = _MATCH_MEMO[key]
+            return _copy.deepcopy(hit) \
+                if hit is not None else None
+    result = _match_desktop_command_uncached(
+        text, preferred_apps=preferred_apps,
+        primary_chrome_directory=primary_chrome_directory)
+    with _MATCH_MEMO_LOCK:
+        if len(_MATCH_MEMO) >= _MATCH_MEMO_MAX:
+            _MATCH_MEMO.pop(next(iter(_MATCH_MEMO)), None)
+        _MATCH_MEMO[key] = _copy.deepcopy(result) \
+            if result is not None else None
+    return result
+
+
+def _match_desktop_command_uncached(
+        text: str, preferred_apps=None,
+        primary_chrome_directory: str = ""
+        ) -> Optional[DesktopPlan]:
     if not isinstance(text, str) or len(text) > 2000:
         # Oversized input is not a desktop command; anchored
         # regexes over it are a backtracking/memory risk.
@@ -8401,6 +8470,113 @@ _SETTINGS_PAGES = {
     "workgroup": "ms-settings:about",
 }
 
+# Precomputed once (run49-fix-c): _match_settings_page runs
+# at the top of every desktop match, and rebuilding the
+# sorted 1295-name alternation (~20KB) plus five f-string
+# patterns around it -- then hashing each ~20KB string for
+# the compiled-pattern cache -- cost ~0.1ms on every
+# command, settings-shaped or not.  The patterns below are
+# byte-identical to the ones the function built inline;
+# only when they are built changed.
+_SETTINGS_PAGES_ALT = "|".join(
+    sorted(_SETTINGS_PAGES, key=len, reverse=True))
+_SETTINGS_OPEN = (
+    r"(?:kholo|khola|khol\s+do|ughda|ughad|"
+    r"open\s+karo|open\s+kara|open|dakhva|dikhao|"
+    r"dikha\s+do|dakhav|"
+    r"ughadun\s+(?:dakhva|dakhav|dikhao)|"
+    r"ughdun\s+(?:dakhva|dakhav|dikhao)|"
+    r"dakhavun\s+(?:dya|do|de)|"
+    # Round10 frames (crazy269).
+    r"dakhavshil\s+ka|"
+    # Round11 frames (crazy304): dakhavna show
+    # verb is the same page-open.
+    r"dakhavna|"
+    # Round12 frames (crazy322).
+    r"(?:ughadshil|kholshil)\s+ka|"
+    r"open\s+karun\s+(?:dakhva|dakhav|dikhao)|"
+    r"kholke\s+(?:dikhao|dakhva|dakhav)|"
+    r"khol\s+(?:dakhva|dakhav|dikhao))"
+    # Round11 softener tail (crazy304): kholo
+    # zara/jara lands the same exact page.
+    r"(?:\s+(?:na|zara|jara))?")
+# Every pattern in this tuple contains the literal
+# "setting", so a command without it cannot match any of
+# them and the 1295-alternative scans are skipped whole.
+_SETTINGS_PAGE_RES = tuple(re.compile(p) for p in (
+    rf"^settings\s+(?:kholo|khol\s+do|ughda|ughad|"
+    rf"open\s+karo)\s+"
+    rf"(?P<p>{_SETTINGS_PAGES_ALT})\s+(?:wali|wala|page)$",
+    # Round7 frames (crazy215): ki-setting singular,
+    # dakhva/dikhao show verbs, jara/mala prefixes and
+    # the settings-madhe-ja go-to frame land the page.
+    rf"^(?:please\s+|jara\s+|zara\s+|mala\s+|"
+    rf"mujhe\s+|krupaya\s+|kripya\s+)?"
+    rf"(?P<p>{_SETTINGS_PAGES_ALT})\s+"
+    rf"(?:chi\s+|che\s+|cha\s+|chya\s+|ki\s+|ke\s+|ka\s+|"
+    rf"wali\s+|wala\s+)?"
+    rf"(?:settings?\s+{_SETTINGS_OPEN}|"
+    rf"settings\s+(?:pahije|pahijet)|"
+    rf"settings\s+madhe\s+jayche\s+ahe|"
+    rf"settings\s+ughdayche\s+ahet)$",
+    rf"^(?P<p>{_SETTINGS_PAGES_ALT})\s+settings\s+"
+    # Round10 go-to (crazy269).
+    rf"(?:(?:madhe|paryant)\s+gheun\s+(?:ja|jao)|"
+    # Round11 go-to (crazy304): par-le-jao,
+    # me-le-chalo and madhe-gheun-chal land it.
+    rf"(?:par|pe)\s+le\s+(?:jao|ja|chalo)|"
+    rf"(?:me|mein|madhe)\s+le\s+(?:chalo|jao)|"
+    rf"madhe\s+gheun\s+chal|"
+    # Round12 go-to (crazy322): var/kade gheun ja.
+    rf"(?:var|kade)\s+gheun\s+(?:ja|jao)|"
+    rf"(?:madhe|me|mein|var|par|pe|la|kade)\s+"
+    rf"(?:ja|jao|jaa))$",
+    rf"^settings\s+(?:mein|me|madhe|in)\s+"
+    rf"(?P<p>{_SETTINGS_PAGES_ALT})\s+{_SETTINGS_OPEN}$",
+    rf"^(?:open|show)\s+(?:the\s+)?"
+    rf"(?P<p>{_SETTINGS_PAGES_ALT})\s+"
+    rf"settings(?:\s+page)?$",
+))
+# Bare page nouns need no "settings" word; these two run
+# on every command exactly as before.
+_SETTINGS_BARE_RES = tuple(re.compile(p) for p in (
+    # Bare page noun: "wifi ughda" / "display kholo"
+    # is that Settings page, never a fake app named
+    # wifi/display (crazy76). Only unambiguous nouns:
+    # bare "notifications" is the Win+N panel and
+    # bare "camera" is the Camera app, so those need
+    # the word "settings" to land on a page.
+    r"^(?P<p>wifi|wi-fi|bluetooth|display|sound|"
+    r"privacy|network|installed\s+apps|lock\s+screen|"
+    r"themes|taskbar|backup|recovery|activation|"
+    r"printer|printers|mouse|keyboard|touchpad|"
+    r"default\s+apps|startup\s+apps|app\s+permissions|"
+    r"windows\s+security|power\s+and\s+sleep|"
+    r"privacy\s+and\s+security|apps\s+and\s+features|"
+    r"printers\s+and\s+scanners|"
+    # Round6 category pairs (crazy197) likewise.
+    r"network\s+and\s+internet|"
+    r"bluetooth\s+and\s+devices|"
+    r"display\s+and\s+brightness|"
+    r"sound\s+and\s+volume|"
+    r"notifications\s+and\s+actions|"
+    r"startup\s+programs|power\s+mode|"
+    # Round7 category pairs (crazy215) likewise.
+    r"time\s+and\s+language|"
+    r"language\s+and\s+region|"
+    r"region\s+and\s+language|"
+    r"update\s+and\s+security|"
+    r"email\s+and\s+accounts|"
+    r"family\s+and\s+other\s+users|"
+    r"pen\s+and\s+windows\s+ink|"
+    rf"troubleshoot|accounts|storage|battery)\s+"
+    rf"{_SETTINGS_OPEN}$",
+    r"^(?:open|show)\s+(?:the\s+)?"
+    r"(?P<p>wifi|wi-fi|bluetooth|display|sound|"
+    r"privacy|network|installed\s+apps|lock\s+screen|"
+    r"themes|taskbar|backup|recovery)$",
+))
+
 
 def _match_settings_page(raw: str, low: str) -> Optional[DesktopPlan]:
     """ "settings kholo bluetooth wali" / "bluetooth settings
@@ -8419,100 +8595,21 @@ def _match_settings_page(raw: str, low: str) -> Optional[DesktopPlan]:
                          expect="Settings")],
             {"app": "settings", "page": "home",
              "url": "ms-settings:"})
-    pages = "|".join(sorted(_SETTINGS_PAGES, key=len,
-                            reverse=True))
-    _open = (r"(?:kholo|khola|khol\s+do|ughda|ughad|"
-             r"open\s+karo|open\s+kara|open|dakhva|dikhao|"
-             r"dikha\s+do|dakhav|"
-             r"ughadun\s+(?:dakhva|dakhav|dikhao)|"
-             r"ughdun\s+(?:dakhva|dakhav|dikhao)|"
-             r"dakhavun\s+(?:dya|do|de)|"
-             # Round10 frames (crazy269).
-             r"dakhavshil\s+ka|"
-             # Round11 frames (crazy304): dakhavna show
-             # verb is the same page-open.
-             r"dakhavna|"
-             # Round12 frames (crazy322).
-             r"(?:ughadshil|kholshil)\s+ka|"
-             r"open\s+karun\s+(?:dakhva|dakhav|dikhao)|"
-             r"kholke\s+(?:dikhao|dakhva|dakhav)|"
-             r"khol\s+(?:dakhva|dakhav|dikhao))"
-             # Round11 softener tail (crazy304): kholo
-             # zara/jara lands the same exact page.
-             r"(?:\s+(?:na|zara|jara))?")
-    m = re.match(
-        rf"^settings\s+(?:kholo|khol\s+do|ughda|ughad|"
-        rf"open\s+karo)\s+"
-        rf"(?P<p>{pages})\s+(?:wali|wala|page)$", low) or \
-        re.match(
-            # Round7 frames (crazy215): ki-setting singular,
-            # dakhva/dikhao show verbs, jara/mala prefixes and
-            # the settings-madhe-ja go-to frame land the page.
-            rf"^(?:please\s+|jara\s+|zara\s+|mala\s+|"
-            rf"mujhe\s+|krupaya\s+|kripya\s+)?"
-            rf"(?P<p>{pages})\s+"
-            rf"(?:chi\s+|che\s+|cha\s+|chya\s+|ki\s+|ke\s+|ka\s+|"
-            rf"wali\s+|wala\s+)?"
-            rf"(?:settings?\s+{_open}|"
-            rf"settings\s+(?:pahije|pahijet)|"
-            rf"settings\s+madhe\s+jayche\s+ahe|"
-            rf"settings\s+ughdayche\s+ahet)$", low) or \
-        re.match(
-            rf"^(?P<p>{pages})\s+settings\s+"
-            # Round10 go-to (crazy269).
-            rf"(?:(?:madhe|paryant)\s+gheun\s+(?:ja|jao)|"
-            # Round11 go-to (crazy304): par-le-jao,
-            # me-le-chalo and madhe-gheun-chal land it.
-            rf"(?:par|pe)\s+le\s+(?:jao|ja|chalo)|"
-            rf"(?:me|mein|madhe)\s+le\s+(?:chalo|jao)|"
-            rf"madhe\s+gheun\s+chal|"
-            # Round12 go-to (crazy322): var/kade gheun ja.
-            rf"(?:var|kade)\s+gheun\s+(?:ja|jao)|"
-            rf"(?:madhe|me|mein|var|par|pe|la|kade)\s+"
-            rf"(?:ja|jao|jaa))$", low) or \
-        re.match(
-            rf"^settings\s+(?:mein|me|madhe|in)\s+"
-            rf"(?P<p>{pages})\s+{_open}$", low) or \
-        re.match(
-            rf"^(?:open|show)\s+(?:the\s+)?(?P<p>{pages})\s+"
-            rf"settings(?:\s+page)?$", low) or \
-        re.match(
-            # Bare page noun: "wifi ughda" / "display kholo"
-            # is that Settings page, never a fake app named
-            # wifi/display (crazy76). Only unambiguous nouns:
-            # bare "notifications" is the Win+N panel and
-            # bare "camera" is the Camera app, so those need
-            # the word "settings" to land on a page.
-            r"^(?P<p>wifi|wi-fi|bluetooth|display|sound|"
-            r"privacy|network|installed\s+apps|lock\s+screen|"
-            r"themes|taskbar|backup|recovery|activation|"
-            r"printer|printers|mouse|keyboard|touchpad|"
-            r"default\s+apps|startup\s+apps|app\s+permissions|"
-            r"windows\s+security|power\s+and\s+sleep|"
-            r"privacy\s+and\s+security|apps\s+and\s+features|"
-            r"printers\s+and\s+scanners|"
-            # Round6 category pairs (crazy197) likewise.
-            r"network\s+and\s+internet|"
-            r"bluetooth\s+and\s+devices|"
-            r"display\s+and\s+brightness|"
-            r"sound\s+and\s+volume|"
-            r"notifications\s+and\s+actions|"
-            r"startup\s+programs|power\s+mode|"
-            # Round7 category pairs (crazy215) likewise.
-            r"time\s+and\s+language|"
-            r"language\s+and\s+region|"
-            r"region\s+and\s+language|"
-            r"update\s+and\s+security|"
-            r"email\s+and\s+accounts|"
-            r"family\s+and\s+other\s+users|"
-            r"pen\s+and\s+windows\s+ink|"
-            rf"troubleshoot|accounts|storage|battery)\s+{_open}$",
-            low) or \
-        re.match(
-            r"^(?:open|show)\s+(?:the\s+)?"
-            r"(?P<p>wifi|wi-fi|bluetooth|display|sound|"
-            r"privacy|network|installed\s+apps|lock\s+screen|"
-            r"themes|taskbar|backup|recovery)$", low)
+    # "setting" gate: the five page-name patterns all
+    # contain that literal, so without it only the bare
+    # noun patterns can match (run49-fix-c; patterns are
+    # precompiled above, verdicts unchanged).
+    m = None
+    if "setting" in low:
+        for _pat in _SETTINGS_PAGE_RES:
+            m = _pat.match(low)
+            if m:
+                break
+    if not m:
+        for _pat in _SETTINGS_BARE_RES:
+            m = _pat.match(low)
+            if m:
+                break
     if not m:
         return None
     page = m.group("p")

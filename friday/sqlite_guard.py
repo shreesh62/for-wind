@@ -708,6 +708,13 @@ def close_store(obj) -> bool:
     for attr in ("_conn", "conn"):
         try:
             conn = getattr(obj, attr, None)
+        except StoreClosedError:
+            # A `conn` property over an already-closed _conn
+            # raises the typed closed error on lookup: that
+            # is the idempotent double-close (panel walk
+            # revisits shared stores), not a failure.
+            closed = True
+            continue
         except Exception as exc:  # noqa: BLE001
             failed = True
             logger.warning("sqlite close lookup failed (%s)",

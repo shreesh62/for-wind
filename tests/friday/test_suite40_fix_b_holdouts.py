@@ -195,6 +195,15 @@ def test_presence_powershell_missing_typed_not_spawned(
         tmp_path, monkeypatch):
     from friday import presence
     monkeypatch.setenv("PATH", str(tmp_path))
+    # Missing must mean missing on Windows too: the resolver
+    # rightly prefers System32\\WindowsPowerShell\\v1.0\\
+    # powershell.exe over PATH, so an empty fake SYSTEMROOT
+    # is what makes this a genuine absence, not a spawn of
+    # the real system PowerShell.
+    fake_root = tmp_path / "Windows"
+    fake_root.mkdir()
+    monkeypatch.setenv("SYSTEMROOT", str(fake_root))
+    monkeypatch.setenv("WINDIR", str(fake_root))
     monkeypatch.chdir(tmp_path)
     spawned = []
     monkeypatch.setattr(

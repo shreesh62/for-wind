@@ -873,6 +873,93 @@ _ABBREV = [(r"\bpls\b", "please"), (r"\bplz\b", "please"),
            (r"(?<=\d)\s*m\b", " metres")]
 
 
+# Grouped digit runs (card/phone/account shapes) and the
+# separator runs between their groups. A separator run is
+# canonical when it is exactly one space or one hyphen --
+# the forms the shared redactor recognises as a secret and
+# renders "[redacted]" -- and non-canonical otherwise (a
+# dot/comma/slash/colon/underscore, punctuation padded with
+# spaces, repeated punctuation, or multi-whitespace).
+_GROUPED_DIGITS = re.compile(
+    r"(?<!\d)\d+(?:(?:[ \t]*[.,_:/]{1,2}[ \t]*"
+    r"|[\r\n\t]+|[ \t]{2,}|[ ]|-)\d+)+(?!\d)")
+# Non-canonical separators first: a findall that matched the
+# single spaces inside " . " / "  " would misread one
+# separator run as several.
+_GROUP_SEP = re.compile(
+    r"[ \t]*[.,_:/]{1,2}[ \t]*|[\r\n\t]+|[ \t]{2,}|[ ]|-")
+
+
+def _spoken_grouped_numbers(text: str) -> str:
+    """Non-canonical grouped numbers are spoken "the number".
+
+    The shared redactor now also catches dotted card runs
+    (``4111.1111.1111.1111``) and renders them "[redacted]",
+    which is right for logs/memory but erases the spoken
+    distinction this layer has always made: a canonical
+    spaced/hyphenated card is a secret ("redacted"), any
+    other grouped long number is simply "the number" --
+    never its digits. Rewriting the non-canonical forms
+    here, before redaction, restores that semantics without
+    weakening redaction anywhere else, and closes the
+    separator variants neither layer caught (dot-space from
+    markup removal, comma-space, double-space, tab/newline
+    grouping, a >19-digit tail the card pattern left
+    behind). Shapes that are not grouped numbers keep their
+    own spoken forms: dates/times (1-2 digit groups), IPv4
+    addresses, thousands amounts, coordinates/decimals
+    (short integer part), and canonical forms (left for the
+    redactor / digit-run rule downstream).
+    """
+    def replace(match):
+        raw = match.group(0)
+        groups = re.findall(r"\d+", raw)
+        seps = _GROUP_SEP.findall(raw)
+        if len(seps) != len(groups) - 1:
+            return raw
+        if all(sep in (" ", "-") for sep in seps):
+            return raw  # canonical: redactor decides
+        total = sum(len(group) for group in groups)
+        if total < 10:
+            return raw
+        # Group shape: interior groups are card/phone sized;
+        # a short first group is a country code ("91.98765.
+        # 43210") and a short last group a card tail
+        # ("4111.1111.1111.1"), each only beside full groups.
+        if any(not 3 <= len(group) <= 6
+               for group in groups[1:-1]):
+            return raw
+        if len(groups[0]) > 6 or len(groups[-1]) > 6:
+            return raw
+        if len(groups[0]) < 3 and not (
+                len(groups) >= 3 and total >= 12):
+            return raw
+        if len(groups[-1]) < 3 and len(groups) < 3:
+            return raw
+        # IPv4 keeps "the address": four dotted groups of at
+        # most three digits, each a real octet.
+        if len(groups) == 4 and all(sep == "." for sep in seps) \
+                and all(len(group) <= 3 and int(group) <= 255
+                        for group in groups):
+            return raw
+        # Thousands amount is not a grouped secret: comma
+        # grouping with three-digit trailing groups is left
+        # for the downstream amount/digit-run rules.
+        if all(sep.strip() == "," for sep in seps) \
+                and len(groups[0]) <= 3 \
+                and all(len(group) == 3 for group in groups[1:]):
+            return raw
+        # One token, not "the number": a preceding secret
+        # label ("password: ...") redacts the next token
+        # whole, so a two-word placeholder would leave
+        # "the" behind and eat the word after it. Unlabelled,
+        # the kebab-identifier rule below speaks it as
+        # "the number".
+        return "the-number"
+
+    return _GROUPED_DIGITS.sub(replace, text)
+
+
 def verbalize_for_speech(text: str, *, max_chars: int = 600) -> str:
     """Dual-channel rendering: written display text -> spoken form.
 
@@ -892,12 +979,17 @@ def verbalize_for_speech(text: str, *, max_chars: int = 600) -> str:
         return ""
     # Bounded work + secrets never spoken: redact before any
     # rendering (password/api-key/otp values, labelled or not).
-    # Devanagari digits are the same numbers: normalise before
-    # redaction so a labelled code in those digits still redacts,
-    # and dates/times below read them like ASCII digits.
+    # Devanagari/fullwidth digits are the same numbers:
+    # normalise before redaction so a labelled code in those
+    # digits still redacts, and dates/times below read them
+    # like ASCII digits. Non-canonical grouped numbers become
+    # "the number" before the redactor can flatten them to
+    # "[redacted]" (see _spoken_grouped_numbers).
     t = text[:20000].translate(
-        {0x0966 + i: str(i) for i in range(10)})
-    t = redact_bounded(t, limit=20000)
+        {**{0x0966 + i: str(i) for i in range(10)},
+         **{0xFF10 + i: str(i) for i in range(10)},
+         0xFF0E: "."})
+    t = redact_bounded(_spoken_grouped_numbers(t), limit=20000)
     t = re.sub(r"```.*?```", " ", t, flags=re.S)
     import html as _html
     t = _html.unescape(t)
@@ -905,7 +997,10 @@ def verbalize_for_speech(text: str, *, max_chars: int = 600) -> str:
     # Unescaping/markup removal can reassemble a secret the
     # first redaction could not see ("password&#58; x",
     # "pass<b>word</b>: x"): redact the rendered form too.
-    t = redact_bounded(t, limit=20000)
+    # Markup removal also pads grouped numbers with spaces
+    # ("4111. 1111 .1111.1111"), so the grouped-number
+    # rendering runs again on the reassembled form.
+    t = redact_bounded(_spoken_grouped_numbers(t), limit=20000)
     # Dates/times read as dates/times, before digit-run redaction
     # or fraction/kebab rules can shred them. Day-first (India).
     t = re.sub(r"\b(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})"

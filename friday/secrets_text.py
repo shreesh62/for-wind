@@ -515,15 +515,119 @@ def _credential_shaped_token(token: str) -> bool:
         or any(c in token for c in "._-+/="))
 
 
+# Card-like digit run: 13-19 digits with optional space/
+# dot/hyphen separators. A single-dot decimal quantity
+# ("2589988.110336 sqm", 1 square mile in sq m; pi to 15
+# places) is one number, not a card: its 13+ digits across
+# the decimal point must not read as a card run, or every
+# high-precision converted amount is denied/redacted as a
+# secret before dedupe ever sees it (suite42 lane C). The
+# same quantity beside a neighbouring count/id number
+# ("buy 369 3785.411784 ml") is still a quantity, so a
+# decimal component never counts toward card digits and
+# breaks the run either side of it. Dot-grouped cards
+# carry two or more dots (4111.1111.1111.1111, Amex
+# 3782.822463.10005) and stay secret, as do bare/space/
+# hyphen runs (a bare run past 19 digits is an order id,
+# not a card, exactly as before). A decimal beside its
+# card label ("card 41111111.11111111", "my card is
+# 4111.111111111111") is that card written with a dot, so
+# the label makes the component count again.
+_CARD_RUN_RE = re.compile(r"\b(?:\d[ .-]?){13,19}\b")
+_DIGIT_RUN_RE = re.compile(r"\b\d+(?:[ .-]\d+)*\b")
+_DIGIT_COMPONENT_RE = re.compile(r"\d+(?:\.\d+)*")
+_CARD_LABEL_TAIL_RE = re.compile(
+    r"\b(?:credit|debit|atm|card)"
+    r"(?:\s+(?:number|no\.?|num|is|hai))?\s*[:=-]?\s*$",
+    re.IGNORECASE)
+
+
+def _card_spans(s: str):
+    """Spans of card-like digit runs in ``s``: a contiguous
+    subsequence of digit groups (split on space/hyphen/dot)
+    totalling 13-19 digits, where a single-dot decimal
+    component is a barrier whose digits never count."""
+    spans = []
+    for run in _DIGIT_RUN_RE.finditer(s):
+        labelled = _CARD_LABEL_TAIL_RE.search(
+            s, max(0, run.start() - 48),
+            run.start()) is not None
+        groups = []  # (start, end, digit count); None=barrier
+        for comp in _DIGIT_COMPONENT_RE.finditer(
+                run.group(0)):
+            text = comp.group(0)
+            base = run.start() + comp.start()
+            if text.count(".") == 1:
+                if labelled:
+                    groups.append((base, base + len(text),
+                                   len(text) - 1))
+                else:
+                    groups.append(None)
+                continue
+            offset = 0
+            for part in text.split("."):
+                groups.append((base + offset,
+                               base + offset + len(part),
+                               len(part)))
+                offset += len(part) + 1
+        i = 0
+        while i < len(groups):
+            if groups[i] is None:
+                i += 1
+                continue
+            total = 0
+            best = None
+            j = i
+            while j < len(groups) and groups[j] is not None:
+                total += groups[j][2]
+                if total > 19:
+                    break
+                if total >= 13:
+                    best = j
+                j += 1
+            if best is None:
+                i += 1
+            else:
+                spans.append((groups[i][0], groups[best][1]))
+                i = best + 1
+    return spans
+
+
+def _bare_search(pattern, s: str) -> bool:
+    if pattern is not _CARD_RUN_RE:
+        return pattern.search(s) is not None
+    return bool(_card_spans(s))
+
+
+def _bare_sub(pattern, s: str) -> str:
+    if pattern is not _CARD_RUN_RE:
+        return pattern.sub("[redacted]", s)
+    spans = _card_spans(s)
+    if not spans:
+        return s
+    out = []
+    pos = 0
+    for start, end in spans:
+        out.append(s[pos:start])
+        out.append("[redacted]")
+        pos = end
+    out.append(s[pos:])
+    return "".join(out)
+
+
 # Bare credential shapes regardless of label.
 _BARE = [
     # Case-insensitive: an uppercased key (SK-OR-V1-...) is
     # the same credential shouted, not a different token.
-    re.compile(r"\b(?:sk|nvapi|gh[pousr]|github_pat|xox[baprs]|glpat|dop_v1|pypi|npm|hf|whsec|rk_live|sk_live|xai|pplx|r8|gsk)[-_][A-Za-z0-9_\-]{8,}\b",
+    re.compile(r"\b(?:sk|nvapi|gh[pousr]|github_pat|xox[baprs]|glpat|dop_v1|pypi|npm|hf|whsec|rk_live|sk_live|xai|pplx|r8|gsk|gocspx)[-_][A-Za-z0-9_\-]{8,}\b",
                re.IGNORECASE),
     re.compile(r"\bSG\.[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}\b"),
     re.compile(r"\bya29\.[A-Za-z0-9_\-]{8,}\b"),
-    re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
+    # AWS access key IDs: AKIA is the long-lived spelling,
+    # ASIA the session one, the rest are the other issued
+    # prefixes -- all are credential identifiers (prod6-d).
+    re.compile(r"\b(?:AKIA|ASIA|ABIA|ACCA|AGPA|AIDA|AIPA|"
+               r"ANPA|ANVA|APKA|AROA|ASCA)[0-9A-Z]{16}\b"),
     re.compile(r"\bdapi[0-9a-fA-F]{32}\b"),  # Databricks PAT
     re.compile(r"\bAIza[A-Za-z0-9_\-]{20,}\b"),
     # JWT: three base64url segments, header starts eyJ.
@@ -577,7 +681,7 @@ _BARE = [
     # A Cookie header carries every cookie, not just the first
     # label value.
     re.compile(r"(?i)\b(?:set-)?cookies?:\s*[^\r\n]+"),
-    re.compile(r"\b(?:\d[ .-]?){13,19}\b"),  # card-like digit runs
+    _CARD_RUN_RE,  # card-like digit runs (decimal-exempt)
 ]
 _PEM_BLOCK = next(p for p in _BARE if "PRIVATE KEY" in p.pattern
                   and ".*?" in p.pattern)
@@ -620,8 +724,11 @@ _BARE_GATES = (
      "ghu-", "ghu_", "ghs-", "ghs_", "ghr-", "ghr_",
      "github_pat", "xox", "glpat", "dop_v1", "pypi", "npm",
      "hf-", "hf_", "whsec", "rk_live", "sk_live", "xai",
-     "pplx", "r8-", "r8_", "gsk"),
-    ("sg.",), ("ya29.",), ("akia",), ("dapi",), ("aiza",),
+     "pplx", "r8-", "r8_", "gsk", "gocspx"),
+    ("sg.",), ("ya29.",),
+    ("akia", "asia", "abia", "acca", "agpa", "aida", "aipa",
+     "anpa", "anva", "apka", "aroa", "asca"),
+    ("dapi",), ("aiza",),
     ("eyj",), ("://",), ("-----begin",), ("-----begin",),
     ("bearer",), ("basic",), ("=",), ("authorization:",),
     ("accountkey", "sharedaccess", "sslpassword", "sslkey",
@@ -936,6 +1043,8 @@ def _key_label_spans(text: str):
         for bare, pattern in ((False, _KEY_LABEL_VALUE),
                               (True, _KEY_LABEL_BARE)):
             for m in pattern.finditer(text):
+                if _is_yaml_property(m.group("val")):
+                    continue  # tag/anchor, not the value
                 if _key_value_is_secret(m, bare=bare):
                     spans.append((m.start("val"),
                                   m.end("val")))
@@ -984,10 +1093,24 @@ def _is_hostname_label(text: str, label_start: int,
             text, 0, label_start)
 
 
+def _is_yaml_property(val: str) -> bool:
+    """YAML tag/anchor node property ("!!str", "!secret",
+    "!<tag:x>", "&anchor"): it precedes the value node and
+    is never the value itself (prod6-d)."""
+    return bool(re.fullmatch(
+        r"(?:!!?[\w:.-]+|!<[^>\s]+>|&[\w.-]+)", val or ""))
+
+
 def _match_is_benign(m: re.Match) -> bool:
     """Label+word that names a concept, not a secret value.
     Shared by contains_secret and redact so they never drift."""
     sep, val = m.group("sep"), m.group("val")
+    if _is_yaml_property(val.strip(",.;")):
+        # "password: !!str <value>": the tag is not the
+        # value; the assignment lane owns the token after
+        # it.  Masking the tag here left that token visible
+        # (and a benign follower read as a disclosure).
+        return True
     if re.fullmatch(r"(?:[a-z][a-z-]{0,15}|[A-Z][A-Z-]{0,15})=",
                     val):
         # Markup attribute join ("<secret name=\"tls\">",
@@ -1349,45 +1472,79 @@ _SPACED_CARD_CODE = re.compile(
 # "passwords"/"passwordless" are ordinary words -- so a
 # disclosure needs a possessive before it or a copula/end
 # right after it, and never a filename context.
-_GLUED_PASSWORD = re.compile(
-    r"(?:(?P<poss>mera|meri|mere|my|uska|uski|iska|iski|"
-    r"tumhara|tumhari|aapka|aapki|tera|teri|your|hamara|"
-    r"hamari|hamare|humara|humari|humare|unka|unki|"
-    r"inka|inki|sabka|sabki|sabke|"
-    r"kisi\s+(?:ka|ki|ke)|"
-    # Multi-word possessive before a glued value is the
-    # same disclosure ("us ladke ka password<value> hai",
-    # "mere bade bhai ka password<value>").
-    r"(?:[a-z]+\s+){1,4}(?:ka|ki|ke)|"
-    r"(?:hamare\s+)?ghar\s+ka|our|his|her|their)\s+)?"
-    r"(?<![A-Za-z0-9])(?P<label>password|passwd|passphrase)"
-    r"(?P<val>[A-Za-z0-9][A-Za-z0-9!@#$%^&*_\-]{1,})"
-    r"(?P<tail>\s+(?:hai|hain|ahe|is|है|हैं|आहे)\b|\s*[:=]|\s*$)",
-    re.IGNORECASE)
 _GLUED_BENIGN_SUFFIX = (
     "s", "less", "manager", "field", "fields", "reset",
     "policy", "screen", "page", "box", "input", "required",
     "forgot", "change", "status", "length", "strength")
 
 
-def _glued_password_match(text: str):
-    # Literal gate (speed round): the pattern requires a
-    # password/passwd/passphrase label, but its optional
-    # possessive prefix backtracks quadratically over a long
-    # unspaced token when no label exists (~0.6s on 5k chars).
+# Label-anchored form of the glued pattern (prod6-d): the
+# old optional possessive prefix backtracked
+# quadratically over any long unspaced token once the word
+# "password" appears anywhere in the text ("<password>" +
+# 16k of base64/log text took ~10s in contains_secret and
+# redact -- a screen/log dump mentioning a password field
+# hung the final-output lane).  Anchor the scan to label
+# occurrences and judge the possessive from the few tokens
+# immediately before the label instead: same verdicts, work
+# proportional to the labels actually present.
+_GLUED_PW_VALUE = re.compile(
+    r"(?<![A-Za-z0-9])(?P<label>password|passwd|passphrase)"
+    r"(?P<val>[A-Za-z0-9][A-Za-z0-9!@#$%^&*_\-]{1,})"
+    r"(?P<tail>\s+(?:hai|hain|ahe|is|है|हैं|आहे)\b|\s*[:=]|\s*$)",
+    re.IGNORECASE)
+_GLUED_POSSESSIVE = frozenset((
+    "mera", "meri", "mere", "my", "uska", "uski", "iska",
+    "iski", "tumhara", "tumhari", "aapka", "aapki", "tera",
+    "teri", "your", "hamara", "hamari", "hamare", "humara",
+    "humari", "humare", "unka", "unki", "inka", "inki",
+    "sabka", "sabki", "sabke", "our", "his", "her", "their"))
+
+
+def _glued_possessive_before(text: str, label_start: int) -> bool:
+    """Possessive frame immediately before a glued label.
+
+    Mirrors the old pattern's prefix alternatives (single
+    possessive, "kisi ka", "ghar ka", "<words> ka/ki/ke")
+    judged on the tokens right before the label, which must
+    be separated from it by whitespace exactly as before."""
+    if label_start == 0 or not text[label_start - 1].isspace():
+        return False
+    tokens = text[max(0, label_start - 512):label_start].split()
+    if not tokens:
+        return False
+    last = tokens[-1].lower()
+    if last in _GLUED_POSSESSIVE:
+        return True
+    if last in ("ka", "ki", "ke") and len(tokens) >= 2:
+        # "kisi ka", "ghar ka" and the multi-word frame all
+        # reduce to an alphabetic word before ka/ki/ke; the
+        # old pattern could start that frame at any of the
+        # last four words, so one such word is enough.
+        before = tokens[-2]
+        return before.isascii() and before.isalpha()
+    return False
+
+
+def _glued_password_matches(text: str):
     low = text.lower()
     if "password" not in low and "passwd" not in low \
             and "passphrase" not in low:
-        return None
-    for m in _GLUED_PASSWORD.finditer(text):
+        return
+    for m in _GLUED_PW_VALUE.finditer(text):
         val = m.group("val").lower()
         if val in _GLUED_BENIGN_SUFFIX or val.startswith(
                 ("less", "manager")):
             continue
-        if not (m.group("poss") or m.group("tail").strip()):
+        if not (m.group("tail").strip()
+                or _glued_possessive_before(
+                    text, m.start("label"))):
             continue
-        return m
-    return None
+        yield m
+
+
+def _glued_password_match(text: str):
+    return next(_glued_password_matches(text), None)
 
 
 def _glued_password_spans(text: str):
@@ -1400,20 +1557,8 @@ def _glued_password_spans(text: str):
     left-to-right matches the repeated first-match scan
     found; masking cannot join a new label across the
     "[redacted]" brackets."""
-    low = text.lower()
-    if "password" not in low and "passwd" not in low \
-            and "passphrase" not in low:
-        return []
-    spans = []
-    for m in _GLUED_PASSWORD.finditer(text):
-        val = m.group("val").lower()
-        if val in _GLUED_BENIGN_SUFFIX or val.startswith(
-                ("less", "manager")):
-            continue
-        if not (m.group("poss") or m.group("tail").strip()):
-            continue
-        spans.append((m.start("val"), m.end("val")))
-    return spans
+    return [(m.start("val"), m.end("val"))
+            for m in _glued_password_matches(text)]
 
 
 def _phrase_match_is_secret(m: re.Match) -> bool:
@@ -1661,11 +1806,219 @@ _QUOTED_LABEL_VALUE = re.compile(
     re.IGNORECASE)
 
 
+# Command-line credential statements (prod6-d): a command
+# echo in a log/screen dump states the password as a
+# positional/glued argument with no label lane to see it --
+# "mysql -p<value>", "net user bob <value> /add",
+# "htpasswd -b file bob <value>", "useradd -p <value> bob",
+# "openssl passwd -6 <value>".  Each shape is judged by the
+# command's own argument grammar (batch flag present,
+# positional count, option tail), so the prompt forms
+# ("mysql -p", "net user bob /add", "htpasswd -c file bob")
+# and prose naming the tools stay usable.
+_CLI_COMMAND = re.compile(
+    r"(?i)(?<![\w./\\-])(?P<cmd>mysql|mariadb|mysqldump|"
+    r"mariadb-dump|mysqladmin|mysqlcheck|mysqlimport|"
+    r"mysqlshow|mysqlslap|htpasswd|useradd|usermod|"
+    r"mkpasswd|net|openssl)(?:\.exe)?(?![\w.-])")
+_CLI_TOKEN = re.compile(r"'[^'\n]*'|\"[^\"\n]*\"|[^\s;|&<>]+")
+_CLI_GATE = ("mysql", "mariadb", "htpasswd", "useradd",
+             "usermod", "mkpasswd", "net user", "openssl",
+             "chpasswd")
+
+
+def _cli_tokens(text: str, start: int):
+    """(token, start, end) for one command segment, bounded."""
+    segment = text[start:start + 8192]
+    tokens = []
+    prev_end = 0
+    for m in _CLI_TOKEN.finditer(segment):
+        gap = segment[prev_end:m.start()]
+        if tokens and any(c in gap for c in "\n;|&"):
+            break
+        tokens.append((m.group(0), start + m.start(),
+                       start + m.end()))
+        prev_end = m.end()
+        if len(tokens) > 64:
+            break
+    return tokens
+
+
+def _cli_value_span(token):
+    raw, start, end = token
+    if len(raw) >= 2 and raw[0] in "'\"" and raw[-1] == raw[0]:
+        raw, start, end = raw[1:-1], start + 1, end - 1
+    if len(raw) < 3 or raw == "*" \
+            or raw.lower() in _BENIGN_VALUES \
+            or _is_redacted_placeholder(raw):
+        return None
+    return (start, end)
+
+
+def _cli_credential_spans(text: str):
+    low = text.lower()
+    if not _any_literal(low, _CLI_GATE):
+        return []
+    spans = []
+    if "chpasswd" in low:
+        # "echo 'bob:<value>' | chpasswd" and the herestring
+        # form state user:password with no label at all.
+        for pat in (
+                r"(?<![\w.-])[A-Za-z_][\w.-]*:"
+                r"(?P<val>[^\s'\":;|]{3,})(?=['\"]?\s*\|"
+                r"[^\n]*\bchpasswd\b)",
+                r"\bchpasswd\b[^\n]*?<<<['\"]?"
+                r"[A-Za-z_][\w.-]*:(?P<val>[^\s'\":;|]{3,})"):
+            for m in re.finditer(pat, text, re.IGNORECASE):
+                span = _cli_value_span(
+                    (m.group("val"), m.start("val"),
+                     m.end("val")))
+                if span:
+                    spans.append(span)
+    for m in _CLI_COMMAND.finditer(text):
+        cmd = m.group("cmd").lower()
+        tokens = _cli_tokens(text, m.start())
+        if len(tokens) < 2:
+            continue
+        args = tokens[1:]
+        if cmd in ("mysql", "mariadb", "mysqldump",
+                   "mariadb-dump", "mysqladmin", "mysqlcheck",
+                   "mysqlimport", "mysqlshow", "mysqlslap"):
+            for raw, start, end in args:
+                # Glued -p<value> only: bare -p prompts, -P
+                # is the port, --password prompts too.
+                if re.fullmatch(r"-p[^\s'\"]{3,}", raw):
+                    span = _cli_value_span(
+                        (raw[2:], start + 2, end))
+                    if span:
+                        spans.append(span)
+        elif cmd == "net":
+            if args[0][0].lower() != "user":
+                continue
+            positionals = [t for t in args[1:]
+                           if not t[0].startswith("/")]
+            options = [t for t in args[1:]
+                       if t[0].startswith("/")]
+            # "net user bob <value> [/add|/domain]" or the
+            # bare set-password form ending the command; a
+            # sentence continuing past the value is prose.
+            if len(positionals) >= 2 and (
+                    options or positionals[1] is args[-1]):
+                span = _cli_value_span(positionals[1])
+                if span:
+                    spans.append(span)
+        elif cmd == "htpasswd":
+            flags = "".join(
+                t[0][1:] for t in args
+                if re.fullmatch(r"-[A-Za-z]+", t[0]))
+            if "b" not in flags:
+                continue  # interactive: no password stated
+            positionals = [t for t in args
+                           if not t[0].startswith("-")]
+            need = 2 if "n" in flags else 3
+            if len(positionals) >= need:
+                span = _cli_value_span(positionals[need - 1])
+                if span:
+                    spans.append(span)
+        elif cmd in ("useradd", "usermod"):
+            for i, (raw, start, end) in enumerate(args):
+                if raw in ("-p", "--password") \
+                        and i + 1 < len(args):
+                    span = _cli_value_span(args[i + 1])
+                    if span:
+                        spans.append(span)
+                elif re.fullmatch(r"-p[^\s'\"]{3,}", raw):
+                    span = _cli_value_span(
+                        (raw[2:], start + 2, end))
+                    if span:
+                        spans.append(span)
+        elif cmd == "openssl":
+            if args[0][0].lower() != "passwd":
+                continue
+            rest = args[1:]
+            i = 0
+            while i < len(rest):
+                raw = rest[i][0]
+                if raw in ("-salt", "-in"):
+                    i += 2
+                    continue
+                if raw.startswith("-"):
+                    i += 1
+                    continue
+                span = _cli_value_span(rest[i])
+                if span:
+                    spans.append(span)
+                break
+        elif cmd == "mkpasswd":
+            if any(t[0] == "-s" for t in args):
+                continue  # password read from stdin
+            i = 0
+            while i < len(args):
+                raw = args[i][0]
+                if raw in ("-m", "-S", "-P", "-R"):
+                    i += 2
+                    continue
+                if raw.startswith("-"):
+                    i += 1
+                    continue
+                span = _cli_value_span(args[i])
+                if span:
+                    spans.append(span)
+                break
+    return spans
+
+
+# Reverse code frame (prod6-d): the code closes the
+# sentence ("482913 is your one-time password", "482913 -
+# your login code", "use 482913 as your verification
+# code").  The reverse lane knew otp/pin labels only, so
+# the spelled-out code labels leaked the code whole; an
+# order/tracking number frame names no code label and
+# stays usable.
+_REVERSE_CODE = re.compile(
+    r"(?<![0-9])(?P<val>\d{4,8})(?![0-9])"
+    r"(?:\s*(?:[-–—:]\s*|\s+(?:is|was)\s+|\s+as\s+)"
+    r"(?:your|the|my)\s+"
+    r"|\s+as\s+(?:your|the|my)\s+)"
+    r"(?:one[- ]time\s+(?:password|code)|otp|passcode|"
+    r"verification\s+code|login\s+code|sign[- ]?in\s+code|"
+    r"access\s+code|security\s+code|"
+    r"authentication\s+code|auth\s+code)\b",
+    re.IGNORECASE)
+_REVERSE_CODE_USE = re.compile(
+    r"(?i)\buse\s+(?P<val>\d{4,8})(?![0-9])\s+as\s+"
+    r"(?:your|the|my)\s+"
+    r"(?:one[- ]time\s+(?:password|code)|otp|passcode|"
+    r"verification\s+code|login\s+code|sign[- ]?in\s+code|"
+    r"access\s+code|security\s+code|"
+    r"authentication\s+code|auth\s+code)\b")
+
+
+def _reverse_code_spans(text: str):
+    low = text.lower()
+    if not _any_literal(low, ("code", "otp", "passcode",
+                              "one-time", "one time")):
+        return []
+    spans = [(m.start("val"), m.end("val"))
+             for m in _REVERSE_CODE.finditer(text)]
+    spans += [(m.start("val"), m.end("val"))
+              for m in _REVERSE_CODE_USE.finditer(text)]
+    return spans
+
+
 def _quoted_label_spans(text: str):
     if "'" not in text and '"' not in text:
         return []
     spans = []
     for m in _QUOTED_LABEL_VALUE.finditer(text):
+        if not any(c.isalnum() for c in m.group("val")):
+            # Quoted key join: '"password" = "V"' / JSON
+            # '{"password" : "V"}' -- the closing quote of
+            # the key and the opening quote of the value
+            # frame only the separator; masking it destroyed
+            # the assignment shape and left V visible
+            # (prod6-d, same class as the markup pair below).
+            continue
         if re.fullmatch(r"\s*[A-Za-z_][\w:.-]*\s*=\s*",
                         m.group("val"), re.IGNORECASE):
             # Markup attribute pair: '"password" value="V"'
@@ -1727,7 +2080,10 @@ def _glued_label_value_spans(text: str):
             continue
         if m.group("val").lower().strip(",.;:") in \
                 _BENIGN_VALUES or _is_redacted_placeholder(
-                    m.group("val")):
+                    m.group("val")) \
+                or _is_yaml_property(m.group("val")):
+            # A YAML tag/anchor is not the value; the
+            # assignment lane owns the token after it.
             continue
         spans.append((m.start("val"), m.end("val")))
     return spans
@@ -1833,12 +2189,23 @@ def _spaced_and_underscore_value_spans(text: str):
             continue
         spans.append((m.start("first"), m.end("val")))
     for m in _UNDERSCORE_LABEL_VALUE.finditer(text):
+        if m.group("val").startswith("_"):
+            # Compound-name continuation ("api_key_value:
+            # ..."): the suffix is part of the key name,
+            # and masking it destroyed the assignment shape
+            # before that lane could mask the real value
+            # (prod6-d YAML-tag form).  Glued/assignment
+            # lanes own compound names.
+            continue
         # "_count"/"_policy" tails are metadata naming the
         # label (api_key_count), not a stated value.
         if m.group("val").lower().strip("_-.,;:") in \
                 _BENIGN_VALUES or m.group("val").lower() \
                 .strip("_-.,;:") in _ASSIGN_METADATA or \
-                _is_redacted_placeholder(m.group("val")):
+                _is_redacted_placeholder(m.group("val")) or \
+                _is_yaml_property(m.group("val")):
+            # YAML tag/anchor: not the value (assignment
+            # lane owns the following token, prod6-d).
             continue
         if _is_schema_type_token(m.group("val")):
             # Sized schema type after a credential-shaped
@@ -2097,6 +2464,33 @@ def _assignment_spans(text: str):
             continue
         val = m.group("val")
         start, end = m.start("val"), m.end("val")
+        quote_override = None
+        # YAML node properties precede the value node, they
+        # are not the value ("password: !!str <value>",
+        # "password: &anchor '<value>'", both orders):
+        # masking the tag/anchor left the stated value
+        # visible, and a short anchor read clean entirely
+        # (prod6-d).  Advance past up to two properties to
+        # the token that actually states the value.
+        for _ in range(2):
+            if not _is_yaml_property(val):
+                break
+            nxt = re.match(
+                r"[ \t]+(?:(['\"])([^'\"\n]*)\1"
+                r"|([^\s,;'\"]+))", text[end:])
+            if not nxt:
+                break
+            if nxt.group(2) is not None:
+                quote_override = nxt.group(1)
+                start = end + nxt.start(2)
+                end = end + nxt.end(2)
+                val = nxt.group(2)
+            else:
+                start = end + nxt.start(3)
+                end = end + nxt.end(3)
+                val = nxt.group(3)
+        if _is_yaml_property(val):
+            continue  # property with no value node after it
         if val.lower() in (
                 "bearer", "basic", "is", "hai", "hain", "are",
                 "was", "were", "the", "my", "your", "mera",
@@ -2137,7 +2531,7 @@ def _assignment_spans(text: str):
             # guide.pdf", "token-economics.pdf") names a
             # document about the label, not its value.
             continue
-        quote = m.group("quote")
+        quote = quote_override or m.group("quote")
         if quote:
             # A quoted value may contain spaces: mask to the
             # closing quote (or end of line), not one word.
@@ -2587,7 +2981,8 @@ def _contains_secret_raw(text: Any, _depth: int = 0) -> bool:
             or _spaced_and_underscore_value_spans(s) \
             or _assignment_spans(s) or _exfil_spans(s, _depth):
         return True
-    if _near_cred_spans(s) or _labelled_code_spans(s) \
+    if _cli_credential_spans(s) or _reverse_code_spans(s) \
+            or _near_cred_spans(s) or _labelled_code_spans(s) \
             or (_any_literal(low, _SPACED_GATE)
                 and (_SPACED_CODE.search(s)
                      or _SPACED_CARD_CODE.search(s))) \
@@ -2601,7 +2996,7 @@ def _contains_secret_raw(text: Any, _depth: int = 0) -> bool:
                 return True
     if any(_bare_gate_open(
             _BARE_GATES[i] if i < len(_BARE_GATES) else None,
-            low) and p.search(s)
+            low) and _bare_search(p, s)
             for i, p in enumerate(_BARE)):
         return True
     return contains_sensitive_id(s)
@@ -2984,6 +3379,48 @@ _ID_GATES = [
 ]
 
 
+# Bare IBAN (prod6-d): the labelled shape alone left a
+# compact IBAN readable and a spaced one half-masked by
+# the grouped-digit lane (country/check prefix and tail
+# visible).  A bare shape collides with order codes, so
+# judge it exactly: known country length plus the mod-97
+# checksum an IBAN carries by construction -- a random
+# code-shaped string essentially never validates.
+_IBAN_LENGTHS = dict(
+    pair.split(":") for pair in (
+        "AD:24 AE:23 AL:28 AT:20 AZ:28 BA:20 BE:16 BG:22 "
+        "BH:22 BR:29 BY:28 CH:21 CR:22 CY:28 CZ:24 DE:22 "
+        "DJ:27 DK:18 DO:28 EE:20 EG:29 ES:24 FI:18 FO:18 "
+        "FR:27 GB:22 GE:22 GI:23 GL:18 GR:27 GT:28 HR:21 "
+        "HU:28 IE:22 IL:23 IQ:23 IS:26 IT:27 JO:30 KW:30 "
+        "KZ:20 LB:28 LC:32 LI:21 LT:20 LU:20 LV:21 LY:25 "
+        "MC:27 MD:24 ME:22 MK:19 MR:27 MT:31 MU:30 NL:18 "
+        "NO:15 PK:24 PL:28 PS:29 PT:25 QA:29 RO:24 RS:22 "
+        "SA:24 SC:31 SD:18 SE:24 SI:19 SK:24 SM:27 SO:23 "
+        "ST:25 SV:28 TL:23 TN:24 TR:26 UA:29 VA:22 VG:24 "
+        "XK:20").split())
+_IBAN_CANDIDATE = re.compile(
+    r"(?<![A-Za-z0-9])[A-Za-z]{2}\d{2}"
+    r"(?:[ ]?[A-Za-z0-9]{4}){2,7}"
+    r"(?:[ ]?[A-Za-z0-9]{1,3})?(?![A-Za-z0-9])")
+
+
+def _iban_spans(text: str):
+    spans = []
+    for m in _IBAN_CANDIDATE.finditer(text):
+        compact = m.group(0).replace(" ", "").upper()
+        expected = _IBAN_LENGTHS.get(compact[:2])
+        if expected is None or len(compact) != int(expected):
+            continue
+        rearranged = compact[4:] + compact[:4]
+        numeric = "".join(
+            str(int(c, 36)) if c.isalpha() else c
+            for c in rearranged)
+        if int(numeric) % 97 == 1:
+            spans.append((m.start(), m.end()))
+    return spans
+
+
 def _id_gate_open(gate, s: str, low) -> bool:
     if gate is None or low is None:
         return True
@@ -3036,7 +3473,7 @@ def contains_sensitive_id(text: Any) -> bool:
     s = str(text or "")
     if not _id_shape_possible(s):
         return False
-    if _id_any_search(s):
+    if _iban_spans(s) or _id_any_search(s):
         return True
     if _unicode_suspect(s):
         normalised = _normalised_for_scan(s)
@@ -3373,6 +3810,8 @@ def _redact_raw(text: Any, *,
         s, _labelled if s is _labelled_text
         else _labelled_code_spans(s))
     s = _mask_spans(s, _assignment_spans(s))
+    s = _mask_spans(s, _cli_credential_spans(s))
+    s = _mask_spans(s, _reverse_code_spans(s))
     s = _mask_spans(s, _near_cred_spans(s))
     def _sub(m: re.Match) -> str:
         whole = m.group(0)
@@ -3413,6 +3852,10 @@ def _redact_raw(text: Any, *,
                                        - len(m.group("val"))]
                 + "[redacted]", s)
     s = _mask_spans(s, _glued_password_spans(s))
+    # Validated IBAN whole, before the grouped-digit lane
+    # can mask only its middle groups (prod6-d).
+    if _id_shape_possible(s):
+        s = _mask_spans(s, _iban_spans(s))
     # ID shapes before bare shapes: the card digit-run
     # masked the grouped tail of a spaced IBAN first,
     # leaving its country/check prefix visible and the
@@ -3440,7 +3883,7 @@ def _redact_raw(text: Any, *,
                 _BARE_GATES[_i]
                 if _i < len(_BARE_GATES) else None,
                 low):
-            s = p.sub("[redacted]", s)
+            s = _bare_sub(p, s)
     return s
 
 

@@ -300,14 +300,16 @@ class SystemActions:
         # of the app. The which() fallback accepts only an
         # absolute hit outside cwd (injected resolvers).
         from friday.bounded_subprocess import (
-            resolve_executable, scrubbed_env)
+            acceptable_which_hit, resolve_executable,
+            scrubbed_env)
         resolved = resolve_executable(command)
         if not resolved:
-            found = shutil.which(command)
-            if found and (os.path.isabs(found) or (len(found) >= 3 and found[1] == ':' and found[2] in '\\/') or found.startswith('\\\\')) and os.path.normcase(
-                    os.path.dirname(found)) != os.path.normcase(
-                    os.getcwd()):
-                resolved = found
+            # which() fallback, validated: absolute, named
+            # for this command (PATHEXT case variants count),
+            # outside cwd in any case spelling, and a real
+            # file where this platform can stat it.
+            resolved = acceptable_which_hit(
+                shutil.which(command), command)
         # Launched apps get no provider keys from the daemon
         # environment; common app config vars still pass.
         app_env = scrubbed_env(extra_keep=(

@@ -888,6 +888,77 @@ def _dedupe_norm(text) -> str:
         for c in unicodedata.normalize("NFKC", text))
     norm = " ".join(folded.split()).casefold()
     norm = norm.strip(" \t\"'`").rstrip(".!?;,")
+    # Exact decimal arithmetic for every conversion below
+    # (suite42 lane C): float multiplication made one
+    # amount two identities by path (2.589988110336 square
+    # km -> 2589988.1103359996 sqm, but 1 square mile ->
+    # 2589988.110336 sqm), so equivalent submissions at
+    # high precision duplicated. Decimal factors are the
+    # exact spellings the conversions state; typed digits
+    # keep their full precision, so distinct amounts that
+    # differ in the last typed digit stay distinct.
+    from decimal import Context, Decimal
+    _dctx = Context(prec=80)
+
+    def _dec(text):
+        return Decimal(str(text).replace(",", ""))
+
+    def _fmt_dec(value):
+        text = format(value, "f")
+        if "." in text:
+            text = text.rstrip("0").rstrip(".")
+        return "0" if text in ("", "-0") else text
+
+    def _mul_dec(text, factor):
+        return _fmt_dec(_dctx.multiply(
+            _dec(text), _dec(factor)))
+
+    def _div_dec(text, divisor):
+        # Exact when the quotient terminates (90 sec is
+        # 1.5 min); a repeating quotient keeps the float
+        # spelling typed equivalents use (1 sec is
+        # 0.016666666666666666 min).
+        from fractions import Fraction
+        frac = Fraction(_dec(text)) / divisor
+        den = frac.denominator
+        for prime in (2, 5):
+            while den % prime == 0:
+                den //= prime
+        if den == 1:
+            return _fmt_dec(_dctx.divide(
+                _dec(text), Decimal(divisor)))
+        return repr(float(frac))
+
+    # Grouped digits are one amount in either grouping
+    # this panel sees: western 2,589,988.110336 and Indian
+    # 25,89,988.110336 are 2589988.110336 before any unit
+    # conversion reads only the last group.
+    norm = re.sub(
+        r"(?<![\w.,])(?:\d{1,3}(?:,\d{3})+|"
+        r"\d{1,2}(?:,\d{2})+,\d{3})(?:\.\d+)?(?!\w)",
+        lambda m: m.group(0).replace(",", ""), norm)
+    # Scientific notation is the same amount: a decimal
+    # mantissa with an exponent (2.589988110336e6 sqm), or
+    # a standalone integer mantissa (1e6), expands exact.
+    # The exponent is bounded so a hostile spelling cannot
+    # expand into a giant digit string.
+    def _exp_form(m):
+        mantissa, exp = m.group(1), int(m.group(2))
+        if abs(exp) > 30 or len(mantissa) > 32:
+            return m.group(0)
+        value = _dec(mantissa)
+        sign, digits, exponent = value.as_tuple()
+        return _fmt_dec(Decimal(
+            (sign, digits, exponent + exp)))
+    norm = re.sub(
+        r"(?<![\w.])(\d+\.\d+)[eE]([+-]?\d+)(?!\d)",
+        _exp_form, norm)
+    norm = re.sub(
+        r"(?<![\w.])(\d+)[eE]([+-]?\d+)(?![\w.])",
+        _exp_form, norm)
+    # A leading-dot decimal is the same amount (.5 kg is
+    # 0.5 kg), not a 5 with a stray dot.
+    norm = re.sub(r"(?<![\w.])\.(\d+)", r"0.\1", norm)
     # Accent folds and emoji tails are presentation
     # (crazy264): café / cafe+combining / cafe and a
     # trailing emoji are one double-submit. Only Latin
@@ -929,10 +1000,9 @@ def _dedupe_norm(text) -> str:
     # dozen above.
     norm = re.sub(
         r"\b(\d+(?:\.\d+)?)\s+dozen\s+and\s+a\s+half\b",
-        lambda m: str((float(m.group(1)) + 0.5) * 12)
-        if (float(m.group(1)) + 0.5) * 12 == int(
-            (float(m.group(1)) + 0.5) * 12)
-        else str((float(m.group(1)) + 0.5) * 12), norm)
+        lambda m: _fmt_dec(_dctx.multiply(
+            _dctx.add(_dec(m.group(1)), Decimal("0.5")),
+            Decimal(12))), norm)
     norm = re.sub(r"\bhalf\s+a\s+gross\b", "72", norm)
     norm = re.sub(
         r"\b(one|two|three|four|five|six|seven|eight|"
@@ -962,8 +1032,13 @@ def _dedupe_norm(text) -> str:
     # so a date spelling keeps its identity.
     norm = re.sub(
         r"\b(\d+)/(\d+)(?=\s+(?:kg|g|litres?|liters?|ml|"
-        r"km|m|cm|metres?|meters?|hours?|hrs?|minutes?|"
-        r"mins?|seconds?|secs?)\b)",
+        r"km|m|cm|mm|cl|dl|metres?|meters?|hours?|hrs?|"
+        r"minutes?|mins?|min|seconds?|secs?|sqm|sqcm|"
+        r"hectares?|acres?|miles?|yards?|feet|foot|"
+        r"inches|inch|tonnes?|days?|weeks?|years?|"
+        r"gallons?|pints?|quarts?|lbs?|oz|stones?|"
+        r"furlongs?|knots?|square\s+\w+|"
+        r"nautical\s+miles?)\b)",
         lambda m: str(int(m.group(1)) / int(m.group(2)))
         if int(m.group(2)) else m.group(0), norm)
     norm = re.sub(r"\bhalf\b", "0.5", norm)
@@ -997,10 +1072,7 @@ def _dedupe_norm(text) -> str:
     norm = re.sub(r"\ba\s+dozen\b", "12", norm)
     norm = re.sub(
         r"\b(\d+(?:\.\d+)?)\s+dozen\s+dozen\b",
-        lambda m: str(int(float(m.group(1)) * 144))
-        if float(m.group(1)) * 144 == int(
-            float(m.group(1)) * 144)
-        else str(float(m.group(1)) * 144), norm)
+        lambda m: _mul_dec(m.group(1), 144), norm)
     norm = re.sub(r"\bdozen\s+dozen\b", "144", norm)
     _tens = {w: v for w, v in _words.items() if v >= 20}
     _ones = {w: v for w, v in _words.items() if v < 10}
@@ -1020,9 +1092,7 @@ def _dedupe_norm(text) -> str:
     # panel's home numbering, like 1k is 1000.
     def _scaled(factor):
         def repl(m):
-            value = float(m.group(1)) * factor
-            return str(int(value)) if value == int(value) \
-                else str(value)
+            return _mul_dec(m.group(1), factor)
         return repl
     norm = re.sub(r"\b(\d+(?:\.\d+)?)\s*lakhs?\b",
                   _scaled(100000), norm)
@@ -1052,18 +1122,12 @@ def _dedupe_norm(text) -> str:
     # 1 dozen is 12, 1k / 1.5k are 1000 / 1500.
     norm = re.sub(
         r"\b(\d+(?:\.\d+)?)\s*dozen\b",
-        lambda m: str(int(float(m.group(1)) * 12))
-        if float(m.group(1)) * 12 == int(
-            float(m.group(1)) * 12)
-        else str(float(m.group(1)) * 12), norm)
+        lambda m: _mul_dec(m.group(1), 12), norm)
     # A bare dozen is one dozen (crazy320).
     norm = re.sub(r"\bdozen\b", "12", norm)
     norm = re.sub(
         r"\b(\d+(?:\.\d+)?)k\b",
-        lambda m: str(int(float(m.group(1)) * 1000))
-        if float(m.group(1)) * 1000 == int(
-            float(m.group(1)) * 1000)
-        else str(float(m.group(1)) * 1000), norm)
+        lambda m: _mul_dec(m.group(1), 1000), norm)
     # Month spellings and day/month order are one date:
     # 5 jan / 5 january / jan 5 / january 5.
     _months = {
@@ -1121,19 +1185,22 @@ def _dedupe_norm(text) -> str:
     norm = re.sub(r"\b(?:kmph|kph|km/hr|km/h)\b", "kmh", norm)
     norm = re.sub(
         r"\b(\d+(?:\.\d+)?)\s*mph\b",
-        lambda m: f"{float(m.group(1)) * 1.609344} kmh",
+        lambda m: f"{_mul_dec(m.group(1), '1.609344')} kmh",
         norm)
     # Temperature scales are one amount (crazy320):
     # canonical fahrenheit, 100 celsius is 212 fahrenheit.
     def _temp(m):
-        value = float(m.group(1))
-        if m.group(2).startswith("c"):
-            value = value * 9 / 5 + 32
-        text = str(int(value)) if value == int(value) \
-            else str(value)
-        return f"{text} fahrenheit"
+        # Sign-aware: -40 celsius is -40 fahrenheit, not
+        # the -104 a dropped minus produced.
+        value = _dec(m.group(1))
+        if m.group(2).startswith("c") or \
+                m.group(2) == "°c":
+            value = _dctx.add(_dctx.divide(
+                _dctx.multiply(value, Decimal(9)),
+                Decimal(5)), Decimal(32))
+        return f"{_fmt_dec(value)} fahrenheit"
     norm = re.sub(
-        r"\b(\d+(?:\.\d+)?)\s*(?:degrees?\s+)?"
+        r"(?<![\w.])(-?\d+(?:\.\d+)?)\s*(?:degrees?\s+)?"
         r"(celsius|fahrenheit|°c|°f)\b", _temp, norm)
     # Glued number+unit and unit synonyms are one amount:
     # 2kg / 2 kilograms, 5pm / 5 pm, 10min / 10 minutes,
@@ -1231,15 +1298,16 @@ def _dedupe_norm(text) -> str:
     # 2500 g. Canonical unit is min / g.
     def _convert(factor, unit):
         def repl(m):
-            value = float(m.group(1)) * factor
-            text = str(int(value)) if value == int(value) \
-                else str(value)
+            if isinstance(factor, tuple):
+                text = _div_dec(m.group(1), factor[1])
+            else:
+                text = _mul_dec(m.group(1), factor)
             return f"{text} {unit}"
         return repl
     norm = re.sub(r"\b(\d+(?:\.\d+)?) hr\b",
                   _convert(60, "min"), norm)
     norm = re.sub(r"\b(\d+(?:\.\d+)?) sec\b",
-                  _convert(1 / 60, "min"), norm)
+                  _convert((1, 60), "min"), norm)
     norm = re.sub(r"\b(\d+(?:\.\d+)?) kg\b",
                   _convert(1000, "g"), norm)
     # Crazy285 equivalents: 1 litre is 1000 ml, 1 km is
@@ -1328,10 +1396,9 @@ def _dedupe_norm(text) -> str:
     # 1 hour 30 minutes canonicalises to 60 min 30 min
     # above and is the same work as 90 minutes.
     def _compound_min(m):
-        total = float(m.group(1)) + float(m.group(2))
-        text = str(int(total)) if total == int(total) \
-            else str(total)
-        return f"{text} min"
+        total = _dctx.add(_dec(m.group(1)),
+                          _dec(m.group(2)))
+        return f"{_fmt_dec(total)} min"
     norm = re.sub(
         r"\b(\d+(?:\.\d+)?) min\s+"
         r"(\d+(?:\.\d+)?) min\b", _compound_min, norm)
@@ -1419,11 +1486,9 @@ def _dedupe_norm(text) -> str:
     norm = re.sub(r"\x00inr\s+(?=\d)", "", norm)
     def _num(m):
         try:
-            value = float(m.group(0).replace(",", ""))
-        except ValueError:
+            return _fmt_dec(_dec(m.group(0)))
+        except (ValueError, ArithmeticError):
             return m.group(0)
-        return str(int(value)) if value == int(value) \
-            else str(value)
     return re.sub(r"\d[\d,]*(?:\.\d+)?", _num, norm)
 
 
@@ -2771,7 +2836,6 @@ class PanelState:
         except Exception:  # noqa: BLE001
             pass
         self.close_errors = []
-        seen = set()
         # Bounded to the documented depth (prod3-a): direct
         # stores plus one nesting level. The unbounded walk
         # traversed the whole reachable object graph (4840
@@ -2779,26 +2843,37 @@ class PanelState:
         # close errors on a healthy panel, so close_errors
         # meant nothing) and could close SQLite handles this
         # panel does not own but merely references.
+        # Depth is the SHALLOWEST reach (run49): the router
+        # service is both a direct panel attribute and nested
+        # inside the adapter/privacy router, and whichever
+        # path popped first at depth 1 poisoned the seen-set,
+        # so its quota ledger (bench/router.db) never closed
+        # and Windows teardown unlink hit WinError 32 while
+        # POSIX hid it.  An object first reached deep is
+        # revisited when a shallower path reaches it; plain
+        # containers do not consume the nesting level (a list
+        # of stores inside a component is still that
+        # component's stores); and closing an object's own
+        # connection does not prune its nested stores.
+        best_depth = {}
+        errored = set()
         stack = [(obj, 0) for obj in vars(self).values()]
         while stack:
             obj, depth = stack.pop()
-            if id(obj) in seen or isinstance(
+            if obj is None or isinstance(
                     obj, (str, bytes, int, float, bool, Path)):
                 continue
-            seen.add(id(obj))
+            if best_depth.get(id(obj), depth + 1) <= depth:
+                continue
+            best_depth[id(obj)] = depth
             if isinstance(obj, (list, tuple, set, frozenset)):
-                if depth < 1:
-                    stack.extend(
-                        (item, depth + 1) for item in obj)
+                stack.extend((item, depth) for item in obj)
                 continue
             if isinstance(obj, dict):
-                if depth < 1:
-                    stack.extend(
-                        (item, depth + 1)
-                        for item in obj.values())
+                stack.extend(
+                    (item, depth) for item in obj.values())
                 continue
-            if close_store(obj):
-                continue
+            close_store(obj)
             if depth >= 1:
                 continue
             try:
@@ -2818,9 +2893,11 @@ class PanelState:
                             "contextvars", "collections",
                             "queue", "re"):
                     continue
-                self.close_errors.append(
-                    f"{type(obj).__name__}:"
-                    f"{type(exc).__name__}")
+                if id(obj) not in errored:
+                    errored.add(id(obj))
+                    self.close_errors.append(
+                        f"{type(obj).__name__}:"
+                        f"{type(exc).__name__}")
                 continue
 
     def _degraded_notices_view(self) -> list:
@@ -3212,7 +3289,15 @@ class PanelState:
             # wins over stale pending/active memory, disk-only
             # entries survive, and a corrupt/symlinked inbox
             # on disk is never overwritten blind.
-            with _inbox_persist_lock(self._inbox_path()):
+            # The per-path lock above is in-process only: two
+            # processes (owner + second instance) could merge
+            # from the same snapshot and the later write
+            # resurrected a denied approval to pending
+            # (prod6-a, reproduced cross-process). The
+            # inter-process lock serialises merge+write.
+            from friday.atomic_io import interprocess_lock
+            with _inbox_persist_lock(self._inbox_path()), \
+                    interprocess_lock(self._inbox_path()):
                 with self._inbox_lock:
                     self._prune_inbox_locked()
                     data = {
@@ -5320,8 +5405,16 @@ class PanelState:
             except Exception:
                 _merge_dir = None
         if _merge_dir is not None:
+            # In-process lock alone did not serialise two
+            # processes saving one profile (owner + second
+            # instance): each merged from the same snapshot
+            # and the later write erased the other's change
+            # / resurrected a revoked standing rule.
+            from friday.atomic_io import interprocess_lock
             with _inbox_persist_lock(
-                    Path(_merge_dir) / "profile.toml"):
+                    Path(_merge_dir) / "profile.toml"), \
+                    interprocess_lock(
+                        Path(_merge_dir) / "profile.toml"):
                 self._merge_disk_profile_locked(_merge_dir)
                 self._save_locked_inner()
             return

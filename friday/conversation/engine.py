@@ -31,6 +31,15 @@ from friday.conversation.parser import (
     profile_timezone, redact_obj_shapes, redact_secret_shapes,
     tzinfo_for)
 from friday.exc_note import exc_note
+from friday.re_gate import GatedRe as _GatedRe
+
+# Shared compiled-pattern cache + long-text gates (see
+# friday/re_gate.py), same as parser/desktop/secrets:
+# this lane's ~600 regex call sites ran plain re.*,
+# thrashing the stdlib 512-entry cache against the
+# other panel lanes' inventories on every command and
+# rescanning long pastes ungated (run49-fix-c).
+re = _GatedRe(re)  # type: ignore[assignment]
 
 logger = logging.getLogger(__name__)
 
@@ -298,6 +307,25 @@ _REL_NORM = {
     "aai": "mother"}
 
 
+# Mandatory-literal prefilters for the preference frame
+# parsers below (run49-fix-c): recall runs both over
+# every candidate fact per command, and every frame
+# pattern requires one of these literals, so a fact with
+# none of them cannot match any frame and the regex
+# battery is skipped whole.  Presence only falls through
+# to the unchanged patterns -- a gate can skip work,
+# never a verdict.
+_PREF_TRIGGERS = (
+    "pasand", "avdat", "avadta", "avadte", "avadto",
+    "avadat", "avadtat", "lagta", "like", "love", "hate",
+    "dislike", "prefer", "chalti", "chalta", "chalega",
+    "chalegi", "chal jati", "chal jata")
+_OTHER_PREF_TRIGGERS = (
+    "pasand", "avdat", "avadta", "avadte", "avadto",
+    "avadat", "avadtat", "likes", "loves", "hates",
+    "dislikes", "prefers")
+
+
 def _pref_parse(text):
     """(object, polarity, strength) for a preference fact.
 
@@ -306,6 +334,8 @@ def _pref_parse(text):
     same object supersedes instead of accumulating both.
     """
     low = " ".join(str(text or "").lower().split()).strip(" .?")
+    if not any(t in low for t in _PREF_TRIGGERS):
+        return None
     # Temporal scope is not part of the preference frame
     # (crazy105): "sirf aaj (25 Dec 2026) mujhe coffee
     # pasand hai" stored but open recall said nothing was
@@ -401,6 +431,8 @@ def _other_pref_parse(text):
     a sister's/mom's/Rahul's like is never the user's, and
     owner recall answers from these only (crazy77)."""
     low = " ".join(str(text or "").lower().split()).strip(" .?")
+    if not any(t in low for t in _OTHER_PREF_TRIGGERS):
+        return None
     m = re.match(r"^(.+?)\s+ko\s+(.+?)\s+pasand\s*"
                  r"(nahi|nahin)?\s*(?:hai|ahe)?$", low)
     if m and m.group(1).strip() not in ("mujhe", "mala"):
@@ -1025,6 +1057,20 @@ class ConversationEngine:
         path = self._pending_path()
         if path is None:
             return
+        # Merge-on-save is defeated cross-process without
+        # serialising merge+write (prod6-a): two processes
+        # merged from the same snapshot and the later write
+        # erased the other's pending clarify session.
+        try:
+            from friday.atomic_io import interprocess_lock
+            with interprocess_lock(path):
+                self._save_pending_locked(path)
+        except Exception as exc:  # noqa: BLE001
+            self.last_error = (
+                f"pending save failed: {exc_note(exc)}")
+            logger.warning("conversation %s", self.last_error)
+
+    def _save_pending_locked(self, path):
         if getattr(self, "_pending_quarantine_failed", False):
             # The corrupt file is the only copy and could
             # not be quarantined: overwriting it would

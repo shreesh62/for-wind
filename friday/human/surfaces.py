@@ -501,7 +501,15 @@ def ssrf_refusal(target: str) -> Optional[str]:
     import ipaddress
     if not isinstance(target, str):
         return "empty open target"
-    parsed = urlparse(target.strip())
+    try:
+        parsed = urlparse(target.strip())
+    except ValueError:
+        # Malformed bracketed host ("http://[notanip]/"):
+        # urlparse raises instead of yielding a host; the
+        # guard must refuse, not crash into its caller
+        # (prod6-d).
+        return ("refusing malformed URL host from the "
+                "operator (SSRF guard)")
     if parsed.scheme.lower() not in ("http", "https"):
         return None
     host = (parsed.hostname or "").strip().lower().rstrip(".")

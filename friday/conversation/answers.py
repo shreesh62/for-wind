@@ -17,6 +17,15 @@ from __future__ import annotations
 import re
 from typing import List, Tuple
 
+from friday.re_gate import GatedRe as _GatedRe
+
+# Shared compiled-pattern cache + long-text gates (see
+# friday/re_gate.py), same as parser/desktop/secrets:
+# plain re.* thrashes the stdlib 512-entry cache across
+# the panel command lanes' combined pattern inventory
+# (run49-fix-c).
+re = _GatedRe(re)  # type: ignore[assignment]
+
 # Glued/compound secret shapes: no word boundary for the
 # label ("label<sk-...>", "xtoken=...", "token<value>",
 # "mypassword <value>"), so boundary-anchored detection

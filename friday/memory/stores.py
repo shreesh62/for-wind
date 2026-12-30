@@ -222,11 +222,28 @@ class JSONFileStore(MemoryStore):
             metadata=metadata, entry_id=e.entry_id,
             expires_at=e.expires_at)
 
+    def _mutation_lock(self):
+        """Serialise one refresh-mutate-save cycle across
+        threads AND processes (prod6-a): the in-process lock
+        alone let two JARVIS processes on one profile each
+        refresh from the same snapshot and whole-file-save
+        over each other, silently losing most concurrent
+        stores while every caller got a success id."""
+        from contextlib import contextmanager
+
+        @contextmanager
+        def _held():
+            from friday.atomic_io import interprocess_lock
+            with interprocess_lock(self._path):
+                with self._lock:
+                    yield
+        return _held()
+
     def _mutate(self, apply) -> None:
         """Apply a mutation + save, or roll memory back to disk
         truth. A failed save must not leave memory claiming a
         delete/store that a restart would resurrect/erase."""
-        with self._lock:
+        with self._mutation_lock():
             self._refresh_locked()
             snapshot = self._entries
             self._entries = list(snapshot)
@@ -247,7 +264,7 @@ class JSONFileStore(MemoryStore):
         prepared = self._prepare(entry)
         if self._max_entries == 0:
             return ""  # cap 0 stores nothing; never claim an id
-        with self._lock:
+        with self._mutation_lock():
             self._refresh_locked()
             if not prepared.entry_id:
                 existing = {e.entry_id for e in self._entries}
@@ -291,7 +308,7 @@ class JSONFileStore(MemoryStore):
             return ["" for _ in prepared]
         if not prepared:
             return []
-        with self._lock:
+        with self._mutation_lock():
             self._refresh_locked()
             existing = {e.entry_id for e in self._entries}
             now = time.time()
@@ -363,7 +380,7 @@ class JSONFileStore(MemoryStore):
         prepared = self._prepare(entry)
         if self._max_entries == 0:
             return ""
-        with self._lock:
+        with self._mutation_lock():
             self._refresh_locked()
             if not prepared.entry_id:
                 existing = {e.entry_id for e in self._entries}

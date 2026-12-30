@@ -37,9 +37,33 @@ class _VanishingTool(FileTool):
         if self.calls <= self._vanish and result.is_success:
             # Evidence paths are home-redacted (~/...); expand
             # before touching the real file, as executor does.
-            pathlib.Path(
-                os.path.expanduser(result.evidence.raw["path"])
-            ).unlink()
+            # expanduser trusts $HOME first, which on Windows
+            # can be a Git-Bash POSIX spelling naming nothing
+            # (run49 FileNotFoundError in this unlink): try
+            # the profile roots too and unlink the candidate
+            # that actually exists.
+            raw = result.evidence.raw["path"]
+            candidates = [os.path.expanduser(raw)]
+            if raw.startswith("~"):
+                rest = raw[1:].lstrip("/\\")
+                roots = [os.environ.get("USERPROFILE", ""),
+                         os.environ.get("HOMEDRIVE", "")
+                         + os.environ.get("HOMEPATH", "")]
+                try:
+                    roots.append(str(pathlib.Path.home()))
+                except Exception:
+                    pass
+                candidates += [
+                    os.path.join(root, rest)
+                    for root in roots if root]
+            for candidate in candidates:
+                if os.path.isfile(candidate):
+                    pathlib.Path(candidate).unlink()
+                    break
+            else:
+                raise AssertionError(
+                    f"created file not found via any home "
+                    f"root: {raw!r} -> {candidates!r}")
         return result
 
 

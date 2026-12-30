@@ -633,15 +633,36 @@ _BARE_KEY_SCAN_SUFFIXES = (
 )
 # Bare key shapes only, word-boundaried and long enough that
 # ordinary hyphenated words / label tables cannot match.
+# Kept in step with the prose bare shapes in
+# friday/secrets_text (prod6-d): a Stripe/HuggingFace/
+# GitLab/Google-OAuth key pasted into a .py/.js/.bin payload
+# shipped clean because this scan only knew the older
+# prefix set, while contains_secret caught the same key in
+# a .txt.  Inline (?i): the bytes scan recompiles .pattern
+# and would drop a flags argument.
 _BARE_KEY_SHAPE = re.compile(
-    r"(?:\bsk-(?:or-|ant-|proj-)?[A-Za-z0-9_-]{20,}"
+    r"(?i)(?:\bsk-(?:or-|ant-|proj-)?[A-Za-z0-9_-]{20,}"
+    r"|\b(?:sk_live|rk_live|whsec)_[A-Za-z0-9]{16,}"
     r"|\bnvapi-[A-Za-z0-9_-]{20,}"
     r"|\bgsk_[A-Za-z0-9]{20,}"
-    r"|\bAKIA[0-9A-Z]{16}\b"
-    r"|\bghp_[A-Za-z0-9]{30,}"
+    r"|\b(?:AKIA|ASIA|ABIA|ACCA|AGPA|AIDA|AIPA|ANPA|ANVA|"
+    r"APKA|AROA|ASCA)[0-9A-Z]{16}\b"
+    r"|\bgh[pousr]_[A-Za-z0-9]{30,}"
     r"|\bgithub_pat_[A-Za-z0-9_]{30,}"
     r"|\bxox[baprs]-[A-Za-z0-9-]{10,}"
     r"|\bAIza[A-Za-z0-9_-]{30,}"
+    r"|\bGOCSPX-[A-Za-z0-9_-]{16,}"
+    r"|\bhf_[A-Za-z0-9]{20,}"
+    r"|\bglpat-[A-Za-z0-9_-]{16,}"
+    r"|\bdop_v1_[A-Za-z0-9]{32,}"
+    r"|\bpypi-[A-Za-z0-9_-]{20,}"
+    r"|\bnpm_[A-Za-z0-9]{30,}"
+    r"|\b(?:xai|pplx)-[A-Za-z0-9]{20,}"
+    r"|\bSG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}"
+    r"|\bya29\.[A-Za-z0-9_-]{20,}"
+    r"|\bdapi[0-9a-fA-F]{32}\b"
+    r"|\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"
+    r"\.[A-Za-z0-9_-]{10,}\b"
     r"|-----BEGIN [A-Z ]*PRIVATE KEY-----)")
 _CONTENT_SCAN_MAX_BYTES = 2_000_000
 
@@ -706,9 +727,170 @@ def _bare_key_in_bytes(path: Path) -> bool:
                     return False
                 if shape.search(tail + chunk):
                     return True
-                tail = chunk[-256:]
+                tail = chunk[-8192:]  # long-token overlap
     except OSError:
         return True
+
+
+def _decoded_texts(raw: bytes) -> list:
+    """Text renderings of a shipped payload (prod6-d).
+
+    Windows text is routinely UTF-16LE (reg exports,
+    PowerShell Out-File, Notepad saves): read as UTF-8
+    with errors ignored it is NUL-interleaved mush no
+    label lane can judge, so a config.txt/reg file stating
+    a password shipped clean.  Judge every plausible
+    decoding: BOM-declared UTF-16/32, and the NUL pattern
+    of BOM-less UTF-16/32, beside the plain UTF-8 form."""
+    texts = [raw.decode("utf-8", errors="ignore")]
+    for bom, encoding in (
+            (b"\xff\xfe\x00\x00", "utf-32-le"),
+            (b"\x00\x00\xfe\xff", "utf-32-be"),
+            (b"\xff\xfe", "utf-16-le"),
+            (b"\xfe\xff", "utf-16-be"),
+            (b"\xef\xbb\xbf", "utf-8-sig")):
+        if raw.startswith(bom):
+            texts.append(raw.decode(encoding, errors="ignore"))
+            return texts
+    sample = raw[:4096]
+    if len(sample) >= 16 and sample.count(b"\x00") \
+            > len(sample) // 10:
+        even_nuls = sample[0::2].count(b"\x00")
+        odd_nuls = sample[1::2].count(b"\x00")
+        if odd_nuls > len(sample) // 4 and not even_nuls:
+            texts.append(raw.decode("utf-16-le",
+                                     errors="ignore"))
+        elif even_nuls > len(sample) // 4 and not odd_nuls:
+            texts.append(raw.decode("utf-16-be",
+                                     errors="ignore"))
+    return texts
+
+
+_ARCHIVE_SUFFIXES = (".zip", ".whl", ".jar", ".nupkg",
+                     ".egg", ".tar", ".tgz", ".tar.gz",
+                     ".tar.bz2", ".tar.xz")
+_ARCHIVE_MAX_ENTRIES = 20000
+_ARCHIVE_MAX_TOTAL_BYTES = 256_000_000
+
+
+def _is_archive_name(name: str) -> bool:
+    return name.lower().endswith(_ARCHIVE_SUFFIXES)
+
+
+def _entry_has_secret(name: str, raw: bytes,
+                      depth: int) -> bool:
+    """One archive entry judged like a shipped file."""
+    parts = tuple(p for p in name.replace(
+        "\\", "/").split("/") if p not in ("", "."))
+    if not parts:
+        return False
+    if _forbidden_shipped(parts):
+        return True
+    if _BARE_KEY_SHAPE.search(
+            raw.decode("latin-1", errors="ignore")):
+        return True
+    if _is_archive_name(name):
+        if depth >= 2:
+            return True  # nested past proof: fail closed
+        return _archive_bytes_has_secret(raw, name, depth + 1)
+    suffix = Path(name).suffix.lower()
+    if suffix in _CONTENT_SCAN_SUFFIXES:
+        if len(raw) > _CONTENT_SCAN_MAX_BYTES:
+            return True
+        if str(ROOT) not in sys.path:
+            sys.path.insert(0, str(ROOT))
+        try:
+            from friday.secrets_text import contains_secret
+        except Exception:  # noqa: BLE001 - fail closed
+            return True
+        for text in _decoded_texts(raw):
+            text = _PLACEHOLDER_VALUE.sub(
+                r"\1[redacted]", text)
+            if contains_secret(text):
+                return True
+    else:
+        # Encoded code/binary entry: a UTF-16 key is
+        # invisible to the raw-bytes shape scan.
+        for text in _decoded_texts(raw)[1:]:
+            if _BARE_KEY_SHAPE.search(text):
+                return True
+    return False
+
+
+def _archive_bytes_has_secret(raw: bytes, name: str,
+                              depth: int = 0) -> bool:
+    """Secret inside a shipped archive (prod6-d).
+
+    NSIS ships dist wholesale, so a bundle.zip carrying a
+    .env / notes.txt with a password was packaged verbatim
+    while the inventory hashed it clean -- compression hid
+    every entry from the name and content scans.  Entries
+    are judged by the same name/content rules as loose
+    files, bounded in count and total size; an unreadable,
+    encrypted or oversized archive is unprovable and
+    fails closed, like an oversized text payload."""
+    import io
+    lowered = name.lower()
+    try:
+        if lowered.endswith((".zip", ".whl", ".jar",
+                             ".nupkg", ".egg")):
+            import zipfile
+            with zipfile.ZipFile(io.BytesIO(raw)) as archive:
+                infos = archive.infolist()
+                if len(infos) > _ARCHIVE_MAX_ENTRIES:
+                    return True
+                total = 0
+                for info in infos:
+                    if info.is_dir():
+                        continue
+                    mode = (info.external_attr >> 16) \
+                        & 0o170000
+                    if mode == 0o120000:
+                        return True  # symlink entry
+                    total += info.file_size
+                    if total > _ARCHIVE_MAX_TOTAL_BYTES:
+                        return True
+                    entry = archive.read(info)
+                    if _entry_has_secret(
+                            info.filename, entry, depth):
+                        return True
+            return False
+        import tarfile
+        with tarfile.open(fileobj=io.BytesIO(raw),
+                          mode="r:*") as archive:
+            total = 0
+            count = 0
+            for member in archive:
+                count += 1
+                if count > _ARCHIVE_MAX_ENTRIES:
+                    return True
+                if member.issym() or member.islnk():
+                    return True  # link entry: unprovable
+                if not member.isfile():
+                    continue
+                total += member.size
+                if total > _ARCHIVE_MAX_TOTAL_BYTES:
+                    return True
+                handle = archive.extractfile(member)
+                if handle is None:
+                    return True
+                entry = handle.read()
+                if _entry_has_secret(
+                        member.name, entry, depth):
+                    return True
+        return False
+    except Exception:  # noqa: BLE001 - unprovable fails closed
+        return True
+
+
+def _archive_has_secret(path: Path) -> bool:
+    try:
+        if path.stat().st_size > _ARCHIVE_MAX_TOTAL_BYTES:
+            return True
+        raw = path.read_bytes()
+    except OSError:
+        return True
+    return _archive_bytes_has_secret(raw, path.name)
 
 
 def _content_has_secret(path: Path) -> bool:
@@ -722,24 +904,47 @@ def _content_has_secret(path: Path) -> bool:
     false-positive on (prod2-d); text payloads get both.
     """
     suffix = path.suffix.lower()
+    if _is_archive_name(path.name):
+        return _archive_has_secret(path) \
+            or _bare_key_in_bytes(path)
     if suffix not in _CONTENT_SCAN_SUFFIXES:
-        return _bare_key_in_bytes(path)
+        if _bare_key_in_bytes(path):
+            return True
+        # Encoded code/binary payload (prod6-d): a UTF-16
+        # key is NUL-interleaved in raw bytes and invisible
+        # to the shape scan; judge the decoded rendering.
+        try:
+            size = path.stat().st_size
+            if size > _CONTENT_SCAN_MAX_BYTES * 2:
+                with path.open("rb") as fh:
+                    head = fh.read(4)
+                return head.startswith(
+                    (b"\xff\xfe", b"\xfe\xff",
+                     b"\x00\x00\xfe\xff"))
+            raw = path.read_bytes()
+        except OSError:
+            return True
+        return any(_BARE_KEY_SHAPE.search(text)
+                   for text in _decoded_texts(raw)[1:])
     if _bare_key_in_bytes(path):
         return True
     try:
         if path.stat().st_size > _CONTENT_SCAN_MAX_BYTES:
             return True
-        text = path.read_text(encoding="utf-8", errors="ignore")
+        raw = path.read_bytes()
     except OSError:
         return True
-    text = _PLACEHOLDER_VALUE.sub(r"\1[redacted]", text)
     if str(ROOT) not in sys.path:
         sys.path.insert(0, str(ROOT))
     try:
         from friday.secrets_text import contains_secret
     except Exception:  # noqa: BLE001 - unprovable fails closed
         return True
-    return bool(contains_secret(text))
+    for text in _decoded_texts(raw):
+        text = _PLACEHOLDER_VALUE.sub(r"\1[redacted]", text)
+        if contains_secret(text):
+            return True
+    return False
 
 
 def _is_pe_executable(path) -> bool:
@@ -821,11 +1026,31 @@ def _dist_inventory():
         if _forbidden_shipped(rel.parts):
             forbidden.append(rel_posix)
             continue
+        if _is_archive_name(path.name):
+            # Archive entries judged like loose files
+            # (prod6-d): compression hid a shipped .env
+            # from every name/content scan.
+            if _content_has_secret(path):
+                forbidden.append(rel_posix)
+                continue
+            hashes[rel_posix] = _sha256_file(path)
+            continue
         if path.suffix.lower() in _CONTENT_SCAN_SUFFIXES:
             if _content_has_secret(path):
                 forbidden.append(rel_posix)
                 continue
             hashes[rel_posix] = _sha256_file(path)
+            continue
+        try:
+            small = path.stat().st_size \
+                <= _CONTENT_SCAN_MAX_BYTES * 2
+        except OSError:
+            small = False
+        if small and _content_has_secret(path):
+            # Small code/binary payloads also get the
+            # decoded-rendering scan (UTF-16 key, prod6-d);
+            # large binaries keep the single streamed pass.
+            forbidden.append(rel_posix)
             continue
         # Single pass for binary/code payloads: hash and
         # bare-key scan together instead of reading a large
@@ -844,7 +1069,7 @@ def _dist_inventory():
                     digest.update(chunk)
                     if not has_secret and shape.search(tail + chunk):
                         has_secret = True
-                    tail = chunk[-256:]
+                    tail = chunk[-8192:]  # long-token overlap
         except OSError:
             has_secret = True
         if has_secret:
@@ -1557,29 +1782,56 @@ def _resolve_tool(name: str):
         from friday.bounded_subprocess import resolve_executable
         return resolve_executable(name)
     except Exception:  # noqa: BLE001 - fall back to which+absolute
+        # Same no-cwd rule as the primary resolver: which()
+        # searches cwd first on Windows, so an absolute hit
+        # inside cwd (in any case spelling) is the planted
+        # shadow, not the tool, and a hit that is not a real
+        # file is not a tool either -- on Windows a missing
+        # drive-letter path is missing, not unstatable.
         found = shutil.which(name)
+        try:
+            from friday.bounded_subprocess import (
+                acceptable_which_hit)
+        except Exception:  # noqa: BLE001 - resolver unavailable
+            acceptable_which_hit = None
+        if acceptable_which_hit is not None:
+            return acceptable_which_hit(found, name)
         if not found or not (Path(found).is_absolute()
                              or re.match(r"^[A-Za-z]:[\\/]", found)
                              or found.startswith("/")
                              or found.startswith("\\\\")):
             return None
-        # Same no-cwd rule as the primary resolver: which()
-        # searches cwd first on Windows, so an absolute hit
-        # inside cwd is the planted shadow, not the tool.
-        # A hit that is not a real file is not a tool either.
+        _base = re.split(r"[\\/]+", found)[-1].casefold()
+        _want = name.casefold()
+        if _base != _want and not any(
+                _base == _want + _ext
+                for _ext in (".com", ".exe", ".bat", ".cmd")):
+            return None
         try:
-            if _os.path.normcase(_os.path.realpath(
-                    _os.path.dirname(found))) == _os.path.normcase(
-                    _os.path.realpath(_os.getcwd())):
+            _found_dir = found[:len(found) - len(
+                re.split(r"[\\/]+", found)[-1])].rstrip("\\/")
+            _cwd = _os.getcwd()
+            if re.match(r"^[A-Za-z]:[\\/]", found) \
+                    and re.match(r"^[A-Za-z]:[\\/]", _cwd):
+                _same = _found_dir.replace(
+                    "\\", "/").casefold() == _cwd.replace(
+                    "\\", "/").rstrip("/").casefold()
+            else:
+                _key = (lambda _p: _os.path.realpath(
+                    _p).casefold()) if _os.name == "nt" else (
+                    lambda _p: _os.path.normcase(
+                        _os.path.realpath(_p)))
+                _same = _key(_found_dir or _os.sep) == _key(_cwd)
+            if _same:
                 return None
         except OSError:
             return None
         if _os.path.isfile(found):
             return found
-        # Windows drive/UNC spellings judged on POSIX cannot
-        # be stat'ed here; absolute + not-cwd is the verdict
-        # available on this platform.
-        if re.match(r"^[A-Za-z]:[\\/]", found) or found.startswith("\\\\"):
+        if _os.name != "nt" and (
+                re.match(r"^[A-Za-z]:[\\/]", found)
+                or found.startswith("\\\\")):
+            # Windows spelling judged on POSIX: cannot stat.
             return found
         return None
 

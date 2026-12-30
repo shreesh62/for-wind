@@ -1679,10 +1679,18 @@ class GoalExecutor:
                         not _p.startswith("~"):
                     return _p
                 _rest = _p[1:].lstrip("/\\")
-                _roots = [_os.path.expanduser("~"),
-                          _os.environ.get("USERPROFILE", ""),
-                          (_os.environ.get("HOMEDRIVE", "") +
-                           _os.environ.get("HOMEPATH", ""))]
+                # On Windows the profile roots are
+                # authoritative and $HOME may be a Git-Bash
+                # POSIX spelling (/c/Users/...) that names
+                # nothing CreateFile can open (run49 vanished
+                # recreate): try USERPROFILE/HOMEPATH and
+                # Path.home() before expanduser's $HOME.
+                _roots = []
+                if _os.name == "nt":
+                    _roots += [
+                        _os.environ.get("USERPROFILE", ""),
+                        (_os.environ.get("HOMEDRIVE", "") +
+                         _os.environ.get("HOMEPATH", ""))]
                 try:
                     from pathlib import Path as _Path
                     _roots.append(str(_Path.home()))
@@ -1690,15 +1698,31 @@ class GoalExecutor:
                     _log.debug(
                         "home root unavailable: %s",
                         exc_note(_exc))
+                _roots += [_os.path.expanduser("~"),
+                           _os.environ.get("USERPROFILE", ""),
+                           (_os.environ.get("HOMEDRIVE", "") +
+                            _os.environ.get("HOMEPATH", ""))]
                 _want_size = _raw_evidence.get("size") \
                     if isinstance(_raw_evidence, dict) \
                     else None
+                _seen_roots = set()
                 _fallback = _os.path.expanduser(_p)
                 for _root in _roots:
-                    if not _root:
+                    if not _root or _root in _seen_roots:
                         continue
+                    _seen_roots.add(_root)
                     _cand = _os.path.join(_root, _rest) \
                         if _rest else _root
+                    # Fallback (file currently vanished, so
+                    # no size proof is possible) is the
+                    # first candidate under a root that
+                    # actually exists: the recreate lands
+                    # under that same root and must compare
+                    # equal, not against a POSIX-spelled
+                    # $HOME that never existed.
+                    if _fallback == _os.path.expanduser(_p) \
+                            and _os.path.isdir(_root):
+                        _fallback = _cand
                     _sz = self._file_size(_cand)
                     if _sz >= 0 and (
                             not isinstance(_want_size, int)
@@ -1771,12 +1795,34 @@ class GoalExecutor:
                 # ./ segments, Windows case) are the
                 # same file, not a different landing.
                 _path2 = _evidence_real_path(_path2, _raw2)
+
+                def _same_landing(_a, _b):
+                    if not isinstance(_a, str) \
+                            or not isinstance(_b, str):
+                        return False
+                    _na = _os.path.normpath(_a).casefold()
+                    _nb = _os.path.normpath(_b).casefold()
+                    if _na == _nb:
+                        return True
+                    # Home-root spelling variants of one
+                    # landing (run49): the first path was
+                    # resolved while the file was vanished
+                    # (no size proof, fallback root), the
+                    # recreate with proof under the real
+                    # profile root.  Same parent-dir + name
+                    # tail is the same confined landing; the
+                    # content read-back below still verifies
+                    # what actually landed there.
+                    _ta = _na.replace("\\", "/").split("/")
+                    _tb = _nb.replace("\\", "/").split("/")
+                    return len(_ta) >= 2 and len(_tb) >= 2 \
+                        and _ta[-2:] == _tb[-2:] \
+                        and _ta[-1] == _os.path.basename(
+                            str(filename)).casefold()
+
                 if getattr(_again, "is_success", None) \
-                        is True and isinstance(_path2, str) \
-                        and _os.path.normpath(
-                            _path2).casefold() == \
-                        _os.path.normpath(
-                            _real_path).casefold():
+                        is True and _same_landing(
+                            _path2, _real_path):
                     result = _again
                     _real_path = _path2
                     size = self._file_size(_real_path)

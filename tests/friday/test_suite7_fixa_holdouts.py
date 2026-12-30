@@ -46,6 +46,15 @@ def test_toast_backend_utf8_and_typed_oserror(
     ps.chmod(0o755)
     monkeypatch.setenv(
         "PATH", os.pathsep.join([str(bindir), "/usr/bin", "/bin"]))
+    # Hermetic on Windows too: System32's powershell.exe
+    # rightly wins over PATH there, so an empty fake
+    # SYSTEMROOT makes the planted PATH powershell.exe the
+    # resolved one, and the missing leg below genuinely
+    # missing instead of spawning the real system tool.
+    fake_root = tmp_path / "Windows"
+    fake_root.mkdir()
+    monkeypatch.setenv("SYSTEMROOT", str(fake_root))
+    monkeypatch.setenv("WINDIR", str(fake_root))
     monkeypatch.setenv("NVIDIA_API_KEY", "nvapi-" + "A" * 40)
     seen = {}
 

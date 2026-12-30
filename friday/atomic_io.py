@@ -174,3 +174,305 @@ def write_text_atomic(path: Union[str, Path], text: str, *,
             pass
         raise
     return path
+
+
+# -- inter-process state lock -------------------------------------------
+# Atomic replace makes each write whole, but a read-merge-write
+# cycle (memory store refresh+append+save, inbox merge-on-persist,
+# profile merge+save) is only serialised in-process by the locks
+# above. Two JARVIS processes on one profile (owner + degraded
+# second instance, reload overlap) each merged from the same disk
+# snapshot and the later whole-file write silently erased the
+# other's rows / resurrected a decided approval (prod6-a,
+# reproduced cross-process). This lock serialises the whole
+# cycle across processes via flock/msvcrt on a sidecar file.
+# The sidecar is never unlinked: unlinking a lock file another
+# process holds (or is about to open) splits arbitration across
+# two inodes, which is exactly the race it exists to prevent.
+_IPC_LOCKS_GUARD = threading.Lock()
+_IPC_LOCKS: dict = {}  # key -> [thread_id, count, fd]
+# Open sidecar fds kept between acquisitions (run49-fix-c):
+# every panel command takes this lock for the pending
+# clarify save, and the old enter paid is_symlink + mkdir
+# + open + fstat + stat + close (six-plus syscalls, worse
+# on Windows) to re-open a sidecar that by contract is
+# never unlinked.  A cached fd is revalidated with one
+# lstat per acquisition (symlink refusal and
+# replaced-inode detection preserved); threads serialise
+# on the registry above because flock on a shared open
+# file description would otherwise let a second thread
+# straight through.  Bounded; evicted fds are closed.
+_IPC_FDS: dict = {}  # key -> (pid, fd)
+_IPC_FDS_MAX = 64
+
+
+def _ipc_lock_path(path: Path) -> Path:
+    return path.with_name(path.name + ".lock")
+
+
+def _ipc_try_lock(fd: int) -> bool:
+    """One non-blocking lock attempt; False when held elsewhere."""
+    if _WINDOWS:
+        import msvcrt
+        try:
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+            return True
+        except OSError as exc:
+            if exc.errno in (errno.EACCES, errno.EAGAIN,
+                             errno.EDEADLK):
+                return False
+            raise
+    import fcntl
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return True
+    except OSError as exc:
+        if exc.errno in (errno.EACCES, errno.EAGAIN,
+                         errno.EWOULDBLOCK):
+            return False
+        raise
+
+
+def _ipc_unlock(fd: int) -> None:
+    try:
+        if _WINDOWS:
+            import msvcrt
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(fd, fcntl.LOCK_UN)
+    except OSError:
+        pass  # close releases it either way
+
+
+def _ipc_cached_fd(key, lock_path):
+    """Validated cached sidecar fd, or None to open fresh.
+
+    Raises OSError on a symlinked sidecar, exactly as the
+    uncached path always has."""
+    import stat as _stat
+    with _IPC_LOCKS_GUARD:
+        entry = _IPC_FDS.get(key)
+    if entry is None:
+        return None
+    pid, fd = entry
+    stale = pid != os.getpid()
+    if not stale:
+        try:
+            theirs = os.lstat(str(lock_path))
+        except OSError:
+            stale = True
+        else:
+            if _stat.S_ISLNK(theirs.st_mode):
+                with _IPC_LOCKS_GUARD:
+                    _IPC_FDS.pop(key, None)
+                os.close(fd)
+                raise OSError(
+                    f"{lock_path} is a symlink; refusing "
+                    "to lock through it")
+            try:
+                mine = os.fstat(fd)
+                stale = (mine.st_dev, mine.st_ino) != \
+                    (theirs.st_dev, theirs.st_ino)
+            except OSError:
+                stale = True
+    if stale:
+        with _IPC_LOCKS_GUARD:
+            if _IPC_FDS.get(key) == entry:
+                del _IPC_FDS[key]
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        return None
+    return fd
+
+
+def _ipc_cache_fd(key, fd) -> bool:
+    """Keep ``fd`` for the next acquisition; False when
+    the cache is full of held locks and the caller must
+    close it on exit as before."""
+    with _IPC_LOCKS_GUARD:
+        if key in _IPC_FDS:
+            _IPC_FDS[key] = (os.getpid(), fd)
+            return True
+        while len(_IPC_FDS) >= _IPC_FDS_MAX:
+            evict = next(
+                (k for k in _IPC_FDS if k not in _IPC_LOCKS),
+                None)
+            if evict is None:
+                return False
+            _pid, evict_fd = _IPC_FDS.pop(evict)
+            try:
+                os.close(evict_fd)
+            except OSError:
+                pass
+        _IPC_FDS[key] = (os.getpid(), fd)
+        return True
+
+
+class interprocess_lock:
+    """Bounded cross-process lock for one state file's
+    read-merge-write cycle. Reentrant for the holding thread
+    (a matcher/callback storing back into the same file must
+    not self-deadlock); other threads/processes wait up to
+    ``timeout_s`` and then fail honestly with TimeoutError
+    instead of writing from a stale snapshot."""
+
+    def __init__(self, path: Union[str, Path], *,
+                 timeout_s: float = 30.0) -> None:
+        self._path = Path(path)
+        from friday.polling import bounded_seconds
+        self._timeout = bounded_seconds(
+            timeout_s, default=30.0, maximum=120.0)
+        self._key = os.path.normcase(
+            os.path.abspath(str(self._path)))
+        self._fd: Optional[int] = None
+        self._nested = False
+        self._cached = False
+
+    def __enter__(self) -> "interprocess_lock":
+        ident = threading.get_ident()
+        deadline = time.monotonic() + self._timeout
+        delay = 0.005
+        # Claim the in-process slot first: with a cached
+        # shared fd, flock alone cannot serialise threads
+        # of this process (same open file description).
+        while True:
+            with _IPC_LOCKS_GUARD:
+                held = _IPC_LOCKS.get(self._key)
+                if held is not None and held[0] == ident:
+                    held[1] += 1
+                    self._nested = True
+                    return self
+                if held is None:
+                    _IPC_LOCKS[self._key] = [ident, 1, None]
+                    break
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError(
+                    f"state lock for {self._path.name} held "
+                    f"by another process for over "
+                    f"{self._timeout:.0f}s; refusing to write "
+                    "from a stale snapshot")
+            _sleep(min(delay + random.uniform(0, delay),
+                       remaining))
+            delay = min(delay * 2, 0.05)
+        try:
+            fd = self._acquire_fd(deadline)
+        except BaseException:
+            with _IPC_LOCKS_GUARD:
+                held = _IPC_LOCKS.get(self._key)
+                if held is not None and held[0] == ident:
+                    del _IPC_LOCKS[self._key]
+            raise
+        self._fd = fd
+        with _IPC_LOCKS_GUARD:
+            held = _IPC_LOCKS.get(self._key)
+            if held is not None and held[0] == ident:
+                held[2] = fd
+        return self
+
+    def _acquire_fd(self, deadline) -> int:
+        lock_path = _ipc_lock_path(self._path)
+        fd = _ipc_cached_fd(self._key, lock_path)
+        self._cached = fd is not None
+        delay = 0.005
+        while True:
+            if fd is None:
+                if lock_path.is_symlink():
+                    raise OSError(
+                        f"{lock_path} is a symlink; "
+                        "refusing to lock through it")
+                lock_path.parent.mkdir(
+                    parents=True, exist_ok=True)
+                flags = os.O_RDWR | os.O_CREAT
+                if hasattr(os, "O_NOFOLLOW"):
+                    flags |= os.O_NOFOLLOW
+                fd = os.open(str(lock_path), flags, 0o600)
+                try:
+                    if os.fstat(fd).st_size == 0:
+                        # Windows byte-range locking wants
+                        # a real byte at offset 0. Best
+                        # effort: a racing holder may
+                        # refuse the write, in which case
+                        # the byte already exists.
+                        try:
+                            os.write(fd, b"\0")
+                        except OSError:
+                            pass
+                        os.lseek(fd, 0, os.SEEK_SET)
+                except BaseException:
+                    os.close(fd)
+                    raise
+                self._cached = _ipc_cache_fd(self._key, fd)
+            try:
+                locked = _ipc_try_lock(fd)
+            except BaseException:
+                if not self._cached:
+                    os.close(fd)
+                raise
+            if locked:
+                # Replaced between open and lock: our lock
+                # guards an orphan inode and proves
+                # nothing. Retry against the live file.
+                try:
+                    mine = os.fstat(fd)
+                    theirs = os.lstat(str(lock_path))
+                    import stat as _stat
+                    linked = not _stat.S_ISLNK(
+                        theirs.st_mode) and \
+                        (mine.st_dev, mine.st_ino) == \
+                        (theirs.st_dev, theirs.st_ino)
+                except OSError:
+                    linked = False
+                if linked:
+                    return fd
+                _ipc_unlock(fd)
+                with _IPC_LOCKS_GUARD:
+                    entry = _IPC_FDS.get(self._key)
+                    if entry is not None and entry[1] == fd:
+                        del _IPC_FDS[self._key]
+                os.close(fd)
+                fd = None
+                self._cached = False
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                if not self._cached and fd is not None:
+                    os.close(fd)
+                raise TimeoutError(
+                    f"state lock for {self._path.name} held "
+                    f"by another process for over "
+                    f"{self._timeout:.0f}s; refusing to write "
+                    "from a stale snapshot")
+            _sleep(min(delay + random.uniform(0, delay),
+                       remaining))
+            delay = min(delay * 2, 0.05)
+            if fd is not None:
+                # Still the live sidecar while we waited?
+                # A replaced file means retrying on this
+                # fd would lock an orphan.
+                fd = _ipc_cached_fd(self._key, lock_path) \
+                    if self._cached else fd
+                if fd is None:
+                    self._cached = False
+
+    def __exit__(self, *exc) -> bool:
+        if self._nested:
+            with _IPC_LOCKS_GUARD:
+                held = _IPC_LOCKS.get(self._key)
+                if held is not None and held[1] > 1:
+                    held[1] -= 1
+            return False
+        fd, self._fd = self._fd, None
+        with _IPC_LOCKS_GUARD:
+            held = _IPC_LOCKS.get(self._key)
+            if held is not None and held[2] == fd:
+                del _IPC_LOCKS[self._key]
+        if fd is not None:
+            _ipc_unlock(fd)
+            if not self._cached:
+                os.close(fd)
+        return False

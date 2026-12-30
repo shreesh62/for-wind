@@ -59,24 +59,35 @@ def _redact_text(value: str) -> str:
 
 def _encode_key(key: Any) -> str:
     raw = _safe_str(key).encode("utf-8", "surrogatepass")
-    # Hex, chunked with dots every 4 chars.  The previous
-    # chunked-base64 form could spell a secret label across
-    # a chunk boundary (e.g. "...oTPg.r5A" reads as an OTP
-    # label plus code to the store screen), which masked
-    # the tail to [redacted] and silently lost the key
-    # (suite10 provenance property, decision id with
-    # mathematical/Tamil characters).  Hex chunks contain
-    # only [0-9a-f], so no label word can form, and the
-    # dots keep it from reading as one long hash/card run.
+    # Hex, chunked with underscores every 4 chars.  The
+    # previous chunked-base64 form could spell a secret
+    # label across a chunk boundary (e.g. "...oTPg.r5A"
+    # reads as an OTP label plus code to the store
+    # screen), which masked the tail to [redacted] and
+    # silently lost the key (suite10 provenance property,
+    # decision id with mathematical/Tamil characters).
+    # Hex chunks contain only [0-9a-f], so no label word
+    # can form.  The separator must not be one the secret
+    # screen treats as joining a digit run (space, hyphen
+    # or, since prod5-d, dot): hex-encoding a numeric id,
+    # a long run of one character, or a canonical
+    # ``id-sha256:<hex>`` identity yields an all-digit hex
+    # body, so dot-chunked it read as a dotted card number
+    # and the store screen masked its middle, corrupting
+    # every secret-shaped and bare-numeric decision id
+    # (suite42).  Underscores break digit runs for the
+    # screen while keeping the token identifier-shaped.
     body = raw.hex()
-    return "prefh_" + ".".join(
+    return "prefh_" + "_".join(
         body[i:i + 4] for i in range(0, len(body), 4))
 
 
 def _decode_key(stored: Any) -> str:
     text = str(stored or "")
     if text.startswith("prefh_"):
-        body = text[6:].replace(".", "")
+        # Current underscore chunks and legacy dot chunks
+        # (pre-suite42 rows) decode identically.
+        body = text[6:].replace(".", "").replace("_", "")
         try:
             return bytes.fromhex(body).decode(
                 "utf-8", "surrogatepass")
@@ -100,6 +111,124 @@ def _decode_key(stored: Any) -> str:
             # ValueError subclasses.
             return text
     return text  # legacy raw key
+
+
+def _legacy_encoded_key(text: str) -> str:
+    """Decoded key of a canonical pre-suite42 encoding.
+
+    Returns the identity a dot-chunked hex (or
+    chunked-base64) stored row carries, or ``""`` when
+    ``text`` is not a canonical legacy encoding at all.
+    Canonicality is
+    the guard: a corrupt or merely prefh_-prefixed raw key
+    (``prefh_zzzz``, ``pref_fake``) never re-encodes to
+    itself, so it is left for the store screen verbatim.
+    """
+    if text.startswith("prefh_") and "." in text[6:]:
+        decoded = _decode_key(text)
+        body = decoded.encode(
+            "utf-8", "surrogatepass").hex()
+        legacy = "prefh_" + ".".join(
+            body[i:i + 4] for i in range(0, len(body), 4))
+        return decoded if legacy == text else ""
+    if text.startswith("pref_") and "." in text[5:]:
+        decoded = _decode_key(text)
+        body = base64.urlsafe_b64encode(
+            decoded.encode(
+                "utf-8", "surrogatepass")).decode(
+                    "ascii").rstrip("=")
+        legacy = "pref_" + ".".join(
+            body[i:i + 4] for i in range(0, len(body), 4))
+        return decoded if legacy == text else ""
+    return ""
+
+
+def _migrate_encoded_key(value: Any) -> Any:
+    """Re-encode a legacy stored key in the current form.
+
+    Rows written before suite42 carry dot-chunked keys,
+    which the store's secret screen now masks as dotted
+    card numbers on load, corrupting the identity before
+    the preference layer can decode it.  Re-encoding the
+    same identity with underscore chunks before the
+    screen preserves it; the screen still judges every
+    other field, and a decoded identity that is itself
+    secret material (never produced by the resolver,
+    which hashes those ids first) is not migrated, so
+    migration cannot launder a crafted encoded secret
+    past the screen.
+    """
+    if not isinstance(value, str):
+        return value
+    decoded = _legacy_encoded_key(value)
+    if not decoded or len(decoded) > 500 \
+            or not decoded.strip():
+        return value
+    if _decoded_is_secret_material(decoded):
+        return value
+    return _encode_key(decoded)
+
+
+# Migration-only guard, deliberately local: the memory
+# tier imports no other subsystem (m21 isolation), so it
+# cannot reuse the deliberation secret-material predicate.
+# This only decides whether an already-encoded legacy
+# identity may change separator before the store screen;
+# it is not a general secret detector, and the screen
+# still judges the row either way.
+_SECRET_IDENTITY_RE = re.compile(
+    r"(?i)(?:\b(?:password|passwd|passphrase|pwd|"
+    r"api[_ -]?key|access[_ -]?token|auth[_ -]?token|"
+    r"refresh[_ -]?token|secret|private[_ -]?key|"
+    r"signing[_ -]?key|encryption[_ -]?key|"
+    r"access[_ -]?key|ssh[_ -]?key|credential|cookie|"
+    r"session|otp|pin|cvv|token|bearer|auth)\b"
+    r"\s*(?:[:=]|\bis\b)\s*\S+"
+    r"|\b(?:sk|gh[pousr]|xox[baprs]|glpat|Bearer)[-_ ]"
+    r"|<redacted>|\[redacted\]"
+    r"|-----BEGIN [A-Z0-9 ]*PRIVATE KEY)")
+
+
+def _decoded_is_secret_material(decoded: str) -> bool:
+    return bool(_SECRET_IDENTITY_RE.search(decoded))
+
+
+class _PreferenceStore(JSONFileStore):
+    """JSON store that migrates legacy encoded keys.
+
+    ``_prepare`` is the one funnel for live writes and
+    load-time salvage alike, so transforming the encoded
+    key fields (metadata ``key`` and tags) there covers
+    rows already on disk without pre-reading the file or
+    disturbing the generic store's quarantine handling.
+    The caller's entry is never mutated.
+    """
+
+    def _prepare(self, entry: MemoryEntry) -> MemoryEntry:
+        tags = entry.tags
+        if isinstance(tags, str):
+            tags = _migrate_encoded_key(tags)
+        elif isinstance(tags, (list, tuple)):
+            tags = [_migrate_encoded_key(tag)
+                    for tag in tags]
+        metadata = entry.metadata
+        if isinstance(metadata, dict) \
+                and "key" in metadata:
+            metadata = dict(metadata)
+            metadata["key"] = _migrate_encoded_key(
+                metadata["key"])
+        if tags is entry.tags \
+                and metadata is entry.metadata:
+            return super()._prepare(entry)
+        return super()._prepare(MemoryEntry(
+            content=entry.content,
+            tier=entry.tier,
+            timestamp=entry.timestamp,
+            relevance_score=entry.relevance_score,
+            tags=tags,
+            metadata=metadata,
+            entry_id=entry.entry_id,
+            expires_at=entry.expires_at))
 
 
 def _validate_value(value: Any, depth: int = 0,
@@ -243,7 +372,7 @@ class PreferenceMemory:
         store_path: str = "friday_data/preference_memory.json",
         max_entries: int = 1000,
     ) -> None:
-        self._store: MemoryStore = JSONFileStore(store_path, max_entries=max_entries)
+        self._store: MemoryStore = _PreferenceStore(store_path, max_entries=max_entries)
         self._kernel: Any = None
         self.last_error = ""
 

@@ -51,7 +51,16 @@ class TestSystemActionsLaunch:
         assert result.evidence.state_changed is True
         args, kwargs = popen.call_args
         # SECURITY: argv list + shell=False (never a shell command string).
-        assert args[0] == [r"C:\Windows\System32\notepad.exe"]
+        # Windows paths compare case-insensitively and the
+        # resolver returns the on-disk spelling (PATHEXT is
+        # uppercase: notepad.EXE is notepad.exe; a 32-bit
+        # host may resolve SysWOW64), so the single argv
+        # entry must name that system notepad in some case,
+        # never a bare/relative/cwd spelling.
+        assert len(args[0]) == 1
+        assert args[0][0].casefold() in (
+            r"c:\windows\system32\notepad.exe",
+            r"c:\windows\syswow64\notepad.exe")
         assert kwargs.get("shell") is False
 
     def test_launch_process_fails(self, monkeypatch):
@@ -59,7 +68,7 @@ class TestSystemActionsLaunch:
         monkeypatch.setenv("FRIDAY_DRY_RUN", "0")
         proc = MagicMock()
         proc.poll.return_value = 1  # exited with error
-        with patch("friday.actions.system.shutil.which", return_value=r"C:\bad.exe"), \
+        with patch("friday.actions.system.shutil.which", return_value=r"C:\badapp.exe"), \
              patch("friday.actions.system.subprocess.Popen", return_value=proc), \
              patch("friday.actions.system.time.sleep"):
             result = self.actions.launch_app("badapp")

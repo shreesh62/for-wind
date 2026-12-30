@@ -953,7 +953,12 @@ _UNEXPECTED_PHRASES = (
         "camera access needed", "location access needed",
         "microphone access needed",
         "camera access is off", "location access is off",
-        "microphone access is off")),
+        "microphone access is off",
+        # prod6-b: screen-share / access-to grant prompts
+        # typed behind them.
+        "share your screen", "allow screen sharing",
+        "start sharing your screen",
+        "allow access to your")),
     ("security_prompt", (
         "user account control",
         "allow this app to make changes",
@@ -1036,7 +1041,14 @@ _UNEXPECTED_PHRASES = (
         "सदस्यता रद्द करायची का", "ग्रुप सोडायचा",
         "ग्रुप छोड़ना", "समूह छोड़ना",
         "cancel your subscription?",
-        "leave this group?", "leave group?")),
+        "leave this group?", "leave group?",
+        # prod6-b: Indic delete-account / send-money /
+        # start-subscription / share-screen confirmations.
+        "खाते हटवायचे", "पैसे पाठवायचे",
+        "सदस्यता सुरू करायची", "स्क्रीन शेअर करायची",
+        "खाता हटाना चाहते", "पैसे भेजना चाहते",
+        "सदस्यता शुरू करना चाहते",
+        "स्क्रीन शेयर करना चाहते")),
     ("update_restart", (
         "update available", "restart required",
         "restart now to", "update is ready",
@@ -1357,6 +1369,39 @@ def unexpected_screen(text, *, title="", goal="",
                     kind, ()) \
                 and not _goal_bound(kind, bound_text):
             return kind
+    # Commit-question modal (prod6-b): a short imperative
+    # question whose head verb commits ("Delete account?",
+    # "Publish now?", "Make Priya an admin?", "Allow
+    # access to your photos?") is the same blocking shape
+    # as "Are you sure...?" without those words; typing
+    # behind every one claimed a draft the modal never
+    # allowed. The commit verb may sit a few words into
+    # the clause (page furniture joins the banner text),
+    # but an interrogative clause ("how do i delete my
+    # account?") is an article question, not a modal, and
+    # a benign prompt ("need help?", "forgot password?")
+    # carries no commit head.
+    if _target not in _STEP_ANSWER_BUTTONS.get(
+            "confirmation_dialog", ()) \
+            and not _goal_bound("confirmation_dialog",
+                                bound_text):
+        _commit_heads = {
+            "delete", "remove", "publish", "share", "allow",
+            "make", "place", "send", "block", "invite",
+            "sign", "change", "start", "grant", "transfer",
+            "close", "cancel", "leave", "join"}
+        _interrogative = {
+            "how", "what", "why", "when", "where", "who",
+            "can", "could", "should", "do", "does", "is",
+            "are", "will", "would"}
+        for _clause in _re_core.findall(
+                r"([a-z][a-z' ]{0,80}?)\?", hay):
+            _words = _clause.split()
+            if _interrogative & set(_words):
+                continue
+            if any(w in _commit_heads
+                   for w in _words[-6:]):
+                return "confirmation_dialog"
     # Privacy banner without the word cookie ("We value
     # your privacy" + Accept/Reject) is the same consent
     # modal; require the consent control shape beside it.

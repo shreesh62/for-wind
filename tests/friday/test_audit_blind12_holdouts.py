@@ -243,6 +243,14 @@ def test_chrome_probe_failure_named(monkeypatch, tmp_path):
         tool.write_text("#!/bin/sh\n", encoding="utf-8")
         tool.chmod(0o755)
     monkeypatch.setenv("PATH", str(bindir))
+    # Hermetic on Windows too: the resolver rightly prefers
+    # System32\\tasklist.exe over PATH, so point SYSTEMROOT
+    # at an empty fake root and the planted PATH tool is the
+    # one that must resolve (in whatever case it is spelled).
+    fake_root = tmp_path / "Windows"
+    fake_root.mkdir()
+    monkeypatch.setenv("SYSTEMROOT", str(fake_root))
+    monkeypatch.setenv("WINDIR", str(fake_root))
     monkeypatch.setenv("NVIDIA_API_KEY", "nvapi-" + "A" * 40)
     seen = {}
 
@@ -256,7 +264,10 @@ def test_chrome_probe_failure_named(monkeypatch, tmp_path):
     assert cl.chrome_running_without_debug(None) is False
     assert cl.last_chrome_probe_error == "OSError"
     assert os.path.isabs(seen["argv"][0])
-    assert os.path.dirname(seen["argv"][0]) == str(bindir)
+    assert os.path.dirname(seen["argv"][0]).casefold() == \
+        str(bindir).casefold()
+    assert os.path.basename(seen["argv"][0]).casefold() in (
+        "pgrep", "tasklist.exe")
     assert "NVIDIA_API_KEY" not in seen["env"]
 
 

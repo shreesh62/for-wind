@@ -2256,7 +2256,12 @@ _MR_ROMAN_WEAK = {"kay", "kon", "sang", "ani", "nila", "chi",
                   "aakash", "akash", "karu", "kara", "kar", "ho",
                   "nahi", "aaj", "paani", "pani", "vaaf", "surya",
                   "prakash", "rang", "havet", "hava", "vinod",
-                  "mahit", "baghu", "bagh", "de", "thev"}
+                  "mahit", "baghu", "bagh", "de", "thev",
+                  # Postposition var (on; Hindi par) and
+                  # dhuka (fog; Hindi dhund): weak alone,
+                  # decisive beside a Marathi verb frame
+                  # (live 2026-12-30 prod6-c tie, below).
+                  "var", "dhuka", "dhuke"}
 _HG_ROMAN_STRONG = {
     "mujhe", "muje", "mera", "meri", "mere", "tumhara", "tumhari",
     "kyun", "kyu", "kyon", "kaise", "kese", "kaisa", "kaisi",
@@ -2418,6 +2423,19 @@ def language_scores(text: str) -> Dict[str, int]:
         if (a, b) in (("band", "kara"), ("chalu", "kara"),
                       ("bandh", "kara")):
             scores["mr-roman"] += 3 * _n
+        # Marathi why-frame (live 2026-12-30 prod6-c:
+        # "thandi hawa aali ki khidkyaan var dhuka ka
+        # yete?" tied 4-4, answered in Hindi): ka directly
+        # before a Marathi present verb is the why particle;
+        # Hindi ka is a possessive and its verb frame is
+        # kyun ... hota/hai, never ka yete/haltat.
+        if a == "ka" and (b in ("yete", "yeto", "hote",
+                                "hoto", "dista", "diste",
+                                "aste", "asta", "yetat",
+                                "hotat", "distat")
+                          or (len(b) >= 6
+                              and b.endswith("tat"))):
+            scores["mr-roman"] += 3 * _n
     # Leading "ani X" is a Marathi ellipsis frame ("ani
     # chrome" = and chrome too); ani-as-a-name sentences
     # carry enough English markers to outscore this.
@@ -2455,9 +2473,18 @@ def language_scores(text: str) -> Dict[str, int]:
         if len(w) >= 6 and w.endswith("at") \
                 and not w.endswith("aat"):
             scores["mr-roman"] += _n
-        if len(w) >= 6 and w.endswith("li"):
+        # Feminine past -li also on short stems (padli/
+        # sutli, prod6-c); the Hindi -li nouns that would
+        # collide are named exclusions, not a length gate
+        # that also drops the real verb forms.
+        if len(w) >= 5 and w.endswith("li") \
+                and w not in ("bijli", "titli", "machhli"):
             scores["mr-roman"] += _n
         if len(w) >= 8 and w.endswith(("aane", "yane")):
+            scores["mr-roman"] += _n
+        # Present plural -tat (haltat/paltat; Hindi present
+        # is -ta/-ti/-te): weak, beside the ka-frame above.
+        if len(w) >= 6 and w.endswith("tat"):
             scores["mr-roman"] += _n
     for w, _n in _dev_counts.items():
         if w in _MR_DEV_STRONG:

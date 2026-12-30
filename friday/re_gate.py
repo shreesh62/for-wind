@@ -116,14 +116,20 @@ _COMPILED: dict = {}
 def _compiled(pattern, flags):
     # Hit path is the hot one (~160k calls per 64 safety-gate
     # commands in suite33 profiling): subscript + KeyError
-    # beats .get + None check there.
+    # beats .get + None check there.  Most calls carry no
+    # flags; keying those by the pattern alone (a str/bytes
+    # key can never collide with a (pattern, flags) tuple)
+    # skips the tuple build + tuple hash on every one of
+    # the ~1000 gated calls a single command makes
+    # (run49-fix-c profiling).
+    key = pattern if not flags else (pattern, flags)
     try:
-        return _COMPILED[(pattern, flags)]
+        return _COMPILED[key]
     except KeyError:
         compiled = _re.compile(pattern, flags)
         if len(_COMPILED) >= _MAX_CACHE:
             _COMPILED.clear()
-        _COMPILED[(pattern, flags)] = compiled
+        _COMPILED[key] = compiled
         return compiled
 
 # Span-gate derivation is the expensive half of _derive

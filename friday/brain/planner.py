@@ -290,6 +290,13 @@ _POLLUTED_TEXT_RE = re.compile(
     # Hinglish/Marathi hold-on markers are the same correction
     # (prod3-b): "hello, ruko bye" typed the retraction.
     r",\s*(?:actually|wait|no|ruko|ruk|thamba|thamb)\b|"
+    # Hold-on/correction interjections (prod6-b): "hello,
+    # hold on, type bye" / "hello, correction, type bye" /
+    # "hello, ek minute, type bye" typed the superseded
+    # hello plus the marker; "hello wait no type bye" did
+    # the same without commas. Quoted dictation exempt.
+    r",\s*(?:hold\s+on|correction|ek\s+minute|"
+    r"one\s+minute)\b|\bwait\s+no\b|"
     r"\bi\s+mean\b|"
     r"\b(?:ruko|thamba)\s+\w+\s+"
     r"(?:type|kholo|ughad|search|karo|kara)\b|"
@@ -342,12 +349,25 @@ _QUERY_POLLUTED_RE = re.compile(
     # A hold-on correction inside the query is the same.
     r"^\s*(?:karo|kara|kar)\s+\w|"
     r",\s*(?:ruko|ruk|thamba|thamb|wait)\b|"
+    r",\s*(?:hold\s+on|correction|ek\s+minute|"
+    r"one\s+minute)\b|\bwait\s+no\b|"
     # Correction/exclusion swallowed as query (prod2-b):
     # "cats nahi dogs" supersedes cats, "cats but not
     # dogs" excludes dogs; searching either verbatim is a
     # fabricated end state. A title phrase ("do not
     # disturb") carries neither shape and stays content.
-    r"\b\w+\s+nahi\s+\w+\b|\bbut\s+not\b|\bi\s+mean\b",
+    r"\b\w+\s+nahi\s+\w+\b|\bbut\s+not\b|\bi\s+mean\b|"
+    # Compound save clause swallowed as query (prod6-c:
+    # "search shoe care in firefox, not chrome, save to
+    # shoe.md" fastpathed a Google search for the whole
+    # instruction, save clause included). A save-to-file
+    # clause inside a search query is the second ordered
+    # action, never the subject; "how to save money"
+    # carries no file destination and stays a search.
+    r"\bsave\b[^,]{0,60}?\b(?:to|in|into|as)\s+"
+    r"[\w./-]+\.[a-z0-9]{1,8}\b|"
+    r"\b[\w./-]+\.[a-z0-9]{1,8}\s+(?:madhe|madhye|mein|me)"
+    r"\s+save\b",
     re.IGNORECASE)
 # Open/click target identity: a negation or instruction
 # function word inside the target ("notepad nako" opened
@@ -531,7 +551,25 @@ _PLACEHOLDER = frozenset((
     "काहीतरी", "कुछ"))
 _CONTENTLESS = _PLACEHOLDER | frozenset((
     "file", "the file", "window", "the window",
-    "this window"))
+    "this window",
+    # Generic definite targets (prod6-b): "open the app"
+    # opened an app literally named "the", "folder kholo"
+    # / "page kholo" / "website kholo" invented surfaces.
+    # A named app/folder/page carries a name and stays.
+    "the", "a", "an", "app", "the app", "application",
+    "the application", "folder", "the folder", "page",
+    "the page", "website", "the website", "icon",
+    "the icon"))
+# Identity reference as content (prod6-b): "type my name"
+# typed the reference, "search my email" searched it; the
+# value lives in memory/screen, not the goal. Exact shape
+# only: "type my name is shreesh" is dictation and stays,
+# quoted dictation is exempt at the call sites.
+_IDENTITY_CONTENT_RE = re.compile(
+    r"^(?:my|his|her|your|mera|meri|mere|majha|majhi|"
+    r"majhe|tyacha|ticha|the)\s+(?:name|naam|nav|address|"
+    r"pata|email|phone(?:\s+number)?|number|password|"
+    r"details)$", re.IGNORECASE)
 # "write hello in notepad" / "notepad mein hello likho":
 # the locative names the surface. A plan that only types
 # (wherever focus is) or types the locative itself never
@@ -756,9 +794,43 @@ def _polluted_step_reason(goal: str, steps,
             # click label "Do not disturb" is a real toggle.
             return (f"exclusion swallowed as open target "
                     f"{target!r}; not acting on a guess")
+        if action == "open" and target in (
+                "no", "correction", "hold on", "ek minute",
+                "wait"):
+            # Correction interjection opened as an identity
+            # (prod6-b): "open chrome, no, open firefox"
+            # opened chrome, an app named "no", then firefox.
+            # Open targets only: "click no" answering a
+            # dialog is the executor's answer-button lane.
+            return (f"correction interjection swallowed as "
+                    f"open target {target!r}; not acting "
+                    "on a guess")
+        if action == "open" and not quoted_texts and \
+                re.search(
+                    r"\bopen\s+the\s+document"
+                    r"(?!\s+folder)\b|"
+                    r"\bdocument\s+(?:kholo|ughad)\b",
+                    goal_text):
+            # Definite singular document (prod6-b): the
+            # grammar mapped it to the Documents folder, a
+            # guessed surface. "open documents" names the
+            # folder and stays planned.
+            return ("definite document has no identity; "
+                    "not opening a guessed folder")
+        if action == "click" and not _form_exact and \
+                re.fullmatch(r"(?!do\s)\w+\s+not\s+\w+",
+                             target):
+            # Click exclusion swallowed as a label
+            # (prod6-b): "click save not cancel" clicked an
+            # invented control. "do not disturb" is a real
+            # toggle label and stays; "not now" is one too.
+            return (f"exclusion swallowed as click target "
+                    f"{target!r}; not acting on a guess")
         if action == "media" and not quoted_texts and \
                 re.search(
-                    r"\b(?:woh|wo|yeh|ye|te|ti|to|ha|he)\s+"
+                    r"\b(?:woh|wo|yeh|ye|te|ti|to|ha|he|"
+                    r"teech|toch|tich|tech|usi|wahi|wohi|"
+                    r"same(?:\s+wala)?)\s+"
                     r"(?:gana|gaana|song|track)\b|"
                     r"(?:वह|यह|ते|ती|तो|हा|हे)\s+"
                     r"(?:गाना|गाणं|गाणे)", goal_text):
@@ -799,7 +871,8 @@ def _polluted_step_reason(goal: str, steps,
                         return ("search query names no "
                                 "subject; not searching the "
                                 "instruction itself")
-                    if _QUERY_POLLUTED_RE.search(clean) or \
+                    if _IDENTITY_CONTENT_RE.match(clean) or \
+                            _QUERY_POLLUTED_RE.search(clean) or \
                             _correction_swallowed(clean) or \
                             _POLLUTED_TEXT_RE.search(clean):
                         return ("instruction clause "
@@ -831,23 +904,101 @@ def _polluted_step_reason(goal: str, steps,
                 "chrome", "brave", "firefox", "edge"):
             _named = re.findall(
                 r"\b(?:open|launch|kholo|ughad|ughda|use|in|"
-                r"mein|madhe)\s+(?:the\s+)?(?:google\s+)?"
+                r"mein|madhe|actually|instead)\s+"
+                r"(?:the\s+)?(?:google\s+)?"
                 r"(chrome|brave|firefox|edge)\b"
                 r"|\b(chrome|brave|firefox|edge)\s+"
-                r"(?:kholo|ughad|ughda|open|launch)\b",
+                r"(?:kholo|ughad|ughda|open|launch|madhe|"
+                r"madhye|mein|me)\b",
                 goal_text)
             _named = [a or b for a, b in _named]
+            # A negated browser is an exclusion, never a
+            # vehicle ("chrome nako, firefox madhe...";
+            # "in firefox, not chrome" -- prod6-c: the
+            # postposition shape named nothing, the wrong
+            # browser was accepted, and a correction word
+            # with no named vehicle crashed on _named[-1]).
+            _negated = {
+                a or b for a, b in re.findall(
+                    r"\b(?:not|no|nahi|nahin|nako)\s+"
+                    r"(?:the\s+)?(chrome|brave|firefox|edge)\b"
+                    r"|\b(chrome|brave|firefox|edge)\s+"
+                    r"(?:nako|nahi|nahin)\b", goal_text)}
+            _named = [n for n in _named if n not in _negated]
             # Compound two-browser goals name both vehicles
             # ("cats in Chrome and dogs in Brave"); only a
             # correction ("chrome actually firefox") makes
             # the last mention the sole vehicle.
-            _allowed = {_named[-1]} if re.search(
+            _allowed = {_named[-1]} if _named and re.search(
                 r"\b(?:actually|instead|no wait|nahi|"
                 r"nahin|nako)\b", goal_text) else set(_named)
-            if _named and target not in _allowed:
+            if target in _negated or (
+                    _named and target not in _allowed):
                 return (f"plan opens {target} but the goal "
-                        f"named {_named[-1]}; not acting on "
-                        "the wrong browser")
+                        + (f"named {_named[-1]}"
+                           if _named else
+                           "excluded that browser")
+                        + "; not acting on the wrong browser")
+        # Unasked consequential step / wrong destination
+        # (prod6-c probe: a search+save plan that also
+        # deleted a file, clicked Send, or wrote other.md
+        # instead of the named shoe.md was accepted whole).
+        # A delete/send/pay/post step needs that category
+        # named in the goal itself; prohibition handling
+        # upstream only fires when the goal says "do not".
+        _consequential = None
+        if action in ("delete_file", "delete", "remove_file",
+                      "trash_file") or (
+                action == "click" and re.match(
+                    r"(?:delete|remove|trash|uninstall)\b",
+                    target)):
+            _consequential = (
+                "delete", r"\b(?:delete|remove|erase|trash|"
+                r"uninstall|wipe|clear|clean|empty|dedupe|"
+                r"duplicate|hata\w*|mita\w*|kadhun)\b")
+        elif action in ("send", "send_message", "email") or (
+                action == "click" and re.match(
+                    r"send\b", target)):
+            _consequential = (
+                "communicate", r"\b(?:send|message|email|"
+                r"mail|reply|dm|text|whatsapp|telegram|"
+                r"compose|draft|tell|say|bol\w*|bhej\w*|"
+                r"pathav\w*)\b")
+        elif action == "click" and re.match(
+                r"(?:buy|checkout|pay|order|subscribe|"
+                r"place order)\b", target):
+            _consequential = (
+                "payment", r"\b(?:buy|purchase|order|pay|"
+                r"checkout|book|reserve|subscribe|kharid\w*)\b")
+        elif action == "click" and re.match(
+                r"(?:post|share|publish)\b", target):
+            _consequential = (
+                "post", r"\b(?:post|share|publish|submit|"
+                r"comment)\b")
+        if _consequential and not re.search(
+                _consequential[1], goal_text):
+            return (f"plan has an unasked {_consequential[0]} "
+                    f"step ({action} {target!r}) the goal "
+                    "never named; not acting on it")
+        if action == "write_file" and target:
+            _destinations = {
+                m.rsplit("/", 1)[-1] for m in re.findall(
+                    r"\b(?:save|write|store|put|create|"
+                    r"download)\b[^.!?]{0,80}?\b(?:to|in|"
+                    r"into|as)\s+([\w./-]+\.[a-z0-9]{1,8})\b",
+                    goal_text)}
+            _destinations |= {
+                m.rsplit("/", 1)[-1] for m in re.findall(
+                    r"\b([\w./-]+\.[a-z0-9]{1,8})\s+"
+                    r"(?:madhe|madhye|mein|me)\s+"
+                    r"(?:save|liha|likho|write)\b",
+                    goal_text)}
+            _base = target.rsplit("/", 1)[-1]
+            if _destinations and "." in _base \
+                    and _base not in _destinations:
+                return (f"plan writes {_base} but the goal "
+                        f"named {sorted(_destinations)[0]}; "
+                        "not acting on the wrong file")
         # Placeholder file/typed content (live 2026-12-29/30
         # prod4-c/prod5-c): "[Steps found from search
         # results]" / "[extracted umbrella care tips from
@@ -868,6 +1019,17 @@ def _polluted_step_reason(goal: str, steps,
                                         _stripped)
                         or re.fullmatch(r"\{\{.*\}\}",
                                         _stripped, re.DOTALL)
+                        # Single-brace template and
+                        # "your text here" stand-ins
+                        # (prod6-c probe accepted both).
+                        or re.fullmatch(r"\{[^{}]{1,80}\}",
+                                        _stripped)
+                        or re.fullmatch(
+                            r"(?:your|the|sample|example|"
+                            r"placeholder)\s+(?:text|content|"
+                            r"tips?|summary|notes?)(?:\s+here)?"
+                            r"\.?",
+                            _stripped, re.IGNORECASE)
                         or re.match(
                             r"(?:todo|tbd|fixme|placeholder|"
                             r"lorem ipsum)\b",
@@ -926,6 +1088,11 @@ def _polluted_step_reason(goal: str, steps,
                 return ("referential placeholder swallowed "
                         f"as {action} content; not acting "
                         "on a polluted plan")
+            if _IDENTITY_CONTENT_RE.match(
+                    " ".join(text.strip().lower().split())):
+                return ("identity reference swallowed as "
+                        f"{action} content; not acting "
+                        "on a polluted plan")
             if _correction_swallowed(text):
                 return ("correction swallowed as "
                         f"{action} content; not acting on "
@@ -943,7 +1110,8 @@ def _polluted_step_reason(goal: str, steps,
             # identity; a named title stays a search.
             if action == "media" and re.fullmatch(
                     r"(?:woh|wo|yeh|ye|te|ti|to|ha|he|wahi|"
-                    r"wohi|वह|यह|ते|ती|तो|हा|हे)"
+                    r"wohi|teech|toch|tich|tech|usi|same|"
+                    r"वह|यह|ते|ती|तो|हा|हे)"
                     r"(?:\s+(?:wala|wali|gaana|gana|song|"
                     r"track|video|file|गाणं|गाना|गाणे))?",
                     " ".join(text.strip().lower().split())):
@@ -2577,6 +2745,11 @@ def _safe_open_target(target: str) -> bool:
         return t.lower() in {
             "calc", "calculator", "mspaint", "paint", "explorer",
             "notepad", "spotify", "brave", "chrome", "code",
+            # Firefox/Edge are known browsers everywhere
+            # else (browser gate, desktop routines); missing
+            # here, _parse silently dropped the open step
+            # and the partial plan was accepted (prod6-c).
+            "firefox", "edge",
             "word", "excel", "powerpoint", "outlook", "teams",
             "slack", "discord", "telegram", "whatsapp",
             "settings", "camera", "photos", "terminal"}

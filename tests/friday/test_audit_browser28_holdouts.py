@@ -203,14 +203,75 @@ def test_launcher_strict_trust_force_and_verify_result(monkeypatch):
     assert r3.ok is False and "SECRET" not in r3.error
 
 
-def test_launcher_chrome_running_probe_failure_is_unknown(monkeypatch):
+def test_launcher_chrome_running_probe_failure_is_unknown(
+        monkeypatch, tmp_path):
+    # Windows probe naming is tasklist/chrome.exe, never the
+    # POSIX pgrep/google-chrome spelling, and the probe runs
+    # through run_bounded: fake at Popen (a subprocess.run
+    # fake intercepts nothing and the real System32 tasklist
+    # answers instead). SYSTEMROOT points at an empty fake
+    # root so the System32 preference cannot preempt the
+    # planted PATH tasklist on a real Windows host either.
+    import io
+    import os
+    import subprocess
+
     from friday.actions import chrome_launcher as cl
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    tool = bindir / "tasklist.exe"
+    tool.write_text("#!/bin/sh\n", encoding="utf-8")
+    tool.chmod(0o755)
+    fake_root = tmp_path / "Windows"
+    fake_root.mkdir()
     monkeypatch.setattr(cl.sys, "platform", "win32")
     monkeypatch.setattr(cl, "cdp_reachable", lambda port, **k: False)
-    monkeypatch.setattr(cl.subprocess, "run", lambda *a, **k: types.SimpleNamespace(
-        returncode=1, stdout="", stderr="denied"))
+    monkeypatch.setenv("PATH", str(bindir))
+    monkeypatch.setenv("SYSTEMROOT", str(fake_root))
+    monkeypatch.setenv("WINDIR", str(fake_root))
+    monkeypatch.setenv("NVIDIA_API_KEY", "nvapi-" + "A" * 40)
+    seen = {}
+
+    class Proc:
+        returncode = 1
+        pid = 4242
+
+        def __init__(self):
+            self.stdin = io.StringIO()
+            self.stdout = io.BytesIO(b"")
+            self.stderr = io.BytesIO(b"denied")
+
+        def wait(self, timeout=None):
+            return 1
+
+        def poll(self):
+            return 1
+
+    def fake_popen(argv, **kwargs):
+        seen["argv"] = argv
+        seen.update(kwargs)
+        return Proc()
+
+    monkeypatch.setattr(subprocess, "Popen", fake_popen)
+    cl.last_chrome_probe_error = ""
     assert cl.chrome_running_without_debug(9222) is False
-    assert cl.last_chrome_probe_error  # unknown, not known-not-running
+    # Unknown, not known-not-running, and named for the tool
+    # that actually failed on this platform.
+    assert cl.last_chrome_probe_error == "tasklist exited 1"
+    assert os.path.basename(seen["argv"][0]).casefold() == \
+        "tasklist.exe"
+    assert os.path.dirname(seen["argv"][0]).casefold() == \
+        str(bindir).casefold()
+    assert "IMAGENAME eq chrome.exe" in seen["argv"]
+    assert "google-chrome" not in " ".join(seen["argv"])
+    assert "NVIDIA_API_KEY" not in seen["env"]
+
+    def boom(argv, **kwargs):
+        raise OSError("no tasklist")
+
+    monkeypatch.setattr(subprocess, "Popen", boom)
+    assert cl.chrome_running_without_debug(9222) is False
+    assert cl.last_chrome_probe_error == "OSError"
 
 
 # ------------------------------------------------------------ browser_controller

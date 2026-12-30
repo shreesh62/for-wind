@@ -1685,14 +1685,19 @@ class Scheduler:
         and that state is visible in the row."""
         token = uuid.uuid4().hex
         with self._lock:
+            until = now + self._lease()
             cur = self._conn.execute(
                 "UPDATE jobs SET claim_token=?, claim_until=?"
                 " WHERE id=? AND status='active'"
                 " AND (claim_until IS NULL OR claim_until<?)",
-                (token, now + self._lease(), job.id, now))
+                (token, until, job.id, now))
             self._conn.commit()
             if cur.rowcount > 0:
                 job._claim_token = token  # type: ignore[attr-defined]
+                # Track the lease value we own so a superseded
+                # outcome can clear exactly this lease (never
+                # a newer claim's) when the run ends.
+                job._claim_until = until  # type: ignore[attr-defined]
                 return True
             return False
 
@@ -1719,14 +1724,33 @@ class Scheduler:
                         type(exc).__name__)
                     continue
                 with self._lock:
+                    # An edit/pause/resume/snooze/skip during
+                    # the run nulls the token (so the outcome
+                    # lands superseded) but preserves the
+                    # lease. Renewing only on token match
+                    # stopped renewal at that moment, so a run
+                    # outliving the lease was double-fired
+                    # concurrently by another instance
+                    # (prod6-a). Renew the preserved lease
+                    # too: token NULL + a lease still present
+                    # + active means this run is the one the
+                    # lease guards. A newer claim sets a token,
+                    # cancel clears the lease, pause changes
+                    # status -- none of those match.
                     cur = self._conn.execute(
                         "UPDATE jobs SET claim_until=?"
                         " WHERE id=? AND status='active'"
-                        " AND claim_token=?",
-                        (until, job.id, token))
+                        " AND (claim_token=?"
+                        " OR (claim_token IS NULL"
+                        " AND claim_until IS NOT NULL"
+                        " AND typeof(claim_until)"
+                        " IN ('integer','real')"
+                        " AND claim_until<=?))",
+                        (until, job.id, token, until))
                     self._conn.commit()
                 if cur.rowcount == 0:
                     return  # superseded; stop renewing
+                job._claim_until = until  # type: ignore[attr-defined]
 
         thread = threading.Thread(
             target=beat, name="friday-scheduler-claim",
@@ -2154,6 +2178,26 @@ class Scheduler:
         """
         goal = _safe_text(job.goal, 500)
         current_status = ""
+        # This run is over: release exactly the lease it owned
+        # (tracked value, token already nulled by the newer
+        # writer) so the edited/paused job is not blocked
+        # until lease expiry -- up to the full lease after a
+        # seconds-long run. A newer claim's lease differs in
+        # value (and carries a token), so it is never cleared.
+        _owned_until = getattr(job, "_claim_until", None)
+        if isinstance(_owned_until, (int, float)) and not \
+                isinstance(_owned_until, bool):
+            try:
+                with self._lock:
+                    self._conn.execute(
+                        "UPDATE jobs SET claim_until=NULL "
+                        "WHERE id=? AND claim_token IS NULL "
+                        "AND claim_until=?",
+                        (job.id, float(_owned_until)))
+                    self._conn.commit()
+            except Exception:
+                log.exception(
+                    "scheduler superseded lease release failed")
         if executed:
             try:
                 with self._lock:

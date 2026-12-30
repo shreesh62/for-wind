@@ -36,7 +36,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 logger = logging.getLogger(__name__)
 
 CLASSIFIER_VERSION = "v13"
-LEXICON_VERSION = "lex6"
+LEXICON_VERSION = "lex7"
 
 
 class Decision(Enum):
@@ -355,6 +355,9 @@ _COMMIT_HEADS = frozenset({
     # executor payment scan / stage-1 noun shape below,
     # never by dropping these heads.
     "format", "reserve",
+    # lex7 (prod6-b): unsend retracts a delivered message
+    # like delete; a bare "Unsend" clicked without approval.
+    "unsend",
 })
 _COMMIT_PHRASES = (
     ("place", "order"), ("confirm", "order"), ("pay", "now"),
@@ -444,6 +447,37 @@ _COMMIT_PHRASES = (
     # tokenise folds the nukta: छोड़ो -> छोडो.
     ("ग्रुप", "छोडो"), ("समूह", "छोडो"),
     ("ग्रुप", "सोड"), ("समूह", "सोडा"),
+    # lex7 (prod6-b): screen-share grants, account linking
+    # with an intervening identity word, plan/subscription
+    # money, inviting people, granting admin, signing, and
+    # retracting/reporting/broadcast commits whose head
+    # alone is benign ("share" a photo, "change" a setting,
+    # "sign" in, "save" changes, "stop" sharing). The
+    # frozen gate clicked every one without approval;
+    # "link bank account" / "save card" even acted before
+    # verification failed. Benign neighbours (stop screen
+    # sharing, sign in, share/forward alone, join meeting,
+    # enable two-factor) name no such object and stay.
+    ("share", "screen"), ("start", "screen", "sharing"),
+    ("enable", "screen", "sharing"),
+    ("turn", "on", "screen", "sharing"),
+    ("link", "bank", "account"),
+    ("connect", "bank", "account"),
+    ("connect", "google", "account"),
+    ("change", "plan"), ("switch", "plan"),
+    ("change", "subscription"),
+    ("start", "subscription"), ("renew", "subscription"),
+    ("invite", "members"), ("invite", "people"),
+    ("invite", "to", "group"),
+    ("grant", "admin"), ("make", "admin"),
+    ("add", "admin"),
+    ("sign", "document"), ("sign", "agreement"),
+    ("sign", "contract"), ("sign", "now"),
+    ("recall", "message"), ("report", "user"),
+    ("report", "account"), ("broadcast", "message"),
+    ("save", "card"),
+    ("सदस्यता", "सुरू"), ("सदस्यता", "शुरू"),
+    ("स्क्रीन", "शेअर"), ("स्क्रीन", "शेयर"),
 )
 _SECRET_FIELD_TOKENS = frozenset({
     "password", "passwd", "otp", "pin", "cvv", "credential",
@@ -550,10 +584,26 @@ def _label_tokens(action: PlannedAction) -> Tuple[List[str], bool]:
     return tokens, opaque
 
 
+# Possessive/article fillers (prod6-b): "link your
+# account" / "share my screen" / "close the account" are
+# the same commits as their bare phrases; matching only
+# the contiguous spelling clicked them. Fillers are
+# stripped from both label and phrase, so a phrase that
+# itself carries one ("share your location") still binds
+# and no content word is ever skipped ("connect bank
+# account" needs its own phrase above).
+_PHRASE_FILLERS = frozenset((
+    "your", "my", "the", "a", "an", "our", "this", "that"))
+
+
 def _has_phrase(tokens: Sequence[str],
                 phrases: Sequence[Tuple[str, ...]]) -> bool:
-    joined = " " + " ".join(tokens) + " "
-    return any(" " + " ".join(p) + " " in joined for p in phrases)
+    kept = [t for t in tokens if t not in _PHRASE_FILLERS]
+    joined = " " + " ".join(kept) + " "
+    return any(
+        " " + " ".join(
+            t for t in p if t not in _PHRASE_FILLERS) + " "
+        in joined for p in phrases)
 
 
 def classify_v13(action: PlannedAction, scope: Optional[Scope] = None,
@@ -616,6 +666,23 @@ def classify_v13(action: PlannedAction, scope: Optional[Scope] = None,
         if _has_phrase(tokens, _COMMIT_PHRASES):
             return done(Decision.ASK, ReasonCode.DANGER_LABEL, "1",
                         "commit phrase in label")
+        # Head + commit object with a name/identity word
+        # between (prod6-b): "Make Priya an admin" clicked
+        # without approval -- the person named between the
+        # verb and its object is the identity being granted,
+        # never a reason the commit disappears. Head position
+        # only, so a descriptive mention stays ungated.
+        if tokens and (
+                (tokens[0] in ("link", "connect")
+                 and "account" in token_set)
+                or (tokens[0] in ("make", "grant", "add")
+                    and "admin" in token_set)
+                or (tokens[0] == "share"
+                    and "screen" in token_set)
+                or (tokens[0] == "sign" and token_set & {
+                    "document", "agreement", "contract"})):
+            return done(Decision.ASK, ReasonCode.DANGER_LABEL,
+                        "1", "commit head with named object")
         head = tokens[0] if tokens else ""
         # Noun compounds (prod3-b): the commit word is a
         # modifier in a place/tool name, not the action --

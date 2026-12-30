@@ -55,6 +55,7 @@ import collections
 import logging
 import math
 import os
+import re
 import subprocess
 import threading
 import time
@@ -104,12 +105,34 @@ _CODE_LOADING_VARS = frozenset({
     "_JAVA_OPTIONS", "JDK_JAVA_OPTIONS", "OPENSSL_CONF",
     "SSLKEYLOGFILE", "GCONV_PATH", "HOSTALIASES",
     "BASH_ENV", "ENV", "ZDOTDIR", "PROMPT_COMMAND",
+    # Command-execution variables (prod6-d): each names a
+    # program a child tool runs on the daemon's behalf
+    # (git's ssh/pager/diff, askpass prompts, less's
+    # preprocessor, the browser/editor a CLI opens), and
+    # git-config injection can set core.sshCommand itself.
+    # extra_keep naming one must not resurrect it, exactly
+    # like the loader variables above; a lane that needs
+    # one sets an explicit override it chose.
+    "GIT_SSH", "GIT_SSH_COMMAND", "GIT_ASKPASS",
+    "SSH_ASKPASS", "SUDO_ASKPASS", "GIT_EXTERNAL_DIFF",
+    "GIT_PAGER", "PAGER", "MANPAGER", "LESSOPEN",
+    "LESSCLOSE", "BROWSER", "EDITOR", "VISUAL", "FCEDIT",
+    "GIT_CONFIG_COUNT", "GIT_CONFIG_GLOBAL",
+    "GIT_CONFIG_SYSTEM", "DOTNET_STARTUP_HOOKS",
+    "CORECLR_PROFILER", "CORECLR_PROFILER_PATH",
+    "COR_ENABLE_PROFILING", "COR_PROFILER",
+    "OPENSSL_ENGINES", "OPENSSL_MODULES",
+    "PYTHONINSPECT", "NODE_EXTRA_CA_CERTS",
 })
 
 
 def _code_loading_var(upper: str) -> bool:
     return upper in _CODE_LOADING_VARS or upper.startswith(
-        ("LD_", "DYLD_", "_RLD", "LDR_"))
+        ("LD_", "DYLD_", "_RLD", "LDR_",
+         # GIT_CONFIG_KEY_n/VALUE_n inject arbitrary git
+         # config (core.sshCommand, protocol.ext.allow)
+         # into any git child (prod6-d).
+         "GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_"))
 
 
 # Only real executable extensions may ride PATHEXT into a
@@ -132,12 +155,21 @@ def _sanitised_path(value: str) -> str:
         cleaned = entry.strip().strip('"')
         if not cleaned or not _is_absolute_path(cleaned):
             continue
-        marker = cleaned.lower() if os.name == "nt" else cleaned
+        marker = _path_key(cleaned)
         if marker in seen:
             continue
         seen.add(marker)
         entries.append(cleaned)
     return os.pathsep.join(entries) if entries else os.defpath
+
+
+_LOCATOR_VARS = frozenset({
+    "SYSTEMROOT", "SYSTEMDRIVE", "WINDIR", "COMSPEC",
+    "SHELL", "TEMP", "TMP", "TMPDIR", "HOME", "USERPROFILE",
+    "APPDATA", "LOCALAPPDATA", "PROGRAMFILES",
+    "PROGRAMFILES(X86)", "PROGRAMDATA", "XAUTHORITY",
+    "XDG_RUNTIME_DIR", "XDG_CONFIG_HOME", "XDG_DATA_HOME",
+})
 
 
 def scrubbed_env(source=None, extra_keep: Iterable[str] = (),
@@ -168,10 +200,42 @@ def scrubbed_env(source=None, extra_keep: Iterable[str] = (),
         if key.upper() == "PATH":
             env[key] = _sanitised_path(env[key])
         elif key.upper() == "PATHEXT":
-            exts = [e.upper() for e in env[key].split(";")
-                    if e.strip().upper() in _PATHEXT_ALLOWED]
+            exts = []
+            for entry in env[key].split(";"):
+                ext = entry.strip().upper()
+                if ext and not ext.startswith("."):
+                    ext = "." + ext
+                if ext in _PATHEXT_ALLOWED:
+                    exts.append(ext)
             env[key] = ";".join(
                 dict.fromkeys(exts)) or ";".join(_PATHEXT_ALLOWED)
+    # Locator variables the allowlist keeps (prod6-d): a
+    # relative TEMP/TMPDIR puts child temp files in the
+    # daemon's cwd, a relative SHELL/COMSPEC resolves a
+    # planted shell there, and a spoofed SYSTEMROOT/WINDIR
+    # redirects the system-tool resolution above.  PATH
+    # entries were already reduced to absolute spellings;
+    # these single-path locators get the same rule, and
+    # COMSPEC must at least name cmd.exe.  Dropping the
+    # variable lets the child fall back to its own default
+    # instead of the planted one.
+    for key in list(env):
+        upper = key.upper()
+        if upper not in _LOCATOR_VARS:
+            continue
+        value = env[key].strip().strip('"')
+        if upper == "SYSTEMDRIVE":
+            ok = bool(len(value) == 2 and value[1] == ":"
+                      and value[0].isalpha()) \
+                or _is_absolute_path(value)
+        elif upper == "COMSPEC":
+            ok = _is_absolute_path(value) and value.replace(
+                "\\", "/").rsplit("/", 1)[-1].lower() \
+                == "cmd.exe"
+        else:
+            ok = _is_absolute_path(value)
+        if not ok:
+            del env[key]
     if not any(k.upper() == "PATH" for k in env):
         env["PATH"] = os.defpath
     if overrides:
@@ -210,6 +274,79 @@ def is_absolute_executable_path(path) -> bool:
         and "\x00" not in path and _is_absolute_path(path.strip())
 
 
+def _is_windows_spelling(path: str) -> bool:
+    return bool(len(path) >= 3 and path[1] == ":"
+                and path[2] in "\\/") or path.startswith("\\\\")
+
+
+def _path_key(path: str) -> str:
+    """Comparison key for directory identity.
+
+    Windows paths compare case-insensitively however they are
+    spelled (``C:\\Tools`` is ``c:\\tools``, ``System32`` is
+    ``SYSTEM32``), and that holds for a Windows spelling
+    judged on POSIX too. POSIX paths stay case-sensitive.
+    """
+    if os.name == "nt" or _is_windows_spelling(path):
+        return path.replace("\\", "/").rstrip("/").casefold() \
+            or "/"
+    return os.path.normcase(path)
+
+
+def _ondisk_variants(directory: str, wanted: str, _cache=None):
+    """On-disk names in ``directory`` matching ``wanted``.
+
+    Exact spelling first, then case-folded variants in sorted
+    order: the Windows filesystem is case-insensitive but
+    case-preserving, so ``npm.CMD`` (the PATHEXT spelling)
+    is the file ``npm.cmd`` and the resolved path should say
+    so. A case-sensitive host simulating Windows semantics
+    needs the same lookup explicitly, since ``isfile`` there
+    would miss the variant entirely.
+    """
+    if _cache is not None and directory in _cache:
+        names = _cache[directory]
+    else:
+        try:
+            names = os.listdir(directory)
+        except OSError:
+            names = []
+        if _cache is not None:
+            _cache[directory] = names
+    folded = wanted.casefold()
+    variants = [name for name in names
+                if name.casefold() == folded]
+    variants.sort(key=lambda name: (name != wanted, name))
+    return variants
+
+
+def _casefold_join(base: str, parts, _cache=None) -> Optional[str]:
+    """``base`` + ``parts`` with on-disk case per component."""
+    current = base
+    for part in parts:
+        variants = _ondisk_variants(current, part, _cache)
+        if not variants:
+            return None
+        current = os.path.join(current, variants[0])
+    return current
+
+
+def _casefold_path(candidate: str, _cache=None) -> Optional[str]:
+    """Whole path respelled with on-disk case per component."""
+    drive, rest = os.path.splitdrive(candidate)
+    parts = [part for part in re.split(r"[\\/]+", rest)
+             if part and part != "."]
+    if ".." in parts:
+        return None
+    if rest.startswith(("/", "\\")):
+        base = drive + os.sep if drive else os.sep
+    elif drive:
+        base = drive + os.sep
+    else:
+        base = os.getcwd()
+    return _casefold_join(base, parts, _cache)
+
+
 def resolve_executable(name, env=None) -> Optional[str]:
     """Absolute path for a bare program name, or None.
 
@@ -221,29 +358,66 @@ def resolve_executable(name, env=None) -> Optional[str]:
     are tried in order. A name carrying a directory separator
     is explicit configuration: made absolute as named when it
     is a file, never searched.
+
+    Windows resolution is case-insensitive but the returned
+    path carries the on-disk spelling: PATHEXT is conventionally
+    uppercase (``.EXE;.CMD``), so constructing ``npm.CMD`` /
+    ``notepad.EXE`` from it and returning that spelling names
+    a file that, spelled that way, is not what is on disk
+    (``npm.cmd`` / ``notepad.exe``). Each spelling is therefore
+    matched against the directory listing case-insensitively
+    under Windows semantics, in PATHEXT order, so a bare name
+    still prefers ``npm.cmd`` over an extensionless ``npm``.
     """
     if not isinstance(name, str) or not name.strip() \
             or "\x00" in name:
         return None
     name = name.strip()
+    _listing_cache: Dict[str, list] = {}
     if "/" in name or "\\" in name:
         candidate = name if _is_absolute_path(name) \
             else os.path.abspath(name)
+        if os.name == "nt":
+            # Explicit path whose case differs from disk
+            # (``...\\SYSTEM32\\NOTEPAD.EXE``): Windows opens
+            # it, so resolution must too, with on-disk case.
+            spelled = _casefold_path(candidate, _listing_cache)
+            if spelled and os.path.isfile(spelled):
+                return spelled
         return candidate if os.path.isfile(candidate) else None
     src = os.environ if env is None else env
     if os.name == "nt":
-        system_root = ""
+        roots = {}
         for key, value in dict(src).items():
             if isinstance(key, str) and key.upper() in (
                     "SYSTEMROOT", "WINDIR") \
-                    and isinstance(value, str) and value:
-                system_root = value
-                break
-        rel = _WINDOWS_SYSTEM_TOOLS.get(name.lower())
-        if rel and system_root:
-            candidate = os.path.join(system_root, *rel)
-            if os.path.isfile(candidate):
-                return candidate
+                    and isinstance(value, str) and value.strip():
+                roots.setdefault(key.upper(),
+                                 value.strip().strip('"'))
+        # A bare ``powershell``/``tasklist`` means the same
+        # system tool as the ``.exe`` spelling; an explicit
+        # other extension (``taskkill.cmd``) does not.
+        lowered = name.lower()
+        rel = _WINDOWS_SYSTEM_TOOLS.get(lowered)
+        if rel is None and "." not in lowered:
+            rel = _WINDOWS_SYSTEM_TOOLS.get(lowered + ".exe")
+        if rel:
+            # System32 first; SysWOW64 is the same trusted
+            # system location for the 32-bit tool set.
+            variants = [rel, ("SysWOW64",) + rel[1:]]
+            for root_key in ("SYSTEMROOT", "WINDIR"):
+                system_root = roots.get(root_key, "")
+                if not system_root or not _is_absolute_path(
+                        system_root):
+                    continue
+                for variant in variants:
+                    candidate = os.path.join(system_root, *variant)
+                    spelled = _casefold_join(
+                        system_root, variant, _listing_cache)
+                    if spelled and os.path.isfile(spelled):
+                        return spelled
+                    if os.path.isfile(candidate):
+                        return candidate
     path_value = ""
     pathext_value = ""
     for key, value in dict(src).items():
@@ -256,21 +430,26 @@ def resolve_executable(name, env=None) -> Optional[str]:
     if not path_value:
         path_value = os.defpath
     if os.name == "nt":
-        exts = [e for e in (pathext_value
-                            or ".COM;.EXE;.BAT;.CMD").split(";")
-                if e.strip().upper() in _PATHEXT_ALLOWED]
+        exts = []
+        for entry in (pathext_value
+                      or ".COM;.EXE;.BAT;.CMD").split(";"):
+            ext = entry.strip().upper()
+            if ext and not ext.startswith("."):
+                ext = "." + ext
+            if ext in _PATHEXT_ALLOWED and ext not in exts:
+                exts.append(ext)
         if not exts:
             exts = list(_PATHEXT_ALLOWED)
         # Direct spelling first only when it already carries
         # a PATHEXT extension (shutil.which semantics).
         suffix = os.path.splitext(name)[1].upper()
         spellings = [name] + [name + e for e in exts]
-        if suffix not in {e.upper() for e in exts}:
+        if suffix not in exts:
             spellings.append(spellings.pop(0))
     else:
         spellings = [name]
     try:
-        cwd = os.path.normcase(os.path.realpath(os.getcwd()))
+        cwd = _path_key(os.path.realpath(os.getcwd()))
     except OSError:
         cwd = ""
     for entry in path_value.split(os.pathsep):
@@ -279,16 +458,100 @@ def resolve_executable(name, env=None) -> Optional[str]:
             continue
         # An absolute PATH entry that IS the cwd (or a symlink
         # to it) is still the cwd: a planted binary there must
-        # not win just because PATH spells the directory out.
-        if cwd and os.path.normcase(
-                os.path.realpath(entry)) == cwd:
+        # not win just because PATH spells the directory out,
+        # in whatever case Windows would spell it.
+        if cwd and _path_key(os.path.realpath(entry)) == cwd:
             continue
         for spelling in spellings:
             candidate = os.path.join(entry, spelling)
             if os.path.isfile(candidate) and (
-                    os.name == "nt" or os.access(candidate, os.X_OK)):
+                    os.name == "nt"
+                    or os.access(candidate, os.X_OK)):
+                if os.name != "nt":
+                    return candidate
+                for variant in _ondisk_variants(
+                        entry, spelling, _listing_cache):
+                    spelled = os.path.join(entry, variant)
+                    if os.path.isfile(spelled):
+                        return spelled
                 return candidate
+            if os.name == "nt":
+                # Case-variant on disk (``Tool.Exe`` for the
+                # ``tool.EXE`` spelling) in PATHEXT order,
+                # before any later spelling is tried.
+                for variant in _ondisk_variants(
+                        entry, spelling, _listing_cache):
+                    if variant == spelling:
+                        continue
+                    spelled = os.path.join(entry, variant)
+                    if os.path.isfile(spelled):
+                        return spelled
     return None
+
+
+def acceptable_which_hit(found, wanted) -> Optional[str]:
+    """Validate a ``shutil.which`` fallback hit, or None.
+
+    ``which`` searches cwd first on Windows, so its hit is
+    only the named program when it is absolute, outside cwd
+    (compared case-insensitively for Windows spellings: a
+    planted ``c:\\repo\\NPM.CMD`` is in ``C:\\Repo``), and
+    actually named for the wanted program (bare, or with a
+    PATHEXT executable extension, in any case). A hit that
+    is not a real file is not a program either: on Windows
+    that verdict is final, while a Windows drive/UNC
+    spelling judged on POSIX cannot be stat'ed there and
+    absolute + not-cwd + right name is the verdict available.
+    """
+    if isinstance(found, os.PathLike):
+        found = os.fspath(found)
+    if not isinstance(found, str) or not found.strip() \
+            or "\x00" in found or not isinstance(wanted, str) \
+            or not wanted.strip():
+        return None
+    found = found.strip()
+    if not _is_absolute_path(found):
+        return None
+    wanted_base = re.split(r"[\\/]+", wanted.strip())[-1]
+    found_base = re.split(r"[\\/]+", found)[-1]
+    if not wanted_base or not found_base:
+        return None
+    wanted_fold = wanted_base.casefold()
+    found_fold = found_base.casefold()
+    suffix = os.path.splitext(wanted_fold)[1].upper()
+    if suffix in _PATHEXT_ALLOWED:
+        named = found_fold == wanted_fold
+    else:
+        named = found_fold == wanted_fold or any(
+            found_fold == wanted_fold + ext.lower()
+            for ext in _PATHEXT_ALLOWED)
+    if not named:
+        return None
+    found_dir = found[:len(found) - len(found_base)].rstrip("\\/")
+    if re.fullmatch(r"[A-Za-z]:", found_dir):
+        found_dir += "\\"
+    elif not found_dir and found[:1] in ("\\", "/"):
+        found_dir = found[0]
+    try:
+        cwd = os.getcwd()
+    except OSError:
+        return None
+    if _path_key(found_dir) == _path_key(cwd):
+        return None
+    if _is_windows_spelling(found) and os.name != "nt":
+        # Unstatable here; cwd identity is still decidable
+        # when cwd itself is spelled as a Windows path.
+        if _is_windows_spelling(cwd) and \
+                _path_key(found_dir) == _path_key(cwd):
+            return None
+        return found
+    try:
+        if _path_key(os.path.realpath(found_dir or os.sep)) == \
+                _path_key(os.path.realpath(cwd)):
+            return None
+    except OSError:
+        return None
+    return found if os.path.isfile(found) else None
 
 
 @dataclass(frozen=True)
@@ -316,6 +579,151 @@ class BoundedResult:
     stdout_total: int = 0
     stderr_total: int = 0
     elapsed_s: float = 0.0
+
+
+class _NewlineNormalizer:
+    """Universal-newline translation over streamed chunks.
+
+    The readers below read the raw pipe buffer (read1) so a
+    small completed answer surfaces before EOF; that bypasses
+    the text layer's newline translation, so a Windows child
+    printing ``final answer`` delivered ``final answer\\r\\n``
+    where every caller judged ``\\n`` (run49: completed-answer
+    and tail-marker asserts failed on CRLF alone).  Translate
+    CRLF and lone CR to LF exactly as universal-newline text
+    mode would, holding a trailing CR until the next chunk
+    decides whether it was half of a split CRLF.
+    """
+
+    def __init__(self) -> None:
+        self._pending_cr = False
+
+    def feed(self, text: str, *, final: bool = False) -> str:
+        if self._pending_cr:
+            text = "\r" + text
+            self._pending_cr = False
+        if text.endswith("\r") and not final:
+            self._pending_cr = True
+            text = text[:-1]
+        return text.replace("\r\n", "\n").replace("\r", "\n")
+
+
+def _shebang_interpreter(program: str) -> Optional[List[str]]:
+    """Interpreter argv for a script file, or None.
+
+    Windows CreateProcess runs only PE images: an extensionless
+    shebang script or a ``.py`` helper (how vendor CLIs and
+    agent-desktop stand-ins ship) spawn-failed with WinError
+    193 instead of running, so a spewing helper read as
+    SPAWN_FAILED rather than OUTPUT_TOO_LARGE and a version
+    probe never ran at all (run49).  A python shebang (or .py)
+    runs under the daemon's own interpreter -- the one already
+    trusted to run JARVIS -- never a PATH lookup a planted
+    ``python.exe`` could win.  Other shebang interpreters
+    resolve from absolute PATH entries only, like bare names.
+    """
+    lower = program.lower()
+    if lower.endswith((".py", ".pyw")):
+        import sys
+        return [sys.executable, program]
+    try:
+        with open(program, "rb") as handle:
+            head = handle.read(256)
+    except OSError:
+        return None
+    if not head.startswith(b"#!"):
+        return None
+    line = head[2:].splitlines()[0].decode(
+        "utf-8", errors="replace").strip() if head[2:] else ""
+    parts = line.split()
+    if not parts:
+        return None
+    interp = parts[0].replace("\\", "/").rsplit("/", 1)[-1]
+    # `#!/usr/bin/env python3` / `env -S python3 -u` spellings.
+    args = parts[1:]
+    if interp.lower().startswith("env"):
+        args = [a for a in args if not a.startswith("-")]
+        if not args:
+            return None
+        interp = args[0].replace("\\", "/").rsplit("/", 1)[-1]
+        args = args[1:]
+    base = interp.lower()
+    for suffix in (".exe", ".bat", ".cmd", ".com"):
+        if base.endswith(suffix):
+            base = base[:-len(suffix)]
+            break
+    if base.startswith("python"):
+        import sys
+        return [sys.executable, *args, program]
+    resolved = resolve_executable(interp)
+    if resolved is None:
+        return None
+    return [resolved, *args, program]
+
+
+def _spawn_argv(program: str, rest: Sequence[str], *,
+                windows: Optional[bool] = None,
+                env: Optional[Dict[str, str]] = None
+                ) -> List[str]:
+    """The argv CreateProcess/execve can actually spawn.
+
+    ``.bat``/``.cmd`` helpers (npm/claude shims -- the resolver
+    returns PATHEXT spellings) cannot be CreateProcess'd
+    directly; they run through cmd.exe.  Batch argument
+    quoting cannot be made safe for arguments carrying a
+    quote, ``%`` (variable expansion), or a newline
+    (BatBadBut class), so those refuse honestly as a spawn
+    failure instead of becoming command injection.  Script
+    files route through their interpreter (above).  Anything
+    else spawns as named.
+    """
+    if windows is None:
+        windows = os.name == "nt"
+    rest = [str(a) for a in rest]
+    lower = program.lower()
+    if windows and lower.endswith((".bat", ".cmd")):
+        for arg in [program, *rest]:
+            if any(ch in arg for ch in ('"', "%", "\r", "\n")) \
+                    or arg.endswith("\\"):
+                raise OSError(
+                    "batch helper argument cannot be quoted "
+                    "safely for cmd.exe; refusing to spawn")
+        comspec = ""
+        for key, value in dict(env or os.environ).items():
+            if isinstance(key, str) and key.upper() == "COMSPEC" \
+                    and isinstance(value, str):
+                comspec = value.strip().strip('"')
+                break
+        if not (_is_absolute_path(comspec) and comspec.replace(
+                "\\", "/").rsplit("/", 1)[-1].lower()
+                == "cmd.exe"):
+            system_root = ""
+            for key, value in dict(env or os.environ).items():
+                if isinstance(key, str) and key.upper() in (
+                        "SYSTEMROOT", "WINDIR") \
+                        and isinstance(value, str) and value:
+                    system_root = value.strip()
+                    break
+            candidate = os.path.join(
+                system_root, "System32", "cmd.exe") \
+                if system_root and _is_absolute_path(
+                    system_root) else ""
+            # No isfile gate: a missing cmd.exe is Popen's
+            # honest spawn failure, and the spelling is the
+            # validated part (scrubbed_env already dropped a
+            # COMSPEC that does not name cmd.exe).
+            comspec = candidate
+        if not comspec:
+            raise OSError(
+                "cmd.exe not found for batch helper spawn")
+        quoted = " ".join(
+            f'"{arg}"' for arg in [program, *rest])
+        return [comspec, "/d", "/s", "/c", quoted]
+    if windows or not os.access(program, os.X_OK):
+        scripted = _shebang_interpreter(program)
+        if scripted is not None:
+            return [*scripted, *rest]
+    return [program, *rest]
 
 
 def _clean_cap(value, default: int) -> int:
@@ -382,7 +790,8 @@ def run_bounded(argv: Sequence[str], *,
     else:
         kwargs["start_new_session"] = True
     started = time.monotonic()
-    proc = subprocess.Popen([program, *argv[1:]], **kwargs)
+    proc = subprocess.Popen(
+        _spawn_argv(program, argv[1:], env=child_env), **kwargs)
     # Session leader pid == pgid on POSIX; captured now so a
     # tree kill still reaches helpers after the leader dies.
     pgid = proc.pid if os.name != "nt" else None
@@ -423,6 +832,8 @@ def run_bounded(argv: Sequence[str], *,
                 buffers[key].append(take)
                 kept[key] += len(take)
 
+    normalizers: Dict[str, _NewlineNormalizer] = {}
+
     def reader(stream, key):
         # read1, not read(n): a text pipe read(n) waits to
         # fill n bytes or EOF, so a small completed answer
@@ -430,17 +841,25 @@ def run_bounded(argv: Sequence[str], *,
         import codecs
         decoder = codecs.getincrementaldecoder("utf-8")(
             errors="replace")
+        # Raw-buffer reads bypass universal-newline
+        # translation; restore it here so CRLF-speaking
+        # Windows children judge identically to POSIX ones.
+        normalizer = _NewlineNormalizer()
+        normalizers[key] = normalizer
         raw = getattr(stream, "buffer", stream)
         try:
             while True:
                 data = raw.read1(65536) \
                     if hasattr(raw, "read1") else raw.read(65536)
                 if not data:
-                    _store(key, decoder.decode(b"", final=True))
+                    _store(key, normalizer.feed(
+                        decoder.decode(b"", final=True),
+                        final=True))
                     break
-                _store(key, decoder.decode(data)
-                       if isinstance(data, (bytes, bytearray))
-                       else data)
+                _store(key, normalizer.feed(
+                    decoder.decode(data)
+                    if isinstance(data, (bytes, bytearray))
+                    else data))
         except Exception as exc:  # pipe torn down on kill
             log.debug("bounded subprocess %s reader ended: %s",
                       key, type(exc).__name__)
@@ -528,6 +947,13 @@ def run_bounded(argv: Sequence[str], *,
     if writer is not None:
         writer.join(timeout=max(
             0.0, join_deadline - time.monotonic()))
+    if pipe_open:
+        # A held trailing CR was half a newline the completed
+        # child already wrote; flush it rather than judging
+        # the answer newline-less because a helper holds the
+        # pipe (the reader is still blocked in read1).
+        for key, normalizer in list(normalizers.items()):
+            _store(key, normalizer.feed("", final=True))
 
     with lock:
         stdout = "".join(buffers["out"])

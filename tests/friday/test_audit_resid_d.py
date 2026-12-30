@@ -122,21 +122,74 @@ def test_daemon_cli_status_and_control_file(tmp_path, capsys):
     assert main(["status", "--profile-dir", str(profile)]) == 0
     assert json.loads(capsys.readouterr().out)["pid"] == 123
 
-    for action, written in [("pause", "pause"),
-                            ("resume", "resume"),
-                            ("kill", "kill"),
-                            ("reset-kill", "reset_kill"),
-                            ("stop", "stop")]:
+    # Control actions queue as unique files under control.d/
+    # (prod5-a): the old single control.json slot let two
+    # commands inside one poll window overwrite each other
+    # while both CLI invocations reported success. The
+    # daemon that will consume them exists before they are
+    # queued, as in production.
+    from friday.daemon.core import JarvisDaemon
+    daemon = JarvisDaemon(
+        SimpleNamespace(profile_dir=profile, paused=False),
+        state_dir=daemon_dir)
+    calls = []
+    for name in ("pause", "resume", "kill", "reset_kill"):
+        setattr(daemon, name,
+                (lambda n: lambda source="cli":
+                 calls.append(n))(name))
+    daemon.stop = lambda: calls.append("stop")
+
+    actions = [("pause", "pause"), ("resume", "resume"),
+               ("kill", "kill"), ("reset-kill", "reset_kill"),
+               ("stop", "stop")]
+    queued = []
+    for action, written in actions:
         assert main([action, "--profile-dir",
                      str(profile)]) == 0
         out = json.loads(capsys.readouterr().out)
         assert out["requested"] == written
+        assert out["daemon_heartbeat"] == "fresh"
+        assert "warning" not in out
+        # Final CLI output names this command's own queued
+        # file, inside the queue dir -- never the legacy
+        # single slot, which the CLI no longer writes.
+        control_file = Path(out["control_file"])
+        assert control_file.parent == daemon_dir / "control.d"
+        assert control_file.is_file()
         control = json.loads(
-            (daemon_dir / "control.json").read_text(
-                encoding="utf-8"))
+            control_file.read_text(encoding="utf-8"))
         assert control["action"] == written
         assert control["source"] == "cli"
         assert control["ts"] > 0
+        assert control["id"]
+        queued.append((control_file, control))
+
+    # Nothing was overwritten: every command coexists in the
+    # queue, with unique files/ids, in issued (timestamp)
+    # order, and no legacy control.json was created.
+    assert not (daemon_dir / "control.json").exists()
+    assert len({path for path, _ in queued}) == len(actions)
+    assert len({control["id"] for _, control in queued}) == \
+        len(actions)
+    assert [control["action"] for _, control in queued] == \
+        [written for _, written in actions]
+    stamps = [control["ts"] for _, control in queued]
+    assert stamps == sorted(stamps)
+    assert sorted((daemon_dir / "control.d").glob("*.json")) == \
+        sorted(path for path, _ in queued)
+
+    # One poll applies each queued command exactly once, in
+    # order (stop dispatches from a side thread), drains the
+    # queue, and a second poll replays nothing.
+    daemon._control_tick()
+    deadline = _time.time() + 10
+    while len(calls) < len(actions) and _time.time() < deadline:
+        _time.sleep(0.01)
+    assert calls == [written for _, written in actions]
+    assert daemon._stop_requested is True
+    assert list((daemon_dir / "control.d").iterdir()) == []
+    daemon._control_tick()
+    assert calls == [written for _, written in actions]
 
 
 def test_daemon_cli_autostart_and_run(tmp_path, capsys,

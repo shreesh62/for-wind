@@ -545,6 +545,12 @@ def resolve_validated(host: str, port: int, *,
         raise SSRFRefusal(_embedded_refusal)
     is_localhost = host == "localhost" or host.endswith(".localhost")
     literal = _literal_ip(host)
+    if ":" in host and literal is None:
+        # A colon host is an IP literal by grammar; one that
+        # does not parse ("v1.fe80::") must not fall through
+        # to DNS as if it were a name (prod6-d).
+        raise SSRFRefusal(
+            "refusing malformed IP-literal host (SSRF guard)")
     if literal is None and _numeric_looking(host):
         raise SSRFRefusal(
             f"refusing malformed numeric host {host[:100]} (SSRF guard)")
@@ -706,7 +712,17 @@ def _validate_url(url: str):
         # Interior spaces/backslashes are browser-vs-parser
         # confusion shapes; a real target percent-encodes them.
         raise SSRFRefusal("fetch target too long or has control chars")
-    parsed = urlparse(url.strip())
+    try:
+        parsed = urlparse(url.strip())
+    except ValueError as exc:
+        # Malformed bracketed host ("http://[notanip]/",
+        # "http://[::ffff:999.0.0.1]/"): urlparse raises
+        # instead of yielding a host, and literal_ssrf_
+        # refusal callers expect a refusal string -- the
+        # crash escaped the guard entirely (prod6-d).
+        raise SSRFRefusal(
+            f"refusing malformed URL host (SSRF guard): "
+            f"{exc_note(exc)}") from exc
     if "@" in parsed.netloc:
         raise SSRFRefusal(
             "refusing URL with embedded credentials (SSRF guard)")
@@ -719,6 +735,15 @@ def _validate_url(url: str):
             "refusing URL with embedded credentials (SSRF guard)")
     if not parsed.hostname:
         raise SSRFRefusal("URL has no host")
+    if ":" in parsed.hostname \
+            and _literal_ip(parsed.hostname) is None:
+        # Bracketed host that is not an IP literal
+        # (IPvFuture "v1.fe80::", zone spellings): browsers
+        # and resolvers disagree on what it names, and the
+        # literal lane read it clean because the label
+        # checks skip colon hosts (prod6-d).
+        raise SSRFRefusal(
+            "refusing malformed IP-literal host (SSRF guard)")
     try:
         port = parsed.port
     except ValueError as exc:

@@ -2073,7 +2073,10 @@ _NEG_BRIDGE = {"to", "be", "been", "yet", "still", "fully",
 # Hindi/Marathi negation is postposed: "message bheja
 # nahi" / "file pathavli nahi" is the not-sent end state.
 _NEG_POSTPOSED = {"nahi", "nahin", "nako", "नाही", "नहीं",
-                  "नको", "मत"}
+                  "नको", "मत",
+                  # Marathi negated plural (prod6-b):
+                  # "पैसे पाठवले नाहीत" is not sent.
+                  "नाहीत", "nahit"}
 _NEG_PREFIXES = ("un", "dis", "in", "im", "non", "anti", "de")
 
 
@@ -2242,7 +2245,14 @@ def _expect_scan(haystack: str, expect: str):
                         "pending", "processing", "queued",
                         # "upload paused" (prod5-b) has not
                         # landed either.
-                        "paused"}
+                        "paused",
+                        # Incomplete/interrupted and Indic
+                        # failure after the noun (prod6-b):
+                        # "upload incomplete", "अपलोड
+                        # अयशस्वी", "भुगतान विफल" contain the
+                        # expect but report its failure.
+                        "incomplete", "interrupted",
+                        "अयशस्वी", "विफल", "असफल"}
                     _tail = after[1:] if after[0] in (
                         "has", "have", "was", "is", "were",
                         "got") else after
@@ -2279,6 +2289,12 @@ def _expect_scan(haystack: str, expect: str):
                             and _tail[1] == "progress" \
                             and "progress" not in _exp_tokens:
                         # "save in progress" (prod4-b).
+                        _negated = True
+                    if len(_tail) >= 2 and _tail[0] == "on" \
+                            and _tail[1] == "hold" \
+                            and "hold" not in _exp_tokens:
+                        # "payment on hold" (prod6-b) has
+                        # not landed either.
                         _negated = True
                     # Postposed negation over an auxiliary
                     # (prod3-b): "सेव्ह झाली नाही" / "save
