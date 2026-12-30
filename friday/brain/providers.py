@@ -97,6 +97,32 @@ _PERSONAL_HINTS = (
     "कॅलेंडर", "कैलेंडर", "खाते", "खाता", "लॉगिन", "इनव्हॉइस",
     "चालान", "वैद्यकीय", "चिकित्सा", "अपॉइंटमेंट",
 )
+def _hint_hit(text: str, hints) -> bool:
+    """Hint match on word boundaries for ASCII hints.
+
+    Substring matching read "headphones" as the personal
+    surface "phone" (live prod10-c: a public research goal
+    routed personal, where no free provider is eligible,
+    so planning died), and "profile" as "file". ASCII
+    hints match whole words (plural s allowed); Devanagari
+    hints keep substring matching, where word boundaries
+    do not delimit the same way.
+    """
+    import re as _re
+    for hint in hints:
+        hint = hint.strip()
+        if not hint:
+            continue
+        if hint.isascii():
+            if _re.search(
+                    r"(?<![a-z])" + _re.escape(hint)
+                    + r"s?(?![a-z])", text):
+                return True
+        elif hint in text:
+            return True
+    return False
+
+
 # Public only for clearly public research shapes. A bare "what
 # is" is NOT enough: "what is the deadline / wifi password /
 # salary" is dictated personal content without a possessive.
@@ -191,7 +217,7 @@ def classify_privacy(goal: str) -> PrivacyClass:
     if len(full_goal) > len(goal):
         tail = full_goal[len(goal):]
         tail_low = tail.lower()
-        if any(h in tail_low for h in _PERSONAL_HINTS) or any(
+        if _hint_hit(tail_low, _PERSONAL_HINTS) or any(
                 w in tail_low for w in ("password", "passwd", "otp",
                                         "secret", "token", "api key",
                                         "api_key", "@")):
@@ -220,7 +246,7 @@ def classify_privacy(goal: str) -> PrivacyClass:
             r"apartment|flat|building|chowk|wadi)\b",
             " " + goal.strip().lower() + " "):
         return PrivacyClass.PERSONAL
-    if any(h in text for h in _PERSONAL_HINTS):
+    if _hint_hit(text, _PERSONAL_HINTS):
         # Generic how-to about a personal-domain topic ("how do
         # I write an email", "how to change a password") carries
         # no personal content; the classifier above already
@@ -234,7 +260,7 @@ def classify_privacy(goal: str) -> PrivacyClass:
             # (or latest/recent/unread) stays personal.
             possessive = any(w in text for w in (
                 " my ", " mera ", " meri ", " maza ", " majha "))
-            content_surface = any(h in text for h in (
+            content_surface = _hint_hit(text, (
                 "email", "gmail", "inbox", "whatsapp", "message",
                 "calendar", "bank", "payment", "invoice",
                 "salary", "medical", "photo", "document",
@@ -673,7 +699,13 @@ class PrivacyRouter:
                        capability: ModelCapability =
                        ModelCapability.REASONING,
                        system_prompt: Optional[str] = None,
-                       max_tokens: int = 1024) -> ModelResponse:
+                       max_tokens: int = 1024,
+                       temperature: float = 0.2) -> ModelResponse:
+        # Structured planner JSON samples cool, like the
+        # answer/classifier roles: at the legacy 0.7 default
+        # the free planner model varied its step field
+        # shapes run to run (live prod10-c). Callers may
+        # still ask for a warmer sample explicitly.
         if not isinstance(privacy, PrivacyClass):
             raise TypeError("privacy must be a PrivacyClass")
         if not isinstance(capability, ModelCapability):
@@ -689,6 +721,11 @@ class PrivacyRouter:
         if isinstance(max_tokens, bool) or not isinstance(
                 max_tokens, int) or not 1 <= max_tokens <= 32768:
             raise ValueError("max_tokens must be 1..32768")
+        if isinstance(temperature, bool) or not isinstance(
+                temperature, (int, float)) \
+                or not _is_finite_number(temperature) \
+                or not 0 <= float(temperature) <= 2:
+            raise ValueError("temperature must be finite 0..2")
         slot = self.slots[privacy]
         provider = (slot.provider or "").strip().lower()
         model = (slot.model or "").strip()
@@ -788,6 +825,7 @@ class PrivacyRouter:
                 prompt, capability=capability,
                 provider=provider or None,
                 model=model or None, max_tokens=max_tokens,
+                temperature=float(temperature),
                 system_prompt=system_prompt,
                 sensitivity=privacy.value)
         except BrainSlotError:

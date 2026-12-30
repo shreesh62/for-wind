@@ -1077,6 +1077,9 @@ _UNEXPECTED_PHRASES = (
         "couldn't load", "could not load",
         "kuch galat ho gaya", "kahi tari chuk",
         "page load nahi hua", "load zala nahi",
+        # prod10-b: maintenance/down walls typed behind.
+        "under maintenance", "scheduled maintenance",
+        "site is down", "temporarily unavailable",
         "payment failed", "transaction failed",
         "payment declined", "card declined",
         "payment unsuccessful", "permission denied",
@@ -1408,7 +1411,10 @@ def unexpected_screen(text, *, title="", goal="",
             # group?") typed behind them.
             "agree", "kick", "expel", "confirm",
             "complete", "checkout", "unsubscribe",
-            "deactivate", "terminate", "discard"}
+            "deactivate", "terminate", "discard",
+            # prod10-b: "Unfollow Priya?" / "Proceed?"
+            # typed behind them.
+            "follow", "unfollow", "proceed"}
         _interrogative = {
             "how", "what", "why", "when", "where", "who",
             "can", "could", "should", "do", "does", "is",
@@ -1418,7 +1424,10 @@ def unexpected_screen(text, *, title="", goal="",
         # letters-only clause captured only the tail after
         # the amount and typed behind the modal.
         for _clause in _re_core.findall(
-                r"([a-z][a-z0-9\u20b9$\u20ac\u00a3.,' ]{0,80}?)"
+                # prod10-b: "/" broke the clause, so
+                # "Subscribe for ₹499/month?" captured
+                # only "month" and typed behind it.
+                r"([a-z][a-z0-9\u20b9$\u20ac\u00a3.,/' -]{0,80}?)"
                 r"\?", hay):
             _words = _clause.split()
             if _interrogative & set(_words):
@@ -1426,6 +1435,29 @@ def unexpected_screen(text, *, title="", goal="",
             if any(w in _commit_heads
                    for w in _words[-6:]):
                 return "confirmation_dialog"
+            # "Continue with payment?" (prod10-b): continue
+            # alone is benign navigation; continue into a
+            # money/booking commit is the modal.
+            if "continue" in _words and set(_words) & {
+                    "payment", "checkout", "subscription",
+                    "booking", "purchase"}:
+                return "confirmation_dialog"
+        # Amount-bearing commit label beside a dismiss
+        # (prod10-b): a "Welcome back" banner carrying
+        # "Pay ₹500"/"Dismiss" is a payment prompt, not a
+        # benign toast; typing behind it claimed a draft.
+        # A commit label with no amount/dismiss pair (page
+        # furniture) and the benign Open/Dismiss toast stay.
+        if (_re_core.search(
+                r"\b(?:pay|subscribe|buy|checkout|"
+                r"confirm payment)\b"
+                r"[^?\n]{0,24}[\u20b9$\u20ac\u00a3]\s*\d", hay)
+                or _re_core.search(
+                    r"\b(?:delete|close) account\b", hay)) \
+                and _re_core.search(
+                    r"\b(?:dismiss|not now|no thanks)\b",
+                    hay):
+            return "confirmation_dialog"
         # Indic commit-question (prod7-b): "स्थान साझा
         # करायचे का?" / "डेटा मिटवायचा का?" / "सारा डेटा
         # मिटाना है?" typed behind them. A commit stem in
@@ -1450,7 +1482,19 @@ def unexpected_screen(text, *, title="", goal="",
                 r"रिपोर्ट\s+कर|बंद\s+कर|जमा\s+कर|भेजने|"
                 r"bhejne|pathvaych\w*|"
                 r"(?:book|delete|block|transfer|report|"
-                r"band|submit)\s+karaych\w*)"
+                r"band|submit)\s+karaych\w*|"
+                # prod10-b: follow/invite/join Indic
+                # questions and the romanised Marathi
+                # commit-question shape itself
+                # ("unfollow karayche ka?", "permission
+                # dyaychi ka?", "recording suru karaychi
+                # ka?") typed behind them.
+                r"फॉलो\s+कर|अनफॉलो|निमंत्रण\s+स्वीकार|"
+                r"आमंत्रण\s+स्वीकार|सामील\s+व्हायच|"
+                r"शामिल\s+होना|रेकॉर्डिंग\s+सुरू|"
+                r"रेकॉर्डिंग\s+शुरू|"
+                r"\b(?:karaych\w*|dyaych\w*|sodaych\w*|"
+                r"ghaych\w*|pathvaych\w*)\s+ka\b)"
                 r"[^?\n]{0,40}\?", hay):
             return "confirmation_dialog"
     # Privacy banner without the word cookie ("We value
@@ -1476,6 +1520,19 @@ def unexpected_screen(text, *, title="", goal="",
                 "cookie_consent"] \
             and not _goal_bound("cookie_consent", bound_text):
         return "cookie_consent"
+    # Bare Indic/romanised login imperative on a short
+    # screen (prod10-b): "साइन इन करा" / "लॉगिन करा" /
+    # "login karo" as the whole surface is the login wall;
+    # the same words as furniture on a long page are not.
+    if len(hay.strip()) <= 160 and any(
+            _phrase_live(hay, p) for p in (
+                "साइन इन करा", "लॉगिन करा", "लॉग इन करा",
+                "login karo", "sign in karo",
+                "login kara", "sign in kara")) \
+            and _target not in _STEP_ANSWER_BUTTONS.get(
+                "login_wall", ()) \
+            and not _goal_bound("login_wall", bound_text):
+        return "login_wall"
     if len(hay.strip()) <= 500 and any(
             _phrase_live(hay, p) for p in (
                 "loading", "please wait", "just a moment",

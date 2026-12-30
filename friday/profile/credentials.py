@@ -650,11 +650,8 @@ class CredentialBroker:
                 {hid: dict(att) for hid, att in attempts.items()})
 
     def _sig_of(self, path):
-        try:
-            st = path.stat()
-        except OSError:
-            return None
-        return (st.st_ino, st.st_mtime_ns, st.st_size)
+        from friday.atomic_io import file_signature
+        return file_signature(path)
 
     def attach_index(self, path) -> None:
         """Persist handle metadata (never values) so CRUD survives

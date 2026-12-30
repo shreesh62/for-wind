@@ -664,7 +664,14 @@ def test_audit_corrupt_and_record_after_corrupt_stays_broken(
     trail.record("pay", amount=500)
     path.write_text("not json\n", encoding="utf-8")
     assert trail.verify() is False
-    trail.record("pay", amount=1)
+    # Prod9-a contract (stronger than the old no-raise
+    # append): committed corruption refuses the append
+    # outright instead of chaining prev="corrupt" onto it
+    # and reporting success. Nothing is appended and the
+    # trail stays broken.
+    with pytest.raises(ValueError):
+        trail.record("pay", amount=1)
+    assert path.read_text(encoding="utf-8") == "not json\n"
     assert trail.verify() is False
 
 

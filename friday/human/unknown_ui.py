@@ -250,11 +250,8 @@ class UnknownUiHook:
     # screens nor tears the file mid-write; a corrupt cache is
     # quarantine-copied before any save may replace it.
     def _cache_sig(self):
-        try:
-            st = self._cache_path.stat()
-        except OSError:
-            return None
-        return (st.st_ino, st.st_mtime_ns, st.st_size)
+        from friday.atomic_io import file_signature
+        return file_signature(self._cache_path)
 
     def _parse_cache(self):
         """(entries, dropped) from disk; raises on corrupt

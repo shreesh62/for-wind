@@ -217,6 +217,10 @@ _LABEL = (r"(?:passwords?|passwds?|pwd|passcodes?|pass[ _-]codes?|"
           # cookie policy) are filtered by _BENIGN_VALUES.
           r"tokens?|session[ _-]?cookies?|sessions?(?:[ _-]?id)?|"
           r"cookies?|credentials?)")
+# Copula separators are whole words (prod10-d): without a
+# letter boundary "password hello/island/theatre" split
+# into sep he/is/the plus a masked word tail, and the
+# X-Api-Key header named its own header as the value.
 # The label must start a word of its own: a label buried in a
 # longer identifier ("mytoken: ...") is part of that name.
 _SECRET_VALUE = re.compile(
@@ -225,7 +229,7 @@ _SECRET_VALUE = re.compile(
     # "my token's <value>" state the value exactly like the
     # plain label; the 's must not hide it.
     r"(?:['’]s)?"
-    r"\s*+(?P<sep>is|hai|hain|ahe|aahe|ala|aala|aaya|aya|thi|tha|the|was|were|are|है|हैं|आहे|आला|आया|थी|था|matlab|manje|mhanje|arth|मतलब|म्हणजे|अर्थ|he|->|=>|~>|<<|<|\.{2,}|>>|[:=]\s*+[>|][+-]?\d?|:|=|~|-|—|–|\||/|;|\\|#|@|`|\*+|_|\+|,)?\s*+"
+    r"\s*+(?P<sep>(?:is|hai|hain|ahe|aahe|ala|aala|aaya|aya|thi|tha|the|was|were|are|है|हैं|आहे|आला|आया|थी|था|matlab|manje|mhanje|arth|मतलब|म्हणजे|अर्थ|he)(?![^\W\d_])|->|=>|~>|<<|<|\.{2,}|>>|[:=]\s*+[>|][+-]?\d?|:|=|~|-|—|–|\||/|;|\\|#|@|`|\*+|_|\+|,)?\s*+"
     # Filler between label and value ("cvv number hai 381",
     # "cvc code 9021", "password batao X...", and possessive
     # shapes "password hai mera wala X", "password mera hai
@@ -311,7 +315,7 @@ _SECRET_VALUE = re.compile(
     r"yours|mine|his|hers|ours|theirs|the|wala|wali|"
     r"wale|yeh|ye|woh|wo|paas|pass|hai|ahe|aahe|ala|aala|aaya|aya|is|है|हैं|आहे|आला|आया)"
     r"(?:\s++|:\s*+)){1,5}))?"
-    r"\s*+(?P<sep2>is|hai|hain|ahe|aahe|ala|aala|aaya|aya|thi|tha|the|was|were|are|है|हैं|आहे|आला|आया|थी|था|matlab|manje|mhanje|arth|मतलब|म्हणजे|अर्थ|he|->|=>|~>|<<|<|\.{2,}|>>|[:=]\s*+[>|][+-]?\d?|:|=|~|-|—|–|\||/|;|\\|#|@|`|\*+|_|\+|,)?\s*+['\"]?"
+    r"\s*+(?P<sep2>(?:is|hai|hain|ahe|aahe|ala|aala|aaya|aya|thi|tha|the|was|were|are|है|हैं|आहे|आला|आया|थी|था|matlab|manje|mhanje|arth|मतलब|म्हणजे|अर्थ|he)(?![^\W\d_])|->|=>|~>|<<|<|\.{2,}|>>|[:=]\s*+[>|][+-]?\d?|:|=|~|-|—|–|\||/|;|\\|#|@|`|\*+|_|\+|,)?\s*+['\"]?"
     r"(?P<val>[^\s'\"]{3,})",
     re.IGNORECASE)
 _BENIGN_VALUES = {
@@ -411,6 +415,7 @@ _BENIGN_VALUES = {
     # "password guide padho" / "recovery code guide" name a
     # document about the label, not a disclosed value.
     "guide", "tutorial", "help", "manual", "documentation",
+    "header", "headers",
     "design", "funding",
     # "passwords list dikhao" names a list to show, not a value.
     "list", "lists", "dikhao", "show",
@@ -616,16 +621,35 @@ def _card_spans(s: str):
     return spans
 
 
+def _bare_spans(pattern, s: str):
+    """Linear span scan for the bare shapes whose regex
+    form rescans to end-of-text from every trigger
+    occurrence (prod10-d): a paste of repeated PEM BEGIN
+    headers with no END, repeated curl words on one line
+    with no -u flag, or repeated scheme://user:pass
+    spellings with no @ each paid quadratic time in
+    contains_secret/redact.  None when the pattern has
+    no span scanner (the regex decides, unchanged)."""
+    fn = globals().get("_BARE_SPAN_FNS", {}).get(pattern)
+    return fn(s) if fn is not None else None
+
+
 def _bare_search(pattern, s: str) -> bool:
-    if pattern is not _CARD_RUN_RE:
-        return pattern.search(s) is not None
-    return bool(_card_spans(s))
+    if pattern is _CARD_RUN_RE:
+        return bool(_card_spans(s))
+    spans = _bare_spans(pattern, s)
+    if spans is not None:
+        return bool(spans)
+    return pattern.search(s) is not None
 
 
 def _bare_sub(pattern, s: str) -> str:
-    if pattern is not _CARD_RUN_RE:
-        return pattern.sub("[redacted]", s)
-    spans = _card_spans(s)
+    if pattern is _CARD_RUN_RE:
+        spans = _card_spans(s)
+    else:
+        spans = _bare_spans(pattern, s)
+        if spans is None:
+            return pattern.sub("[redacted]", s)
     if not spans:
         return s
     out = []
@@ -722,6 +746,132 @@ _BARE = [
 ]
 _PEM_BLOCK = next(p for p in _BARE if "PRIVATE KEY" in p.pattern
                   and ".*?" in p.pattern)
+_USERINFO = next(p for p in _BARE if "://" in p.pattern
+                 and "[^\\s/@:]" in p.pattern)
+_CURL_CRED = next(p for p in _BARE
+                  if p.pattern.startswith("(?i)\\bcurl"))
+_PEM_BEGIN = re.compile(
+    r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----")
+_PEM_END = re.compile(
+    r"-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----")
+_CURL_WORD = re.compile(r"(?i)\bcurl\b")
+_CURL_FLAG_HEAD = re.compile(r"(?i)(?:--user|-u)")
+_CURL_FLAG_VALUE = re.compile(
+    r"(?i)(?:--user(?:=|\s++)|-u\s*)[^\s:]+:[^\s]+")
+
+
+def _pem_block_spans(s: str):
+    """BEGIN..END spans, anchored on the headers: the
+    lazy ``.*?`` regex rescanned to end-of-text from
+    every BEGIN when no END ever came (1100 headers on
+    one paste took ~1.5s to redact).  A missing END is
+    decided by one search; the header-only pattern
+    still masks each BEGIN line itself."""
+    spans = []
+    pos = 0
+    while True:
+        begin = _PEM_BEGIN.search(s, pos)
+        if begin is None:
+            return spans
+        end = _PEM_END.search(s, begin.end())
+        if end is None:
+            return spans
+        spans.append((begin.start(), end.end()))
+        pos = end.end()
+
+
+def _curl_cred_spans(s: str):
+    """curl .. -u user:pass spans per line: the lazy
+    ``[^\\r\\n]*?`` regex rescanned to end-of-line from
+    every curl word when no flag completed (a one-line
+    paste repeating a flagless curl command was
+    quadratic).  Flag heads on the line are tried once,
+    in order, exactly as the lazy expansion tried them;
+    a line with no completing flag cannot match from
+    any later curl word on it either."""
+    spans = []
+    pos = 0
+    while pos < len(s):
+        curl = _CURL_WORD.search(s, pos)
+        if curl is None:
+            return spans
+        line_end = len(s)
+        for mark in ("\r", "\n"):
+            at = s.find(mark, curl.end())
+            if at >= 0:
+                line_end = min(line_end, at)
+        found = None
+        for head in _CURL_FLAG_HEAD.finditer(
+                s, curl.end(), line_end):
+            found = _CURL_FLAG_VALUE.match(s, head.start())
+            if found is not None:
+                break
+        if found is not None:
+            spans.append((curl.start(), found.end()))
+            pos = found.end()
+        else:
+            pos = line_end + 1
+    return spans
+
+
+def _userinfo_spans(s: str):
+    """scheme://user:pass@ spans anchored on ``://``:
+    the regex rescanned the whole token from every
+    scheme spelling when no @ ever came (``http://a:b``
+    repeated with no @/space was quadratic).  A pass
+    scan that reaches whitespace/end without an @
+    proves every later scheme inside it fails too, so
+    the scan resumes past that boundary, never inside
+    it."""
+    spans = []
+    pos = 0
+    while True:
+        at = s.find("://", pos)
+        if at < 0:
+            return spans
+        start = at
+        while start > 0 and (s[start - 1].isalnum()
+                             or s[start - 1] in "+.-"):
+            start -= 1
+        # The scheme may start inside the walked run
+        # ("9-http://...": the regex matches at the h,
+        # where a word boundary sits after the dash).
+        while start < at and not (
+                s[start].isalpha() and not (
+                    start > 0 and (s[start - 1].isalnum()
+                                   or s[start - 1] == "_"))):
+            start += 1
+        if start >= at:
+            pos = at + 3
+            continue
+        i = at + 3
+        while i < len(s) and not s[i].isspace() \
+                and s[i] not in "/@:":
+            i += 1
+        if i >= len(s) or s[i] != ":":
+            pos = at + 3
+            continue
+        j = i + 1
+        while j < len(s) and not s[j].isspace() \
+                and s[j] != "@":
+            j += 1
+        if j > i + 1 and j < len(s) and s[j] == "@":
+            spans.append((start, j + 1))
+            pos = j + 1
+        elif j >= len(s) or s[j].isspace():
+            # No @ before the boundary: no scheme spelling
+            # inside the scanned token can complete either.
+            pos = j + 1
+        else:
+            pos = at + 3
+    return spans
+
+
+_BARE_SPAN_FNS = {
+    _PEM_BLOCK: _pem_block_spans,
+    _CURL_CRED: _curl_cred_spans,
+    _USERINFO: _userinfo_spans,
+}
 # Literal prefilter gates (speed28): every lane below
 # requires a label/shape literal, so absence of all of a
 # lane's literals is exactly "this lane cannot match" and
@@ -923,7 +1073,8 @@ _KEY_STATE_VALUES = {
     "zaruri", "kho", "gayi", "gaya", "banwani", "chaabi",
     "chabi", "mehnat", "success", "username", "settings",
     "option", "options", "kya", "hota", "hoti", "matlab",
-    "darwaza", "darwaja", "gate", "taala", "tala",
+    "darwaza", "darwaja", "gate", "taala", "tala", "header",
+    "headers",
     "meaning", "password", "passcode", "code"}
 _KEY_LABEL_BARE = re.compile(
     r"(?<![A-Za-z0-9])"
@@ -1260,6 +1411,16 @@ def _match_is_benign(m: re.Match) -> bool:
         return True
     if clean in _BENIGN_VALUES:
         return True
+    if sep == "/" and m.group("label").lower() in (
+            "secret", "secrets") and re.fullmatch(
+            r"[a-z][a-z-]{0,15}", clean):
+        # A secret-store path ("vault kv get secret/app",
+        # "--token-file /run/secrets/tok") names where the
+        # credential lives; the plain path component after
+        # the namespace word is not its value.  A
+        # credential-shaped component (digit/symbol/length)
+        # after the same slash still masks.
+        return True
     _label_low = m.group("label").lower()
     if clean in ("please", "discussion", "class", "lesson",
                  "bolna", "bolo", "kaho") and (
@@ -1466,7 +1627,11 @@ _PHRASE_SECRET = re.compile(
     # "recovery codes are ABCD EFGH" masked only ABCD.
     r"(?:recovery|backup) codes?|"
     r"(?:secret|security)[ _-]?answer)"
-    r"\s*+(?:is|hai|ahe|are|है|हैं|आहे|:|=|-)?\s*+['\"]?"
+    # Copula separators are whole words (prod10-d, as in
+    # _SECRET_VALUE): "passphrase island" split into
+    # sep "is" + masked "land".
+    r"\s*+(?:(?:is|hai|ahe|are|है|हैं|आहे)(?![^\W\d_])"
+    r"|:|=|-)?\s*+['\"]?"
     r"(?P<val>[^\s'\".,;!?]{3,}(?:\s++[^\s'\".,;!?]+)*)",
     re.IGNORECASE)
 _PHRASE_BENIGN = {
@@ -1874,7 +2039,9 @@ _CLI_COMMAND = re.compile(
     r"osql|bcp|cqlsh|influx|ansible-vault|jarsigner|"
     r"signtool|certutil|npm|yarn|pnpm|mariadb-admin|"
     r"certreq|pvk2pfx|osslsigncode|xcrun|sqsh|tsql|"
-    r"cypher-shell|dotnet)"
+    r"cypher-shell|dotnet|ipmitool|mosquitto_pub|"
+    r"mosquitto_sub|snmpwalk|snmpget|snmpset|ncftp|"
+    r"lftp|gem)"
     r"(?:\.exe)?(?![\w.-])")
 _CLI_TOKEN = re.compile(r"'[^'\n]*'|\"[^\"\n]*\"|[^\s;|&<>]+")
 _CLI_GATE = ("mysql", "mariadb", "htpasswd", "useradd",
@@ -1912,7 +2079,15 @@ _CLI_GATE = ("mysql", "mariadb", "htpasswd", "useradd",
              "pulumi config", "certreq", "pvk2pfx",
              "osslsigncode", "xcrun", "sqsh", "tsql",
              "cypher-shell", "dotnet", "devops login",
-             "poetry config", "bundle config")
+             "poetry config", "bundle config",
+             # prod10-d families: single-dash long flags,
+             # -D/-P property assignments, credential
+             # header lines, and the -P/-A/-X tools.
+             "-pass", "-password", "-token", "--access-key",
+             "--secret-key", "--private-token",
+             "--subscription-key", "password=", "passwd=", "secret=", "token=", "x-api-key",
+             "api-key:", "ipmitool", "mosquitto", "snmp",
+             "ncftp", "lftp", "gem push", "gem signin")
 
 
 
@@ -1966,6 +2141,11 @@ _CLI_QUICK_GATE = {
     "sqsh": ("-p",), "tsql": ("-p",),
     "cypher-shell": ("-p", "--password"),
     "dotnet": ("nuget",),
+    "ipmitool": ("-p",), "mosquitto_pub": ("-p",),
+    "mosquitto_sub": ("-p",),
+    "snmpwalk": ("-a", "-x"), "snmpget": ("-a", "-x"),
+    "snmpset": ("-a", "-x"), "ncftp": ("-p",),
+    "lftp": ("-u",), "gem": ("--key",),
 }
 
 
@@ -2106,11 +2286,53 @@ _CLI_TEXT_PATTERNS = (
     # filter through _cli_value_span.
     (("--password", "--passwd", "--passphrase", "--token",
       "--api", "--auth", "--client-secret",
-      "--access-token", "--refresh-token", "--pass"),
-     r"(?i)(?<![\w-])--(?:password|passwd|passphrase|"
+      "--access-token", "--refresh-token", "--pass",
+      "--access-key", "--secret-key", "--private-token",
+      "--subscription-key", "-pass", "-password",
+      "-token"),
+     # Single-dash long flags (-pass/-password/-token,
+     # the Java/Windows spelling) and the access-key /
+     # secret-key / private-token / subscription-key
+     # flag names state the value exactly like the
+     # double-dash forms (prod10-d); the -stdin/-file/
+     # -env source forms still do not match the flag
+     # name, so they stay usable.
+     r"(?i)(?<![\w-])--?(?:password|passwd|passphrase|"
      r"pass|token|api[-_]?key|apikey|auth[-_]?token|"
      r"access[-_]?token|refresh[-_]?token|"
+     r"secret[-_]?access[-_]?key|access[-_]?key|"
+     r"secret[-_]?key|private[-_]?token|"
+     r"subscription[-_]?key|master[-_]?key|"
+     r"signing[-_]?key|encryption[-_]?key|"
+     r"consumer[-_]?secret|app[-_]?secret|"
+     r"shared[-_]?secret|webhook[-_]?secret|"
+     r"session[-_]?token|security[-_]?token|"
+     r"id[-_]?token|bearer[-_]?token|"
      r"client[-_]?secret|auth)(?:=|\s++)"
+     r"(?P<val>'[^'\n]{3,}'|\"[^\"\n]{3,}\"|"
+     r"(?![-])[^\s;|&]{3,})"),
+    # Build-property assignments (-Dpassword=<value> in
+    # Maven/SBT, -Ppassword=<value> in Gradle) and
+    # credential header lines (X-Api-Key: <value> in a
+    # curl -H argument or a request dump) state the
+    # value with no flag/label lane to see it (prod10-d).
+    # A header name with no colon value ("the X-Api-Key
+    # header is required") and a benign property
+    # (-Dregion=...) state none.
+    (("password=", "passwd=", "secret=", "token=",
+      "api-key=", "apikey="),
+     r"(?i)(?<![\w-])-[DP][\w.-]*?(?:password|passwd|"
+     r"secret|token|api[-_]?key|apikey|auth)"
+     r"[\w.-]*=(?P<val>'[^'\n]{3,}'|\"[^\"\n]{3,}\"|"
+     r"[^\s;|&]{3,})"),
+    (("x-api-key", "api-key:", "x-auth", "x-access-token",
+      "subscription-key", "private-token",
+      "client-secret:", "session-id:"),
+     r"(?i)(?<![\w-])(?:x[-_])?(?:api[-_]?key|"
+     r"auth[-_]?token|access[-_]?token|"
+     r"subscription[-_]?key|private[-_]?token|"
+     r"client[-_]?secret|session[-_]?id|"
+     r"master[-_]?key)\s*+:\s*+"
      r"(?P<val>'[^'\n]{3,}'|\"[^\"\n]{3,}\"|"
      r"(?![-])[^\s;|&]{3,})"),
     (("login",),
@@ -2324,13 +2546,20 @@ def _cli_credential_spans(text: str, _limit=None):
                        if t[0].startswith("/")]
             if sub == "use":
                 # "net use Z: \\server\share <value>
-                # /user:bob": the third positional is the
-                # password; without it the prompt form
-                # states none (prod7-d).
-                if len(positionals) >= 3 and (
+                # /user:bob": the password follows the
+                # share, so it is the third positional
+                # with a device name and the second
+                # without one ("net use \\server\share
+                # <value> /user:bob", prod10-d); without
+                # it the prompt form states none.
+                _pw_at = 2 if positionals and re.fullmatch(
+                    r"(?:[A-Za-z]:|\*)", positionals[0][0]) \
+                    else 1
+                if len(positionals) > _pw_at and (
                         options
-                        or positionals[2] is args[-1]):
-                    span = _cli_value_span(positionals[2])
+                        or positionals[_pw_at] is args[-1]):
+                    span = _cli_value_span(
+                        positionals[_pw_at])
                     if span:
                         spans.append(span)
                 continue
@@ -2826,6 +3055,46 @@ def _cli_credential_spans(text: str, _limit=None):
                     args, sep_flags=("-p", "--password"),
                     glued_letters="p",
                     equals_flags=("--password",), _seen=_flag_seen, _value_cache=_value_cache))
+        elif cmd in ("ipmitool", "mosquitto_pub",
+                     "mosquitto_sub", "ncftp"):
+            # -P is the password in ipmitool/mosquitto
+            # grammar, -p in ncftp's, exactly like
+            # sqlcmd's; the prompt/no-flag forms state
+            # none (prod10-d).
+            _pw = "-p" if cmd == "ncftp" else "-P"
+            spans.extend(_cli_flag_spans(
+                args, sep_flags=(_pw,),
+                glued_letters=_pw[1], _seen=_flag_seen, _value_cache=_value_cache))
+        elif cmd in ("snmpwalk", "snmpget", "snmpset"):
+            # SNMPv3 -A auth passphrase / -X privacy
+            # passphrase; -a/-x name the protocols and
+            # state no credential (prod10-d).
+            spans.extend(_cli_flag_spans(
+                args, sep_flags=("-A", "-X"),
+                glued_letters="AX", _seen=_flag_seen, _value_cache=_value_cache))
+        elif cmd == "lftp":
+            # lftp -u user,<value> states it after the
+            # comma, like smbclient's user%<value>.
+            for i, (raw, start, end) in enumerate(args):
+                value = None
+                if raw in ("-u", "--user") \
+                        and i + 1 < len(args):
+                    value = args[i + 1]
+                elif raw.startswith("--user="):
+                    value = (raw[7:], start + 7, end)
+                if value and "," in value[0]:
+                    head, _, tail = value[0].partition(",")
+                    span = _cli_value_span(
+                        (tail, value[1] + len(head) + 1,
+                         value[2]))
+                    if span:
+                        spans.append(span)
+        elif cmd == "gem":
+            # gem push/signin --key <value> is the
+            # RubyGems API key stated as a flag.
+            spans.extend(_cli_flag_spans(
+                args, sep_flags=("--key",),
+                equals_flags=("--key",), _seen=_flag_seen, _value_cache=_value_cache))
     # Duplicate spans from overlapping windows are
     # one mask, however often produced.
     return sorted(set(spans))
@@ -4658,7 +4927,9 @@ def _redact_raw(text: Any, *,
             _drop_placeholder, s, flags=re.IGNORECASE)
     # PEM blocks first: label lanes would otherwise mask the
     # header dashes as a "value" and leave the key body.
-    s = _PEM_BLOCK.sub("[redacted]", s)
+    # The linear span scan, not the lazy regex (prod10-d:
+    # repeated BEGIN headers with no END were quadratic).
+    s = _bare_sub(_PEM_BLOCK, s)
     # Code-word values: redact()-only lane (see
     # _code_word_spans); contains_secret deliberately
     # does not fire so remember/recall still work.  The

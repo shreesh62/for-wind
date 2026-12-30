@@ -309,11 +309,8 @@ class RoutineStore:
         self._load()
 
     def _sig(self):
-        try:
-            st = self.path.stat()
-        except OSError:
-            return None
-        return (st.st_ino, st.st_mtime_ns, st.st_size)
+        from friday.atomic_io import file_signature
+        return file_signature(self.path)
 
     def _refresh_locked(self) -> None:
         """Adopt another instance's routines before reading

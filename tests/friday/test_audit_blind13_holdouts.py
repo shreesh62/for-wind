@@ -386,7 +386,14 @@ _LEGIT_REMAINDER = {
     ('friday/recovery/engine.py', 'Exception', True, False): 4,
     ('friday/repair/core.py', '(OSError, ValueError)', False, True): 1,
     ('friday/repair/core.py', 'Exception', True, False): 12,
-    ('friday/repair/core.py', 'Exception', True, True): 5,
+    # Suite46 lane-A re-derivation: 5 -> 3. The corrupt-
+    # proposal and corrupt-state refusal records no longer
+    # swallow audit failures in blind pass handlers; both
+    # route through _record_refusal, which logs the error
+    # type and surfaces it in the outcome detail while
+    # the refusal stands. Fewer blind handlers, read in
+    # context, never a fabricated success.
+    ('friday/repair/core.py', 'Exception', True, True): 3,
     ('friday/router/adapter.py', 'Exception', True, False): 1,
     ('friday/router/adapter.py', '(ValueError, TypeError, RecursionError)', False, True): 1,
     ('friday/router/adapter.py', 'Exception', True, True): 1,

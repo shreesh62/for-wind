@@ -325,7 +325,16 @@ class EventStore:
             # processes cannot mint the same ordering.
             with interprocess_lock(self._path):
                 stamp = int(time.time() * 1000)
-                prefix = self._path.stem + ".checkpoint."
+                # Namespace by full file name, not stem
+                # (prod10-a): ev.jsonl and ev.json in one
+                # directory shared the ev.checkpoint.*
+                # namespace, so each store's
+                # latest_checkpoint could restore the
+                # other's state. Legacy stem-named
+                # checkpoints still count for the stamp
+                # floor and for latest (below).
+                prefixes = (self._path.name + ".checkpoint.",
+                            self._path.stem + ".checkpoint.")
                 try:
                     candidates = self._path.parent.iterdir()
                 except OSError:
@@ -333,7 +342,7 @@ class EventStore:
                 for scanned, candidate in enumerate(candidates):
                     if scanned > 100_000:
                         break
-                    if not candidate.name.startswith(prefix):
+                    if not candidate.name.startswith(prefixes):
                         continue
                     match = _CHECKPOINT_RE.search(
                         candidate.name)
@@ -343,8 +352,9 @@ class EventStore:
                 # Unique suffix: two checkpoints in the same
                 # millisecond at the same logical time
                 # overwrote each other.
-                checkpoint_path = self._path.with_suffix(
-                    f".checkpoint.{logical}.{stamp}"
+                checkpoint_path = self._path.with_name(
+                    f"{self._path.name}.checkpoint."
+                    f"{logical}.{stamp}"
                     f".{uuid.uuid4().hex[:8]}.json")
                 write_text_atomic(
                     checkpoint_path, text, mode=0o600)
@@ -402,7 +412,10 @@ class EventStore:
         file stem also misfire on stems containing glob
         characters, and a file vanishing mid-scan crashed it.
         """
-        prefix = self._path.stem + ".checkpoint."
+        # Full-name namespace (prod10-a, see checkpoint);
+        # legacy stem-named files remain restorable.
+        prefixes = (self._path.name + ".checkpoint.",
+                    self._path.stem + ".checkpoint.")
         best = None
         best_key = None
         try:
@@ -416,7 +429,7 @@ class EventStore:
                 break  # bounded scan; best-so-far stands
             if candidate.is_symlink():
                 continue  # never restore through a link
-            if not candidate.name.startswith(prefix):
+            if not candidate.name.startswith(prefixes):
                 continue
             match = _CHECKPOINT_RE.search(candidate.name)
             if not match:

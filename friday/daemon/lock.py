@@ -478,6 +478,16 @@ class SingleInstanceLock:
             if not stat.S_ISREG(info.st_mode):
                 raise LockUnavailable(
                     "lock path is not a regular file")
+            if info.st_nlink > 1:
+                # Hardlinked record/guard (prod10-a): the
+                # other name derives a different guard
+                # sidecar, so two instances can each flock
+                # "the" guard; only the shared record's
+                # freshness stood between them and dual
+                # ownership. Refuse the alias outright.
+                raise LockUnavailable(
+                    "lock path is hardlinked; refusing to "
+                    "arbitrate through an alias")
             if os.name != "nt":
                 try:
                     os.fchmod(fd, 0o600)

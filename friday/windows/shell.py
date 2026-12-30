@@ -158,70 +158,142 @@ class FileOperator:
         self.journal: List[JournalEntry] = []
         self.quarantined_journal_lines: List[str] = []
         if journal_path and journal_path.exists():
-            from friday.bounded_io import tail_lines
-            for line in tail_lines(journal_path, 1000):
-                if not line.strip():
-                    continue
-                try:
-                    data = json.loads(line)
-                    if not isinstance(data, dict) \
-                            or data.get("op") not in (
-                                "copy", "move", "rename", "recycle") \
-                            or not isinstance(data.get("source"), str) \
-                            or not data["source"] \
-                            or len(data["source"]) > 4096:
-                        raise ValueError("malformed journal entry")
-                    dest = data.get("destination", "")
-                    fp = data.get("fingerprint", "")
-                    at = data.get("at", 0.0)
-                    import math as _math
-                    if not isinstance(dest, str) or len(dest) > 4096 \
-                            or not isinstance(fp, str) \
-                            or len(fp) > 128:
-                        raise ValueError("malformed journal entry")
-                    if isinstance(at, bool) or not isinstance(
-                            at, (int, float)) or abs(at) > 10 ** 15 \
-                            or (isinstance(at, float)
-                                and not _math.isfinite(at)):
-                        at = 0.0  # corrupt stamp, entry still valid
-                    entry = JournalEntry(
-                        op=data["op"], source=data["source"],
-                        destination=dest, fingerprint=fp,
-                        at=float(at),
-                        # Only exactly True is undone; "false"/1
-                        # must not skip a real undo.
-                        undone=data.get("undone") is True)
-                except (ValueError, KeyError, TypeError,
-                        AttributeError):
-                    # One corrupt line must not crash construction
-                    # or lose the rest of the undo history.
-                    # Quarantined lines are re-persisted:
-                    # never carry a secret in them raw.
-                    self.quarantined_journal_lines.append(
-                        _redact(line[:4096])[:4096])
-                    del self.quarantined_journal_lines[:-100]
-                    continue
-                self.journal.append(entry)
+            self.journal, self.quarantined_journal_lines = \
+                self._read_journal()
 
-    def _record(self, entry: JournalEntry) -> JournalEntry:
-        self.journal.append(entry)
-        del self.journal[:-1000]
-        if self.journal_path:
-            self.journal_path.parent.mkdir(parents=True, exist_ok=True)
-            with open(self.journal_path, "a", encoding="utf-8") as fh:
-                fh.write(json.dumps(entry.to_dict()) + "\n")
-        return entry
+    def _read_journal(self):
+        """(entries, quarantined lines) from disk."""
+        entries: List[JournalEntry] = []
+        quarantined: List[str] = []
+        if not self.journal_path or \
+                not self.journal_path.exists():
+            return entries, quarantined
+        from friday.bounded_io import tail_lines
+        for line in tail_lines(self.journal_path, 1000):
+            if not line.strip():
+                continue
+            try:
+                data = json.loads(line)
+                if not isinstance(data, dict) \
+                        or data.get("op") not in (
+                            "copy", "move", "rename", "recycle") \
+                        or not isinstance(data.get("source"), str) \
+                        or not data["source"] \
+                        or len(data["source"]) > 4096:
+                    raise ValueError("malformed journal entry")
+                dest = data.get("destination", "")
+                fp = data.get("fingerprint", "")
+                at = data.get("at", 0.0)
+                import math as _math
+                if not isinstance(dest, str) or len(dest) > 4096 \
+                        or not isinstance(fp, str) \
+                        or len(fp) > 128:
+                    raise ValueError("malformed journal entry")
+                if isinstance(at, bool) or not isinstance(
+                        at, (int, float)) or abs(at) > 10 ** 15 \
+                        or (isinstance(at, float)
+                            and not _math.isfinite(at)):
+                    at = 0.0  # corrupt stamp, entry still valid
+                entry = JournalEntry(
+                    op=data["op"], source=data["source"],
+                    destination=dest, fingerprint=fp,
+                    at=float(at),
+                    # Only exactly True is undone; "false"/1
+                    # must not skip a real undo.
+                    undone=data.get("undone") is True)
+            except (ValueError, KeyError, TypeError,
+                    AttributeError):
+                # One corrupt line must not crash construction
+                # or lose the rest of the undo history.
+                # Quarantined lines are re-persisted:
+                # never carry a secret in them raw.
+                quarantined.append(
+                    _redact(line[:4096])[:4096])
+                del quarantined[:-100]
+                continue
+            entries.append(entry)
+        return entries, quarantined
 
-    def _persist_journal(self) -> None:
-        """Rewrite the journal (undo state must survive restart)."""
-        if not self.journal_path:
-            return
+    @staticmethod
+    def _journal_key(entry: JournalEntry):
+        return (entry.op, entry.source, entry.destination,
+                entry.fingerprint, entry.at)
+
+    def _merge_journal_locked(self) -> None:
+        """Union disk + memory journal; caller holds the
+        interprocess lock. Cross-process (prod10-a): two
+        operators on one journal each persisted their boot
+        snapshot whole, so undo in a stale instance erased
+        the other instance's newer operations (their undo
+        proof gone) and could resurrect an entry the other
+        already undid. Disk order stands, memory-only
+        entries append, undone on either side wins."""
+        disk, quarantined = self._read_journal()
+        merged = list(disk)
+        by_key = {}
+        for entry in merged:
+            by_key.setdefault(
+                self._journal_key(entry), []).append(entry)
+        for entry in self.journal:
+            matches = by_key.get(self._journal_key(entry))
+            if matches:
+                match = matches.pop(0)
+                if entry.undone is True:
+                    match.undone = True
+            else:
+                merged.append(entry)
+        self.journal = merged[-1000:]
+        for line in self.quarantined_journal_lines:
+            if line not in quarantined:
+                quarantined.append(line)
+        self.quarantined_journal_lines = quarantined[-100:]
+
+    def _persist_journal_locked(self) -> None:
         from friday.atomic_io import write_text_atomic
         lines = [json.dumps(e.to_dict()) for e in self.journal]
         lines += self.quarantined_journal_lines
         write_text_atomic(
             self.journal_path,
             "\n".join(lines) + ("\n" if lines else ""))
+
+    def _record(self, entry: JournalEntry) -> JournalEntry:
+        if not self.journal_path:
+            self.journal.append(entry)
+            del self.journal[:-1000]
+            return entry
+        self.journal_path.parent.mkdir(
+            parents=True, exist_ok=True)
+        from friday.atomic_io import interprocess_lock
+        with interprocess_lock(self.journal_path):
+            self._merge_journal_locked()
+            self.journal.append(entry)
+            del self.journal[:-1000]
+            self._persist_journal_locked()
+        return entry
+
+    def _persist_journal(self) -> None:
+        """Rewrite the journal (undo state must survive
+        restart), merging the other instance's entries
+        under the interprocess lock first (prod10-a)."""
+        if not self.journal_path:
+            return
+        self.journal_path.parent.mkdir(
+            parents=True, exist_ok=True)
+        from friday.atomic_io import interprocess_lock
+        with interprocess_lock(self.journal_path):
+            self._merge_journal_locked()
+            self._persist_journal_locked()
+
+    def _refresh_journal(self) -> None:
+        """Adopt the on-disk journal before undo: the
+        newest operation may be another instance's, and
+        undoing a stale snapshot's newest instead undoes
+        the wrong operation (prod10-a)."""
+        if not self.journal_path:
+            return
+        from friday.atomic_io import interprocess_lock
+        with interprocess_lock(self.journal_path):
+            self._merge_journal_locked()
 
     @staticmethod
     def _check_destination(source: Path, destination: Path,
@@ -469,6 +541,7 @@ class FileOperator:
         return "recycled via SHFileOperation FOF_ALLOWUNDO"
 
     def undo_last(self) -> str:
+        self._refresh_journal()
         for entry in reversed(self.journal):
             if entry.undone is True:
                 continue

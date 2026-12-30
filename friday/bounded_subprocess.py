@@ -211,6 +211,21 @@ _CODE_LOADING_VARS = frozenset({
     "PERL_MM_OPT", "PERL_MB_OPT", "MODULEBUILDRC",
     "CORECLR_ENABLE_PROFILING", "GIT_CONFIG",
     "AMQP_URL", "CELERY_BROKER_URL",
+    # Toolchain/compiler search-path substitution and
+    # package-manager config families (prod10-d):
+    # RUSTUP_TOOLCHAIN/GOROOT/DOTNET_ROOT/SDKROOT name
+    # the toolchain that runs, CPATH/INCLUDE/LIB and
+    # friends are compiler search paths exactly like
+    # CLASSPATH, and NPM_CONFIG_SCRIPT_SHELL is a
+    # command a child package script runs.
+    "RUSTUP_TOOLCHAIN", "RUSTUP_HOME", "GOROOT",
+    "DOTNET_ROOT", "SDKROOT", "MSBUILDSDKSPATH",
+    "VCTARGETSPATH", "GCC_EXEC_PREFIX", "COMPILER_PATH",
+    "CPATH", "C_INCLUDE_PATH", "CPLUS_INCLUDE_PATH",
+    "OBJC_INCLUDE_PATH", "LIBRARY_PATH", "INCLUDE",
+    "LIB", "NPM_CONFIG_SCRIPT_SHELL", "PIP_CERT",
+    "UV_PYTHON", "ANSIBLE_CONFIG",
+    "ANSIBLE_HOST_KEY_CHECKING",
 })
 
 
@@ -237,7 +252,13 @@ def _code_loading_var(upper: str) -> bool:
          # Profiler/startup-hook families (prod9-d):
          # CORECLR_*/COMPlus_* select the profiler DLL a
          # .NET child loads before its own code runs.
-         "CORECLR_", "COMPLUS_")) or upper.endswith(
+         "CORECLR_", "COMPLUS_",
+         # Package-manager config and terraform-variable
+         # families (prod10-d): NPM_CONFIG_*/PIP_* repoint
+         # registry/config/script-shell wholesale, and a
+         # TF_VAR_* value is a stated variable that is
+         # routinely the credential itself.
+         "NPM_CONFIG_", "PIP_", "TF_VAR_")) or upper.endswith(
         # Proxy family and secret-named variables
         # (prod7-d): extra_keep naming one must not hand a
         # helper the daemon's credentials or network path;
@@ -260,7 +281,18 @@ def _code_loading_var(upper: str) -> bool:
          # credential with its scheme spelled out.
          "_OPTS", "_OPTIONS", "_FLAGS", "FLAGS", "_ARGS",
          "_WEBHOOK_URL", "_TOKEN_FILE", "_KEY_FILE",
-         "_PASSWORD_FILE", "_CREDENTIAL_FILE"))
+         "_PASSWORD_FILE", "_CREDENTIAL_FILE",
+         # Secret/config-file suffix families (prod10-d):
+         # *_PASS/*_PWD/*_AUTH/*_BEARER/*_CREDENTIAL/
+         # *_APIKEY/*_KEY state or name the credential
+         # with no prefix for the families above, and a
+         # *_CONFIG_FILE/*_SECRET_FILE locator hands over
+         # the store exactly like *_PASSWORD_FILE.
+         "_PASS", "_PWD", "_AUTH", "_BEARER",
+         "_CREDENTIAL", "_APIKEY", "_KEY",
+         "_CONNECTION_STRING", "_CONFIG_FILE",
+         "_CONFIG_PATH", "_SECRET_FILE", "_AUTH_FILE",
+         "_CERT_FILE", "_PRIVATE"))
 
 
 # Only real executable extensions may ride PATHEXT into a
@@ -405,10 +437,36 @@ def scrubbed_env(source=None, extra_keep: Iterable[str] = (),
             ok = _is_absolute_path(value) and not unc
         if not ok:
             del env[key]
+        else:
+            # The judged spelling is the kept spelling: a
+            # quoted/space-padded locator kept verbatim is
+            # a different path to the child than the one
+            # validated here (prod10-d).
+            env[key] = value
     if not any(k.upper() == "PATH" for k in env):
         env["PATH"] = os.defpath
     if overrides:
-        env.update({str(k): str(v) for k, v in overrides.items()})
+        # Overrides are the lane's chosen values and win,
+        # code-loading names included -- but the env
+        # block itself must stay well-formed (prod10-d):
+        # a duplicate-case name (Path beside PATH) has an
+        # undefined winner on Windows, and a NUL/control
+        # name or value makes Popen raise or forges
+        # log/config lines in the child.  Replace the
+        # existing spelling case-insensitively; drop the
+        # malformed entry, never the whole environment.
+        for key, value in overrides.items():
+            key, value = str(key), str(value)
+            if not key or "=" in key or "\x00" in key \
+                    or "\x00" in value or any(
+                        ord(c) < 32 and c != "\t"
+                        for c in value):
+                continue
+            for existing in list(env):
+                if existing.upper() == key.upper() \
+                        and existing != key:
+                    del env[existing]
+            env[key] = value
     return env
 
 
@@ -632,13 +690,21 @@ def _strip_device_prefix(path: str) -> str:
     """
     if not isinstance(path, str):
         return path
-    lowered = path.lower()
+    # Forward-slash and NT-namespace spellings name the
+    # same device namespace (prod10-d): //?/C:/Repo and
+    # \??\C:\Repo are \\?\C:\Repo however they are
+    # spelled, so identity judges the plain path.
+    normalised = path.replace("/", "\\") \
+        if path.startswith(("//?/", "//./")) else path
+    if normalised.startswith("\\??\\"):
+        normalised = "\\\\?\\" + normalised[4:]
+    lowered = normalised.lower()
     for prefix in ("\\\\?\\unc\\", "\\\\.\\unc\\"):
         if lowered.startswith(prefix):
-            return "\\\\" + path[len(prefix):]
+            return "\\\\" + normalised[len(prefix):]
     for prefix in ("\\\\?\\", "\\\\.\\"):
-        if path.startswith(prefix):
-            return path[len(prefix):]
+        if normalised.startswith(prefix):
+            return normalised[len(prefix):]
     return path
 
 
@@ -969,6 +1035,15 @@ def acceptable_which_hit(found, wanted) -> Optional[str]:
         return None
     found = _strip_device_prefix(found.strip())
     if not _is_absolute_path(found):
+        return None
+    if found.startswith(("\\\\", "//")):
+        # A UNC which hit is a binary on a network share
+        # (prod10-d): the resolver already refuses UNC
+        # PATH entries, and the which fallback must not
+        # resurrect the same share as a trusted hit.  A
+        # device-namespace spelling that still names a
+        # volume/GLOBALROOT target after stripping has
+        # no plain identity to judge, so it refuses too.
         return None
     wanted_base = re.split(r"[\\/]+", wanted.strip())[-1]
     found_base = re.split(r"[\\/]+", found)[-1]

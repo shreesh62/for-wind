@@ -161,7 +161,13 @@ _SENSITIVE_HEADER_TOKENS = frozenset({
     "vaccination", "spo2", "cholesterol", "ultrasound",
     "netbanking", "premium", "gst", "udyam", "wife",
     "signal", "apple", "native", "resignation", "form16",
-    "puc", "meter"})
+    "puc", "meter",
+    # prod10-d: referer/forwarded/uid/uuid/visitor/
+    # tenant header names carry the previous URL, the
+    # client address, or a stable identity across a
+    # cross-origin redirect exactly like the above.
+    "referer", "referrer", "forwarded", "uid", "uuid",
+    "guid", "visitor", "tenant"})
 
 
 def _is_sensitive_header(name: str) -> bool:
@@ -176,7 +182,17 @@ def _is_sensitive_header(name: str) -> bool:
         marker in compact for marker in (
             "apikey", "accesskey", "privatekey", "authtoken",
             "accesstoken", "sessionid", "csrftoken",
-            "onetimecode", "onetimepassword"))
+            "onetimecode", "onetimepassword",
+            # Compact identity spellings (prod10-d):
+            # X-User-Id/X-Tenant-Id/X-Client-Id and kin
+            # tokenise to innocuous parts, and
+            # X-Forwarded-For/X-Real-IP name the client
+            # address a cross-origin hop must not learn.
+            "userid", "tenantid", "clientid", "visitorid",
+            "distinctid", "anonymousid", "forwardedfor",
+            "realip", "sessionkey", "secretkey",
+            "masterkey", "subscriptionkey", "signingkey",
+            "encryptionkey"))
 
 
 class FetchError(RuntimeError):

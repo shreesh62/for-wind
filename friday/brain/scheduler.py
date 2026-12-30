@@ -1738,8 +1738,23 @@ class Scheduler:
                     # lease guards. A newer claim sets a token,
                     # cancel clears the lease, pause changes
                     # status -- none of those match.
+                    # A wall-clock jump backwards during
+                    # the run must never shorten the lease
+                    # (prod10-a): heartbeat rewrote
+                    # claim_until to the skewed past, the
+                    # lease read expired on a correct
+                    # clock, and a second instance fired
+                    # the same occurrence concurrently.
+                    # Renewal only ever extends; the
+                    # preserved-lease branch still refuses
+                    # a lease longer than any this run
+                    # minted (a newer claim's).
+                    bound = max(
+                        until,
+                        getattr(job, "_claim_until", 0) or 0)
                     cur = self._conn.execute(
-                        "UPDATE jobs SET claim_until=?"
+                        "UPDATE jobs SET claim_until="
+                        "MAX(COALESCE(claim_until,?),?)"
                         " WHERE id=? AND status='active'"
                         " AND (claim_token=?"
                         " OR (claim_token IS NULL"
@@ -1747,11 +1762,13 @@ class Scheduler:
                         " AND typeof(claim_until)"
                         " IN ('integer','real')"
                         " AND claim_until<=?))",
-                        (until, job.id, token, until))
+                        (until, until, job.id, token, bound))
                     self._conn.commit()
                 if cur.rowcount == 0:
                     return  # superseded; stop renewing
-                job._claim_until = until  # type: ignore[attr-defined]
+                job._claim_until = max(  # type: ignore[attr-defined]
+                    until,
+                    getattr(job, "_claim_until", 0) or 0)
 
         thread = threading.Thread(
             target=beat, name="friday-scheduler-claim",

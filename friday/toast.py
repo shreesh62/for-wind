@@ -251,11 +251,8 @@ class ToastLane:
     # -- durable held queue ----------------------------------
     def _queue_sig(self):
         from pathlib import Path
-        try:
-            st = Path(self.queue_path).stat()
-        except OSError:
-            return None
-        return (st.st_ino, st.st_mtime_ns, st.st_size)
+        from friday.atomic_io import file_signature
+        return file_signature(self.queue_path)
 
     def _queue_lock(self, timeout_s=10.0):
         """Interprocess lock for one refresh-mutate-persist

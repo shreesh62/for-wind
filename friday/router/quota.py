@@ -1268,11 +1268,8 @@ class HealthStore:
     def _sig(self):
         if self._state_path is None:
             return None
-        try:
-            st = self._state_path.stat()
-        except OSError:
-            return None
-        return (st.st_ino, st.st_mtime_ns, st.st_size)
+        from friday.atomic_io import file_signature
+        return file_signature(self._state_path)
 
     def _rows(self) -> Dict[str, dict]:
         return {
@@ -1436,6 +1433,24 @@ class HealthStore:
                 if rows is not None:
                     data = self._adopt_rows(rows)
                 else:
+                    # Corrupt original is the only copy of
+                    # the quarantine history (prod10-a):
+                    # preserve it beside the state file
+                    # before replacing, and if it cannot
+                    # be preserved do not overwrite it at
+                    # all -- memory keeps the live rows
+                    # and last_error says persist failed.
+                    from friday.atomic_io import (
+                        quarantine_copy)
+                    kept = quarantine_copy(self._state_path)
+                    if kept is None:
+                        raise OSError(
+                            "corrupt breaker state could "
+                            "not be quarantined; refusing "
+                            "to overwrite it")
+                    self.last_error = (
+                        "breaker state was corrupt; "
+                        f"quarantined to {kept.name}")
                     data = self._rows()
                 write_text_atomic(
                     self._state_path, _json.dumps(data))

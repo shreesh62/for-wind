@@ -264,7 +264,13 @@ _PRONOUN_GOAL_RE = re.compile(
 _PRONOUN_TARGETS = frozenset((
     "it", "that", "this", "them", "him", "her", "usko",
     "isko", "woh", "yeh", "button", "the button", "link",
-    "the link", "app", "the app"))
+    "the link", "app", "the app",
+    # Marathi/Hindi demonstratives alone (prod10-b):
+    # "ha/to/te/he/ti/ye kholo" opened apps named by the
+    # demonstrative; which surface it points at lives on
+    # the screen, never in the goal.
+    "ha", "he", "ti", "to", "te", "ye", "wo",
+    "हा", "हे", "ती", "तो", "ते", "यह", "वह"))
 # Instruction words that must never be typed/searched as
 # content: a correction ("no wait"), a trailing "instead",
 # a postposed prohibition ("bhejo mat") or a compound tail
@@ -332,15 +338,32 @@ _POLLUTED_TEXT_RE = re.compile(
     r"(?:galti|chuk\w*)(?:\s+(?:se|ho\s+gayi|ho\s+gaya|"
     r"zali|zala|jhali|jhala))?)\s+"
     r"(?:type|open|click|search|write|kholo|ughad)\b|"
+    # Retraction ring completed (prod10-b): "hello never
+    # mind/forget it/cancel that/galat/wapas ghya/mage
+    # ghya/visra/sodun dya type bye" and the Devanagari
+    # forms typed the superseded reading plus the marker.
+    # Marker must precede a repeated imperative; trailing
+    # dictation ("type never mind", "type galat hai")
+    # carries no verb after the marker and stays.
+    r"\b(?:never\s+mind|forget\s+it|cancel\s+that|"
+    r"galat(?:\s+hai)?|wapas\s+(?:ghya|lo|le|ghyaa)|"
+    r"mage\s+ghya|visra|sodun\s+(?:dya|de)|"
+    r"रहने\s+दो|विसरा|सोडून\s+द्या|चूक\s+झाली|"
+    r"गलती|चुकलो|चुकले|चुकली|नाही\s+नाही|"
+    r"नहीं\s+नहीं|नको|थांबा|रद्द\s+करा)\s+"
+    r"(?:type|open|click|search|write|kholo|ughad)\b|"
     # Alternative imperatives (prod9-b): "open chrome or
     # search cats" decomposed into both branches and acted
     # on a guess. A search query naming alternatives
     # ("search chrome or firefox") has no second imperative
     # and stays a query.
     r"\b(?:open|search|click|send|delete|play|pause|"
-    r"kholo|ughad)\b[^,;]{0,40}?\b(?:or|ya|kinva|athwa)"
-    r"\s+(?:open|search|click|send|delete|play|pause|"
-    r"kholo|ughad)\b|"
+    # type/write alternatives too (prod10-b): "type
+    # hello or/ya/kinva type bye" typed both branches.
+    r"type|write|kholo|ughad)\b[^,;]{0,40}?"
+    r"\b(?:or|ya|kinva|athwa)\s+"
+    r"(?:open|search|click|send|delete|play|pause|"
+    r"type|write|kholo|ughad)\b|"
     r",\s*(?:nope|nah|na|matlab|arre|arey|ruko|thamba)\b|"
     r"\bi\s+mean\b|"
     r"\b(?:ruko|thamba)\s+\w+\s+"
@@ -477,9 +500,14 @@ _ORDINAL_TARGET_RE = re.compile(
 # exempt: "Next"/"Previous" are real button labels.
 _DIRECTION_TARGET_RE = re.compile(
     r"^(?:next|previous|prev|agla|agli|agle|pichla|pichli|"
-    r"pichle|pudcha|pudhcha|pudche|pudhche|magcha|magche)"
+    r"pichle|pudcha|pudhcha|pudche|pudhche|pudchi|pudhchi|"
+    # Feminine/previous-one forms (prod10-b): "open
+    # previous one" / "magchi file kholo" opened apps
+    # named by the direction.
+    r"magcha|magche|magchi|magchya)"
     r"(?:\s+(?:gaana|gana|gaane|song|track|video|wala|"
-    r"wali|wale))?$", re.IGNORECASE)
+    r"wali|wale|one|file|folder|app|page|document|photo|"
+    r"video))?$", re.IGNORECASE)
 # Referential typed content (prod4-b): "type it there" /
 # "type wahan" typed the reference itself. Exact-match
 # only: "type hello there" is dictation and stays.
@@ -666,8 +694,17 @@ _IDENTITY_CONTENT_RE = re.compile(
     r"^(?:my|his|her|your|their|its|our|mera|meri|mere|"
     r"majha|majhi|majhe|tyacha|ticha|uska|uski|uske|iska|"
     r"iski|iske|unka|unki|unke|apna|apni|apne|hamara|"
-    r"hamari|hamare|the)\s+(?:name|naam|nav|address|"
+    # Rest of the ring (prod10-b): "type aapka jawab /
+    # tumcha sandesh / tyancha message" and Devanagari
+    # "type उसका जवाब / त्याचा संदेश" typed the reference.
+    r"hamari|hamare|aapka|aapki|aapke|tumhara|tumhari|"
+    r"tumhare|tumcha|tumchi|tumche|tyancha|tyanchi|"
+    r"tyanche|tichya|tyachya|majhya|उसका|उसकी|उसके|"
+    r"उनका|उनकी|अपना|अपनी|हमारा|हमारी|मेरा|मेरी|"
+    r"त्याचा|तिचा|त्यांची|माझा|माझी|तुमचा|तुमची|the)"
+    r"\s+(?:name|naam|nav|address|"
     r"pata|email|phone(?:\s+number)?|number|password|"
+    r"जवाब|संदेश|मैसेज|ईमेल|नंबर|पता|नाम|नाव|उत्तर|"
     # Identity nouns (prod7-b): "type my username" /
     # "mera username type karo" / "type the code" typed
     # the reference; the value lives in memory/screen.
@@ -679,7 +716,8 @@ _IDENTITY_CONTENT_RE = re.compile(
     # typed the reference; the content lives on screen/in
     # memory. Exact shape only: "the message is ready"
     # and "my secret recipe" carry content and stay.
-    r"message|reply|answer|jawab|uttar|secret|token|"
+    r"message|reply|answer|jawab|uttar|sandesh|secret|"
+    r"token|"
     r"account(?:\s+number)?|details)$", re.IGNORECASE)
 # "write hello in notepad" / "notepad mein hello likho":
 # the locative names the surface. A plan that only types
@@ -766,10 +804,10 @@ def _polluted_step_reason(goal: str, steps,
                        str(goal or "").strip().lower())
     if not quoted_texts and re.search(
             r"\b(?:open|search|click|send|delete|play|"
-            r"pause|kholo|ughad)\b[^,;]{0,40}?"
+            r"pause|type|write|kholo|ughad)\b[^,;]{0,40}?"
             r"\b(?:or|ya|kinva|athwa)\s+"
             r"(?:open|search|click|send|delete|play|"
-            r"pause|kholo|ughad)\b", goal_text):
+            r"pause|type|write|kholo|ughad)\b", goal_text):
         # Alternative imperatives at goal level (prod9-b):
         # the grammar decomposed "open chrome or search
         # cats" into both branches; the choice is the
@@ -973,7 +1011,12 @@ def _polluted_step_reason(goal: str, steps,
                 r"meri|mere|majha|majhi|majhe|tumhara|"
                 r"aapka|uska|uski|uske|iska|iski|iske|unka|"
                 r"unki|unke|apna|apni|apne|hamara|hamari|"
-                r"hamare)\s+" + re.escape(target) + r"\b",
+                # prod10-b: aapki/tumchi/tyanchi/tichya
+                # generic surfaces opened as apps.
+                r"hamare|aapki|aapke|tumhari|tumhare|"
+                r"tumcha|tumchi|tumche|tyancha|tyanchi|"
+                r"tyanche|tichya|tyachya|majhya)\s+"
+                + re.escape(target) + r"\b",
                 goal_text):
             # Possessive generic surface (prod8-b): "open
             # my account" / "mera account kholo" opened a
@@ -1005,7 +1048,10 @@ def _polluted_step_reason(goal: str, steps,
                     r"majhe|tyacha|ticha|his|her|your|their|"
                     r"its|our|uska|uski|uske|iska|iski|iske|"
                     r"unka|unki|unke|apna|apni|apne|hamara|"
-                    r"hamari|hamare)\s+"
+                    r"hamari|hamare|aapka|aapki|aapke|"
+                    r"tumhara|tumhari|tumhare|tumcha|tumchi|"
+                    r"tumche|tyancha|tyanchi|tyanche|tichya|"
+                    r"tyachya|majhya)\s+"
                     r"(?:file|folder|document|page|app|"
                     r"application|website|photo|video|"
                     r"account)",
@@ -1030,7 +1076,9 @@ def _polluted_step_reason(goal: str, steps,
                     "uska", "uski", "uske", "iska", "iski",
                     "iske", "unka", "unki", "unke", "apna",
                     "apni", "apne", "hamara", "hamari",
-                    "hamare")
+                    "hamare", "aapke", "tumhare", "tumche",
+                    "tyancha", "tyanchi", "tyanche",
+                    "tichya", "tyachya", "majhya")
                 # Alternative open target (prod9-b): "open
                 # chrome or/ya/kinva firefox" opened an app
                 # literally named that; which one is the
@@ -1542,6 +1590,7 @@ class GoalPlanner:
         steps, rationale = self._parse(
             response.text if isinstance(
                 getattr(response, "text", None), str) else "")
+        self._normalise_model_steps(goal, steps)
         if not steps:
             return Plan(
                 goal, toggle, [], "none", privacy,
@@ -1736,6 +1785,7 @@ class GoalPlanner:
         steps, _rationale = self._parse(
             response.text if isinstance(
                 getattr(response, "text", None), str) else "")
+        self._normalise_model_steps(goal, steps)
         if not steps or len(steps) > 30:
             return []
         prohibited = prohibited_categories(goal)
@@ -2429,9 +2479,23 @@ class GoalPlanner:
             "or app, like a person would. No APIs or connectors.\n"
             f"Allowed actions: {', '.join(ACTIONS)}.\n"
             "Reply JSON only: {\"rationale\": \"...\", \"steps\": "
-            "[{\"action\": \"open\", \"target\": \"https://...\", "
-            "\"text\": \"\", \"expect\": \"text that proves it worked\"}]}"
-            "\nKeep steps minimal, each with an expect where possible. "
+            "[{\"action\": \"open\", \"target\": \"brave\", "
+            "\"text\": \"\", \"expect\": \"browser open\"}, "
+            "{\"action\": \"type\", \"target\": \"search box\", "
+            "\"text\": \"the search query\", "
+            "\"expect\": \"query typed\"}, "
+            "{\"action\": \"key\", \"target\": \"enter\", "
+            "\"text\": \"\", \"expect\": \"results loaded\"}, "
+            "{\"action\": \"read\", \"target\": \"results\", "
+            "\"text\": \"\", \"expect\": \"options visible\"}, "
+            "{\"action\": \"write_file\", "
+            "\"target\": \"notes.md\", \"text\": \"short label\", "
+            "\"expect\": \"file saved\"}]}\n"
+            "A type step target is the field label (for "
+            "example search box) and text is exactly what "
+            "to type (the query); never put the query in "
+            "target. "
+            "Keep steps minimal, each with an expect where possible. "
             "Evidence proves an outcome only after the action "
             "that produces it: an outcome expect or read step "
             "belongs after its send/pay/delete/submit step, "
@@ -2538,6 +2602,65 @@ class GoalPlanner:
             "mspaint, explorer, notepad, spotify, brave, "
             "chrome, edge, firefox) or local "
             "document paths, never multi-word app names.")
+
+    @staticmethod
+    def _normalise_model_steps(goal: str, steps) -> None:
+        """Research-then-save write_file bodies become labels.
+
+        Live prod10-c: the model reliably ignored the
+        at-most-40-characters label rule and invented the
+        findings body at plan time (2 of 5 plans rejected
+        whole as invented provenance, one accepted only
+        because it had no read step, one rejected for
+        mentioning the prohibition inside the invented
+        body, one saved an empty file). A body fixed before
+        the search/read runs cannot contain what the read
+        finds, so replacing it with the short filename label
+        the prompt already specifies loses no information:
+        the real content can only be written after reading,
+        via replan. Dictated/quoted bodies, bodies already
+        in the goal, an explicitly empty file, and long
+        bodies with no research step before them (a poem
+        written to a file) are untouched.
+        """
+        goal_text = " ".join(
+            str(goal or "").strip().lower().split())
+        if not re.search(
+                r"\b(?:search|look up|find|read|research|"
+                r"compare|check|verify|investigate|explore|"
+                r"browse|shodha|shodh|khojo|search karo)\b"
+                r"|शोधा|खोजो|ढूंढो", goal_text):
+            return
+        quoted = {
+            a or b for a, b in re.findall(
+                r'"([^"\n]{1,500})"|\'([^\'\n]{1,500})\'',
+                goal or "")}
+        for index, step in enumerate(steps or ()):
+            if getattr(step, "action", "") != "write_file":
+                continue
+            body = str(getattr(step, "text", "") or "")
+            stripped = body.strip()
+            if stripped in quoted or (
+                    stripped
+                    and stripped.lower() in goal_text):
+                continue
+            if not stripped and "empty" in goal_text:
+                continue
+            researched = any(
+                str(getattr(s, "action", "") or "") in (
+                    "read", "click", "scroll", "type")
+                for s in steps[:index])
+            if stripped and len(stripped) <= 40:
+                continue
+            if stripped and not researched:
+                continue
+            stem = str(getattr(step, "target", "") or "") \
+                .rsplit("/", 1)[-1].rsplit("\\", 1)[-1]
+            stem = stem.rsplit(".", 1)[0] if "." in stem \
+                else stem
+            label = " ".join(
+                re.split(r"[-_\s]+", stem.strip())).strip()
+            step.text = (label or "summary")[:40]
 
     @staticmethod
     def _parse(text: str) -> tuple:
@@ -2658,6 +2781,46 @@ class GoalPlanner:
                 expect = ""
             if action == "open" and not _safe_open_target(target):
                 continue
+            if action == "type":
+                # Field semantics (live prod10-c: 3 of 5 model
+                # plans put the search query in target with
+                # empty/duplicated text, or named the browser/
+                # domain as the field; the executor resolves
+                # target as a field label, so those steps could
+                # never type). Normalise the unambiguous
+                # shapes: empty target means the focused field.
+                _t = target.strip()
+                _tl = _t.lower()
+                _field_words = {
+                    "search", "box", "field", "input", "address",
+                    "message", "chat", "composer", "name", "email",
+                    "password", "username", "query", "text",
+                    "note", "notes", "editor", "bar", "url",
+                    "website", "comment", "reply", "title",
+                    "subject"}
+                _is_field = len(_tl.split()) <= 3 and any(
+                    w in _field_words
+                    for w in re.findall(r"[a-z]+", _tl))
+                _non_field = _tl in (
+                    "browser", "brave", "chrome", "edge",
+                    "firefox", "google") or bool(re.fullmatch(
+                        r"(?:www\.)?[a-z0-9-]+\."
+                        r"(?:com|in|org|net|io|co)", _tl))
+                if not text_val.strip() and _t and not _is_field:
+                    # Query carried in target, nothing to type:
+                    # the target IS the typed content.
+                    text_val, target = _t, ""
+                elif text_val.strip() and _non_field:
+                    target = ""
+                elif (text_val.strip()
+                        and _tl == text_val.strip().lower()
+                        and len(_tl.split()) > 2
+                        and not _is_field):
+                    # Query duplicated into target: no field
+                    # label reads as the whole query.
+                    target = ""
+                elif not text_val.strip():
+                    continue    # a type step that types nothing
             if action == "type" and ("\n" in text_val
                                      or "\r" in text_val
                                      or "\t" in text_val):

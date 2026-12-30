@@ -66,6 +66,56 @@ def _canonical_key(path) -> str:
     return os.path.normcase(os.path.realpath(str(path)))
 
 
+def file_signature(path):
+    """Change signature for one state file, or None absent.
+
+    (ino, mtime_ns, size) alone missed a same-size in-place
+    rewrite with the mtime restored (backup restore /
+    utime): every sig-gated store (routines, memory, toast,
+    quota, vault, credentials, cleanup ledger, unknown-ui)
+    kept its stale snapshot and the next whole-file save
+    erased the rewrite / resurrected what it removed
+    (prod10-a). ctime moves on any write or utime on POSIX
+    and is the creation time of the replacement file an
+    atomic write installs on Windows; dev separates
+    same-inode files on different volumes."""
+    if path is None:
+        return None
+    try:
+        st = Path(path).stat()
+    except (OSError, ValueError):
+        return None
+    return (st.st_dev, st.st_ino, st.st_size,
+            st.st_mtime_ns, st.st_ctime_ns)
+
+
+def quarantine_copy(path, max_bytes: int = 16777216):
+    """Preserve a corrupt state file beside itself before
+    a save may replace it; return the copy path or None.
+
+    None means the original could not be preserved
+    (linked, oversized, unreadable): the caller must not
+    overwrite the only copy. Unique name, owner-only."""
+    path = Path(path)
+    try:
+        if path.is_symlink() or not path.is_file() \
+                or path.stat().st_nlink > 1:
+            return None
+        from friday.bounded_io import read_bytes_capped
+        data = read_bytes_capped(path, max_bytes)
+        import uuid as _uuid
+        dest = path.with_name(
+            f"{path.name}.corrupt-{int(time.time())}-"
+            f"{_uuid.uuid4().hex[:8]}")
+        write_text_atomic(
+            dest, data.decode("utf-8", "surrogateescape"),
+            mode=0o600)
+        return dest
+    except (OSError, ValueError):
+        # Preservation failed; caller refuses overwrite.
+        return None
+
+
 def _stripe_for(path: Path) -> threading.Lock:
     return _STRIPES[hash(_canonical_key(path)) % len(_STRIPES)]
 
@@ -75,6 +125,37 @@ def _is_sharing_violation(exc: BaseException) -> bool:
     held-by-another-process signal at open/replace seams."""
     return isinstance(exc, OSError) and \
         getattr(exc, "winerror", None) in (32, 33)
+
+
+class _RetrySleep:
+    """Backoff sleeps bounded by deadline AND total request.
+
+    Capping each sleep to the monotonic remaining time is
+    not enough on Windows (run53): a coarse monotonic tick
+    or an early-waking sleep leaves ``remaining`` larger
+    than the time actually waited, so the next request
+    re-spends it and the summed requested sleep overshoots
+    the timeout the caller granted. Track the cumulative
+    requested budget too: total requested sleep never
+    exceeds the timeout, and no single sleep crosses the
+    deadline. ``wait`` returns False when either bound is
+    spent; the caller then raises its honest error."""
+
+    def __init__(self, deadline: float, total: float) -> None:
+        self._deadline = deadline
+        self._budget = max(0.0, total)
+
+    def wait(self, delay: float) -> bool:
+        remaining = self._deadline - time.monotonic()
+        if remaining <= 0 or self._budget <= 0:
+            return False
+        amount = min(delay + random.uniform(0, delay),
+                     remaining, self._budget)
+        if amount <= 0:
+            return False
+        self._budget -= amount
+        _sleep(amount)
+        return True
 
 
 def _is_transient(exc: OSError) -> bool:
@@ -110,16 +191,15 @@ def replace_atomic(src: Union[str, Path],
             default=_REPLACE_TIMEOUT_S, maximum=30.0)
         deadline = time.monotonic() + timeout_s
         delay = 0.005
+        retry_sleep = _RetrySleep(deadline, timeout_s)
         while True:
             try:
                 _os_replace(src, dst)
                 return dst
             except OSError as exc:
-                remaining = deadline - time.monotonic()
-                if not _is_transient(exc) or remaining <= 0:
+                if not _is_transient(exc) or \
+                        not retry_sleep.wait(delay):
                     raise
-                _sleep(min(delay + random.uniform(0, delay),
-                           remaining))
                 delay = min(delay * 2, 0.1)
 
 
@@ -150,6 +230,29 @@ def write_text_atomic(path: Union[str, Path], text: str, *,
         raise TypeError(
             f"text is {type(text).__name__}, not str")
     path = Path(path)
+    # A linked destination diverges silently under atomic
+    # replace (prod10-a): replacing a symlink destroys the
+    # link and leaves its target stale, replacing one
+    # hardlink name leaves the other name holding the old
+    # state a second instance then resurrects. State-file
+    # writers refuse links everywhere else in this codebase;
+    # the atomic writer is the last seam, so it refuses too
+    # instead of reporting a save the alias never sees.
+    def _refuse_linked() -> None:
+        try:
+            st = path.lstat()
+        except OSError:
+            return  # absent: first save creates it
+        import stat as _stat
+        if _stat.S_ISLNK(st.st_mode):
+            raise OSError(
+                f"{path.name} is a symlink; refusing to "
+                "replace the link instead of its target")
+        if _stat.S_ISREG(st.st_mode) and st.st_nlink > 1:
+            raise OSError(
+                f"{path.name} is hardlinked; refusing to "
+                "diverge its other names")
+    _refuse_linked()
     # Bound the temp prefix: copying the full target name made
     # legal long filenames (and multibyte names under the byte
     # limit) fail with ENAMETOOLONG once mkstemp's random part
@@ -186,6 +289,7 @@ def write_text_atomic(path: Union[str, Path], text: str, *,
             # permissions claiming success; outer handler
             # removes the temp and the old file stands.
             os.chmod(tmp, mode)
+        _refuse_linked()
         replace_atomic(tmp, path)
         _fsync_dir(path.parent)
     except BaseException:
@@ -242,7 +346,72 @@ _IPC_FDS_MAX = 64
 
 
 def _ipc_lock_path(path: Path) -> Path:
-    return path.with_name(path.name + ".lock")
+    # Sidecar beside the RESOLVED state file (prod10-a):
+    # a symlinked state file (link.json -> real/state.json)
+    # keyed the registry canonically but flocked
+    # link.json.lock, a different inode from
+    # state.json.lock, so two processes each held "the"
+    # lock and merged from the same stale snapshot.
+    # realpath also folds relative/absolute and symlinked-
+    # directory spellings onto the one sidecar.
+    resolved = Path(os.path.realpath(str(path)))
+    return resolved.with_name(resolved.name + ".lock")
+
+
+# Reparse tags that do not redirect (cloud placeholder,
+# dedup, WOF/WCI): the named object itself, as in
+# packaging/first_run.  Any other reparse leaf is a
+# link-like redirect setup must not lock through.
+_NONLINK_REPARSE_TAGS = frozenset({
+    0x9000001A, 0x9000101A, 0x9000201A, 0x9000301A,
+    0x9000401A, 0x9000501A, 0x9000601A, 0x9000701A,
+    0x9000801A, 0x9000901A, 0x9000A01A, 0x9000B01A,
+    0x9000C01A, 0x9000D01A, 0x9000E01A, 0x9000F01A,
+    0x80000013, 0x80000017, 0x80000018,
+})
+
+
+def _ipc_leaf_refusal(lock_path, result=None):
+    """Refusal reason for a pre-planted lock leaf, or None.
+
+    The sidecar is opened RDWR and a lock byte written:
+    a hardlinked leaf writes that byte into the victim
+    file and locks its inode, a junction/reparse leaf
+    redirects the open, and a folder/FIFO/device leaf
+    is not a lock at all (prod10-d; first-run refused
+    its own leaf in prod9-d, the generic store lock
+    still opened through all three, the FIFO/dir forms
+    as raw errnos).  A regular single-link file is the
+    settled state and proceeds.  Absence proceeds: the
+    open creates it."""
+    import stat as _stat
+    if result is None:
+        try:
+            result = os.lstat(str(lock_path))
+        except FileNotFoundError:
+            return None
+        except OSError:
+            return ("its identity could not be established")
+    if _stat.S_ISLNK(getattr(result, "st_mode", 0)):
+        return "a symlink"
+    attrs = getattr(result, "st_file_attributes", 0) or 0
+    if attrs & 0x400 and (getattr(
+            result, "st_reparse_tag", 0) or 0) not in \
+            _NONLINK_REPARSE_TAGS:
+        return "a junction/reparse point"
+    if not _stat.S_ISREG(getattr(result, "st_mode", 0)):
+        return "not a regular file"
+    if (getattr(result, "st_nlink", 1) or 1) > 1:
+        return "hardlinked to another file"
+    return None
+
+
+def _ipc_refuse_leaf(lock_path, result=None) -> None:
+    reason = _ipc_leaf_refusal(lock_path, result)
+    if reason is not None:
+        raise OSError(
+            f"{lock_path} is {reason}; refusing to lock "
+            "through it -- remove it, then try again")
 
 
 def _ipc_try_lock(fd: int) -> bool:
@@ -321,13 +490,12 @@ def _ipc_cached_fd(key, lock_path):
         except OSError:
             stale = True
         else:
-            if _stat.S_ISLNK(theirs.st_mode):
+            if _ipc_leaf_refusal(lock_path, theirs) \
+                    is not None:
                 with _IPC_LOCKS_GUARD:
                     _IPC_FDS.pop(key, None)
                 os.close(fd)
-                raise OSError(
-                    f"{lock_path} is a symlink; refusing "
-                    "to lock through it")
+                _ipc_refuse_leaf(lock_path, theirs)
             try:
                 mine = os.fstat(fd)
                 stale = (mine.st_dev, mine.st_ino) != \
@@ -430,9 +598,26 @@ class interprocess_lock:
         self._cached = False
 
     def __enter__(self) -> "interprocess_lock":
+        # Hardlinked state file: the other name is a
+        # different path with a different sidecar, and an
+        # atomic replace through either name diverges the
+        # other (prod10-a). No sidecar naming can arbitrate
+        # two names for one inode, so refuse honestly --
+        # callers already surface lock failure as
+        # in-memory-only / not-saved, never stale-merge.
+        try:
+            st = self._path.stat()
+        except OSError:
+            st = None
+        if st is not None and st.st_nlink > 1 \
+                and not self._path.is_symlink():
+            raise OSError(
+                f"{self._path.name} is hardlinked; "
+                "refusing to lock one alias of a state file")
         ident = threading.get_ident()
         deadline = time.monotonic() + self._timeout
         delay = 0.005
+        retry_sleep = _RetrySleep(deadline, self._timeout)
         # Claim the in-process slot first: with a cached
         # shared fd, flock alone cannot serialise threads
         # of this process (same open file description).
@@ -446,18 +631,15 @@ class interprocess_lock:
                 if held is None:
                     _IPC_LOCKS[self._key] = [ident, 1, None]
                     break
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
+            if not retry_sleep.wait(delay):
                 raise TimeoutError(
                     f"state lock for {self._path.name} held "
                     f"by another process for over "
                     f"{self._timeout:.0f}s; refusing to write "
                     "from a stale snapshot")
-            _sleep(min(delay + random.uniform(0, delay),
-                       remaining))
             delay = min(delay * 2, 0.05)
         try:
-            fd = self._acquire_fd(deadline)
+            fd = self._acquire_fd(deadline, retry_sleep)
         except BaseException:
             with _IPC_LOCKS_GUARD:
                 held = _IPC_LOCKS.get(self._key)
@@ -471,7 +653,11 @@ class interprocess_lock:
                 held[2] = fd
         return self
 
-    def _acquire_fd(self, deadline) -> int:
+    def _acquire_fd(self, deadline, retry_sleep=None) -> int:
+        if retry_sleep is None:
+            retry_sleep = _RetrySleep(
+                deadline,
+                max(0.0, deadline - time.monotonic()))
         lock_path = _ipc_lock_path(self._path)
         fd = _ipc_cached_fd(self._key, lock_path)
         self._cached = fd is not None
@@ -479,10 +665,7 @@ class interprocess_lock:
         while True:
             if fd is None:
                 try:
-                    if lock_path.is_symlink():
-                        raise OSError(
-                            f"{lock_path} is a symlink; "
-                            "refusing to lock through it")
+                    _ipc_refuse_leaf(lock_path)
                     lock_path.parent.mkdir(
                         parents=True, exist_ok=True)
                     flags = os.O_RDWR | os.O_CREAT
@@ -499,8 +682,7 @@ class interprocess_lock:
                     # then the honest TimeoutError.
                     if not _is_sharing_violation(exc):
                         raise
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0:
+                    if not retry_sleep.wait(delay):
                         raise TimeoutError(
                             f"state lock for "
                             f"{self._path.name} held by "
@@ -508,12 +690,15 @@ class interprocess_lock:
                             f"{self._timeout:.0f}s; refusing "
                             "to write from a stale snapshot"
                         ) from exc
-                    _sleep(min(
-                        delay + random.uniform(0, delay),
-                        remaining))
                     delay = min(delay * 2, 0.05)
                     continue
                 try:
+                    # Re-judge the opened inode: a leaf
+                    # swapped for a hardlink/FIFO between
+                    # the lstat and the open is the same
+                    # refusal, before any lock byte lands.
+                    _ipc_refuse_leaf(
+                        lock_path, os.fstat(fd))
                     if os.fstat(fd).st_size == 0:
                         # Windows byte-range locking wants
                         # a real byte at offset 0. Best
@@ -543,8 +728,8 @@ class interprocess_lock:
                     mine = os.fstat(fd)
                     theirs = os.lstat(str(lock_path))
                     import stat as _stat
-                    linked = not _stat.S_ISLNK(
-                        theirs.st_mode) and \
+                    linked = _ipc_leaf_refusal(
+                        lock_path, theirs) is None and \
                         (mine.st_dev, mine.st_ino) == \
                         (theirs.st_dev, theirs.st_ino)
                 except OSError:
@@ -559,8 +744,7 @@ class interprocess_lock:
                 os.close(fd)
                 fd = None
                 self._cached = False
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
+            if not retry_sleep.wait(delay):
                 if not self._cached and fd is not None:
                     os.close(fd)
                 raise TimeoutError(
@@ -568,8 +752,6 @@ class interprocess_lock:
                     f"by another process for over "
                     f"{self._timeout:.0f}s; refusing to write "
                     "from a stale snapshot")
-            _sleep(min(delay + random.uniform(0, delay),
-                       remaining))
             delay = min(delay * 2, 0.05)
             if fd is not None:
                 # Still the live sidecar while we waited?
@@ -647,12 +829,31 @@ def read_chain_anchor(path):
             or count < 0 or not isinstance(head, str) \
             or not head or len(head) > 128:
         return False
+    # Count/head binding (prod10-a): an anchor whose count
+    # alone was corrupted/restored from another point
+    # (head still the chain head) passed the head check,
+    # the next append minted count+1, and verify() then
+    # failed forever on a chain record() claimed to
+    # extend. New anchors carry a checksum over the pair;
+    # a mismatch is a corrupt anchor, refused like any
+    # other. Legacy anchors without one still read (the
+    # next append rewrites with the binding).
+    check = data.get("check")
+    if check is not None and check != _anchor_check(count, head):
+        return False
     return count, head
+
+
+def _anchor_check(count: int, head: str) -> str:
+    import hashlib
+    return hashlib.sha256(
+        f"{int(count)}:{head}".encode()).hexdigest()[:16]
 
 
 def write_chain_anchor(path, count: int, head: str) -> None:
     import json
     write_text_atomic(
         chain_anchor_path(path),
-        json.dumps({"count": int(count), "head": str(head)}),
+        json.dumps({"count": int(count), "head": str(head),
+                    "check": _anchor_check(count, head)}),
         mode=0o600)

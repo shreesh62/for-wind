@@ -436,6 +436,12 @@ def _budget_at_age(tmp_path, age):
     p.audit.path.write_text(
         "\n".join(json.dumps(e) for e in lines) + "\n",
         encoding="utf-8")
+    # Consistent pre-existing history: move the prod9-a
+    # head anchor to the rewritten head too, as a real
+    # trail of that age would carry. Entries alone would
+    # be a fork the anchor rightly refuses.
+    from friday.atomic_io import write_chain_anchor
+    write_chain_anchor(p.audit.path, len(lines), prev)
     return p.repair(TB, FIX).status
 
 

@@ -60,6 +60,13 @@ def calc(src):
 
 
 def rechain(p, mut=None):
+    """Rewrite the trail as a consistent pre-existing
+    history: entries re-hashed AND the prod9-a head anchor
+    moved to the new head, the shape a real trail written
+    by another/older writer would have. Rewriting entries
+    alone is a fork the anchor rightly refuses."""
+    from friday.atomic_io import (
+        chain_anchor_path, write_chain_anchor)
     lines = [json.loads(x) for x in
              p.audit.path.read_text(encoding="utf-8").splitlines()
              if x.strip()]
@@ -76,6 +83,10 @@ def rechain(p, mut=None):
     p.audit.path.write_text(
         "\n".join(json.dumps(e) for e in lines) + "\n",
         encoding="utf-8")
+    if lines:
+        write_chain_anchor(p.audit.path, len(lines), prev)
+    else:
+        chain_anchor_path(p.audit.path).unlink(missing_ok=True)
 
 
 # ------------------------------------------------- hash / rationale

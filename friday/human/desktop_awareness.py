@@ -275,11 +275,8 @@ class CleanupLedger:
 
     # -- persistence ------------------------------------------------
     def _sig(self):
-        try:
-            st = self._path.stat()
-        except OSError:
-            return None
-        return (st.st_ino, st.st_mtime_ns, st.st_size)
+        from friday.atomic_io import file_signature
+        return file_signature(self._path)
 
     def _mutation_lock(self):
         """Thread + interprocess lock for one

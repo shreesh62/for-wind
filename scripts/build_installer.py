@@ -707,19 +707,29 @@ def _forbidden_shipped(rel_parts) -> bool:
     # cacert.pem is caught by shape, not waved by name.
     if lowered[-2:] == ["certifi", "cacert.pem"]:
         return False
-    if name == ".env" or name.startswith(".env.") \
-            or name in _FORBIDDEN_SHIPPED_NAMES \
-            or name.startswith(("id_rsa", "id_ed25519",
-                                "id_ecdsa", "id_dsa")) \
-            or ".secret" in name \
-            or name.startswith("secrets.") \
-            or name.endswith(_FORBIDDEN_SHIPPED_SUFFIXES) \
-            or ".corrupt-" in name:
-        return True
+    # An NTFS alternate-data-stream spelling
+    # (".env:stream", "notes.txt:.env") names the same
+    # forbidden file/stream on Windows extraction
+    # (prod10-d): judge both sides of the colon.
+    for candidate in {name, name.split(":", 1)[0],
+                      name.rsplit(":", 1)[-1]}:
+        if candidate == ".env" \
+                or candidate.startswith(".env.") \
+                or candidate in _FORBIDDEN_SHIPPED_NAMES \
+                or candidate.startswith((
+                    "id_rsa", "id_ed25519",
+                    "id_ecdsa", "id_dsa")) \
+                or ".secret" in candidate \
+                or candidate.startswith("secrets.") \
+                or candidate.endswith(
+                    _FORBIDDEN_SHIPPED_SUFFIXES) \
+                or ".corrupt-" in candidate:
+            return True
     # Runtime-state dirs are forbidden at ANY depth: a stale
     # copy nested under _internal/ ships exactly like a
     # top-level one (prod-final-d).
-    return any(part in _FORBIDDEN_SHIPPED_TOP_DIRS
+    return any(part.split(":", 1)[0]
+               in _FORBIDDEN_SHIPPED_TOP_DIRS
                for part in lowered[:-1])
 
 
@@ -734,7 +744,15 @@ _PLACEHOLDER_VALUE = re.compile(
     r"(?:your[-_][a-z0-9_-]*|change[-_ ]?me|changeme|"
     r"insert[-_][a-z0-9_-]*|replace[-_][a-z0-9_-]*|"
     r"example[-_][a-z0-9_-]*|placeholder|todo|xxx+|\*\*\*+|"
-    r"<[^>\n]{1,64}>|\$\{[^}\n]{1,64}\})"
+    # Angle brackets alone are not a placeholder
+    # (prod10-d): "api_key = <real-value>" shipped
+    # clean because any bracketed value was dropped
+    # before scanning.  Only placeholder-shaped
+    # bracket text (and ${ENV} interpolation, which
+    # states no value) is dropped.
+    r"<(?:your|insert|replace|example|placeholder|"
+    r"todo|change|enter|add)[^>\n]{0,48}>|"
+    r"\$\{[^}\n]{1,64}\})"
     r"(?=[\s\"\',;\]]|$)")
 
 
@@ -866,6 +884,54 @@ _BINARY_SUFFIXES = (
     ".wasm", ".node", ".pyd",
 )
 
+# Magic bytes a real payload of each binary family
+# carries.  A binary suffix alone exempted a payload
+# from the prose scan (prod10-d): a notes file stating
+# a password, renamed .png/.pdf/.exe/.wasm, shipped
+# under the bare-key scan alone.  The exemption is for
+# binary data whose label-shaped strings are data, so
+# it now requires the family's own magic; a textual
+# payload with no matching magic is judged as the text
+# it is.  Suffixes with no stable magic (.pyc/.eot)
+# get no exemption for textual content.
+_BINARY_MAGIC = {
+    ".exe": (b"MZ",), ".dll": (b"MZ",), ".pyd": (b"MZ",),
+    ".so": (b"\x7fELF", b"\xfe\xed\xfa", b"\xcf\xfa\xed\xfe",
+            b"MZ"),
+    ".dylib": (b"\xfe\xed\xfa", b"\xcf\xfa\xed\xfe",
+               b"\xca\xfe\xba\xbe"),
+    ".node": (b"\x7fELF", b"\xfe\xed\xfa",
+              b"\xcf\xfa\xed\xfe", b"MZ"),
+    ".png": (b"\x89PNG\r\n\x1a\n",),
+    ".jpg": (b"\xff\xd8",), ".jpeg": (b"\xff\xd8",),
+    ".gif": (b"GIF8",), ".bmp": (b"BM",),
+    ".ico": (b"\x00\x00\x01\x00",), ".icns": (b"icns",),
+    ".woff": (b"wOFF",), ".woff2": (b"wOF2",),
+    ".ttf": (b"\x00\x01\x00\x00", b"true", b"typ1"),
+    ".otf": (b"OTTO",),
+    ".mp3": (b"ID3", b"\xff\xfb", b"\xff\xf3", b"\xff\xf2"),
+    ".wav": (b"RIFF",), ".avi": (b"RIFF",),
+    ".ogg": (b"OggS",), ".webm": (b"\x1aE\xdf\xa3",),
+    ".pdf": (b"%PDF",), ".class": (b"\xca\xfe\xba\xbe",),
+    ".a": (b"!<arch>\n",), ".lib": (b"!<arch>\n",),
+    ".wasm": (b"\x00asm",),
+}
+
+
+def _binary_magic_ok(suffix: str, raw: bytes) -> bool:
+    """True when ``raw`` carries its binary family's
+    magic (or the family is judged by a container
+    offset: mp4/mov ftyp, COFF objects)."""
+    if suffix in (".mp4", ".mov"):
+        return len(raw) > 8 and raw[4:8] == b"ftyp"
+    if suffix in (".o", ".obj"):
+        return raw.startswith((b"\x7fELF", b"\xfe\xed\xfa",
+                               b"\xcf\xfa\xed\xfe",
+                               b"!<arch>\n")) or (
+            len(raw) > 2 and raw[1] == 0x86)
+    magics = _BINARY_MAGIC.get(suffix)
+    return bool(magics) and raw.startswith(magics)
+
 
 def _is_archive_name(name: str) -> bool:
     return name.lower().strip().rstrip(".").endswith(
@@ -989,7 +1055,8 @@ def _entry_has_secret(name: str, raw: bytes,
     # an extensionless or .bin notes entry stating a
     # password is a text payload, not binary data.
     if suffix not in _CODE_SUFFIXES \
-            and suffix not in _BINARY_SUFFIXES \
+            and (suffix not in _BINARY_SUFFIXES
+                 or not _binary_magic_ok(suffix, raw)) \
             and len(raw) <= _CONTENT_SCAN_MAX_BYTES \
             and any(_looks_textual(text)
                     for text in _decoded_texts(raw)):
@@ -1098,6 +1165,19 @@ def _archive_bytes_has_secret(raw: bytes, name: str,
                             or _prose_has_secret(
                                 info.comment)):
                         return True
+                    # Entry extra fields are payload text
+                    # an extractor surfaces exactly like
+                    # comments (prod10-d): a password in a
+                    # custom extra field shipped while the
+                    # entry itself scanned clean.
+                    if info.extra and (
+                            _BARE_KEY_SHAPE.search(
+                                info.extra.decode(
+                                    "latin-1",
+                                    errors="ignore"))
+                            or _prose_has_secret(
+                                info.extra)):
+                        return True
                     entry = archive.read(info)
                     if _entry_has_secret(
                             info.filename, entry, depth):
@@ -1106,6 +1186,14 @@ def _archive_bytes_has_secret(raw: bytes, name: str,
         import tarfile
         with tarfile.open(fileobj=io.BytesIO(raw),
                           mode="r:*") as archive:
+            for _pax_value in (
+                    archive.pax_headers or {}).values():
+                if isinstance(_pax_value, str) and (
+                        _BARE_KEY_SHAPE.search(_pax_value)
+                        or _prose_has_secret(
+                            _pax_value.encode(
+                                "utf-8", "ignore"))):
+                    return True
             total = 0
             count = 0
             for member in archive:
@@ -1185,7 +1273,9 @@ def _content_has_secret(path: Path) -> bool:
                 # past the scan bound, like an oversized
                 # .txt (prod7-d).
                 return suffix not in _CODE_SUFFIXES \
-                    and suffix not in _BINARY_SUFFIXES \
+                    and (suffix not in _BINARY_SUFFIXES
+                         or not _binary_magic_ok(
+                             suffix, head)) \
                     and _looks_textual(
                         head.decode("utf-8",
                                     errors="ignore"))
@@ -1202,7 +1292,8 @@ def _content_has_secret(path: Path) -> bool:
         # (label tables); binary suffixes and non-textual
         # renderings stay bare-key only too.
         if suffix not in _CODE_SUFFIXES \
-                and suffix not in _BINARY_SUFFIXES \
+                and (suffix not in _BINARY_SUFFIXES
+                     or not _binary_magic_ok(suffix, raw)) \
                 and len(raw) <= _CONTENT_SCAN_MAX_BYTES \
                 and any(_looks_textual(text)
                         for text in _decoded_texts(raw)):

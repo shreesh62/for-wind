@@ -42,7 +42,7 @@ class JSONFileStore(MemoryStore):
         # unbounded memory: fall back to the default bound.
         self._max_entries = safe_int(max_entries, 5000, lo=0,
                                      hi=100000)
-        self._signature = None  # (ino, mtime_ns, size) last seen
+        self._signature = None  # file_signature last seen
         self._entries: List[MemoryEntry] = []
         # id(entry) -> (content, lower, tokens); validated by
         # content equality, so in-place content edits and id
@@ -554,11 +554,8 @@ class JSONFileStore(MemoryStore):
         self._mutate(apply)
 
     def _file_signature(self):
-        try:
-            st = self._path.stat()
-        except OSError:
-            return None
-        return (st.st_ino, st.st_mtime_ns, st.st_size)
+        from friday.atomic_io import file_signature
+        return file_signature(self._path)
 
     def _refresh_locked(self) -> None:
         """Pick up another instance/process's writes.

@@ -25,7 +25,7 @@ import re
 from typing import Any, Dict, List, Optional, Tuple
 
 import pytest
-from hypothesis import given, settings
+from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
 
 from friday.cognition.state import (
@@ -92,25 +92,33 @@ def _attached_manager() -> Tuple[CognitiveStateManager, FakeKernel]:
     return mgr, kernel
 
 
+# Hypothesis wall-clock guards are disabled for every property test in this
+# file: HealthCheck.too_slow and the per-example deadline measure generation /
+# execution wall time, which under parallel shard CPU load reflects machine
+# contention, not correctness (suite46: too_slow after 1 valid input in 1.19s
+# under 8-shard load). max_examples, strategy ranges/sizes and every assertion
+# are unchanged, so property coverage is identical. Precedent:
+# tests/friday/actions/test_primitives_properties.py (deadline=None).
+_WALL_CLOCK = dict(
+    deadline=None,
+    suppress_health_check=[HealthCheck.too_slow],
+)
+
+
 # =============================================================== Property 1
 
 
-@settings(max_examples=150)
+@settings(max_examples=150, **_WALL_CLOCK)
 @given(
+    # sampled_from picks the op kind uniformly, exactly as the previous
+    # one_of(just(kind), floats) branches did, with the identical float
+    # range and list size; it just avoids building/shrinking three separate
+    # branch strategies per element (~39% faster generation measured), so
+    # the distribution and coverage are equivalent.
     ops=st.lists(
-        st.one_of(
-            st.tuples(
-                st.just("set"),
-                st.floats(allow_nan=False, allow_infinity=False, min_value=-5.0, max_value=5.0),
-            ),
-            st.tuples(
-                st.just("adjust"),
-                st.floats(allow_nan=False, allow_infinity=False, min_value=-5.0, max_value=5.0),
-            ),
-            st.tuples(
-                st.just("focus"),
-                st.floats(allow_nan=False, allow_infinity=False, min_value=-5.0, max_value=5.0),
-            ),
+        st.tuples(
+            st.sampled_from(["set", "adjust", "focus"]),
+            st.floats(allow_nan=False, allow_infinity=False, min_value=-5.0, max_value=5.0),
         ),
         min_size=0,
         max_size=40,
@@ -169,7 +177,7 @@ def test_p1_additive_fields_default_and_projection():
 # =============================================================== Property 2
 
 
-@settings(max_examples=150)
+@settings(max_examples=150, **_WALL_CLOCK)
 @given(
     lo=st.floats(min_value=0.0, max_value=1.0, allow_nan=False, allow_infinity=False),
     hi=st.floats(min_value=0.0, max_value=1.0, allow_nan=False, allow_infinity=False),
@@ -189,7 +197,7 @@ def test_p2_higher_attention_yields_higher_load(lo, hi):
     assert m_hi.snapshot().cognitive_load >= m_lo.snapshot().cognitive_load
 
 
-@settings(max_examples=150)
+@settings(max_examples=150, **_WALL_CLOCK)
 @given(
     attention=st.floats(min_value=0.0, max_value=1.0, allow_nan=False, allow_infinity=False),
 )
@@ -248,7 +256,7 @@ def test_p3_goal_active_sets_focus():
     assert snap.active_goal == "g7"
 
 
-@settings(max_examples=120)
+@settings(max_examples=120, **_WALL_CLOCK)
 @given(terminal=st.sampled_from(["completed", "failed", "abandoned", "cancelled"]))
 def test_p3_terminal_state_for_focused_goal_returns_to_idle(terminal):
     # Feature: m22-cognitive-state, Property 3: a terminal state for the focused goal
@@ -275,7 +283,7 @@ def test_p3_terminal_state_for_different_goal_does_not_reset():
     assert snap.active_goal == "focused"
 
 
-@settings(max_examples=150)
+@settings(max_examples=150, **_WALL_CLOCK)
 @given(
     payload=st.one_of(
         st.none(),
@@ -335,7 +343,7 @@ def _load_scaled_threshold(load: float) -> float:
     return max(0.0, min(1.0, 0.5 + 0.5 * load))
 
 
-@settings(max_examples=150)
+@settings(max_examples=150, **_WALL_CLOCK)
 @given(
     urgency=st.floats(min_value=0.0, max_value=1.0, allow_nan=False, allow_infinity=False),
     load=st.floats(min_value=0.0, max_value=1.0, allow_nan=False, allow_infinity=False),
@@ -367,7 +375,7 @@ def test_p4_should_interrupt_matches_formula_and_is_pure(urgency, load, interrup
     assert mgr.should_interrupt(urgency) is result
 
 
-@settings(max_examples=120)
+@settings(max_examples=120, **_WALL_CLOCK)
 @given(
     urgency=st.floats(min_value=0.0, max_value=1.0, allow_nan=False, allow_infinity=False),
     lo=st.floats(min_value=0.0, max_value=1.0, allow_nan=False, allow_infinity=False),
@@ -395,7 +403,7 @@ def test_p4_higher_load_raises_the_bar(urgency, lo, hi):
 # =============================================================== Property 5
 
 
-@settings(max_examples=150)
+@settings(max_examples=150, **_WALL_CLOCK)
 @given(
     budget=st.floats(min_value=0.0, max_value=1.0, allow_nan=False, allow_infinity=False),
     load=st.floats(min_value=0.0, max_value=1.0, allow_nan=False, allow_infinity=False),

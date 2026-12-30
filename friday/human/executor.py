@@ -2289,12 +2289,28 @@ def _expect_scan(haystack: str, expect: str):
                                 "uploaded", "processed",
                                 "confirmed", "approved",
                                 "verified", "paid", "booked",
+                                # prod10-b: "order not
+                                # placed" false-oked.
+                                "placed", "accepted",
+                                "received", "created",
+                                "submitted", "published",
+                                "shared", "joined",
                                 "started") \
                             and "not" not in _exp_tokens:
                         # Negated completion after the noun
                         # (prod5-b): "payment not completed"
                         # contains "payment" but reports the
                         # opposite end state.
+                        _negated = True
+                    if len(_tail) >= 4 and _tail[0] in (
+                            "could", "can", "will", "would",
+                            "cannot") and _tail[1] == "not" \
+                            and _tail[2] == "be" \
+                            and "not" not in _exp_tokens:
+                        # Modal negation after the noun
+                        # (prod10-b): "message could not
+                        # be sent" contains the expect but
+                        # reports the opposite end state.
                         _negated = True
                     if len(_tail) >= 2 and (
                             (_tail[0] == "जा" and _tail[1] in (
@@ -2350,7 +2366,21 @@ def _expect_scan(haystack: str, expect: str):
                         "बुक", "जमा", "confirm", "confirmed",
                         "complete", "completed", "done",
                         "delivered", "sent", "booked", "paid",
-                        "place", "placed", "save", "saved"}
+                        "place", "placed", "save", "saved",
+                        # prod10-b: romanised/Devanagari
+                        # participles + went/gave auxiliaries
+                        # ("message pathavla nahi", "संदेश
+                        # पाठवला गेला नाही", "ऑर्डर दिला
+                        # नाही", "message ajun pathavla
+                        # nahi") false-oked.
+                        "pathavla", "pathavli", "pathavle",
+                        "bheja", "bheji", "bheje", "dila",
+                        "dili", "dile", "gela", "geli",
+                        "gele", "milala", "milali", "jatan",
+                        "ajun", "abhi", "गेला", "गेली",
+                        "गेले", "दिला", "दिली", "दिले",
+                        "केला", "केली", "केले", "ठेवला",
+                        "अजून"}
                     for _i, _w in enumerate(after[:4]):
                         if _w in _NEG_POSTPOSED and all(
                                 a in _aux

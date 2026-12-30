@@ -213,11 +213,8 @@ class KeyVault:
     def _sig(self):
         if not self.state_path:
             return None
-        try:
-            st = self.state_path.stat()
-        except OSError:
-            return None
-        return (st.st_ino, st.st_mtime_ns, st.st_size)
+        from friday.atomic_io import file_signature
+        return file_signature(self.state_path)
 
     def _parse_persisted(self):
         """Validated {pid: KeyStatus} green/red rows from
@@ -445,6 +442,23 @@ class KeyVault:
                         f"{type(exc).__name__}")
                     logger.warning("%s", self.last_error)
                     disk = None
+                if disk is None:
+                    # Corrupt original preserved before
+                    # replacement (prod10-a), or the
+                    # persist refuses: overwriting the
+                    # only copy destroyed the evidence
+                    # and any recoverable green/red rows.
+                    from friday.atomic_io import (
+                        quarantine_copy)
+                    kept = quarantine_copy(self.state_path)
+                    if kept is None:
+                        raise OSError(
+                            "corrupt key status state "
+                            "could not be quarantined; "
+                            "refusing to overwrite it")
+                    self.last_error = (
+                        "key status state was corrupt; "
+                        f"quarantined to {kept.name}")
                 data = self._adopt_rows(disk) \
                     if disk is not None else self._our_rows()
                 write_text_atomic(

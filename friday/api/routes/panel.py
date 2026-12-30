@@ -10606,9 +10606,19 @@ def build_router(ctx, auth) -> APIRouter:
             # must never stall the event loop / health checks.
             from friday.repair import diagnose
             diagnosis = diagnose(req.error_text)
-            panel.repair_audit.record(
-                "diagnosis", fingerprint=diagnosis.fingerprint,
-                category=diagnosis.kind)
+            try:
+                panel.repair_audit.record(
+                    "diagnosis",
+                    fingerprint=diagnosis.fingerprint,
+                    category=diagnosis.kind)
+            except Exception as exc:  # noqa: BLE001
+                # Corrupt/forked audit chain refuses appends
+                # (prod9-a): fail closed with an honest 503,
+                # never run repair unaudited or 500-crash.
+                raise HTTPException(
+                    503, "repair audit trail is corrupt or "
+                    "unwritable; repair refused unaudited "
+                    f"({type(exc).__name__})") from exc
             if not req.files:
                 return {"diagnosis": diagnosis.to_dict(),
                         "detail": "diagnosis recorded; supply files "

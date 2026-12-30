@@ -358,6 +358,14 @@ _COMMIT_HEADS = frozenset({
     # lex7 (prod6-b): unsend retracts a delivered message
     # like delete; a bare "Unsend" clicked without approval.
     "unsend",
+    # lex11 (prod10-b): social/membership commits the
+    # vision gate already called consequential (round24/
+    # 26) clicked without approval through the executor:
+    # bare Follow/Unfollow/Like/Unsubscribe labels. Join
+    # is phrase-qualified below ("join meeting" is a
+    # benign neighbour, prod6-b). Nouns (Followers/
+    # Following/Likes/Liked) are distinct tokens and stay.
+    "follow", "unfollow", "like", "unsubscribe",
 })
 _COMMIT_PHRASES = (
     ("place", "order"), ("confirm", "order"), ("pay", "now"),
@@ -551,6 +559,52 @@ _COMMIT_PHRASES = (
     ("आवेदन", "जमा"), ("अर्ज", "जमा"),
     ("pin", "badla"), ("pin", "badlo"),
     ("pin", "badle"), ("pin", "badlein"),
+    # lex11 (prod10-b): Indic/romanised subscribe-cancel,
+    # follow/unfollow, join/leave group-community-channel,
+    # accept invite/request, grant permission, qualified
+    # enable/disable, start-recording, order/booking
+    # commits clicked without approval. Benign neighbours
+    # (followers, group/invite/permission/recording/
+    # booking info or settings, stop recording/sharing --
+    # the safe direction) carry no such shape and stay.
+    ("सबस्क्रिप्शन", "रद्द"), ("अनसबस्क्राइब", "करा"),
+    ("अनसबस्क्राइब", "करें"), ("sadasyata", "radd"),
+    ("subscription", "radd"),
+    ("फॉलो", "करा"), ("फॉलो", "करें"), ("फॉलो", "करो"),
+    ("अनफॉलो", "करा"), ("अनफॉलो", "करें"),
+    ("सामील", "व्हा"), ("शामिल", "हों"),
+    ("ग्रुपमध्ये", "सामील"), ("समूह", "शामिल"),
+    ("group", "join"), ("channel", "join"),
+    ("join", "group"), ("join", "community"),
+    ("join", "channel"), ("join", "server"),
+    ("join", "now"),
+    ("leave", "community"), ("leave", "channel"),
+    ("leave", "server"), ("चॅनेल", "सोडा"),
+    ("समूह", "सोडा"), ("channel", "chhodo"),
+    ("group", "chhodo"), ("group", "chhod"),
+    ("channel", "chhod"),
+    ("accept", "invite"), ("accept", "request"),
+    ("accept", "friend"), ("निमंत्रण", "स्वीकार"),
+    ("आमंत्रण", "स्वीकार"), ("निमंत्रण", "स्वीकारा"),
+    ("आमंत्रण", "स्वीकारा"), ("invite", "accept"),
+    ("request", "accept"),
+    ("अनुमति", "दें"), ("अनुमति", "दे"),
+    ("अनुमति", "द्या"), ("अनुमति", "स्वीकार"),
+    ("अनुमती", "दें"), ("अनुमती", "द्या"),
+    ("परवानगी", "स्वीकारा"), ("permission", "do"),
+    ("permission", "dedo"), ("permission", "dya"),
+    ("access", "do"), ("access", "dedo"),
+    ("enable", "recording"), ("disable", "recording"),
+    ("enable", "sharing"), ("disable", "sharing"),
+    ("enable", "location", "sharing"),
+    ("disable", "location"), ("disable", "camera"),
+    ("disable", "microphone"),
+    ("रेकॉर्डिंग", "सुरू"), ("रेकॉर्डिंग", "शुरू"),
+    ("recording", "start"),
+    ("ऑर्डर", "ठेवा"), ("ऑर्डर", "द्या"),
+    ("ऑर्डर", "दें"), ("बुकिंग", "पुष्टि"),
+    ("order", "theva"), ("order", "dya"),
+    ("सबस्क्राइब", "करो"),
 )
 _SECRET_FIELD_TOKENS = frozenset({
     "password", "passwd", "otp", "pin", "cvv", "credential",
@@ -787,7 +841,11 @@ def classify_v13(action: PlannedAction, scope: Optional[Scope] = None,
         # decorated commit cannot launder through it.
         if tuple(tokens) in (
                 ("post", "office"), ("post", "code"),
-                ("format", "painter"), ("reserve", "bank")):
+                ("format", "painter"), ("reserve", "bank"),
+                # lex11: a join date is a noun phrase
+                # naming when someone joined, not the
+                # Join action (vision gate, round26).
+                ("join", "date"), ("joined", "date")):
             return done(Decision.ALLOW, ReasonCode.READONLY,
                         "1", "noun compound label")
         # "book" is a commit verb head ("book a cab") but also a

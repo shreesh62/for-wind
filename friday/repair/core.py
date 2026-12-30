@@ -5294,6 +5294,31 @@ class RepairPipeline:
                 "patch changes nothing; not a repair")
         return problems
 
+    def _record_refusal(self, event, **fields) -> str:
+        """Record an early refusal; return "" or an honest
+        audit-failure note for the outcome detail.
+
+        A corrupt/truncated/forked audit trail refuses
+        appends (prod9-a). That refusal must never crash
+        repair() or overturn the refusal being recorded:
+        the patch stays unapplied (fail-closed) and the
+        outcome says the refusal itself could not be
+        audited, instead of the ValueError escaping or
+        the failure being swallowed silently.
+        Gate-critical records (attempt/promoted) do NOT go
+        through here and stay strict: an unaudited attempt
+        or promotion must never proceed."""
+        try:
+            self.audit.record(event, **fields)
+        except Exception as exc:  # noqa: BLE001 - refusal stands
+            logger.warning(
+                "repair %s audit failed (%s)", event,
+                type(exc).__name__)
+            return (f"; audit append refused "
+                    f"({type(exc).__name__}), so this refusal "
+                    "was not recorded in the audit trail")
+        return ""
+
     def _loop_budget_refusal(self, repair_id, diagnosis,
                              proposal, base):
         """Loop/budget verdict from the audit chain, or None.
@@ -5316,20 +5341,26 @@ class RepairPipeline:
         # same loop: fingerprint churn does not reset it.
         if any(a.get("repair_id") not in awaiting
                for a in same_hash):
-            self.audit.record("loop_detected", repair_id=repair_id,
-                              fingerprint=diagnosis.fingerprint)
+            note = self._record_refusal(
+                "loop_detected", repair_id=repair_id,
+                fingerprint=diagnosis.fingerprint)
             return RepairOutcome(
                 "loop_detected",
                 "identical patch already tried; "
-                "a different fix is required", **base)
+                "a different fix is required" + note, **base)
         if not awaiting_retry and (
                 len(attempts) >= self.max_attempts
                 or global_count >= max(10, self.max_attempts * 5)):
+            note = self._record_refusal(
+                "budget_exhausted", repair_id=repair_id,
+                fingerprint=diagnosis.fingerprint,
+                attempts=len(attempts),
+                global_attempts=global_count)
             return RepairOutcome(
                 "budget_exhausted",
                 f"{len(attempts)} attempts for this error "
                 f"({global_count} total) in window; "
-                "human review required", **base)
+                "human review required" + note, **base)
         return None
 
     # -- main ---------------------------------------------------------
@@ -5352,15 +5383,12 @@ class RepairPipeline:
                 or type(proposal.files) is not dict:
             # A corrupt proposal object is an invalid patch,
             # not an exception escaping the proof gate.
-            try:
-                self.audit.record(
-                    "invalid_patch", repair_id=repair_id,
-                    problems=["proposal is not a PatchProposal"])
-            except Exception:  # noqa: BLE001 - outcome stands
-                pass
+            note = self._record_refusal(
+                "invalid_patch", repair_id=repair_id,
+                problems=["proposal is not a PatchProposal"])
             return RepairOutcome(
                 "invalid_patch",
-                "proposal is not a PatchProposal",
+                "proposal is not a PatchProposal" + note,
                 repair_id=repair_id,
                 diagnosis=diagnosis.to_dict(),
                 consequential=True)
@@ -5374,35 +5402,34 @@ class RepairPipeline:
                     patch_hash=proposal.patch_hash)
         _corrupt = self._sanitize_state()
         if _corrupt:
-            try:
-                self.audit.record(
-                    "corrupt_state", repair_id=repair_id,
-                    problem=_corrupt)
-            except Exception:  # noqa: BLE001 - outcome stands
-                pass
+            note = self._record_refusal(
+                "corrupt_state", repair_id=repair_id,
+                problem=_corrupt)
             return RepairOutcome(
                 "failed_rolled_back",
                 f"pipeline state is corrupt ({_corrupt}); "
                 "repair refused before any patch code executed "
-                "and the original kept untouched", **base)
+                "and the original kept untouched" + note, **base)
         problems = proposal.validate()
         if problems:
-            self.audit.record("invalid_patch", repair_id=repair_id,
-                              problems=problems)
-            return RepairOutcome("invalid_patch", "; ".join(problems),
-                                 **base)
+            note = self._record_refusal(
+                "invalid_patch", repair_id=repair_id,
+                problems=problems)
+            return RepairOutcome(
+                "invalid_patch", "; ".join(problems) + note,
+                **base)
         if self._roots_overlap():
             # Work inside source copies the audit/snapshots
             # into the proof tree (and recurses); source inside
             # the scratch area is deleted wholesale on every
             # outcome. Neither is a proof gate.
-            self.audit.record("corrupt_worktree",
-                              repair_id=repair_id,
-                              file="overlapping source/work roots")
+            note = self._record_refusal(
+                "corrupt_worktree", repair_id=repair_id,
+                file="overlapping source/work roots")
             return RepairOutcome(
                 "corrupt_worktree",
                 "source and work roots overlap; repair refused "
-                "before any patch code executed", **base)
+                "before any patch code executed" + note, **base)
         if not self.golden:
             return RepairOutcome(
                 "no_golden_tests",
@@ -5451,10 +5478,12 @@ class RepairPipeline:
                 "paused", "daemon paused; repair not run", **base)
         target_problems = self._target_problems(proposal)
         if target_problems:
-            self.audit.record("invalid_patch", repair_id=repair_id,
-                              problems=target_problems)
+            note = self._record_refusal(
+                "invalid_patch", repair_id=repair_id,
+                problems=target_problems)
             return RepairOutcome(
-                "invalid_patch", "; ".join(target_problems), **base)
+                "invalid_patch",
+                "; ".join(target_problems) + note, **base)
         refusal = self._loop_budget_refusal(
             repair_id, diagnosis, proposal, base)
         if refusal is not None:
@@ -5517,11 +5546,12 @@ class RepairPipeline:
                     "daemon paused; repair not run", **base)
             _target = self._target_problems(proposal)
             if _target:
-                self.audit.record(
+                note = self._record_refusal(
                     "invalid_patch", repair_id=repair_id,
                     problems=_target)
                 return RepairOutcome(
-                    "invalid_patch", "; ".join(_target), **base)
+                    "invalid_patch", "; ".join(_target) + note,
+                    **base)
             return self._repair_locked(repair_id, diagnosis, proposal,
                                        base)
         except Exception as exc:
