@@ -46,7 +46,10 @@ ROOT = Path(__file__).resolve().parents[2]
 def _rewrite_same_sig(path: Path, text: str) -> None:
     st = path.stat()
     assert len(text.encode("utf-8")) == st.st_size
-    path.write_text(text, encoding="utf-8")  # same inode
+    # Exact bytes: write_text translates \n to \r\n on
+    # Windows, growing the file by one byte per line and
+    # breaking the same-size premise (run54: 474 vs 450).
+    path.write_bytes(text.encode("utf-8"))  # same inode
     os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns))
     st2 = path.stat()
     assert (st2.st_ino, st2.st_mtime_ns, st2.st_size) == \
@@ -114,7 +117,8 @@ def test_ipc_lock_symlink_file_alias_cross_process(tmp_path):
         % (str(ROOT), str(real)))
     holder = subprocess.Popen(
         [sys.executable, "-c", code],
-        stdout=subprocess.PIPE, text=True)
+        stdout=subprocess.PIPE, text=True,
+        encoding="utf-8", errors="replace")
     try:
         assert holder.stdout.readline().strip() == "held"
         from friday.atomic_io import (
@@ -224,7 +228,8 @@ def test_daemon_second_instance_after_hard_kill(tmp_path):
                         % str(path))
     holder = subprocess.Popen(
         [sys.executable, "-c", code],
-        stdout=subprocess.PIPE, text=True)
+        stdout=subprocess.PIPE, text=True,
+        encoding="utf-8", errors="replace")
     try:
         assert holder.stdout.readline().strip() == "held"
         from friday.daemon.lock import (

@@ -338,29 +338,25 @@ class ToastLane:
                 - self.max_deferred
         return entries, overflow
 
-    def _quarantine_queue(self, exc) -> None:
+    def _quarantine_queue(self, exc, expected_sig) -> str:
         """Move a corrupt queue aside, visibly; caller holds
-        _lock (and the interprocess lock when available)."""
+        _lock (and the interprocess lock when available).
+        Returns "changed" when the file judged corrupt is
+        no longer the file on disk (a peer instance already
+        quarantined it and may have queued fresh toasts):
+        moving that fresh queue aside erased the peer's
+        held toasts, and wedging quarantine-failed over an
+        absent file made every later persist refuse
+        (prod11-a). The caller reloads instead."""
         from pathlib import Path
         path = Path(self.queue_path)
-        self._deferred = []
-        self._deferred_overflow = 0
-        self._queue_dirty = False
         try:
-            import time as _time
-            import uuid as _uuid
-            dest = path.with_name(
-                f"{path.name}.corrupt-"
-                f"{int(_time.time())}-"
-                f"{_uuid.uuid4().hex[:8]}")
-            from friday.atomic_io import replace_atomic
-            replace_atomic(path, dest)
-            self.persistence_error = (
-                "deferred toast queue was corrupt "
-                f"({type(exc).__name__}); quarantined to "
-                f"{dest.name}, held toasts kept in panel "
-                "inbox")
+            from friday.atomic_io import quarantine_move
+            dest = quarantine_move(path, expected_sig)
         except Exception as q_exc:  # noqa: BLE001
+            self._deferred = []
+            self._deferred_overflow = 0
+            self._queue_dirty = False
             self._queue_quarantine_failed = True
             self.persistence_error = (
                 "deferred toast queue was corrupt "
@@ -368,23 +364,43 @@ class ToastLane:
                 f"be quarantined ({type(q_exc).__name__}); "
                 "held toasts are in memory only and the "
                 "corrupt file will not be overwritten")
+            self._queue_signature = self._queue_sig()
+            return "failed"
+        if dest is None:
+            return "changed"
+        self._deferred = []
+        self._deferred_overflow = 0
+        self._queue_dirty = False
+        self.persistence_error = (
+            "deferred toast queue was corrupt "
+            f"({type(exc).__name__}); quarantined to "
+            f"{dest.name}, held toasts kept in panel "
+            "inbox")
         self._queue_signature = self._queue_sig()
+        return "moved"
 
     def _load_queue(self) -> None:
-        try:
-            entries, overflow = self._parse_queue()
-        except FileNotFoundError:
+        for _attempt in range(3):
+            sig = self._queue_sig()
+            try:
+                entries, overflow = self._parse_queue()
+            except FileNotFoundError:
+                self._queue_signature = self._queue_sig()
+                return
+            except Exception as exc:  # noqa: BLE001
+                # Corrupt/unreadable queue: quarantine the
+                # only copy with a visible error instead of
+                # starting empty and letting the next
+                # persist overwrite it (routines/pending
+                # contract).
+                if self._quarantine_queue(exc, sig) \
+                        != "changed":
+                    return
+                continue  # peer handled it; load what stands
+            self._deferred = entries
+            self._deferred_overflow = overflow
             self._queue_signature = self._queue_sig()
             return
-        except Exception as exc:  # noqa: BLE001
-            # Corrupt/unreadable queue: quarantine the only
-            # copy with a visible error instead of starting
-            # empty and letting the next persist overwrite
-            # it (routines/pending contract).
-            self._quarantine_queue(exc)
-            return
-        self._deferred = entries
-        self._deferred_overflow = overflow
         self._queue_signature = self._queue_sig()
 
     def _refresh_queue_locked(self) -> None:
@@ -401,12 +417,20 @@ class ToastLane:
             return
         if self._queue_sig() == self._queue_signature:
             return
-        try:
-            entries, overflow = self._parse_queue()
-        except FileNotFoundError:
-            entries, overflow = [], 0
-        except Exception as exc:  # noqa: BLE001
-            self._quarantine_queue(exc)
+        for _attempt in range(3):
+            sig = self._queue_sig()
+            try:
+                entries, overflow = self._parse_queue()
+            except FileNotFoundError:
+                entries, overflow = [], 0
+            except Exception as exc:  # noqa: BLE001
+                if self._quarantine_queue(exc, sig) \
+                        != "changed":
+                    return
+                continue
+            break
+        else:
+            self._queue_signature = self._queue_sig()
             return
         if self._queue_dirty:
             merged = list(self._deferred)
@@ -620,25 +644,48 @@ class ToastLane:
         if not self.deferred_count:
             return []
         if not self._enabled():
+            dropped = True
             with self._lock:
                 try:
                     with self._queue_lock():
                         self._refresh_queue_locked()
+                        held = self._deferred
+                        held_overflow = \
+                            self._deferred_overflow
                         self._deferred = []
                         self._deferred_overflow = 0
                         self._persist_queue_locked()
+                        if self.queue_path is not None \
+                                and self._queue_dirty:
+                            # The drop never landed: the
+                            # on-disk queue still holds
+                            # these, so dropping in memory
+                            # only resurrects them after a
+                            # restart (shown by surprise
+                            # once the toggle is back on).
+                            # Keep them held and retry the
+                            # drop on the next flush while
+                            # the toggle stays off.
+                            self._deferred = held
+                            self._deferred_overflow = \
+                                held_overflow
+                            dropped = False
                 except Exception as exc:  # noqa: BLE001
-                    # Toggle off still drops in memory; the
-                    # durable drop retries on the next cycle
+                    # Lock contention: queue stands held,
+                    # the drop retries on the next cycle
                     # instead of raising into the caller.
-                    self._deferred = []
-                    self._deferred_overflow = 0
+                    dropped = False
                     self._note_queue_lock_failure(exc)
             return [self._finish(ToastResult(
                 "disabled",
                 "OS toast toggle off or unreadable; held "
                 "toasts dropped, notices kept in panel "
-                "inbox"))]
+                "inbox" if dropped else
+                "OS toast toggle off or unreadable; held "
+                "toasts could not be dropped durably and "
+                "stay held, notices kept in panel inbox"
+                + (f"; {self.persistence_error}"
+                   if self.persistence_error else "")))]
         reason = self._hold_reason()
         if reason is not None:
             return [self._finish(ToastResult(
@@ -663,6 +710,26 @@ class ToastLane:
                     # after restart (attempted once; inbox keeps
                     # every notice).
                     self._persist_queue_locked()
+                    if self.queue_path is not None \
+                            and self._queue_dirty \
+                            and (entries or overflow):
+                        # The claim never landed (disk full /
+                        # permission / linked queue): sending
+                        # now leaves the on-disk queue intact,
+                        # so a restart re-shows every toast
+                        # just shown. Stay held instead; the
+                        # next flush retries the claim.
+                        self._deferred = entries
+                        self._deferred_overflow = overflow
+                        return [self._finish(ToastResult(
+                            "deferred",
+                            "held toasts could not be "
+                            "claimed durably and stay held "
+                            "for resume, notices kept in "
+                            "panel inbox"
+                            + (f"; {self.persistence_error}"
+                               if self.persistence_error
+                               else "")))]
             except Exception as exc:  # noqa: BLE001
                 # Another instance is mid-cycle: claiming
                 # without the lock could double-show. The

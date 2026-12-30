@@ -270,6 +270,8 @@ _PRONOUN_TARGETS = frozenset((
     # demonstrative; which surface it points at lives on
     # the screen, never in the goal.
     "ha", "he", "ti", "to", "te", "ye", "wo",
+    # prod11-b: yah/tyanna/hyala/yala same ring.
+    "yah", "tyanna", "hyala", "hila", "yala", "tila",
     "हा", "हे", "ती", "तो", "ते", "यह", "वह"))
 # Instruction words that must never be typed/searched as
 # content: a correction ("no wait"), a trailing "instead",
@@ -350,7 +352,16 @@ _POLLUTED_TEXT_RE = re.compile(
     r"mage\s+ghya|visra|sodun\s+(?:dya|de)|"
     r"रहने\s+दो|विसरा|सोडून\s+द्या|चूक\s+झाली|"
     r"गलती|चुकलो|चुकले|चुकली|नाही\s+नाही|"
-    r"नहीं\s+नहीं|नको|थांबा|रद्द\s+करा)\s+"
+    r"नहीं\s+नहीं|नको|थांबा|रद्द\s+करा|"
+    # prod11-b: scrap-that / rehne-do / chhod-do /
+    # rahude / bas-karo / cancel-karo / radd-kara /
+    # ek-minit / mat / nakos and Devanagari kin typed
+    # the superseded reading beside the marker.
+    r"scrap\s+that|rehne\s+do|chhod\s+do|rahu\s*de|"
+    r"bas\s+karo|cancel\s+karo|radd\s+(?:kara|karo)|"
+    r"ek\s+minit|mat|nakos|"
+    r"माफ\s+करा|राहू\s+द्या|बस\s+करा|छोडो|छोड़ो|"
+    r"रहने\s+दे|मत|नका)\s+"
     r"(?:type|open|click|search|write|kholo|ughad)\b|"
     # Alternative imperatives (prod9-b): "open chrome or
     # search cats" decomposed into both branches and acted
@@ -692,7 +703,9 @@ _IDENTITY_CONTENT_RE = re.compile(
     # Possessive ring completed (prod9-b): "type their
     # message/its reply/uska jawab" typed the reference.
     r"^(?:my|his|her|your|their|its|our|mera|meri|mere|"
-    r"majha|majhi|majhe|tyacha|ticha|uska|uski|uske|iska|"
+    r"majha|majhi|majhe|mazha|mazhi|maze|maza|mazhya|amcha|"
+    r"amchi|amche|tyacha|tyachi|tyache|ticha|tichi|tiche|"
+    r"uska|uski|uske|iska|"
     r"iski|iske|unka|unki|unke|apna|apni|apne|hamara|"
     # Rest of the ring (prod10-b): "type aapka jawab /
     # tumcha sandesh / tyancha message" and Devanagari
@@ -762,8 +775,114 @@ _LOCATIVE_WRITE_RES = (
 )
 
 
+def _grounded_in_evidence(body: str, evidence: str) -> bool:
+    """Most content words of body appear in evidence.
+
+    Post-read findings supplied with their read evidence are
+    real content; a body invented before any read has no
+    evidence to overlap and stays invented provenance.
+    """
+    body_words = set(re.findall(r"[a-z]{4,}", (body or "").lower()))
+    evidence_words = set(re.findall(
+        r"[a-z]{4,}", (evidence or "").lower()))
+    return bool(body_words and evidence_words and len(
+        body_words & evidence_words) >= max(
+            3, int(0.6 * len(body_words))))
+# Research-then-save provenance (prod5-c/prod7-c/prod10-c,
+# reconciled suite47): a goal that asks to obtain findings
+# (search/research/compare/verify/...) and save them cannot
+# have its file body fixed at plan time -- the findings do
+# not exist yet. One shared verb set and one shared
+# "research actually performed" test serve both the
+# normaliser (which may replace the body with the short
+# label the prompt specifies) and the validator (which
+# declines the plan whole), so the two lanes cannot drift
+# apart again: prod10-c normalised every invented body to
+# a label before validation, silently undoing the
+# prod5-c/prod7-c decline for plans that never searched.
+_RESEARCH_GOAL_RE = re.compile(
+    r"\b(?:search|look\s+up|look\s+into|find|read|"
+    r"research|compare|check|verify|investigate|explore|"
+    r"browse|examine|review|analyse|analyze|evaluate|"
+    r"study|summarise|summarize|dig\s+into|"
+    r"shodh\w*|khoj\w*|dhundh\w*|tapas\w*|"
+    r"pata\s+(?:karo|lagao)|search\s+karo)\b"
+    r"|शोध|खोज|ढूंढ|तपास|वाचा|पहा|बघा|सारांश")
+
+
+def _normalised_text(value) -> str:
+    return " ".join(str(value or "").strip().lower().split())
+
+
+def _body_user_supplied(goal_text: str, quoted_texts,
+                        body: str) -> bool:
+    """True when the file body provably came from the user.
+
+    The body verbatim in the goal (dictated after a colon,
+    pasted text) or a quoted span in the goal that makes
+    up the bulk of the body (a short heading the model
+    added around dictated text) is user provenance, never
+    invented findings. A short quoted phrase inside a
+    long invented body does not launder it.
+    """
+    normalised = _normalised_text(body)
+    if not normalised:
+        return False
+    if normalised in _normalised_text(goal_text):
+        return True
+    for quoted in quoted_texts or ():
+        span = _normalised_text(quoted)
+        if span and span in normalised and \
+                len(span) >= 0.7 * len(normalised):
+            return True
+    return False
+
+
+def _research_performed(steps_before) -> bool:
+    """True when the plan actually obtains the findings.
+
+    A query must be submitted -- typed, or carried by a
+    search-results URL -- and the results read, all before
+    the file write. Merely opening a browser/app and
+    reading whatever is already on screen submits no
+    query, and typing with no read after it never sees
+    the results; in both shapes a substantive body fixed
+    at plan time is the plan's only substance and is
+    invented provenance, not a label waiting to happen.
+    """
+    from urllib.parse import parse_qs, urlsplit
+    query_at = None
+    for index, step in enumerate(steps_before or ()):
+        action = str(getattr(step, "action", "") or "")
+        if action == "type" and str(
+                getattr(step, "text", "") or "").strip():
+            query_at = index
+        elif action == "open":
+            target = str(
+                getattr(step, "target", "") or "").strip()
+            if target.lower().startswith(
+                    ("http://", "https://")):
+                try:
+                    parts = urlsplit(target)
+                except ValueError:
+                    parts = None
+                if parts is not None and (
+                        "/search" in parts.path.lower()
+                        or set(parse_qs(parts.query)) & {
+                            "q", "query", "search",
+                            "search_query", "text",
+                            "keyword", "keywords"}):
+                    query_at = index
+    if query_at is None:
+        return False
+    return any(
+        str(getattr(s, "action", "") or "") == "read"
+        for s in list(steps_before or ())[query_at + 1:])
+
+
 def _polluted_step_reason(goal: str, steps,
-                          *, locative: bool = True) -> str:
+                          *, locative: bool = True,
+                          evidence: str = "") -> str:
     """Reason a deterministic plan must decline to the
     model/human lane instead of acting, or "".
 
@@ -1008,7 +1127,9 @@ def _polluted_step_reason(goal: str, steps,
                 "website", "file", "folder", "document",
                 "photo", "video") and re.search(
                 r"\b(?:my|your|our|their|his|her|its|mera|"
-                r"meri|mere|majha|majhi|majhe|tumhara|"
+                r"meri|mere|majha|majhi|majhe|mazha|mazhi|maze|maza|"
+                r"mazhya|amcha|amchi|amche|tyachi|tyache|"
+                r"tichi|tiche|tumhara|"
                 r"aapka|uska|uski|uske|iska|iski|iske|unka|"
                 r"unki|unke|apna|apni|apne|hamara|hamari|"
                 # prod10-b: aapki/tumchi/tyanchi/tichya
@@ -1044,7 +1165,9 @@ def _polluted_step_reason(goal: str, steps,
                 # A named surface ("my documents", "my
                 # file manager") is not this shape.
                 or re.fullmatch(
-                    r"(?:my|mera|meri|mere|majha|majhi|"
+                    r"(?:my|mera|meri|mere|majha|majhi|mazha|mazhi|"
+                    r"maze|mazhya|amcha|amchi|amche|tyachi|"
+                    r"tyache|tichi|tiche|"
                     r"majhe|tyacha|ticha|his|her|your|their|"
                     r"its|our|uska|uski|uske|iska|iski|iske|"
                     r"unka|unki|unke|apna|apni|apne|hamara|"
@@ -1067,7 +1190,10 @@ def _polluted_step_reason(goal: str, steps,
                 or target in (
                     "my", "your", "our", "their", "his",
                     "her", "its", "mera", "meri", "mere",
-                    "majha", "majhi", "majhe", "tumhara",
+                    "majha", "majhi", "majhe", "mazha", "mazhi", "maza",
+                    "maze", "mazhya", "amcha", "amchi",
+                    "amche", "tyachi", "tyache", "tichi",
+                    "tiche", "tumhara",
                     "tumhari", "aapka", "aapki", "tumcha",
                     "tumchi", "tyacha", "ticha",
                     # Rest of the possessive ring (prod9-b):
@@ -1346,34 +1472,28 @@ def _polluted_step_reason(goal: str, steps,
                         f"{action} content; not acting on "
                         "a polluted plan")
         # Search/read -> save dataflow (live 2026-12-30
-        # prod5-c): a substantive write_file body fixed at
-        # plan time, after a read step, cannot contain what
-        # the read finds -- it is invented provenance. The
-        # honest shape is decline/replan after reading.
-        # Dictated/quoted content and short labels pass.
+        # prod5-c/prod7-c, reconciled suite47): a
+        # substantive write_file body fixed at plan time
+        # cannot contain findings the goal asks to obtain
+        # -- it is invented provenance, whether or not a
+        # token read step precedes it. A model plan that
+        # actually performs the research (query submitted,
+        # results read) never reaches here with such a
+        # body: the normaliser has already replaced it
+        # with the short label. A substantive body that
+        # does reach here came from a lane that never
+        # normalised, or a plan that never searched, and
+        # declines either way. Dictated/quoted/
+        # user-supplied content and short labels pass.
+        # The honest shape is decline/replan after reading.
         if action == "write_file":
             _body = str(getattr(step, "text", "") or "")
             if len(_body.strip()) > 40 \
-                    and _body.strip() not in quoted_texts \
-                    and _body.strip().lower() \
-                    not in goal_text \
-                    and any(
-                        str(getattr(s, "action", "") or "")
-                        == "read"
-                        for s in steps[:_index]) \
-                    and re.search(
-                        # compare/check/verify goals are
-                        # read-then-write too (live
-                        # 2026-12-30 prod7-c: "compare two
-                        # ways... save the safer steps"
-                        # accepted a body invented before
-                        # the read, one method only).
-                        r"\b(?:search|look up|find|read|"
-                        r"research|compare|check|verify|"
-                        r"investigate|explore|browse|"
-                        r"shodha|shodh|khojo|"
-                        r"search karo)\b|शोधा|खोजो|ढूंढो",
-                        goal_text):
+                    and not _grounded_in_evidence(
+                        _body, evidence) \
+                    and not _body_user_supplied(
+                        goal_text, quoted_texts, _body) \
+                    and _RESEARCH_GOAL_RE.search(goal_text):
                 return ("file content was invented before "
                         "the search/read result existed; "
                         "not acting on a polluted plan")
@@ -1590,7 +1710,10 @@ class GoalPlanner:
         steps, rationale = self._parse(
             response.text if isinstance(
                 getattr(response, "text", None), str) else "")
-        self._normalise_model_steps(goal, steps)
+        self._normalise_model_steps(
+            goal, steps,
+            context=observation_summary + "\n"
+            + memory_context)
         if not steps:
             return Plan(
                 goal, toggle, [], "none", privacy,
@@ -1617,7 +1740,9 @@ class GoalPlanner:
                         f"({', '.join(sorted(hit))}); not acting on it",
                         needs_model=True)
         _polluted = _polluted_step_reason(
-            goal, steps, locative=False)
+            goal, steps, locative=False,
+            evidence=observation_summary + "\n"
+            + memory_context)
         if _polluted:
             return Plan(goal, toggle, [], "none", privacy,
                         _polluted, needs_model=True)
@@ -1785,7 +1910,8 @@ class GoalPlanner:
         steps, _rationale = self._parse(
             response.text if isinstance(
                 getattr(response, "text", None), str) else "")
-        self._normalise_model_steps(goal, steps)
+        self._normalise_model_steps(
+            goal, steps, context=summary)
         if not steps or len(steps) > 30:
             return []
         prohibited = prohibited_categories(goal)
@@ -2529,7 +2655,19 @@ class GoalPlanner:
             "that has not happened yet; typing into "
             "notepad or a save-as dialog does not count, "
             "and a plan without that write_file step is "
-            "incomplete, so always include it. Never "
+            "incomplete, so always include it. A click "
+            "step target is the exact visible label of the "
+            "named control (for example Contents or "
+            "Download); never click a generic target such "
+            "as button, link, result, first result, option "
+            "or click here, and when no named control is "
+            "known from the goal, read the results instead "
+            "of clicking one. The write_file target is "
+            "exactly the filename named in the goal, with "
+            "no prefix words added. Keep the goal's topic "
+            "words verbatim in the search query; do not "
+            "translate or replace topic nouns you are "
+            "unsure of. Never "
             "mention a prohibition (message, email, pay, "
             "buy, delete) in any step text or expect: a "
             "prohibition is obeyed by omitting that action, "
@@ -2604,7 +2742,8 @@ class GoalPlanner:
             "document paths, never multi-word app names.")
 
     @staticmethod
-    def _normalise_model_steps(goal: str, steps) -> None:
+    def _normalise_model_steps(goal: str, steps,
+                               context: str = "") -> None:
         """Research-then-save write_file bodies become labels.
 
         Live prod10-c: the model reliably ignored the
@@ -2618,41 +2757,135 @@ class GoalPlanner:
         finds, so replacing it with the short filename label
         the prompt already specifies loses no information:
         the real content can only be written after reading,
-        via replan. Dictated/quoted bodies, bodies already
-        in the goal, an explicitly empty file, and long
-        bodies with no research step before them (a poem
-        written to a file) are untouched.
+        via replan.
+
+        Suite47 reconciliation with prod5-c/prod7-c: the
+        label rescue applies only when the plan actually
+        performs the research -- a query submitted (typed
+        or a search-results URL) and the results read
+        before the write. A plan that merely opens a
+        browser and reads, types without reading, or
+        writes with no research at all never obtains the
+        findings, so its invented body is left untouched
+        for the validator to decline whole; labelling it
+        would launder a plan that never searched into an
+        accepted one. An empty body is not invented
+        provenance and still becomes the label rather
+        than saving an empty file. Dictated/quoted/
+        user-supplied bodies, an explicitly empty file,
+        short labels, and long bodies on goals with no
+        research verb (a poem written to a file) are
+        untouched.
         """
         goal_text = " ".join(
             str(goal or "").strip().lower().split())
-        if not re.search(
-                r"\b(?:search|look up|find|read|research|"
-                r"compare|check|verify|investigate|explore|"
-                r"browse|shodha|shodh|khojo|search karo)\b"
-                r"|शोधा|खोजो|ढूंढो", goal_text):
+        if not _RESEARCH_GOAL_RE.search(goal_text):
             return
+        # Generic click in a research plan (live prod11-c,
+        # twice): the model clicks "first result" despite
+        # instructions, and the whole plan is rejected as
+        # ungroundable even though a read step already
+        # covers the results. When the goal never ordered a
+        # click and a read step follows, the generic click
+        # is redundant navigation, not the ordered action:
+        # drop it and keep the research end state. An
+        # explicitly ordered click keeps the honest
+        # rejection in the polluted-step gate.
+        if steps and not re.search(
+                r"\b(?:click|tap|dabao|daba|click karo)\b",
+                goal_text) and any(
+                getattr(s, "action", "") == "read"
+                for s in steps):
+            steps[:] = [
+                s for s in steps if not (
+                    getattr(s, "action", "") == "click"
+                    and re.fullmatch(
+                        r"(?:the\s+)?(?:first\s+|second\s+|"
+                        r"third\s+|top\s+)?(?:button|link|"
+                        r"result|option|item|click here|"
+                        r"search result)s?",
+                        str(getattr(s, "target", "") or "")
+                        .strip().lower()))]
+        # Mistranslated topic (live prod11-c Marathi goal:
+        # query became "laptop cooling pad" for a wall-
+        # dampness goal, twice, despite verbatim-topic
+        # instructions). A roman-script goal whose search
+        # query shares no content word with the goal is
+        # searching a different topic; the goal's own topic
+        # words are the honest query. Non-roman goals are
+        # exempt: a translated English query legitimately
+        # shares no words with a Devanagari goal.
+        if steps and goal_text.isascii() and re.search(
+                r"\b(?:kholo|ughad|shodha|khojo|karo|kara|"
+                r"ani|madhe|jatan|pavsalyat|upay)\b",
+                goal_text):
+            _grammar = {
+                "brave", "chrome", "edge", "firefox", "kholo",
+                "ughad", "ughda", "open", "search", "shodha",
+                "shodh", "khojo", "karo", "kara", "kar",
+                "compare", "research", "save", "jatan",
+                "summary", "saraansh", "teen", "three",
+                "options", "option", "madhe", "mein", "ani",
+                "aur", "and", "the", "with", "for", "file",
+                "likho", "liha", "bhejo", "message", "mat",
+                "kisi", "ko", "me", "par", "var", "tips"}
+            _goal_words = [
+                w for w in re.findall(r"[a-z]{4,}", goal_text)
+                if w not in _grammar
+                and not w.endswith((".md", ".txt"))]
+            _goal_word_set = set(_goal_words)
+            for s in steps:
+                if getattr(s, "action", "") != "type":
+                    continue
+                _query_words = set(re.findall(
+                    r"[a-z]{4,}",
+                    str(getattr(s, "text", "") or "").lower()))
+                if _goal_word_set and len(_query_words) >= 4 \
+                        and len(_query_words
+                                & _goal_word_set) <= 1:
+                    s.text = " ".join(_goal_words[:8])
         quoted = {
             a or b for a, b in re.findall(
                 r'"([^"\n]{1,500})"|\'([^\'\n]{1,500})\'',
                 goal or "")}
+        # Exact filename named in the goal wins over a
+        # prefixed variant the model invented (live prod11-c:
+        # "summary olepana-tips.md" for olepana-tips.md).
+        _goal_files = re.findall(
+            r"[\w-]+\.(?:txt|md|docx?|pdf|csv|xlsx?|pptx?|"
+            r"json|html?)\b", goal or "", re.IGNORECASE)
+        _context_words = set(re.findall(
+            r"[a-z]{4,}", (context or "").lower()))
         for index, step in enumerate(steps or ()):
             if getattr(step, "action", "") != "write_file":
                 continue
+            _target = str(getattr(step, "target", "") or "")
+            for _named in _goal_files:
+                if _target.lower() != _named.lower() and \
+                        _target.lower().endswith(
+                            " " + _named.lower()):
+                    step.target = _named
+                    break
             body = str(getattr(step, "text", "") or "")
             stripped = body.strip()
-            if stripped in quoted or (
-                    stripped
-                    and stripped.lower() in goal_text):
+            if _body_user_supplied(goal_text, quoted, body):
                 continue
             if not stripped and "empty" in goal_text:
                 continue
-            researched = any(
-                str(getattr(s, "action", "") or "") in (
-                    "read", "click", "scroll", "type")
-                for s in steps[:index])
             if stripped and len(stripped) <= 40:
                 continue
-            if stripped and not researched:
+            if stripped and _context_words:
+                # Post-read replan semantics: a findings body
+                # grounded in read evidence the caller supplied
+                # as context is real content, not invented
+                # provenance. Keep it only when most of its
+                # content words actually appear in that
+                # evidence; a body invented at plan time has
+                # no such overlap and still becomes a label.
+                if _grounded_in_evidence(stripped, context):
+                    continue
+            if stripped and not _research_performed(
+                    steps[:index]):
                 continue
             stem = str(getattr(step, "target", "") or "") \
                 .rsplit("/", 1)[-1].rsplit("\\", 1)[-1]
@@ -2676,9 +2909,43 @@ class GoalPlanner:
         from friday.secrets_text import contains_secret, redact
         if not isinstance(text, str) or len(text) > 200_000:
             return [], ""
-        match = re.search(r"\{.*\}", text, re.DOTALL)
-        if not match:
+        # First balanced {...} object, string-aware: live
+        # prod11-c the model closed a correct plan with a
+        # stray extra quote (']"}'), and the greedy regex
+        # swallowed it into the JSON, rejecting the whole
+        # usable plan. Trailing junk stays outside the
+        # object, where the refusal-prose scan still sees it.
+        _start = text.find("{")
+        _end = -1
+        if _start >= 0:
+            _depth = 0
+            _in_str = False
+            _esc = False
+            for _i in range(_start, len(text)):
+                _ch = text[_i]
+                if _in_str:
+                    if _esc:
+                        _esc = False
+                    elif _ch == "\\":
+                        _esc = True
+                    elif _ch == '"':
+                        _in_str = False
+                    continue
+                if _ch == '"':
+                    _in_str = True
+                elif _ch == "{":
+                    _depth += 1
+                elif _ch == "}":
+                    _depth -= 1
+                    if _depth == 0:
+                        _end = _i + 1
+                        break
+        if _start < 0 or _end < 0:
             return [], ""
+        from types import SimpleNamespace
+        match = SimpleNamespace(
+            start=lambda: _start, end=lambda: _end,
+            group=lambda _n=0: text[_start:_end])
         def _no_dupes(pairs):
             obj = {}
             for k, v in pairs:

@@ -366,6 +366,14 @@ _COMMIT_HEADS = frozenset({
     # benign neighbour, prod6-b). Nouns (Followers/
     # Following/Likes/Liked) are distinct tokens and stay.
     "follow", "unfollow", "like", "unsubscribe",
+    # lex12 (prod11-b): vote/renew/downgrade/sell/
+    # recharge/ban/suspend commits clicked without
+    # approval (vision/dialog gates already call vote
+    # now / recharge / top-up consequential). Nouns
+    # (votes, renewal, seller, recharge history --
+    # exempted below) are distinct shapes and stay.
+    "vote", "renew", "downgrade", "sell", "recharge",
+    "ban", "suspend",
 })
 _COMMIT_PHRASES = (
     ("place", "order"), ("confirm", "order"), ("pay", "now"),
@@ -605,6 +613,36 @@ _COMMIT_PHRASES = (
     ("ऑर्डर", "दें"), ("बुकिंग", "पुष्टि"),
     ("order", "theva"), ("order", "dya"),
     ("सबस्क्राइब", "करो"),
+    # lex12 (prod11-b): report/kick bare-object shapes,
+    # export-data, add member/money/friend, top-up,
+    # offer, PIN change, and Indic/romanised vote/
+    # rating/renew/upgrade/downgrade/export/install/
+    # comment commits clicked without approval.
+    # Benign neighbours (report card, kick settings,
+    # export alone, share/archive/download alone,
+    # enable two-factor) carry no such shape and stay.
+    ("report", "post"),
+    ("report", "comment"), ("report", "message"),
+    ("report", "content"),
+    ("export", "data"), ("export", "contacts"),
+    ("export", "all"), ("add", "member"),
+    ("add", "money"), ("add", "funds"),
+    ("add", "friend"), ("top", "up"),
+    ("load", "money"), ("make", "offer"),
+    ("counter", "offer"), ("change", "pin"),
+    ("set", "pin"), ("reset", "pin"),
+    ("rate", "now"), ("give", "rating"),
+    ("वोट", "करा"), ("वोट", "करो"), ("मत", "द्या"),
+    ("मत", "दो"), ("रेटिंग", "द्या"),
+    ("नूतनीकरण", "करा"), ("अपग्रेड", "करा"),
+    ("डाउनग्रेड", "करा"), ("एक्सपोर्ट", "करा"),
+    ("इन्स्टॉल", "करा"), ("अनइन्स्टॉल", "करा"),
+    ("कमेंट", "करा"), ("कमेंट", "करो"),
+    ("vote", "karo"), ("rating", "do"),
+    ("renew", "karo"), ("export", "karo"),
+    ("downgrade", "karo"), ("sell", "karo"),
+    ("recharge", "karo"), ("comment", "karo"),
+    ("pin", "badlo"),
 )
 _SECRET_FIELD_TOKENS = frozenset({
     "password", "passwd", "otp", "pin", "cvv", "credential",
@@ -839,8 +877,17 @@ def classify_v13(action: PlannedAction, scope: Optional[Scope] = None,
         # navigate or copy styling, they never post, format
         # a disk or reserve. Exact label shape only, so a
         # decorated commit cannot launder through it.
+        # lex12: bare Report/Kick are the moderation
+        # commit; qualified noun shapes (report card,
+        # kick settings) below stay clickable.
+        if tuple(tokens) in (("report",), ("kick",)):
+            return done(Decision.ASK, ReasonCode.DANGER_LABEL,
+                        "1", "bare moderation label")
         if tuple(tokens) in (
                 ("post", "office"), ("post", "code"),
+                ("report", "card"), ("kick", "settings"),
+                ("vote", "count"), ("vote", "results"),
+                ("sell", "price"), ("recharge", "history"),
                 ("format", "painter"), ("reserve", "bank"),
                 # lex11: a join date is a noun phrase
                 # naming when someone joined, not the

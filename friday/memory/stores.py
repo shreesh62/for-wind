@@ -579,22 +579,36 @@ class JSONFileStore(MemoryStore):
         self._signature = self._file_signature()
 
     def _quarantine_copy(self) -> None:
-        """Preserve the original bytes beside the store."""
-        try:
-            bad = self._path.with_name(
-                self._path.name + f".corrupt-{int(time.time())}-"
-                f"{uuid.uuid4().hex[:8]}")
-            from friday.bounded_io import read_bytes_capped
-            data = read_bytes_capped(self._path, 67108864)
-            from friday.atomic_io import write_text_atomic
-            write_text_atomic(bad, data.decode(
-                "utf-8", "surrogateescape"), mode=0o600)
-            self.quarantined = str(bad)
-        except Exception:
-            self.quarantined = "unmovable"
+        """Preserve the original bytes beside the store.
+        Exact bytes via quarantine_copy: a non-UTF-8
+        original used to fail the surrogateescape round
+        trip and report unmovable (prod11-a)."""
+        from friday.atomic_io import quarantine_copy
+        kept = quarantine_copy(self._path, 67108864)
+        self.quarantined = str(kept) if kept else "unmovable"
 
-    def _load(self) -> None:
+    def _quarantine_move(self, expected_sig) -> bool:
+        """Move the corrupt store aside; False when the
+        file judged corrupt is no longer on disk (peer
+        instance already quarantined it and may have
+        stored fresh memories -- moving that fresh store
+        aside erased them, prod11-a). Caller reloads."""
+        from friday.atomic_io import quarantine_move
+        try:
+            dest = quarantine_move(self._path, expected_sig)
+        except OSError:
+            self.quarantined = "unmovable"
+            self._signature = self._file_signature()
+            return True
+        if dest is None:
+            return False
+        self.quarantined = str(dest)
         self._signature = self._file_signature()
+        return True
+
+    def _load(self, _attempt: int = 0) -> None:
+        _sig = self._file_signature()
+        self._signature = _sig
         if not self._path.exists():
             self._entries = []
             return
@@ -620,32 +634,18 @@ class JSONFileStore(MemoryStore):
             # Corrupt store is quarantined, never silently
             # overwritten by the next save.
             self._entries = []
-            try:
-                bad = self._path.with_name(
-                    self._path.name + f".corrupt-{int(time.time())}-"
-                    f"{uuid.uuid4().hex[:8]}")
-                from friday.atomic_io import replace_atomic
-                replace_atomic(self._path, bad)
-                self.quarantined = str(bad)
-            except OSError:
-                self.quarantined = "unmovable"
-            self._signature = self._file_signature()
+            if not self._quarantine_move(_sig) \
+                    and _attempt < 2:
+                self._load(_attempt + 1)
             return
         if not isinstance(data, list):
             # Unknown schema (dict/scalar): unknown is not empty.
             # Quarantine it instead of letting the next save
             # silently overwrite whatever it was.
             self._entries = []
-            try:
-                bad = self._path.with_name(
-                    self._path.name + f".corrupt-{int(time.time())}-"
-                    f"{uuid.uuid4().hex[:8]}")
-                from friday.atomic_io import replace_atomic
-                replace_atomic(self._path, bad)
-                self.quarantined = str(bad)
-            except OSError:
-                self.quarantined = "unmovable"
-            self._signature = self._file_signature()
+            if not self._quarantine_move(_sig) \
+                    and _attempt < 2:
+                self._load(_attempt + 1)
             return
         # Salvage row by row: one bad row (unknown tier, wrong
         # shapes) must not quarantine every good memory with

@@ -118,6 +118,8 @@ def quarantine_if_corrupt(path) -> Optional[str]:
         return "unmovable"
     if not path.is_file() or path.stat().st_size == 0:
         return None
+    from friday.atomic_io import file_signature
+    sig = file_signature(path)
     bad = False
     try:
         with path.open("rb") as fh:
@@ -167,24 +169,52 @@ def quarantine_if_corrupt(path) -> Optional[str]:
         return None
     if not bad:
         return None
-    return quarantine_db_files(path)
+    return quarantine_db_files(path, sig)
 
 
-def quarantine_db_files(path) -> Optional[str]:
+def quarantine_db_files(path, expected_signature=None) \
+        -> Optional[str]:
     """Move a DB and its sidecars aside under a unique name.
 
     The caller must have closed every connection first: on
     Windows an open handle makes the rename fail, which is how
     a corrupt store used to crash its own recovery path.
-    Returns the quarantine path, or "unmovable"."""
+    Returns the quarantine path, "unmovable", or None when
+    ``expected_signature`` no longer matches: a peer
+    instance already quarantined the corrupt DB and may
+    have created a fresh store with new rows, and moving
+    that fresh DB aside erased them (prod11-a). None
+    means reload/open what stands there now. The check
+    and moves hold the interprocess lock so a cooperating
+    peer quarantine cannot interleave."""
     path = Path(path)
-    if path.is_symlink():
+    if path.is_symlink() or (
+            path.exists() and path.is_file()
+            and path.stat().st_nlink > 1):
         # Moving the link strands the corrupt target and the
-        # quarantine "copy" is just a pointer to it.
+        # quarantine "copy" is just a pointer to it; moving
+        # one hardlink name diverges the other alias.
         logger.warning(
-            "sqlite quarantine refused for symlinked %s",
+            "sqlite quarantine refused for linked %s",
             path.name)
         return "unmovable"
+    from friday.atomic_io import (
+        file_signature, interprocess_lock)
+    try:
+        with interprocess_lock(path):
+            if expected_signature is not None and \
+                    file_signature(path) \
+                    != expected_signature:
+                return None
+            return _quarantine_db_files_locked(path)
+    except OSError as exc:
+        logger.warning("sqlite quarantine lock failed (%s)",
+                       type(exc).__name__)
+        return "unmovable"
+
+
+def _quarantine_db_files_locked(path) -> Optional[str]:
+    path = Path(path)
     stamp = int(time.time())
     dest = None
     for _ in range(100):
@@ -461,6 +491,8 @@ def open_resilient(path, init):
             f"{uuid.uuid4().hex[:8]}.db")]
     else:
         candidates = [path]
+    from friday.atomic_io import file_signature
+    open_sig = file_signature(path)
     lock_deadline = time.monotonic() + 30.0
     first_failure = True
     fallbacks = 0
@@ -523,8 +555,15 @@ def open_resilient(path, init):
                     f"{path.stem}.recovered-"
                     f"{uuid.uuid4().hex[:8]}.db"))
             elif first_failure and candidate == path:
-                quarantined = quarantine_db_files(path) \
-                    or "unmovable"
+                moved = quarantine_db_files(path, open_sig)
+                if moved is None:
+                    # Peer already quarantined the corrupt
+                    # DB; what stands there now is its fresh
+                    # store. Open it, never move it aside.
+                    quarantined = None
+                    open_sig = file_signature(path)
+                else:
+                    quarantined = moved
                 first_failure = False
                 candidates.append(path)
             elif first_failure:

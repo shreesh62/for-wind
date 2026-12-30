@@ -167,7 +167,13 @@ _SENSITIVE_HEADER_TOKENS = frozenset({
     # client address, or a stable identity across a
     # cross-origin redirect exactly like the above.
     "referer", "referrer", "forwarded", "uid", "uuid",
-    "guid", "visitor", "tenant"})
+    "guid", "visitor", "tenant",
+    # prod11-d: org/workspace/team/member/installation/
+    # instance identity headers ride cross-origin exactly
+    # like tenant/user id; request/correlation/trace ids
+    # stay (they name the request, not the principal).
+    "org", "workspace", "team", "member",
+    "installation", "instance"})
 
 
 def _is_sensitive_header(name: str) -> bool:
@@ -540,6 +546,12 @@ def resolve_validated(host: str, port: int, *,
         raise SSRFRefusal("URL port invalid")
     if not isinstance(host, str) or len(host) > 253:
         raise SSRFRefusal("URL host invalid or too long")
+    if host.strip().endswith(".."):
+        # A double trailing dot is a malformed label
+        # spelling some resolvers normalise to the plain
+        # host (prod11-d); one trailing dot is the FQDN
+        # root and stays, two refuse like ".." inside.
+        raise SSRFRefusal("URL host invalid")
     host = host.strip().lower().rstrip(".")
     if not host:
         raise SSRFRefusal("URL has no host")
@@ -643,6 +655,8 @@ def literal_ssrf_refusal(url: str) -> Optional[str]:
     except SSRFRefusal as exc:
         return (str(exc).strip()[:500]
                 or "SSRF refusal (no detail)")
+    if (parsed.hostname or "").endswith(".."):
+        return "refusing malformed host labels (SSRF guard)"
     host = (parsed.hostname or "").lower().rstrip(".")
     if "%" in host:
         # Percent-encoded host spellings (%31%32%37.0.0.1) are

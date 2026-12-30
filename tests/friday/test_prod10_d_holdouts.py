@@ -215,18 +215,37 @@ def test_overrides_duplicate_case_and_controls():
     assert env["PYTHONPATH"] == "/opt/chosen"
 
 
-def test_which_unc_and_device_spellings_refused():
+def test_which_unc_and_device_spellings_refused(tmp_path):
     from friday.bounded_subprocess import acceptable_which_hit
     assert acceptable_which_hit(
         r"\\srv\share\npm.cmd", "npm") is None
     assert acceptable_which_hit(
         r"\\?\UNC\srv\share\npm.cmd", "npm") is None
+    # Device spellings of a real PATHEXT program resolve to
+    # its plain path on either host. A spelled path that
+    # does not exist is not a program on Windows, where
+    # existence is decidable (run54: C:\Tools\npm.cmd is
+    # absent on the runner, so it correctly refused);
+    # on POSIX a Windows spelling cannot be stat'ed and
+    # the canonical spelling is the verdict available.
+    tools = tmp_path / "Tools"
+    tools.mkdir()
+    (tools / "npm.cmd").write_bytes(b"@echo off\r\n")
+    plain = str(tools / "npm.cmd")
     assert acceptable_which_hit(
-        "//?/C:/Tools/npm.cmd", "npm") == \
-        r"C:\Tools\npm.cmd"
+        "\\\\?\\" + plain, "npm") == plain
     assert acceptable_which_hit(
-        r"\??\C:\Tools\npm.cmd", "npm") == \
-        r"C:\Tools\npm.cmd"
+        "\\??\\" + plain, "npm") == plain
+    if os.name == "nt":
+        assert acceptable_which_hit(
+            "//?/" + plain.replace("\\", "/"),
+            "npm") == plain
+    missing = acceptable_which_hit(
+        "//?/C:/Tools/npm.cmd", "npm")
+    if os.name == "nt":
+        assert missing is None
+    else:
+        assert missing == r"C:\Tools\npm.cmd"
 
 
 # -- lock leaf refusal -------------------------------------
@@ -273,13 +292,13 @@ def _installer():
 def test_installer_placeholder_bracket_bypass(tmp_path):
     bi = _installer()
     bad = tmp_path / "a.txt"
-    bad.write_text(f"api_key = <{V}>\n")
+    bad.write_text(f"api_key = <{V}>\n", encoding="utf-8")
     assert bi._content_has_secret(bad)
     for index, text in enumerate(
             ("api_key = <your-key-here>\n",
              "api_key = your-key-here\n")):
         good = tmp_path / f"b{index}.txt"
-        good.write_text(text)
+        good.write_text(text, encoding="utf-8")
         assert not bi._content_has_secret(good)
 
 
@@ -287,7 +306,7 @@ def test_installer_binary_suffix_textual_payload(tmp_path):
     bi = _installer()
     for name in ("h.png", "i.pdf", "j.exe", "n.wasm"):
         path = tmp_path / name
-        path.write_text(f"password is {V}\n")
+        path.write_text(f"password is {V}\n", encoding="utf-8")
         assert bi._content_has_secret(path), name
     clean = tmp_path / "ok.png"
     clean.write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * 64)

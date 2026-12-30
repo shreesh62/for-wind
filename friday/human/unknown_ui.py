@@ -313,21 +313,12 @@ class UnknownUiHook:
 
     def _quarantine_copy(self) -> bool:
         """Preserve the original bytes beside the cache.
-        False: a save must not overwrite the only copy."""
-        try:
-            import uuid as _uuid
-            dest = self._cache_path.with_name(
-                f"{self._cache_path.name}.corrupt-"
-                f"{int(time.time())}-{_uuid.uuid4().hex[:8]}")
-            from friday.bounded_io import read_bytes_capped
-            data = read_bytes_capped(
-                self._cache_path, 16777216)
-            from friday.atomic_io import write_text_atomic
-            write_text_atomic(dest, data.decode(
-                "utf-8", "surrogateescape"), mode=0o600)
-            return True
-        except Exception:  # noqa: BLE001
-            return False
+        False: a save must not overwrite the only copy.
+        Exact bytes via quarantine_copy: a non-UTF-8
+        original used to fail the surrogateescape round
+        trip and wedge saves forever (prod11-a)."""
+        from friday.atomic_io import quarantine_copy
+        return quarantine_copy(self._cache_path) is not None
 
     def _load(self) -> None:
         if not self._cache_path:

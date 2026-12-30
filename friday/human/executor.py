@@ -2065,6 +2065,19 @@ _NEG_WORDS = {"not", "no", "never", "without", "cannot",
 # A content word in between ("error log opened", "no
 # thanks, hi sent") breaks the binding.
 _NEG_BRIDGE = {"to", "be", "been", "yet", "still", "fully",
+               # Action verbs (prod11-b): "couldn't send
+               # message" / "unable to send message"
+               # false-oked because the verb between the
+               # negation and the noun broke the binding;
+               # it is the failed action on that noun.
+               "send", "deliver", "upload", "download",
+               "open", "connect", "save", "place",
+               "complete", "process", "verify", "confirm",
+               "book", "pay", "create", "submit",
+               "publish", "share", "join", "register",
+               "count", "cast", "renew", "export",
+               "install", "update", "delete", "remove",
+               "add", "load", "fetch", "reach",
                "successfully", "able", "is", "was", "are",
                "were", "the", "a", "an",
                # Empty-result nouns (prod2-b): "no results
@@ -2275,6 +2288,11 @@ def _expect_scan(haystack: str, expect: str):
                         # Romanised failure (prod9-b):
                         # "payment fail zala" false-oked.
                         "fail", "asafal", "ayashasvi"}
+                    if any(w in ("nakam", "नाकाम")
+                           for w in after[:3]):
+                        # "message bhejne me nakam"
+                        # (prod11-b) false-oked.
+                        _negated = True
                     _tail = after[1:] if after[0] in (
                         "has", "have", "was", "is", "were",
                         "got") else after
@@ -2295,6 +2313,10 @@ def _expect_scan(haystack: str, expect: str):
                                 "received", "created",
                                 "submitted", "published",
                                 "shared", "joined",
+                                # prod11-b: "vote not
+                                # counted" false-oked.
+                                "counted", "cast",
+                                "registered", "recorded",
                                 "started") \
                             and "not" not in _exp_tokens:
                         # Negated completion after the noun
@@ -2377,7 +2399,20 @@ def _expect_scan(haystack: str, expect: str):
                         "bheja", "bheji", "bheje", "dila",
                         "dili", "dile", "gela", "geli",
                         "gele", "milala", "milali", "jatan",
-                        "ajun", "abhi", "गेला", "गेली",
+                        "ajun", "abhi",
+                        # prod11-b: counted/download/
+                        # could-not-do participles
+                        # ("वोट मोजला गेला नाही", "file
+                        # download zali nahi", "message
+                        # pathavnyat ala nahi", "संदेश
+                        # पाठवण्यात आला नाही") false-oked.
+                        "मोजला", "मोजली", "मोजले",
+                        "पाठवण्यात", "आला", "आली", "आले",
+                        "download", "upload", "install",
+                        "export", "counted", "cast",
+                        "pathavnyat", "pathavta",
+                        "karata", "ala", "aala",
+                        "गेला", "गेली",
                         "गेले", "दिला", "दिली", "दिले",
                         "केला", "केली", "केले", "ठेवला",
                         "अजून"}

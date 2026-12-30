@@ -219,6 +219,9 @@ _CODE_LOADING_VARS = frozenset({
     # CLASSPATH, and NPM_CONFIG_SCRIPT_SHELL is a
     # command a child package script runs.
     "RUSTUP_TOOLCHAIN", "RUSTUP_HOME", "GOROOT",
+    # Bare credential env spellings with no underscore
+    # for the suffix families (prod11-d).
+    "SSHPASS", "PGPASSWORD",
     "DOTNET_ROOT", "SDKROOT", "MSBUILDSDKSPATH",
     "VCTARGETSPATH", "GCC_EXEC_PREFIX", "COMPILER_PATH",
     "CPATH", "C_INCLUDE_PATH", "CPLUS_INCLUDE_PATH",
@@ -292,7 +295,34 @@ def _code_loading_var(upper: str) -> bool:
          "_CREDENTIAL", "_APIKEY", "_KEY",
          "_CONNECTION_STRING", "_CONFIG_FILE",
          "_CONFIG_PATH", "_SECRET_FILE", "_AUTH_FILE",
-         "_CERT_FILE", "_PRIVATE"))
+         "_CERT_FILE", "_PRIVATE",
+         # Command/locator/verification families
+         # (prod11-d): *_COMMAND/*_SHELL/*_EXECUTABLE
+         # and kin name code a child runs, *_PLUGIN_PATH
+         # and kin are loader search paths, *_REGISTRY/
+         # *_INDEX_URL/*_MIRROR redirect a package fetch,
+         # *_VERIFY/*_INSECURE/*_CA_* switch or repoint
+         # TLS verification, and *_CERT/*_PEM/
+         # *_KEYSTORE/*_SALT/*_SIGNATURE/*_OTP state or
+         # name credential material -- all exactly like
+         # the exact-name families above, so extra_keep
+         # cannot resurrect them either.  A lane that
+         # needs one sets an explicit override it chose.
+         "_COMMAND", "_CMD", "_SHELL", "_EXECUTABLE",
+         "_BINARY", "_PROGRAM", "_SCRIPT", "_HOOK",
+         "_EDITOR", "_BROWSER", "_PLUGIN_PATH",
+         "_EXTENSION_PATH", "_MODULE_PATH",
+         "_LIBRARY_PATH", "_LOAD_PATH", "_INCLUDE_PATH",
+         "_SEARCH_PATH", "_REGISTRY", "_INDEX_URL",
+         "_MIRROR", "_PROXY_URL", "_AGENT_SOCK", "_SOCK",
+         "_CREDENTIALS_FILE", "_SECRET_PATH",
+         "_TOKEN_PATH", "_PASSWORD_PATH",
+         "_PRIVATE_KEY_PATH", "_SESSION_ID",
+         "_COOKIE_FILE", "_NETRC", "_KUBECONFIG",
+         "_DOCKER_HOST", "_VERIFY", "_INSECURE",
+         "_CA_BUNDLE", "_CA_CERT", "_CERT", "_PEM",
+         "_KEYSTORE", "_TRUSTSTORE", "_SALT",
+         "_SIGNATURE", "_OTP", "_CONNECTION"))
 
 
 # Only real executable extensions may ride PATHEXT into a
@@ -852,6 +882,12 @@ def resolve_executable(name, env=None) -> Optional[str]:
             or "\x00" in name:
         return None
     name = name.strip()
+    if ":" in name and "/" not in name and "\\" not in name:
+        # A bare name carrying a colon is an NTFS
+        # alternate-data-stream / drive-relative spelling
+        # ("npm.cmd:stream", prod11-d), never the plain
+        # program a bare name means.
+        return None
     _listing_cache: Dict[str, list] = {}
     if "/" in name or "\\" in name:
         name = _strip_device_prefix(name)
@@ -1221,6 +1257,13 @@ def _shebang_interpreter(program: str) -> Optional[List[str]]:
     # `#!/usr/bin/env python3` / `env -S python3 -u` spellings.
     args = parts[1:]
     if interp.lower().startswith("env"):
+        # env assignments (FOO=bar) would set the child's
+        # environment from the script header -- a planted
+        # PYTHONPATH/NODE_OPTIONS there is code loading,
+        # so refuse rather than strip-and-run (prod11-d).
+        if any("=" in a and not a.startswith("-")
+               for a in args):
+            return None
         args = [a for a in args if not a.startswith("-")]
         if not args:
             return None
@@ -1232,8 +1275,26 @@ def _shebang_interpreter(program: str) -> Optional[List[str]]:
             base = base[:-len(suffix)]
             break
     if base.startswith("python"):
+        # Shebang interpreter arguments are part of the
+        # (possibly planted) script, not the caller's
+        # argv: "-c <code>"/"-m <module>" there runs
+        # arbitrary code beside the script the caller
+        # chose (prod11-d).  Only inert interpreter
+        # flags ride along.
+        if not all(re.fullmatch(r"-[uBEsIO]+", a)
+                   for a in args):
+            return None
         import sys
         return [sys.executable, *args, program]
+    # Other interpreters likewise: a single inert flag
+    # (sh -e) may ride, -c/-e/-r/-x code-string flags
+    # and long options may not.
+    _code_flags = ("ci" if base in (
+        "sh", "bash", "zsh", "dash", "ksh", "fish")
+        else "cCeErRxXiI")
+    if not all(re.fullmatch(r"-[a-zA-Z]", a)
+               and a[1] not in _code_flags for a in args):
+        return None
     resolved = resolve_executable(interp)
     if resolved is None:
         return None
@@ -1263,6 +1324,8 @@ def _spawn_argv(program: str, rest: Sequence[str], *,
     if windows and lower.endswith((".bat", ".cmd")):
         for arg in [program, *rest]:
             if any(ch in arg for ch in ('"', "%", "\r", "\n")) \
+                    or any(ord(ch) < 32 and ch != "\t"
+                           for ch in arg) \
                     or arg.endswith("\\"):
                 raise OSError(
                     "batch helper argument cannot be quoted "

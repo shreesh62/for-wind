@@ -1440,8 +1440,23 @@ def verify_result(req: EscalationRequest,
     if terms:
         def _covered(term: str) -> bool:
             # A negated mention ("not alpha") is not coverage;
-            # "not only alpha" is.
-            for match in re.finditer(re.escape(term.lower()), lowered):
+            # "not only alpha" is. Inflected forms count
+            # (live prod11-c: verify terms "millimetre" and
+            # "empty" scored uncovered against a correct
+            # answer saying "millimeters" and "emptied"):
+            # match the term stem with a short inflection
+            # suffix, never a different word sharing a prefix
+            # beyond the suffix allowance.
+            _t = term.lower().strip()
+            if _t.endswith("y") and len(_t) > 4:
+                _stem, _sfx = _t[:-1], r"(?:y|ied|ies|ying)"
+            elif _t.endswith("e") and len(_t) > 4:
+                _stem, _sfx = _t[:-1], r"(?:e|es|ed|ing)?"
+            else:
+                _stem, _sfx = _t, r"(?:es|s|ed|d|ing)?"
+            _pat = (re.escape(_t) if len(_stem) < 4 else
+                    re.escape(_stem) + _sfx + r"\b")
+            for match in re.finditer(_pat, lowered):
                 _before = lowered[max(0, match.start() - 40):
                                   match.start()]
                 _words = re.findall(r"[a-z']+", _before)[-3:]

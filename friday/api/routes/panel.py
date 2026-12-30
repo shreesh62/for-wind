@@ -3377,10 +3377,12 @@ class PanelState:
         self._inbox_persist_error = ""
         return True
 
-    def _load_inbox(self) -> None:
+    def _load_inbox(self, _attempt: int = 0) -> None:
         path = self._inbox_path()
         if not path.is_file() and not path.is_symlink():
             return
+        from friday.atomic_io import file_signature
+        _inbox_sig = file_signature(path)
         try:
             if path.is_symlink():
                 # Like profile.toml: a symlinked inbox imports
@@ -3666,13 +3668,19 @@ class PanelState:
             # refuses to overwrite it.
             quarantined = ""
             try:
-                import uuid as _uuid
-                dest = path.with_name(
-                    f"{path.name}.corrupt-"
-                    f"{int(time.time())}-"
-                    f"{_uuid.uuid4().hex[:8]}")
-                from friday.atomic_io import replace_atomic
-                replace_atomic(path, dest)
+                # Signature-checked move (prod11-a): a peer
+                # instance that already quarantined the
+                # corrupt inbox and persisted fresh
+                # approvals/tasks must not have that fresh
+                # inbox moved aside by this stale load, and
+                # an absent file must not wedge persist.
+                from friday.atomic_io import quarantine_move
+                dest = quarantine_move(
+                    path, _inbox_sig, allow_symlink=True)
+                if dest is None:
+                    if _attempt < 2:
+                        self._load_inbox(_attempt + 1)
+                    return
                 quarantined = dest.name
             except Exception as q_exc:
                 self._inbox_quarantine_failed = True

@@ -66,6 +66,64 @@ def _canonical_key(path) -> str:
     return os.path.normcase(os.path.realpath(str(path)))
 
 
+def _windows_change_time_ns(path):
+    """NTFS ChangeTime in ns, or None when unavailable.
+
+    Python's st_ctime on Windows is the creation time, so a
+    same-size in-place rewrite with the mtime restored left
+    every stat field identical and sig-gated stores kept
+    the stale snapshot (run54). The NT basic-information
+    ChangeTime moves on any write or timestamp restore,
+    exactly like POSIX ctime; Win32 has no wrapper for it,
+    so query ntdll directly. Any failure returns None and
+    the caller falls back to a content digest."""
+    try:
+        import ctypes
+        from ctypes import wintypes
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        ntdll = ctypes.WinDLL("ntdll", use_last_error=True)
+
+        class _Basic(ctypes.Structure):
+            _fields_ = [("creation", ctypes.c_int64),
+                        ("access", ctypes.c_int64),
+                        ("write", ctypes.c_int64),
+                        ("change", ctypes.c_int64),
+                        ("attributes", wintypes.DWORD)]
+
+        class _IoStatus(ctypes.Structure):
+            _fields_ = [("status", ctypes.c_void_p),
+                        ("information", ctypes.c_size_t)]
+
+        kernel32.CreateFileW.restype = wintypes.HANDLE
+        kernel32.CreateFileW.argtypes = [
+            wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD,
+            ctypes.c_void_p, wintypes.DWORD, wintypes.DWORD,
+            wintypes.HANDLE]
+        handle = kernel32.CreateFileW(
+            str(path), 0x0080,  # FILE_READ_ATTRIBUTES
+            0x0007,  # share read/write/delete
+            None, 3,  # OPEN_EXISTING
+            0x02000000,  # FILE_FLAG_BACKUP_SEMANTICS
+            None)
+        if not handle or handle == wintypes.HANDLE(-1).value:
+            return None
+        try:
+            basic = _Basic()
+            io_status = _IoStatus()
+            status = ntdll.NtQueryInformationFile(
+                handle, ctypes.byref(io_status),
+                ctypes.byref(basic), ctypes.sizeof(basic),
+                4)  # FileBasicInformation
+            if status != 0 or not basic.change:
+                return None
+            # FILETIME is 100ns ticks since 1601.
+            return basic.change * 100
+        finally:
+            kernel32.CloseHandle(handle)
+    except (OSError, AttributeError, TypeError, ValueError):
+        return None  # digest fallback in the caller
+
+
 def file_signature(path):
     """Change signature for one state file, or None absent.
 
@@ -75,9 +133,11 @@ def file_signature(path):
     quota, vault, credentials, cleanup ledger, unknown-ui)
     kept its stale snapshot and the next whole-file save
     erased the rewrite / resurrected what it removed
-    (prod10-a). ctime moves on any write or utime on POSIX
-    and is the creation time of the replacement file an
-    atomic write installs on Windows; dev separates
+    (prod10-a). ctime moves on any write or utime on POSIX;
+    on Windows st_ctime is creation time and does not move
+    for an in-place rewrite, so the NT ChangeTime stands
+    in for it, with a bounded content digest as fallback
+    when that query is unavailable (run54). dev separates
     same-inode files on different volumes."""
     if path is None:
         return None
@@ -85,8 +145,20 @@ def file_signature(path):
         st = Path(path).stat()
     except (OSError, ValueError):
         return None
+    change_ns = st.st_ctime_ns
+    digest = None
+    if _WINDOWS:
+        change_ns = _windows_change_time_ns(path)
+        if change_ns is None and st.st_size <= 8388608:
+            try:
+                import hashlib
+                digest = hashlib.blake2b(
+                    Path(path).read_bytes(),
+                    digest_size=16).digest()
+            except OSError:
+                digest = None
     return (st.st_dev, st.st_ino, st.st_size,
-            st.st_mtime_ns, st.st_ctime_ns)
+            st.st_mtime_ns, change_ns, digest)
 
 
 def quarantine_copy(path, max_bytes: int = 16777216):
@@ -107,9 +179,14 @@ def quarantine_copy(path, max_bytes: int = 16777216):
         dest = path.with_name(
             f"{path.name}.corrupt-{int(time.time())}-"
             f"{_uuid.uuid4().hex[:8]}")
-        write_text_atomic(
-            dest, data.decode("utf-8", "surrogateescape"),
-            mode=0o600)
+        # Exact bytes (prod11-a): the corrupt shapes this
+        # preserves are often not UTF-8 at all (torn write,
+        # binary overwrite, wrong-encoding restore), and
+        # decode(surrogateescape) -> write_text_atomic
+        # re-encodes strict UTF-8, so every non-UTF-8
+        # original failed quarantine and wedged the store
+        # refusing to overwrite it forever.
+        write_bytes_atomic(dest, data, mode=0o600)
         return dest
     except (OSError, ValueError):
         # Preservation failed; caller refuses overwrite.
@@ -222,13 +299,28 @@ def _fsync_dir(parent: Path) -> None:
 
 def write_text_atomic(path: Union[str, Path], text: str, *,
                       mode: Optional[int] = None) -> Path:
+    if not isinstance(text, str):
+        raise TypeError(
+            f"text is {type(text).__name__}, not str")
+    return _write_atomic(path, text.encode("utf-8"), mode)
+
+
+def write_bytes_atomic(path: Union[str, Path], data: bytes, *,
+                       mode: Optional[int] = None) -> Path:
+    """write_text_atomic for exact bytes (quarantine copies
+    of corrupt state, which need not be UTF-8)."""
+    if not isinstance(data, (bytes, bytearray, memoryview)):
+        raise TypeError(
+            f"data is {type(data).__name__}, not bytes")
+    return _write_atomic(path, bytes(data), mode)
+
+
+def _write_atomic(path: Union[str, Path], data: bytes,
+                  mode: Optional[int]) -> Path:
     if mode is not None and (isinstance(mode, bool)
                              or not isinstance(mode, int)
                              or not 0 <= mode <= 0o777):
         raise ValueError(f"mode is not a permission mode: {mode!r}")
-    if not isinstance(text, str):
-        raise TypeError(
-            f"text is {type(text).__name__}, not str")
     path = Path(path)
     # A linked destination diverges silently under atomic
     # replace (prod10-a): replacing a symlink destroys the
@@ -277,8 +369,8 @@ def write_text_atomic(path: Union[str, Path], text: str, *,
     try:
         # newline="" so the stored bytes are exactly the
         # given text on Windows too (no \n -> \r\n rewrite).
-        with os.fdopen(fd, "w", encoding="utf-8", newline="") as fh:
-            fh.write(text)
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
             fh.flush()
             # Durable before the rename: a crash must not leave
             # the new name pointing at unwritten pages.
@@ -343,6 +435,31 @@ _IPC_LOCKS: dict = {}  # key -> [thread_id, count, fd]
 # open/close cost is the price of a deletable sidecar.
 _IPC_FDS: dict = {}  # key -> (pid, fd)
 _IPC_FDS_MAX = 64
+_IPC_PID = os.getpid()
+
+
+def _reset_ipc_after_fork() -> None:
+    """Forget inherited lock state in a forked child.
+
+    The registry keys reentrancy by thread ident, which a
+    forked child shares with its parent: the child read
+    the parent's held entry as its own nested hold and
+    entered the critical section with no flock at all,
+    merging/writing concurrently with the parent
+    (prod11-a). Inherited fds are forgotten, never
+    closed here: flock rides the shared open file
+    description, so closing the child's duplicate would
+    release the parent's lock. The child opens its own
+    sidecar fd and arbitrates honestly."""
+    global _IPC_LOCKS_GUARD, _IPC_PID
+    _IPC_LOCKS.clear()
+    _IPC_FDS.clear()
+    _IPC_LOCKS_GUARD = threading.Lock()
+    _IPC_PID = os.getpid()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_reset_ipc_after_fork)
 
 
 def _ipc_lock_path(path: Path) -> Path:
@@ -609,11 +726,19 @@ class interprocess_lock:
             st = self._path.stat()
         except OSError:
             st = None
-        if st is not None and st.st_nlink > 1 \
+        import stat as _stat
+        # Regular files only: a directory where the state
+        # file belongs has st_nlink >= 2 on POSIX and read
+        # as "hardlinked", masking the real IsADirectory
+        # persist error (prod11-a).
+        if st is not None and _stat.S_ISREG(st.st_mode) \
+                and st.st_nlink > 1 \
                 and not self._path.is_symlink():
             raise OSError(
                 f"{self._path.name} is hardlinked; "
                 "refusing to lock one alias of a state file")
+        if _IPC_PID != os.getpid():
+            _reset_ipc_after_fork()
         ident = threading.get_ident()
         deadline = time.monotonic() + self._timeout
         delay = 0.005
@@ -779,6 +904,65 @@ class interprocess_lock:
             if not self._cached:
                 os.close(fd)
         return False
+
+
+# -- corrupt-state quarantine move --------------------------------------
+_QUARANTINE_UNSET = object()
+
+
+def quarantine_move(path, expected_signature=_QUARANTINE_UNSET,
+                    *, allow_symlink: bool = False):
+    """Move a corrupt state file aside; return dest or None.
+
+    ``expected_signature`` is the file_signature captured
+    before the caller parsed the file. Two instances cold-
+    booting on one corrupt file both parse it, but only
+    the first quarantine may move it: the loser used to
+    move whatever stood there by then -- the winner's
+    fresh valid store, erasing the peer's first writes --
+    or, finding it already gone, wedge itself
+    quarantine-failed forever over an absent file
+    (prod11-a). A signature mismatch (changed/absent)
+    therefore returns None: the file the caller judged
+    corrupt is no longer there, and the caller must
+    reload what stands there now instead of moving it or
+    refusing to ever save. The check and move hold the
+    interprocess lock (reentrant for callers already in a
+    merge cycle), so a cooperating peer cannot swap the
+    file between them. Linked files raise OSError:
+    moving a symlink strands its corrupt target and the
+    next save silently diverges from the alias, the same
+    refusal write_text_atomic makes. ``allow_symlink``
+    is for callers that refuse to read through a link at
+    all (panel inbox, pending clarify: a symlinked file
+    is foreign state, moving the link aside is the
+    recovery and the target stands untouched). A genuine
+    move failure also raises; callers keep their
+    quarantine-failed honesty for that case only."""
+    path = Path(path)
+    with interprocess_lock(path):
+        try:
+            st = path.lstat()
+        except FileNotFoundError:
+            return None
+        import stat as _stat
+        if _stat.S_ISLNK(st.st_mode) and not allow_symlink:
+            raise OSError(
+                f"{path.name} is a symlink; refusing to "
+                "quarantine the link instead of its target")
+        if _stat.S_ISREG(st.st_mode) and st.st_nlink > 1:
+            raise OSError(
+                f"{path.name} is hardlinked; refusing to "
+                "quarantine one alias of a state file")
+        if expected_signature is not _QUARANTINE_UNSET \
+                and file_signature(path) != expected_signature:
+            return None
+        import uuid as _uuid
+        dest = path.with_name(
+            f"{path.name}.corrupt-{int(time.time())}-"
+            f"{_uuid.uuid4().hex[:8]}")
+        replace_atomic(path, dest)
+        return dest
 
 
 # -- hash-chain head anchor ------------------------------------------

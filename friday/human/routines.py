@@ -331,23 +331,18 @@ class RoutineStore:
             if self._sig() != self._disk_sig:
                 self._load()
 
-    def _quarantine_corrupt(self, exc: BaseException) -> None:
+    def _quarantine_corrupt(self, exc: BaseException,
+                            expected_sig) -> bool:
+        """False when the corrupt file is no longer on
+        disk (peer instance quarantined it and may have
+        recorded fresh routines): moving that fresh store
+        aside erased them, and wedging quarantine-failed
+        over an absent file refused every later record
+        (prod11-a). Caller reloads."""
         self._routines = {}   # corrupt store never blocks JARVIS
         try:
-            import uuid as _uuid
-            dest = self.path.with_name(
-                f"{self.path.name}.corrupt-"
-                f"{int(time.time())}-{_uuid.uuid4().hex[:8]}")
-            from friday.atomic_io import replace_atomic
-            replace_atomic(self.path, dest)
-            self._quarantine_failed = False
-            self._disk_sig = None
-            self.quarantined = dest.name
-            self.load_error = (
-                f"routines.json was corrupt "
-                f"({type(exc).__name__}); quarantined to "
-                f"{dest.name} and started with no learned "
-                "routines; other profile data untouched")
+            from friday.atomic_io import quarantine_move
+            dest = quarantine_move(self.path, expected_sig)
         except Exception as q_exc:  # noqa: BLE001
             self._quarantine_failed = True
             self.load_error = (
@@ -356,21 +351,40 @@ class RoutineStore:
                 f"quarantined ({type(q_exc).__name__}); "
                 "started with no learned routines and "
                 "refusing to overwrite the corrupt file")
+            return True
+        if dest is None:
+            return False
+        self._quarantine_failed = False
+        self._disk_sig = None
+        self.quarantined = dest.name
+        self.load_error = (
+            f"routines.json was corrupt "
+            f"({type(exc).__name__}); quarantined to "
+            f"{dest.name} and started with no learned "
+            "routines; other profile data untouched")
+        return True
 
-    def _load(self) -> None:
-        if not self.path.is_file():
+    def _load(self, _attempt: int = 0) -> None:
+        if not self.path.is_file() \
+                and not self.path.is_symlink():
             self._routines = {}
             self._disk_sig = None
             return
+        sig = self._sig()
         try:
             from friday.bounded_io import read_text_capped
             data = json.loads(read_text_capped(self.path, 4194304))
         except (ValueError, KeyError, TypeError, OSError) as exc:
-            self._quarantine_corrupt(exc)
+            if not self._quarantine_corrupt(exc, sig) \
+                    and _attempt < 2:
+                self._load(_attempt + 1)
             return
         if not isinstance(data, dict):
-            self._quarantine_corrupt(
-                ValueError("routines store is not an object"))
+            if not self._quarantine_corrupt(
+                    ValueError(
+                        "routines store is not an object"),
+                    sig) and _attempt < 2:
+                self._load(_attempt + 1)
             return
         # Salvage per routine: one corrupt entry must not
         # wipe every learned routine.

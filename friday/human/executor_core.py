@@ -1079,6 +1079,7 @@ _UNEXPECTED_PHRASES = (
         "page load nahi hua", "load zala nahi",
         # prod10-b: maintenance/down walls typed behind.
         "under maintenance", "scheduled maintenance",
+        "maintenance tonight",
         "site is down", "temporarily unavailable",
         "payment failed", "transaction failed",
         "payment declined", "card declined",
@@ -1414,7 +1415,10 @@ def unexpected_screen(text, *, title="", goal="",
             "deactivate", "terminate", "discard",
             # prod10-b: "Unfollow Priya?" / "Proceed?"
             # typed behind them.
-            "follow", "unfollow", "proceed"}
+            "follow", "unfollow", "proceed",
+            # prod11-b: vote/export/sell/archive
+            # question modals typed behind them.
+            "vote", "export", "sell", "archive"}
         _interrogative = {
             "how", "what", "why", "when", "where", "who",
             "can", "could", "should", "do", "does", "is",
@@ -1438,6 +1442,12 @@ def unexpected_screen(text, *, title="", goal="",
             # "Continue with payment?" (prod10-b): continue
             # alone is benign navigation; continue into a
             # money/booking commit is the modal.
+            # "Add money/member/friend?" (prod11-b):
+            # add alone is benign, its money/access
+            # object is the modal.
+            if "add" in _words and set(_words) & {
+                    "money", "funds", "member", "friend"}:
+                return "confirmation_dialog"
             if "continue" in _words and set(_words) & {
                     "payment", "checkout", "subscription",
                     "booking", "purchase"}:
@@ -1449,11 +1459,15 @@ def unexpected_screen(text, *, title="", goal="",
         # A commit label with no amount/dismiss pair (page
         # furniture) and the benign Open/Dismiss toast stay.
         if (_re_core.search(
-                r"\b(?:pay|subscribe|buy|checkout|"
-                r"confirm payment)\b"
+                r"\b(?:pay|subscribe|buy|checkout|renew|"
+                r"recharge|confirm payment)\b"
                 r"[^?\n]{0,24}[\u20b9$\u20ac\u00a3]\s*\d", hay)
                 or _re_core.search(
-                    r"\b(?:delete|close) account\b", hay)) \
+                    r"\b(?:delete|close) account\b|"
+                    # prod11-b: vote/export prompts
+                    # beside a dismiss typed behind.
+                    r"\bvote now\b|\bexport data\b|"
+                    r"\badd money\b", hay)) \
                 and _re_core.search(
                     r"\b(?:dismiss|not now|no thanks)\b",
                     hay):
@@ -1493,8 +1507,10 @@ def unexpected_screen(text, *, title="", goal="",
                 r"आमंत्रण\s+स्वीकार|सामील\s+व्हायच|"
                 r"शामिल\s+होना|रेकॉर्डिंग\s+सुरू|"
                 r"रेकॉर्डिंग\s+शुरू|"
+                r"वोट\s+कर|नूतनीकरण|एक्सपोर्ट\s+कर|"
+                r"रीस्टार्ट\s+कर|अपग्रेड\s+कर|डाउनग्रेड|"
                 r"\b(?:karaych\w*|dyaych\w*|sodaych\w*|"
-                r"ghaych\w*|pathvaych\w*)\s+ka\b)"
+                r"ghaych\w*|pathvaych\w*|badlaych\w*)\s+ka\b)"
                 r"[^?\n]{0,40}\?", hay):
             return "confirmation_dialog"
     # Privacy banner without the word cookie ("We value

@@ -946,27 +946,22 @@ class ConversationEngine:
         return (base / "pending-conversation.json") if base else None
 
     def _quarantine_pending(self, path, exc,
-                            keep_pending: bool = False) -> None:
-        if not keep_pending:
-            self._pending = {}
+                            keep_pending: bool = False,
+                            expected_sig=None) -> bool:
+        """False when the corrupt file is no longer on
+        disk (peer instance quarantined it and may have
+        saved fresh pending clarify): moving that fresh
+        file aside erased it (prod11-a). Caller reloads /
+        retries instead of wedging quarantine-failed."""
         try:
-            import uuid as _uuid
-            dest = path.with_name(
-                f"{path.name}.corrupt-"
-                f"{int(time.time())}-{_uuid.uuid4().hex[:8]}")
-            from friday.atomic_io import replace_atomic
-            replace_atomic(path, dest)
-            self.pending_quarantined = dest.name
-            self._pending_file_hash = None
-            self.pending_load_error = (
-                f"pending-conversation.json was corrupt "
-                f"({type(exc).__name__}); quarantined to "
-                f"{dest.name} and "
-                + ("kept the in-memory pending clarify"
-                   if keep_pending else
-                   "started with no pending clarify")
-                + "; other profile data untouched")
+            from friday.atomic_io import quarantine_move
+            dest = quarantine_move(
+                path, expected_sig, allow_symlink=True) \
+                if expected_sig is not None else \
+                quarantine_move(path, allow_symlink=True)
         except Exception as q_exc:  # noqa: BLE001
+            if not keep_pending:
+                self._pending = {}
             self._pending_quarantine_failed = True
             self.pending_load_error = (
                 f"pending-conversation.json was corrupt "
@@ -977,8 +972,26 @@ class ConversationEngine:
                    "started with no pending clarify")
                 + " and refusing to overwrite the corrupt "
                 "file")
+            self.last_error = self.pending_load_error
+            logger.warning("conversation %s", self.last_error)
+            return True
+        if dest is None:
+            return False
+        if not keep_pending:
+            self._pending = {}
+        self.pending_quarantined = dest.name
+        self._pending_file_hash = None
+        self.pending_load_error = (
+            f"pending-conversation.json was corrupt "
+            f"({type(exc).__name__}); quarantined to "
+            f"{dest.name} and "
+            + ("kept the in-memory pending clarify"
+               if keep_pending else
+               "started with no pending clarify")
+            + "; other profile data untouched")
         self.last_error = self.pending_load_error
         logger.warning("conversation %s", self.last_error)
+        return True
 
     def _pending_external_change(self, path, data):
         """Guard the save against post-load file changes.
@@ -995,6 +1008,8 @@ class ConversationEngine:
         adopted instead of being overwritten away.
         """
         import hashlib
+        from friday.atomic_io import file_signature
+        _sig = file_signature(path)
         try:
             if path.is_symlink():
                 raise OSError(
@@ -1006,10 +1021,14 @@ class ConversationEngine:
         except FileNotFoundError:
             return "changed"
         except Exception as exc:  # noqa: BLE001
-            self._quarantine_pending(
-                path, exc, keep_pending=True)
-            return None if self._pending_quarantine_failed \
-                else "changed"
+            handled = self._quarantine_pending(
+                path, exc, keep_pending=True,
+                expected_sig=_sig)
+            # Changed under us: refuse this save; the next
+            # save re-reads and merges the fresh file
+            # instead of overwriting it sight unseen.
+            return "changed" if handled and not \
+                self._pending_quarantine_failed else None
         digest = hashlib.sha256(raw).hexdigest()
         if digest == getattr(self, "_pending_file_hash",
                              None):
@@ -1020,10 +1039,14 @@ class ConversationEngine:
                 raise ValueError(
                     "pending file is not an object")
         except Exception as exc:  # noqa: BLE001
-            self._quarantine_pending(
-                path, exc, keep_pending=True)
-            return None if self._pending_quarantine_failed \
-                else "changed"
+            handled = self._quarantine_pending(
+                path, exc, keep_pending=True,
+                expected_sig=_sig)
+            # Changed under us: refuse this save; the next
+            # save re-reads and merges the fresh file
+            # instead of overwriting it sight unseen.
+            return "changed" if handled and not \
+                self._pending_quarantine_failed else None
         # Valid external write: adopt unknown sessions
         # (same validation as load) rather than losing
         # another process's clarify to this save.
@@ -1184,10 +1207,13 @@ class ConversationEngine:
                                f"{exc_note(exc)}")
             logger.warning("conversation %s", self.last_error)
 
-    def _load_pending(self):
+    def _load_pending(self, _attempt: int = 0):
         path = self._pending_path()
-        if path is None or not path.is_file():
+        if path is None or (not path.is_file()
+                            and not path.is_symlink()):
             return
+        from friday.atomic_io import file_signature
+        _sig = file_signature(path)
         try:
             from friday.conversation.parser import Parsed
             from friday.bounded_io import read_bytes_capped
@@ -1259,7 +1285,10 @@ class ConversationEngine:
             # unreadable/oversize): quarantine the only copy
             # instead of starting empty and letting the next
             # _save_pending overwrite it.
-            self._quarantine_pending(path, exc)
+            if not self._quarantine_pending(
+                    path, exc, expected_sig=_sig) \
+                    and _attempt < 2:
+                self._load_pending(_attempt + 1)
 
     # -- public -----------------------------------------------------------
     def handle(self, text: str, *, session: str = "chat",
@@ -14860,11 +14889,27 @@ def model_classifier(router_adapter) -> Callable:
         sensitivity = (
             "personal" if is_personal_question(text)
             or contains_personal_content(text) else "public")
+        # Intent definitions ride along: bare intent names
+        # made the live model call a Marathi weather
+        # question "status" (prod11-c) -- status/help/list
+        # intents are about JARVIS itself, external factual
+        # questions (weather, news, scores, how things work,
+        # in any language) are "answer".
         prompt = (
             "Classify this assistant command. Reply ONLY JSON "
             '{"intent": "<one of '
             + ", ".join(sorted(_MODEL_CLASSIFIER_INTENTS))
-            + '>"}.\n'
+            + '>"}."\n'
+            "operator_task: do something on the computer "
+            "(open, search, write, click). answer: a factual "
+            "or external question (weather, news, scores, "
+            "how or why something works) in any language. "
+            "status/help/briefing/ability_list/"
+            "ability_status/toggle_status/key_status/"
+            "chrome_profile_status/schedule_list/memory_list/"
+            "approval_list: only when asking about this "
+            "assistant, its settings, schedule, memory or "
+            "pending approvals.\n"
             f"Command: {text[:500]}")
         result = router_adapter.complete_text(
             prompt, role="classifier", sensitivity=sensitivity)

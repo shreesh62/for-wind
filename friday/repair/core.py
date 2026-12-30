@@ -4037,8 +4037,20 @@ class AuditTrail:
             if self.path.is_file() \
                     and not self.path.is_symlink():
                 from friday.atomic_io import interprocess_lock
-                with interprocess_lock(self.path):
-                    return self._entries_locked(limit)
+                try:
+                    with interprocess_lock(self.path):
+                        return self._entries_locked(limit)
+                except OSError:
+                    # Lock refusal (hardlinked trail, planted
+                    # sidecar leaf, contention timeout): the
+                    # history cannot be read under arbitration,
+                    # so present the same corrupt marker a
+                    # linked trail gets -- never an unlocked
+                    # read dressed as trusted history, and
+                    # never a raw OSError to panel callers.
+                    # record() keeps raising: appending must
+                    # fail closed, reading must fail honest.
+                    return [{"event": "corrupt_line"}]
             return self._entries_locked(limit)
 
     def _entries_locked(self, limit: int = 5000) -> List[dict]:
@@ -4076,8 +4088,21 @@ class AuditTrail:
             if self.path.is_file() \
                     and not self.path.is_symlink():
                 from friday.atomic_io import interprocess_lock
-                with interprocess_lock(self.path):
-                    return self._verify_locked()
+                try:
+                    with interprocess_lock(self.path):
+                        return self._verify_locked()
+                except OSError:
+                    # Lock refusal is itself the verdict: a
+                    # hardlinked trail (prod10-a refuses to
+                    # lock one alias), a planted sidecar leaf
+                    # or a contention timeout means the chain
+                    # cannot be verified under arbitration.
+                    # Return False honestly instead of raising
+                    # to callers that treat verify() as a
+                    # predicate, and never fall through to an
+                    # unlocked check that could say True.
+                    # record() keeps raising (fail-closed).
+                    return False
             return self._verify_locked()
 
     def _verify_locked(self) -> bool:

@@ -182,9 +182,33 @@ def classify_privacy(goal: str) -> PrivacyClass:
         _positive = goal
     if not isinstance(_positive, str) or not _positive.strip():
         _positive = goal
-    from friday.conversation.answers import is_personal_question
-    if is_personal_question(_positive):
-        return PrivacyClass.PERSONAL
+    # Public research about a personal-domain topic is not
+    # personal content (live prod11-c: "research best budget
+    # smartphones under 20000, compare cameras", "compare
+    # email clients", "research how banks calculate home
+    # loan interest", "compare password managers" all routed
+    # personal, where no free provider is eligible). The
+    # shape must be research/compare/explain with no
+    # possessive, no account-access imperative, no dictated
+    # content and no long digit run; secret scans below
+    # still run on the whole goal for every other shape,
+    # and this branch re-checks them before returning.
+    import re as _re0
+    _low = " " + _positive.strip().lower() + " "
+    _research_shape = bool(_re0.search(
+        r"\b(?:research|compare|comparison|explain|"
+        r"how does|how do|why does|why is|history of|"
+        r"best|top|review|reviews)\b", _low)) and not _re0.search(
+        r"\b(?:my|mera|meri|mere|majha|maza|mazi|"
+        r"माझा|माझी|मेरा|मेरी)\b", _low) and not _re0.search(
+        r"\b(?:check|open|read|show|dikhao|kholo|ughad|"
+        r"padho|bagh)\b[^.]{0,40}\b(?:inbox|email|gmail|"
+        r"whatsapp|message|bank|account|calendar|"
+        r"downloads?|documents?|photos?|balance|"
+        r"statement)\b", _low) and not _re0.search(
+        r"\b(?:remind|note karo|likho|bhejo|send|"
+        r"message karo)\b", _low) and not _re0.search(
+        r"\d{7,}|[\w.+-]+@[\w-]+\.[\w.]+", _low)
     # Secret/personal CONTENT inside a how-to shape is still
     # personal: "how do I change my password, it is <value>"
     # must not ride the generic how-to public path below.
@@ -208,6 +232,13 @@ def classify_privacy(goal: str) -> PrivacyClass:
                 r"\b\d{2,}(?:[ ./-]\d{2,}){1,}\b|\b(?:\d[ .-]){9,}\d\b", goal)):
         # Grouped digit runs (phone/Aadhaar/card shapes with
         # spaces or dashes) are personal content too.
+        return PrivacyClass.PERSONAL
+    if _research_shape:
+        # Secret/digit scans above already cleared the whole
+        # goal; the topic noun alone does not make it personal.
+        return PrivacyClass.PUBLIC
+    from friday.conversation.answers import is_personal_question
+    if is_personal_question(_positive):
         return PrivacyClass.PERSONAL
     # Tail beyond the inspected prefix: substring scan plus
     # bounded overlapping chunks through the secret checker
@@ -271,6 +302,22 @@ def classify_privacy(goal: str) -> PrivacyClass:
                 return PrivacyClass.PERSONAL
             return PrivacyClass.PUBLIC
         return PrivacyClass.PERSONAL
+    # Public web navigation (live prod11-c: "in chrome, open
+    # the Wikipedia page for the Indian monsoon, click the
+    # Contents link, read the heading" routed personal by
+    # default). A named browser plus a public page/site
+    # shape, with personal hints and possessives already
+    # excluded above, carries no personal content.
+    if _re0.search(
+            r"\b(?:chrome|brave|edge|firefox)\b", text) \
+            and _re0.search(
+                r"\b(?:wikipedia|website|web ?page|site|"
+                r"page)\b|\b[\w-]+\.(?:com|org|net|in|io)\b",
+                text) and not _re0.search(
+                r"\b(?:my|mera|meri|majha|balance|statement|"
+                r"checkout|cart|orders?|inbox|account|login)\b",
+                text):
+        return PrivacyClass.PUBLIC
     if any(h in text for h in _PUBLIC_HINTS):
         return PrivacyClass.PUBLIC
     # Imperative research shapes are the same public request

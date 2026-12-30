@@ -91,6 +91,31 @@ def _key_memo(kind: str, key, compute):
     return result
 
 
+# Pure token judgements (yaml-property / schema-type /
+# placeholder / credential-shaped) repeat per match in a
+# long paste dense with label words; memoise by digest
+# only -- the token itself may be the secret, so raw text
+# is never retained (prod11-d).  Bounded, RAM only.
+_TOKEN_MEMO: dict = {}
+
+
+def _token_memo(kind: str, token, compute):
+    if not isinstance(token, str) or len(token) > 256:
+        return compute(token)
+    cache_key = (kind, hashlib.sha256(
+        token.encode("utf-8", "surrogatepass")).digest())
+    with _KEY_MEMO_LOCK:
+        hit = _TOKEN_MEMO.get(cache_key)
+    if hit is not None:
+        return hit
+    result = compute(token)
+    with _KEY_MEMO_LOCK:
+        if len(_TOKEN_MEMO) >= 4096:
+            _TOKEN_MEMO.clear()
+        _TOKEN_MEMO[cache_key] = result
+    return result
+
+
 def _prev_nonspace(text: str, pos: int) -> str:
     """Last non-whitespace char before pos ("" if none):
     ``text[:pos].rstrip()[-1:]`` without the prefix copy."""
@@ -490,7 +515,7 @@ _SCHEMA_TYPE_RE = re.compile(
     r"\(\d+(?:,\d+)?\)", re.IGNORECASE)
 
 
-def _is_schema_type_token(token: Any) -> bool:
+def _is_schema_type_token_raw(token: Any) -> bool:
     """Sized SQL type ("VARCHAR(255)", "CHAR(36)").
 
     Declares a column in DDL; it is never a credential
@@ -509,6 +534,14 @@ def _is_schema_type_token(token: Any) -> bool:
     return _SCHEMA_TYPE_RE.fullmatch(text) is not None
 
 
+def _is_schema_type_token(token: Any) -> bool:
+    # Fast gate: a sized type always carries "(".
+    if not isinstance(token, str) or "(" not in token:
+        return False
+    return _token_memo("schema", token,
+                       _is_schema_type_token_raw)
+
+
 # Already-redacted placeholders are not secret values:
 # contains_secret(redact(x)) must be False or every
 # leak-scan of a redacted packet refuses itself.  The
@@ -522,14 +555,25 @@ _REDACTED_PLACEHOLDER_RE = re.compile(
     re.IGNORECASE)
 
 
-def _is_redacted_placeholder(token: Any) -> bool:
+def _is_redacted_placeholder_raw(token: Any) -> bool:
     if not isinstance(token, str):
         return False
     return _REDACTED_PLACEHOLDER_RE.fullmatch(
         token.strip(" \t,.;:'\"")) is not None
 
 
-def _credential_shaped_token(token: str) -> bool:
+def _is_redacted_placeholder(token: Any) -> bool:
+    # Fast gate: the placeholder always names itself.
+    if not isinstance(token, str):
+        return False
+    _low = token.lower()
+    if "redact" not in _low and "mask" not in _low:
+        return False
+    return _token_memo("placeholder", token,
+                       _is_redacted_placeholder_raw)
+
+
+def _credential_shaped_token_raw(token: str) -> bool:
     token = token.strip(",.;:)]}>`#@'\"")
     if "*" in token or "?" in token:
         # A shell glob ("--password [redacted] dist/*")
@@ -541,6 +585,10 @@ def _credential_shaped_token(token: str) -> bool:
         any(c.isdigit() for c in token)
         or len(token) >= 10
         or any(c in token for c in "._-+/="))
+
+
+def _credential_shaped_token(token: str) -> bool:
+    return _credential_shaped_token_raw(token)
 
 
 # Card-like digit run: 13-19 digits with optional space/
@@ -1231,12 +1279,28 @@ def _reverse_spans(text: str):
 def _key_label_spans(text: str):
     spans = []
     if "key" in text.lower():
+        # Identical (ctx, filler, val, tail) judgements
+        # repeat per assignment in a long config paste
+        # ("key=value" x8000 paid the full word-list scan
+        # each time, prod11-d); dedupe within this call
+        # only, so no value is retained past the scan.
+        _verdicts = {}
         for bare, pattern in ((False, _KEY_LABEL_VALUE),
                               (True, _KEY_LABEL_BARE)):
             for m in pattern.finditer(text):
                 if _is_yaml_property(m.group("val")):
                     continue  # tag/anchor, not the value
-                if _key_value_is_secret(m, bare=bare):
+                _sig = (bare, m.group("ctx"),
+                        m.groupdict().get("filler"),
+                        m.group("val"),
+                        text[m.end("val"):m.end("val") + 32])
+                _verdict = _verdicts.get(_sig)
+                if _verdict is None:
+                    _verdict = _key_value_is_secret(
+                        m, bare=bare)
+                    if len(_verdicts) < 8192:
+                        _verdicts[_sig] = _verdict
+                if _verdict:
                     spans.append((m.start("val"),
                                   m.end("val")))
     spans.extend(_reverse_spans(text))
@@ -1284,7 +1348,7 @@ def _is_hostname_label(text: str, label_start: int,
             text, 0, label_start)
 
 
-def _is_yaml_property(val: str) -> bool:
+def _is_yaml_property_raw(val: str) -> bool:
     """YAML tag/anchor node property ("!!str", "!secret",
     "!<tag:x>", "&anchor"): it precedes the value node and
     is never the value itself (prod6-d)."""
@@ -1292,9 +1356,65 @@ def _is_yaml_property(val: str) -> bool:
         r"(?:!!?[\w:.-]+|!<[^>\s]+>|&[\w.-]+)", val or ""))
 
 
-def _match_is_benign(m: re.Match) -> bool:
+def _is_yaml_property(val: str) -> bool:
+    # Fast gate: a node property starts with ! or &.
+    if not val or val[0] not in "!&":
+        return False
+    return _token_memo("yamlprop", val,
+                       _is_yaml_property_raw)
+
+
+def _match_is_benign(m: re.Match, _cache=None) -> bool:
     """Label+word that names a concept, not a secret value.
-    Shared by contains_secret and redact so they never drift."""
+    Shared by contains_secret and redact so they never drift.
+
+    A per-scan cache (prod11-d) dedupes identical matches
+    in a label-dense paste ("password: " x8000 paid the
+    full benign scan per match); the signature carries
+    every input the body judges -- groups, glued/hostname
+    context, next token, schema/pin tails, and the
+    1024-char sentence tail only for the clean/sep
+    spellings that consult it.  Cache lives for one scan
+    call, so no value is retained past it."""
+    if _cache is None:
+        return _match_is_benign_raw(m)
+    sep, val = m.group("sep"), m.group("val")
+    clean = val.lower().strip(",.;:)]}>`#@")
+    _tail = ""
+    if clean in ("kal", "parso", "parson", "tomorrow",
+                 "aayega", "aayegi", "aayenge", "aayega.",
+                 "subah", "shaam", "raat", "jeb", "pocket",
+                 "bag", "purse", "wallet", "ghar", "table",
+                 "desk") or (sep and sep.lower() in (
+                     "matlab", "manje", "mhanje", "arth")):
+        _tail = m.string[m.end():m.end() + 1024]
+    _glued = m.start("val") == m.end("label")
+    _sig = (
+        m.group("label"), sep, m.group("sep2"),
+        m.groupdict().get("filler"), val, _glued,
+        _is_hostname_label(m.string, m.start("label"), val)
+        if _glued else False,
+        _prev_nonspace(m.string, m.start())
+        if sep == "," else "",
+        _next_token(m.string, m.end())
+        if _is_redacted_placeholder(val) or clean in (
+            "and", "aur", "ani") else None,
+        bool(_SCHEMA_TAIL_RE.match(m.string, m.end()))
+        if sep in ("_", "-") else False,
+        bool(_PIN_GROUP_TAIL_RE.match(m.string, m.end()))
+        if m.group("label").lower().endswith("pin")
+        else False,
+        _tail)
+    _hit = _cache.get(_sig)
+    if _hit is not None:
+        return _hit
+    _verdict = _match_is_benign_raw(m)
+    if len(_cache) < 8192:
+        _cache[_sig] = _verdict
+    return _verdict
+
+
+def _match_is_benign_raw(m: re.Match) -> bool:
     sep, val = m.group("sep"), m.group("val")
     if _is_yaml_property(val.strip(",.;")):
         # "password: !!str <value>": the tag is not the
@@ -2087,7 +2207,15 @@ _CLI_GATE = ("mysql", "mariadb", "htpasswd", "useradd",
              "--secret-key", "--private-token",
              "--subscription-key", "password=", "passwd=", "secret=", "token=", "x-api-key",
              "api-key:", "ipmitool", "mosquitto", "snmp",
-             "ncftp", "lftp", "gem push", "gem signin")
+             "ncftp", "lftp", "gem push", "gem signin",
+             # prod11-d: reg-add /d, stdin-pipe consumers,
+             # pgpass lines, bare auth schemes, and
+             # bracket/paren label frames.
+             "reg add", "sudo", "gpg", "pgpass",
+             "basic", "digest", "negotiate", "ntlm",
+             "password(", "password[", "password{",
+             "setpassword", "config[", "passwd(",
+             "token(", "secret(")
 
 
 
@@ -2240,16 +2368,71 @@ def _cli_flag_spans(args, sep_flags=(), glued_letters="",
 # combination (the label lane's single-token value missed
 # the 2-digit groups whole).
 _CLI_TEXT_PATTERNS = (
-    (("password-stdin", "with-token", "token-stdin"),
+    # An echoed/printed value piped to a stdin credential
+    # consumer (prod11-d): sudo -S, gpg
+    # --passphrase-fd, openssl -pass stdin and vault
+    # login - read the password from the pipe exactly
+    # like --password-stdin; echo to grep/tee states none.
+    (("password-stdin", "with-token", "token-stdin",
+      "sudo", "gpg", "openssl", "vault login"),
      r"(?i)\becho\s++(?:-[a-z]+\s++)?"
      r"(?P<val>'[^'\n]{3,}'|\"[^\"\n]{3,}\"|[^\s|]{3,})"
      r"\s*+\|[^\n]*?(?:--password-stdin|--with-token|"
-     r"--token-stdin)\b"),
-    (("password-stdin", "with-token", "token-stdin"),
+     r"--token-stdin|\bsudo\b[^\n|]*?\s-S\b|"
+     r"\bgpg\b[^\n|]*?--passphrase-fd\b|"
+     r"\bopenssl\b[^\n|]*?-pass(?:in)?\s++stdin\b|"
+     r"\bvault\s++login\s++-(?:\s|$))"),
+    (("password-stdin", "with-token", "token-stdin",
+      "sudo", "gpg", "openssl", "vault login"),
      r"(?i)\bprintf\s++(?:'[^'\n]*'|\"[^\"\n]*\")\s++"
      r"(?P<val>'[^'\n]{3,}'|\"[^\"\n]{3,}\"|[^\s|]{3,})"
      r"\s*+\|[^\n]*?(?:--password-stdin|--with-token|"
-     r"--token-stdin)\b"),
+     r"--token-stdin|\bsudo\b[^\n|]*?\s-S\b|"
+     r"\bgpg\b[^\n|]*?--passphrase-fd\b|"
+     r"\bopenssl\b[^\n|]*?-pass(?:in)?\s++stdin\b|"
+     r"\bvault\s++login\s++-(?:\s|$))"),
+    # reg add ... /v <secret-named value> /d <value>
+    # states it in registry grammar (prod11-d); a /v
+    # naming an ordinary value states none.
+    (("reg add",),
+     r"(?i)\breg\s++add\b[^;\n]*?/v\s++[\"']?"
+     r"(?:password|passwd|passphrase|api[-_]?key|"
+     r"access[-_]?key|secret|token|credential|auth)"
+     r"[\"']?(?:\s++/t\s++[A-Za-z_]+)?\s++/d\s++"
+     r"(?P<val>'[^'\n]{3,}'|\"[^\"\n]{3,}\"|"
+     r"[^\s;|&]{3,})"),
+    # A labelled .pgpass line: host:port:db:user:<value>
+    # (prod11-d); the bare positional line without the
+    # pgpass label is ambiguous and stays prose.
+    (("pgpass",),
+     r"(?i)\.?pgpass\b[^;\n]{0,40}?"
+     r"[^\s:]{1,64}:\d{1,5}:[^\s:]{1,64}:"
+     r"[^\s:]{1,64}:(?P<val>[^\s;|]{3,})"),
+    # Bare auth scheme + credential-shaped token
+    # (prod11-d): "Basic <b64>" states it like Bearer;
+    # "Basic authentication is required" carries no
+    # digit/symbol-bearing token and stays prose.
+    (("basic", "digest", "negotiate", "ntlm"),
+     r"(?i)(?<![\w-])(?:basic|digest|negotiate|ntlm)"
+     r"(?:\s*+:\s*+|\s++)(?P<val>(?=[A-Za-z0-9+/=_!@#$%^&*-]*\d)"
+     r"[A-Za-z0-9][A-Za-z0-9+/=_!@#$%^&*-]{7,})"),
+    # Bracket/paren label frames (prod11-d):
+    # config["password"] = <value>, config[password]=
+    # <value>, password(<value>), setPassword(<value>)
+    # state it with no separator lane to see it.  A
+    # short plain-word argument (password(field)) is
+    # a field name, not a stated value.
+    (("password(", "password[", "password{",
+      "setpassword", "config[", "passwd(", "token(",
+      "secret("),
+     r"(?i)(?:\[\s*+[\"']?(?:password|passwd|"
+     r"passphrase|api[-_]?key|access[-_]?key|secret|"
+     r"token|credential|psk)[\"']?\s*+\]\s*+[:=]\s*+"
+     r"|\b(?:set|with)?(?:password|passwd|passphrase|"
+     r"api[-_]?key|secret|token)\s*+[({\[]\s*+)"
+     r"(?P<val>'[^'\n]{3,}'|\"[^\"\n]{3,}\"|"
+     r"(?=[^\s)\]};|&]*\d)[^\s)\]};|&]{6,}|"
+     r"[A-Za-z][A-Za-z0-9!@#$%^&*_+.-]{7,})"),
     (("convertto-securestring",),
      r"(?i)\bconvertto-securestring\s++"
      r"(?:-string\s++)?(?P<val>'[^'\n]{3,}'|\"[^\"\n]{3,}\")"),
@@ -3390,7 +3573,13 @@ _ASSIGN_LABELS = (
     "apikey", "privatekey", "accesskey", "clientsecret",
     "authkey", "signingkey", "encryptionkey",
     "securityanswer", "secretanswer", "sshkey", "gpgkey",
-    "pgpkey")
+    "pgpkey",
+    # Wi-Fi / key-material names (prod11-d): psk,
+    # keyMaterial, preSharedKey and sharedKey state the
+    # credential exactly like passphrase; SSHPASS is the
+    # sshpass env spelling with no separator to judge.
+    "psk", "keymaterial", "presharedkey", "sharedkey",
+    "sshpass")
 _ASSIGN_TAILS = {
     "", "value", "hash", "key", "keys", "code", "codes", "id",
     "header", "s", "tokens", "passwords", "secrets",
@@ -3420,6 +3609,13 @@ def _compound_secret_key_raw(key: str) -> bool:
         return False
     if any(_CODE_SEGMENT_RE.fullmatch(seg)
            for seg in segments):
+        return True
+    # A trailing auth/pass/psk segment names the
+    # credential (FOO_AUTH, REDISCLI_AUTH, WIFI_PSK,
+    # prod11-d); metadata tails above already returned,
+    # and a bare author/oauth segment is not this shape.
+    if len(segments) > 1 and segments[-1] in (
+            "auth", "pass", "psk"):
         return True
     compact = "".join(segments)
     if compact in ("auth", "bearer", "jwt", "signature", "sig"):
@@ -4128,8 +4324,9 @@ def _contains_secret_raw(text: Any, _depth: int = 0) -> bool:
     # Every label occurrence: a benign first mention ("password
     # manager, password is X") must not mask a later real value.
     if _any_literal(low, _LABEL_GATE):
+        _benign_cache = {}
         for m in _SECRET_VALUE.finditer(s):
-            if not _match_is_benign(m):
+            if not _match_is_benign(m, _benign_cache):
                 return True
     if any(_bare_gate_open(
             _BARE_GATES[i] if i < len(_BARE_GATES) else None,
@@ -4995,10 +5192,12 @@ def _redact_raw(text: Any, *,
     s = _mask_spans(s, _assignment_spans(s))
     s = _mask_spans(s, _reverse_code_spans(s))
     s = _mask_spans(s, _near_cred_spans(s))
+    _benign_cache = {}
+
     def _sub(m: re.Match) -> str:
         whole = m.group(0)
         val = m.group("val")
-        if _match_is_benign(m):
+        if _match_is_benign(m, _benign_cache):
             return whole
         return whole[:len(whole) - len(val)] + "[redacted]"
     if _any_literal(low, _LABEL_GATE):
@@ -5272,7 +5471,10 @@ _SECRET_KEYS = {
     "duress_word", "challenge_word", "watchword",
     "countersign", "safeword", "secret_phrase",
     "locker_combination", "safe_combination",
-    "vault_combination", "door_combination"}
+    "vault_combination", "door_combination",
+    # prod11-d key-material / env spellings.
+    "psk", "sshpass", "key_material", "pre_shared_key",
+    "shared_key", "rediscli_auth"}
 _SECRET_KEY_SUFFIXES = ("_password", "_secret", "_token", "_api_key",
                         "_private_key", "_passcode", "_signature",
                         "_pwd", "_key_base", "_pin", "_cookie",
@@ -5353,7 +5555,9 @@ _SECRET_KEY_SUFFIXES = ("_password", "_secret", "_token", "_api_key",
                         "_locker_combination",
                         "_safe_combination",
                         "_vault_combination",
-                        "_door_combination")
+                        "_door_combination",
+                        "_auth", "_pass", "_psk",
+                        "_key_material", "_shared_key")
 
 
 # --- shared secret-key judgement for the other lanes ---------

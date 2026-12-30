@@ -164,26 +164,43 @@ def test_slow_preview_synth_never_blocks_first_command(tmp_path):
     tts = FakeTTS(delay=1.5)
     panel = make_panel(tmp_path, tts,
                        lambda audio: played.append(len(audio)) or True)
-    with client_for(panel) as c:  # warm lazy lanes first
-        assert c.post("/api/panel/command",
-                      json={"text": "hello jarvis"}).status_code == 200
     out = []
 
     def preview():
         with client_for(panel) as c:
             out.append(c.post("/api/panel/voice/preview", json={}))
 
-    thread = threading.Thread(target=preview)
-    thread.start()
-    assert tts.entered.wait(5)
-    started = time.monotonic()
-    with client_for(panel) as c:
+    # One long-lived client for the command lane, as in
+    # production: the timed span is the request itself.
+    # Timing a fresh TestClient/app construction measured
+    # harness startup (~0.13s idle, >1s under 8-shard load)
+    # and failed suite47 at 1.047s with no serialisation
+    # present (during-synth == baseline; reused-client
+    # request is ~0.01s idle, <0.1s under CPU load).  The
+    # 1.0s budget is unchanged; the alive/not-played and
+    # relative-to-synth assertions below are the direct
+    # non-blocking evidence a loaded clock cannot fake.
+    with client_for(panel) as c:  # warm lazy lanes first
+        assert c.post("/api/panel/command",
+                      json={"text": "hello jarvis"}).status_code == 200
+        thread = threading.Thread(target=preview)
+        thread.start()
+        assert tts.entered.wait(5)
+        started = time.monotonic()
         r = c.post("/api/panel/command",
                    json={"text": "shubh sandhya jarvis"})
-    elapsed = time.monotonic() - started
+        elapsed = time.monotonic() - started
+        # Returned while synthesis is still running and
+        # nothing has played: the command did not wait for
+        # the preview lane, whatever the machine load.
+        assert thread.is_alive()
+        assert played == []
     assert r.status_code == 200, r.text
     assert "Shubh sandhya" in r.json()["answer"]
     assert elapsed < 1.0, f"first command blocked {elapsed:.2f}s"
+    assert elapsed < tts.delay / 2, (
+        f"first command took {elapsed:.2f}s of a "
+        f"{tts.delay:.1f}s synth; serialised on preview")
     thread.join(10)
     assert out[0].status_code == 200
     assert wait_played(played) == [16000]

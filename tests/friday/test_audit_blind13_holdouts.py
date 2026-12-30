@@ -300,13 +300,13 @@ _LEGIT_REMAINDER = {
     ('friday/hardening/core.py', 'Exception', True, False): 2,
     ('friday/hardening/core.py', 'OSError', False, True): 3,
     ('friday/hardening/import_health.py', 'Exception', True, False): 1,
-    ('friday/human/desktop_awareness.py', 'Exception', True, False): 5,  # prod8-a cleanup-ledger refresh/quarantine
+    ('friday/human/desktop_awareness.py', 'Exception', True, False): 4,  # prod11-a quarantine copy centralised
     ('friday/human/desktop_routines.py', 'Exception', True, False): 6,
     ('friday/human/executor.py', 'Exception', True, False): 2,
     ('friday/human/file_mutation.py', 'OSError', False, True): 2,
     ('friday/human/lanes.py', 'Exception', True, False): 3,
     ('friday/human/perception.py', 'Exception', True, False): 2,
-    ('friday/human/unknown_ui.py', 'Exception', True, False): 2,  # prod8-a refresh/quarantine typed last_load_error
+    ('friday/human/unknown_ui.py', 'Exception', True, False): 1,  # prod11-a quarantine copy centralised
     ('friday/human/vision_loop.py', 'Exception', True, False): 1,
     ('friday/human/vision_loop.py', 'FileNotFoundError', False, True): 1,
     ('friday/kernel/execution.py', 'Exception', True, False): 6,
@@ -324,7 +324,7 @@ _LEGIT_REMAINDER = {
     ('friday/memory/interfaces.py', 'Exception', True, True): 1,
     ('friday/memory/preference_memory.py', 'Exception', True, False): 1,
     ('friday/memory/retrieval_router.py', 'Exception', True, False): 1,
-    ('friday/memory/stores.py', 'Exception', True, False): 4,
+    ('friday/memory/stores.py', 'Exception', True, False): 3,  # prod11-a quarantine copy centralised
     ('friday/memory_brain/core.py', 'Exception', True, False): 1,
     ('friday/memory_brain/core.py', 'Exception', True, True): 2,
     ('friday/memory_brain/core.py', 'OSError', False, True): 1,

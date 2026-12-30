@@ -584,6 +584,9 @@ _FORBIDDEN_SHIPPED_NAMES = {
     ".htpasswd", ".git-credentials", ".gitconfig",
     "htpasswd",
     "bookmarks", "top sites", "shortcuts", "favicons",
+    # prod11-d credential-store canonical names.
+    "kubeconfig", ".vault-token", ".terraformrc",
+    "authorized_keys",
     "current session", "current tabs", "last session",
     "last tabs", "secrets", "credentials", "token",
     "tokens", "auth", "session", "password", "passwords",
@@ -614,6 +617,9 @@ _FORBIDDEN_SHIPPED_SUFFIXES = (
     ".db3", ".sdb", ".mdb", ".accdb", ".ldb", ".sst",
     ".wal", ".shm", ".pcap", ".pcapng", ".dmp", ".mdmp",
     ".hprof", ".heapdump", ".etl", ".evtx", ".har",
+    # Terraform state carries secrets in plain JSON
+    # (prod11-d), under .tfstate and its .backup twin.
+    ".tfstate", ".tfstate.backup",
 )
 _FORBIDDEN_SHIPPED_TOP_DIRS = {"memory", "kernel-memory",
                                "profiles", "daemon",
@@ -715,6 +721,11 @@ def _forbidden_shipped(rel_parts) -> bool:
                       name.rsplit(":", 1)[-1]}:
         if candidate == ".env" \
                 or candidate.startswith(".env.") \
+                or candidate.startswith((
+                    ".envrc.", "credentials.",
+                    "service-account", "service_account",
+                    "firebase-adminsdk", "secret.",
+                    "secrets.")) \
                 or candidate in _FORBIDDEN_SHIPPED_NAMES \
                 or candidate.startswith((
                     "id_rsa", "id_ed25519",
@@ -1023,6 +1034,39 @@ def _prose_has_secret(raw: bytes) -> bool:
     return False
 
 
+# Media/document containers whose metadata text is not a
+# code label table (prod11-d): a PNG tEXt chunk, JPEG
+# comment, PDF title or ID3 frame stating a password
+# shipped under the binary-magic exemption, which exists
+# for exe/dll label data.  Printable runs from the head
+# and tail (where metadata lives) get the prose scan;
+# pixel/sample data carries no label+value frame.
+_MEDIA_METADATA_SUFFIXES = (
+    ".png", ".jpg", ".jpeg", ".gif", ".bmp", ".ico",
+    ".pdf", ".mp3", ".wav", ".ogg", ".webm", ".mp4",
+    ".mov", ".icns")
+
+
+def _media_metadata_has_secret(raw: bytes) -> bool:
+    chunks = [raw[:262144]]
+    if len(raw) > 262144:
+        chunks.append(raw[-262144:])
+    runs = []
+    for chunk in chunks:
+        runs.extend(
+            run.decode("utf-8", errors="ignore")
+            for run in re.findall(rb"[\x20-\x7e]{8,}", chunk))
+        # UTF-16LE metadata (EXIF XP fields, ID3v2).
+        runs.extend(
+            run.decode("utf-16-le", errors="ignore")
+            for run in re.findall(
+                rb"(?:[\x20-\x7e]\x00){8,}", chunk))
+    if not runs:
+        return False
+    return _prose_has_secret(
+        "\n".join(runs).encode("utf-8", errors="ignore"))
+
+
 def _entry_has_secret(name: str, raw: bytes,
                       depth: int) -> bool:
     """One archive entry judged like a shipped file."""
@@ -1031,6 +1075,13 @@ def _entry_has_secret(name: str, raw: bytes,
     if not parts:
         return False
     if _forbidden_shipped(parts):
+        return True
+    # The entry name itself is shipped payload text
+    # (prod11-d): "password=<value>.txt" inside a zip/tar
+    # (or a gzip header name) leaked while its content
+    # scanned clean.
+    if _prose_has_secret(name.encode(
+            "utf-8", errors="ignore")):
         return True
     if _BARE_KEY_SHAPE.search(
             raw.decode("latin-1", errors="ignore")):
@@ -1061,6 +1112,9 @@ def _entry_has_secret(name: str, raw: bytes,
             and any(_looks_textual(text)
                     for text in _decoded_texts(raw)):
         return _prose_has_secret(raw)
+    if suffix in _MEDIA_METADATA_SUFFIXES \
+            and _binary_magic_ok(suffix, raw):
+        return _media_metadata_has_secret(raw)
     return False
 
 
@@ -1117,6 +1171,32 @@ def _archive_bytes_has_secret(raw: bytes, name: str,
                 # by that name, not the outer one
                 # (prod9-d).
                 header_name = getattr(fh, "name", None)
+            # GzipFile.name does not carry the header
+            # FNAME on read (prod11-d): parse the header
+            # fields directly, FNAME and FCOMMENT both
+            # ship as payload text.
+            _gz_texts = []
+            if raw[:3] == b"\x1f\x8b\x08" and len(raw) > 10:
+                _flg = raw[3]
+                _pos = 10
+                if _flg & 0x04 and _pos + 2 <= len(raw):
+                    _xlen = int.from_bytes(
+                        raw[_pos:_pos + 2], "little")
+                    _pos += 2 + _xlen
+                for _bit in (0x08, 0x10):
+                    if _flg & _bit:
+                        _end = raw.find(b"\x00", _pos)
+                        if _end < 0:
+                            break
+                        _gz_texts.append(raw[_pos:_end].decode(
+                            "utf-8", errors="ignore"))
+                        _pos = _end + 1
+            if _gz_texts and _prose_has_secret(
+                    "\n".join(_gz_texts).encode(
+                        "utf-8", errors="ignore")):
+                return True
+            if _gz_texts and _gz_texts[0].strip():
+                header_name = _gz_texts[0]
             if len(entry) > _ARCHIVE_MAX_TOTAL_BYTES:
                 return True
             inner = lowered.rsplit(".", 1)[0] \
@@ -1249,6 +1329,9 @@ def _content_has_secret(path: Path) -> bool:
     """
     suffix = Path(path.name.strip().rstrip(
         ".")).suffix.lower()
+    if _prose_has_secret(path.name.encode(
+            "utf-8", errors="ignore")):
+        return True
     if _is_archive_name(path.name) \
             or _path_archive_magic(path) \
             or _is_zip_payload(path):
@@ -1269,6 +1352,14 @@ def _content_has_secret(path: Path) -> bool:
                         (b"\xff\xfe", b"\xfe\xff",
                          b"\x00\x00\xfe\xff")):
                     return True
+                if suffix in _MEDIA_METADATA_SUFFIXES \
+                        and _binary_magic_ok(suffix, head):
+                    with path.open("rb") as fh:
+                        _head = fh.read(262144)
+                        fh.seek(max(0, size - 262144))
+                        _tail = fh.read(262144)
+                    return _media_metadata_has_secret(
+                        _head + _tail)
                 # Oversized text-like payload is unprovable
                 # past the scan bound, like an oversized
                 # .txt (prod7-d).
@@ -1298,6 +1389,9 @@ def _content_has_secret(path: Path) -> bool:
                 and any(_looks_textual(text)
                         for text in _decoded_texts(raw)):
             return _prose_has_secret(raw)
+        if suffix in _MEDIA_METADATA_SUFFIXES \
+                and _binary_magic_ok(suffix, raw):
+            return _media_metadata_has_secret(raw)
         return False
     if _bare_key_in_bytes(path):
         return True
