@@ -99,9 +99,15 @@ _BYPASS_ADDED_RE = re.compile(
 # Closing @@ optional: live qwen4 diff (2026-12-28 rerun)
 # omitted it and a correct fix was refused on header shape
 # alone. Counts/context/new-start stay exact, so tolerance
-# here cannot smuggle a fuzzier patch.
+# here cannot smuggle a fuzzier patch. The whole new side
+# is likewise redundant metadata (live prod9-c: lightning
+# emitted "@@ -1,4 @@" twice, retry included, for a correct
+# guard fix): old start plus exact context/deleted lines
+# already place the hunk, and the new start is derived
+# from output position, so a missing +start cannot move
+# the patch. A present +start must still agree exactly.
 _HUNK_RE = re.compile(
-    r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))?"
+    r"^@@ -(\d+)(?:,(\d+))?(?: \+(\d+)(?:,(\d+))?)?"
     r"(?: @@(?: .*)?)?$")
 
 _SYSTEM_PROMPT = (
@@ -321,7 +327,8 @@ def _apply_diff(contents: Dict[str, str], diff: str):
     offsets). No creation, deletion, rename, mode change or
     binary marker exists in this grammar, so none can occur.
     """
-    lines = diff.replace("\r\n", "\n").split("\n")
+    lines = diff.replace("\r\n", "\n").replace(
+        "\r", "\n").split("\n")
     if lines and lines[-1] == "":
         lines.pop()
     result: Dict[str, str] = {}
@@ -354,9 +361,21 @@ def _apply_diff(contents: Dict[str, str], diff: str):
         if rel in result:
             return None, f"diff patches {rel} twice"
         original = contents[rel]
-        newline = "\r\n" if "\r\n" in original else "\n"
+        # Preserve the original's dominant newline style
+        # generally (run52): a CRLF file stays CRLF, an
+        # LF file stays LF, a CR-only file stays CR, and
+        # one stray CRLF in an LF file does not flip the
+        # whole proposal to CRLF (or vice versa).
+        _crlf = original.count("\r\n")
+        _lf = original.count("\n") - _crlf
+        _cr = original.count("\r") - _crlf
+        newline = max(
+            (("\r\n", _crlf), ("\n", _lf), ("\r", _cr)),
+            key=lambda item: item[1])[0] \
+            if (_crlf or _lf or _cr) else "\n"
         trailing = original.endswith(("\n", "\r"))
-        src = original.replace("\r\n", "\n").split("\n")
+        src = original.replace("\r\n", "\n").replace(
+            "\r", "\n").split("\n")
         if trailing and src and src[-1] == "":
             src.pop()
         out: List[str] = []
@@ -370,7 +389,10 @@ def _apply_diff(contents: Dict[str, str], diff: str):
             if hunks > MAX_HUNKS_PER_FILE:
                 return None, f"too many hunks for {rel}"
             old_start = int(match.group(1))
-            new_start = int(match.group(3))
+            # Missing +start (prod9-c shape) derives from
+            # output position below; present must agree.
+            new_start = int(match.group(3)) \
+                if match.group(3) is not None else None
             i += 1
             # Header counts are redundant metadata and live
             # models miscount them systematically (+1 twice
@@ -424,7 +446,8 @@ def _apply_diff(contents: Dict[str, str], diff: str):
             # is; a lying header is a malformed diff, not fuzz.
             expected_new = len(out) + (start - pos) + \
                 (1 if seen_new else 0)
-            if new_start != expected_new:
+            if new_start is not None \
+                    and new_start != expected_new:
                 return None, f"hunk new-start mismatch in {rel}"
             out.extend(src[pos:start])
             pos = start

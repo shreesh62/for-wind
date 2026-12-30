@@ -1413,8 +1413,13 @@ def unexpected_screen(text, *, title="", goal="",
             "how", "what", "why", "when", "where", "who",
             "can", "could", "should", "do", "does", "is",
             "are", "will", "would"}
+        # Amounts inside the question (prod9-b): "Transfer
+        # \u20b9500 to Rahul?" / "Delete 5 files?" -- a
+        # letters-only clause captured only the tail after
+        # the amount and typed behind the modal.
         for _clause in _re_core.findall(
-                r"([a-z][a-z' ]{0,80}?)\?", hay):
+                r"([a-z][a-z0-9\u20b9$\u20ac\u00a3.,' ]{0,80}?)"
+                r"\?", hay):
             _words = _clause.split()
             if _interrogative & set(_words):
                 continue
@@ -1435,7 +1440,18 @@ def unexpected_screen(text, *, title="", goal="",
                 # "भुगतान करना है?", "अटी मान्य करायच्या
                 # का?", "शर्तें स्वीकार करनी हैं?").
                 r"निश्चित\s+कर|भुगतान\s+कर|मान्य\s+कर|"
-                r"स्वीकार\s+कर)[^?\n]{0,40}\?", hay):
+                r"स्वीकार\s+कर|"
+                # prod9-b: book/transfer/block/report/
+                # close/submit questions and Hindi send
+                # ("तिकीट बुक करायचे का?", "पैसे भेजने
+                # हैं?") typed behind them; romanised
+                # Hinglish/Marathi forms are the same modal.
+                r"बुक\s+कर|ट्रांसफर\s+कर|ब्लॉक\s+कर|"
+                r"रिपोर्ट\s+कर|बंद\s+कर|जमा\s+कर|भेजने|"
+                r"bhejne|pathvaych\w*|"
+                r"(?:book|delete|block|transfer|report|"
+                r"band|submit)\s+karaych\w*)"
+                r"[^?\n]{0,40}\?", hay):
             return "confirmation_dialog"
     # Privacy banner without the word cookie ("We value
     # your privacy" + Accept/Reject) is the same consent

@@ -319,6 +319,28 @@ _POLLUTED_TEXT_RE = re.compile(
     r"chhodo|jaane\s+do|sodun\s+de|visar\w*|"
     r"badal\s+ke|badlun|बदला|replace\s+that)\s+"
     r"(?:type|open|click|search|write|kholo|ughad)\b|"
+    # Next correction forms (prod9-b): "hello I meant/galti/
+    # chuklo/undo that/ruk ja/naka/dobara/parat/punha type
+    # bye" typed the superseded reading plus the marker.
+    # Marker must precede a repeated imperative; trailing
+    # dictation ("type galti ho gayi") carries no verb after
+    # the marker and stays.
+    r"\b(?:i\s+meant|undo\s+(?:that|it)|"
+    r"ruk\w*(?:\s+ja\w*)?|naka|"
+    r"(?:dobara|dubara|parat|punha)(?:\s+(?:se|ekda))?|"
+    r"phir\s+se|"
+    r"(?:galti|chuk\w*)(?:\s+(?:se|ho\s+gayi|ho\s+gaya|"
+    r"zali|zala|jhali|jhala))?)\s+"
+    r"(?:type|open|click|search|write|kholo|ughad)\b|"
+    # Alternative imperatives (prod9-b): "open chrome or
+    # search cats" decomposed into both branches and acted
+    # on a guess. A search query naming alternatives
+    # ("search chrome or firefox") has no second imperative
+    # and stays a query.
+    r"\b(?:open|search|click|send|delete|play|pause|"
+    r"kholo|ughad)\b[^,;]{0,40}?\b(?:or|ya|kinva|athwa)"
+    r"\s+(?:open|search|click|send|delete|play|pause|"
+    r"kholo|ughad)\b|"
     r",\s*(?:nope|nah|na|matlab|arre|arey|ruko|thamba)\b|"
     r"\bi\s+mean\b|"
     r"\b(?:ruko|thamba)\s+\w+\s+"
@@ -639,8 +661,12 @@ _CONTENTLESS = _PLACEHOLDER | frozenset((
 # only: "type my name is shreesh" is dictation and stays,
 # quoted dictation is exempt at the call sites.
 _IDENTITY_CONTENT_RE = re.compile(
-    r"^(?:my|his|her|your|mera|meri|mere|majha|majhi|"
-    r"majhe|tyacha|ticha|the)\s+(?:name|naam|nav|address|"
+    # Possessive ring completed (prod9-b): "type their
+    # message/its reply/uska jawab" typed the reference.
+    r"^(?:my|his|her|your|their|its|our|mera|meri|mere|"
+    r"majha|majhi|majhe|tyacha|ticha|uska|uski|uske|iska|"
+    r"iski|iske|unka|unki|unke|apna|apni|apne|hamara|"
+    r"hamari|hamare|the)\s+(?:name|naam|nav|address|"
     r"pata|email|phone(?:\s+number)?|number|password|"
     # Identity nouns (prod7-b): "type my username" /
     # "mera username type karo" / "type the code" typed
@@ -738,6 +764,19 @@ def _polluted_step_reason(goal: str, steps,
     # the plan itself, or the type lands wherever focus is.
     goal_text = re.sub(r"\s+", " ",
                        str(goal or "").strip().lower())
+    if not quoted_texts and re.search(
+            r"\b(?:open|search|click|send|delete|play|"
+            r"pause|kholo|ughad)\b[^,;]{0,40}?"
+            r"\b(?:or|ya|kinva|athwa)\s+"
+            r"(?:open|search|click|send|delete|play|"
+            r"pause|kholo|ughad)\b", goal_text):
+        # Alternative imperatives at goal level (prod9-b):
+        # the grammar decomposed "open chrome or search
+        # cats" into both branches; the choice is the
+        # user's, never a guess. Query alternatives carry
+        # no second imperative and stay.
+        return ("alternative imperatives name a choice; "
+                "not acting on a guess")
     for pattern in (_LOCATIVE_WRITE_RES if locative
                     and not quoted_texts else ()):
         match = pattern.match(goal_text)
@@ -930,9 +969,11 @@ def _polluted_step_reason(goal: str, steps,
                 "account", "app", "application", "page",
                 "website", "file", "folder", "document",
                 "photo", "video") and re.search(
-                r"\b(?:my|your|our|their|his|her|mera|"
+                r"\b(?:my|your|our|their|his|her|its|mera|"
                 r"meri|mere|majha|majhi|majhe|tumhara|"
-                r"aapka)\s+" + re.escape(target) + r"\b",
+                r"aapka|uska|uski|uske|iska|iski|iske|unka|"
+                r"unki|unke|apna|apni|apne|hamara|hamari|"
+                r"hamare)\s+" + re.escape(target) + r"\b",
                 goal_text):
             # Possessive generic surface (prod8-b): "open
             # my account" / "mera account kholo" opened a
@@ -961,9 +1002,13 @@ def _polluted_step_reason(goal: str, steps,
                 # file manager") is not this shape.
                 or re.fullmatch(
                     r"(?:my|mera|meri|mere|majha|majhi|"
-                    r"majhe|tyacha|ticha|his|her|your)\s+"
+                    r"majhe|tyacha|ticha|his|her|your|their|"
+                    r"its|our|uska|uski|uske|iska|iski|iske|"
+                    r"unka|unki|unke|apna|apni|apne|hamara|"
+                    r"hamari|hamare)\s+"
                     r"(?:file|folder|document|page|app|"
-                    r"application|website|photo|video)",
+                    r"application|website|photo|video|"
+                    r"account)",
                     target)
                 # Bare possessive target (prod8-b): the
                 # grammar strips the generic noun, so
@@ -975,10 +1020,30 @@ def _polluted_step_reason(goal: str, steps,
                 # chrome") keeps its name as target.
                 or target in (
                     "my", "your", "our", "their", "his",
-                    "her", "mera", "meri", "mere", "majha",
-                    "majhi", "majhe", "tumhara", "tumhari",
-                    "aapka", "aapki", "tumcha", "tumchi",
-                    "tyacha", "ticha")):
+                    "her", "its", "mera", "meri", "mere",
+                    "majha", "majhi", "majhe", "tumhara",
+                    "tumhari", "aapka", "aapki", "tumcha",
+                    "tumchi", "tyacha", "ticha",
+                    # Rest of the possessive ring (prod9-b):
+                    # "uski/apna/unka/iski/hamara app kholo"
+                    # opened an app named by the possessive.
+                    "uska", "uski", "uske", "iska", "iski",
+                    "iske", "unka", "unki", "unke", "apna",
+                    "apni", "apne", "hamara", "hamari",
+                    "hamare")
+                # Alternative open target (prod9-b): "open
+                # chrome or/ya/kinva firefox" opened an app
+                # literally named that; which one is the
+                # user's choice, not a guess. Search URLs
+                # (query alternatives) are exempt above by
+                # the http guard on the function-word arm;
+                # guard here too.
+                or (action == "open"
+                    and not target.startswith(
+                        ("http://", "https://"))
+                    and re.search(
+                        r"\w+\s+(?:or|ya|kinva|athwa|किंवा)"
+                        r"\s+\w+", target))):
             return (f"ambiguous {action} target {target!r} "
                     "has no identity; not acting on a guess")
         if action == "open" and target.startswith(
@@ -2382,7 +2447,31 @@ class GoalPlanner:
             "already names the destination: write_file "
             "target is that filename, no folder clarification "
             "is needed, so never decline for a missing folder "
-            "or starting point in that shape. "
+            "or starting point in that shape. The named "
+            "browser is a hard constraint: the first open "
+            "step target must be exactly that browser's "
+            "single-token id (brave, chrome, edge or "
+            "firefox), never a different browser, "
+            "and a bare search URL is not a substitute for "
+            "opening it first. Return the complete step "
+            "list in one reply (open, type the search, key "
+            "enter, read, write_file, as the goal needs); "
+            "never return only the first step. A save-file "
+            "goal must end "
+            "with a write_file step whose target is that "
+            "filename and whose text is a short label (at "
+            "most 40 characters) naming what will be "
+            "saved, never invented findings from a search "
+            "that has not happened yet; typing into "
+            "notepad or a save-as dialog does not count, "
+            "and a plan without that write_file step is "
+            "incomplete, so always include it. Never "
+            "mention a prohibition (message, email, pay, "
+            "buy, delete) in any step text or expect: a "
+            "prohibition is obeyed by omitting that action, "
+            "not by writing about it. A key step target is "
+            "the chord itself (for example enter) with "
+            "empty text. "
             "Never include passwords or secrets in steps. "
             "Never invent a URL or domain: if the exact official "
             "site is not known from the goal, memory, or screen, "
@@ -2446,7 +2535,8 @@ class GoalPlanner:
             "claims in a step are refused; "
             "key targets are chords like ctrl+s or enter; open "
             "targets are URLs, single-token app ids (calc, "
-            "mspaint, explorer, notepad, spotify, brave) or local "
+            "mspaint, explorer, notepad, spotify, brave, "
+            "chrome, edge, firefox) or local "
             "document paths, never multi-word app names.")
 
     @staticmethod

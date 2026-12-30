@@ -501,8 +501,25 @@ def ssrf_refusal(target: str) -> Optional[str]:
     import ipaddress
     if not isinstance(target, str):
         return "empty open target"
+    # Chrome's URL parser strips ASCII tab/newline anywhere
+    # and leading/trailing C0 controls, and treats a
+    # scheme-relative //host (or its backslash spellings)
+    # as a URL on the current scheme (prod9-d): judge the
+    # spelling Chrome would navigate to, not the raw one,
+    # so "ht\ttp://127.0.0.1" and "//127.0.0.1" cannot
+    # read as a non-URL app name here.  A plain app name
+    # still carries no scheme/host and returns None below.
+    cleaned = target.strip(
+        " \t\r\n\x00\x01\x02\x03\x04\x05\x06\x07"
+        "\x08\x0b\x0c\x0e\x0f\x10\x11\x12\x13\x14"
+        "\x15\x16\x17\x18\x19\x1a\x1b\x1c\x1d\x1e"
+        "\x1f")
+    cleaned = cleaned.replace("\t", "").replace(
+        "\r", "").replace("\n", "")
+    if cleaned.startswith(("//", "\\\\", "/\\", "\\/")):
+        cleaned = "https://" + cleaned[2:].lstrip("/\\")
     try:
-        parsed = urlparse(target.strip())
+        parsed = urlparse(cleaned)
     except ValueError:
         # Malformed bracketed host ("http://[notanip]/"):
         # urlparse raises instead of yielding a host; the

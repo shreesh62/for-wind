@@ -234,7 +234,7 @@ def test_warmup_is_pure_and_one_shot():
         summary = warmup.warm_deterministic_lanes(
             sleep=lambda _s: None)
         assert summary["failed"] == []
-        # 30 parse + 4 fastpath + 11 planner + 14 operator
+        # 31 parse + 4 fastpath + 11 planner + 14 operator
         # + 4 desktop-match + 3 executor-gate + 3 memory-keys
         # + 3 secret-scan.  Was 36 before gaps-speed added
         # file/email/timer/media parse+planner shapes and the
@@ -245,8 +245,14 @@ def test_warmup_is_pure_and_one_shot():
         # the semantic-arithmetic/span-gate derivation inline
         # (suite35 cluster B: pin updated, not weakened --
         # the shape is asserted present in prod2-d holdouts).
+        # prod8-d (91429d82) added 1 long dates-paste parse
+        # shape ("12/12/2026 " * 55) pre-paying the
+        # arithmetic/span gates for operator-adjacent digits;
+        # suite45 lane A updated this exact pin 72 -> 73, it
+        # was not relaxed (shape asserted exactly once in
+        # test_suite45_fix_a_holdouts).
         # Exact pin kept so a silently dropped lane fails here.
-        assert summary["warmed"] == 72
+        assert summary["warmed"] == 73
         assert warmup.start_warmup_once() is True
         assert warmup.start_warmup_once() is False
         deadline = time.time() + 30

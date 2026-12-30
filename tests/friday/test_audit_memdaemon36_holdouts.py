@@ -390,7 +390,10 @@ def test_lock_held_false_after_external_close(tmp_path):
     lock.acquire()
     lock._fh.close()
     assert lock.held is False
-    lock._fh = None
+    # Release still cleans up the guard (and our record)
+    # instead of leaking the flock.
+    assert lock.release() is True
+    assert lock.held is False
 
 
 # ----------------------------------------------------------- cloudqueue

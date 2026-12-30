@@ -51,9 +51,23 @@ _REPLACE_TIMEOUT_S = 2.0
 _STRIPES = tuple(threading.Lock() for _ in range(64))
 
 
+def _canonical_key(path) -> str:
+    """Identity key for one state file across path aliases.
+
+    abspath alone keyed the in-process registries by
+    spelling: the same profile reached through a symlinked
+    directory (or a Windows junction / 8.3 name) got a
+    second registry slot for the same sidecar inode, so a
+    nested acquisition through the alias missed the
+    reentrancy check, flocked against its own process's
+    open file description, and timed out claiming another
+    process held the lock (prod9-a). realpath resolves the
+    alias to the one file both spellings name."""
+    return os.path.normcase(os.path.realpath(str(path)))
+
+
 def _stripe_for(path: Path) -> threading.Lock:
-    key = os.path.normcase(os.path.abspath(str(path)))
-    return _STRIPES[hash(key) % len(_STRIPES)]
+    return _STRIPES[hash(_canonical_key(path)) % len(_STRIPES)]
 
 
 def _is_sharing_violation(exc: BaseException) -> bool:
@@ -377,8 +391,7 @@ def close_cached_locks(prefix=None) -> int:
     """
     scope = None
     if prefix is not None:
-        scope = os.path.normcase(
-            os.path.abspath(str(prefix)))
+        scope = _canonical_key(prefix)
         if not scope.endswith(os.sep):
             scope += os.sep
     with _IPC_LOCKS_GUARD:
@@ -411,8 +424,7 @@ class interprocess_lock:
         from friday.polling import bounded_seconds
         self._timeout = bounded_seconds(
             timeout_s, default=30.0, maximum=120.0)
-        self._key = os.path.normcase(
-            os.path.abspath(str(self._path)))
+        self._key = _canonical_key(self._path)
         self._fd: Optional[int] = None
         self._nested = False
         self._cached = False
@@ -585,3 +597,62 @@ class interprocess_lock:
             if not self._cached:
                 os.close(fd)
         return False
+
+
+# -- hash-chain head anchor ------------------------------------------
+# A hash chain alone cannot detect truncation: any valid
+# prefix verifies, and the next append forks silently from
+# the truncated head (crash-truncated tail, stale-backup
+# restore, partial copy). The anchor sidecar records the
+# committed (count, head) after each append, under the same
+# interprocess lock as the append. It is written AFTER the
+# append fsync, so a crash can leave it one entry behind --
+# readers accept an anchor that names a prefix of the chain
+# -- but never ahead of or beside the chain: an anchor the
+# chain does not contain at its recorded count is
+# truncation/fork evidence and fails closed. Deleting both
+# files together is outside this threat model (no external
+# trust root); the anchor catches the realistic partial
+# loss/restore shapes.
+def chain_anchor_path(path) -> Path:
+    path = Path(path)
+    return path.with_name(path.name + ".head.json")
+
+
+def read_chain_anchor(path):
+    """(count, head) tuple, None when no anchor exists yet
+    (legacy chain), or False when an anchor exists but is
+    unreadable/corrupt/linked -- never read as "no anchor",
+    which would silently re-bless a truncated chain."""
+    anchor = chain_anchor_path(path)
+    if anchor.is_symlink():
+        return False
+    try:
+        raw = anchor.read_bytes()
+    except FileNotFoundError:
+        return None
+    except OSError:
+        return False
+    if len(raw) > 4096:
+        return False
+    try:
+        import json
+        data = json.loads(raw.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError):
+        return False
+    if not isinstance(data, dict):
+        return False
+    count, head = data.get("count"), data.get("head")
+    if isinstance(count, bool) or not isinstance(count, int) \
+            or count < 0 or not isinstance(head, str) \
+            or not head or len(head) > 128:
+        return False
+    return count, head
+
+
+def write_chain_anchor(path, count: int, head: str) -> None:
+    import json
+    write_text_atomic(
+        chain_anchor_path(path),
+        json.dumps({"count": int(count), "head": str(head)}),
+        mode=0o600)

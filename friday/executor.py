@@ -1646,8 +1646,37 @@ class GoalExecutor:
             # nothing was produced, so nothing is created.
             return ("File creation failed: no generated or "
                     "gathered content to save")
-        result = self._file_tool_for().create_file(
-            filename, content)
+        # Bounded transient retry (run52): on loaded
+        # Windows a just-claimed file can be briefly
+        # locked by AV/indexer/sync, so the writer fails
+        # with a sharing violation although nothing is
+        # wrong with the goal; the operator then reported
+        # the file requirement unmet. Retry only transient
+        # lock/vanish failures -- the tool's claim logic
+        # still refuses to overwrite anything that
+        # appeared meanwhile, and a needs-approval or
+        # confinement refusal is never retried.
+        result = None
+        for _attempt in range(3):
+            result = self._file_tool_for().create_file(
+                filename, content)
+            if getattr(result, "is_success", None) is True:
+                break
+            _err = getattr(result, "error", "")
+            _err = _err.lower() if isinstance(_err, str) \
+                else ""
+            if not any(marker in _err for marker in (
+                    "sharing violation",
+                    "being used by another process",
+                    "access is denied",
+                    "permission denied",
+                    "winerror 32", "winerror 33",
+                    "appeared during creation",
+                    "write did not produce the file")):
+                break
+            if _attempt < 2:
+                import time as _time
+                _time.sleep(0.05 * (_attempt + 1))
         from friday.planner._constraints import explicit_failure
         if getattr(result, "is_success", None) is True and \
                 not explicit_failure(result) and \
@@ -1850,14 +1879,32 @@ class GoalExecutor:
                         ".py", ".js", ".ts", ".java", ".c",
                         ".cpp", ".css", ".yaml", ".yml",
                         ".toml", ""):
-                try:
-                    with open(_real_path, encoding="utf-8",
-                              errors="strict", newline="") as _fh:
-                        _disk = _fh.read()
-                except (OSError, UnicodeDecodeError) as exc:
-                    return ("File creation failed: created "
-                            "file unreadable on read-back "
-                            f"({type(exc).__name__})")
+                _disk = None
+                for _read_attempt in range(6):
+                    try:
+                        with open(_real_path,
+                                  encoding="utf-8",
+                                  errors="strict",
+                                  newline="") as _fh:
+                            _disk = _fh.read()
+                        break
+                    except UnicodeDecodeError as exc:
+                        return ("File creation failed: "
+                                "created file unreadable "
+                                "on read-back "
+                                f"({type(exc).__name__})")
+                    except OSError as exc:
+                        # Sharing violation while AV/indexer
+                        # holds the just-written file: poll
+                        # bounded, like the size check.
+                        if _read_attempt >= 5:
+                            return ("File creation failed: "
+                                    "created file "
+                                    "unreadable on "
+                                    "read-back "
+                                    f"({type(exc).__name__})")
+                        import time as _time
+                        _time.sleep(0.05)
                 if not _same_text_modulo_newlines(_disk, content):
                     return ("File creation failed: created "
                             "file content differs on "

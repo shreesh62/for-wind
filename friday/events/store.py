@@ -303,12 +303,6 @@ class EventStore:
                 or at_logical_time < 0 or at_logical_time > 2 ** 62:
             raise ValueError("checkpoint logical_time is invalid")
         logical = at_logical_time
-        # Unique suffix: two checkpoints in the same millisecond
-        # at the same logical time overwrote each other.
-        checkpoint_path = self._path.with_suffix(
-            f".checkpoint.{logical}.{int(time.time() * 1000)}"
-            f".{uuid.uuid4().hex[:8]}.json"
-        )
         payload = {"logical_time": logical, "state": state}
         # Serialize strictly before writing; write atomically
         # so a crash never leaves a torn checkpoint that
@@ -319,8 +313,41 @@ class EventStore:
             # would create a checkpoint that can never restore.
             raise ValueError("checkpoint state too large")
         with self._lock:
-            from friday.atomic_io import write_text_atomic
-            write_text_atomic(checkpoint_path, text, mode=0o600)
+            from friday.atomic_io import (
+                interprocess_lock, write_text_atomic)
+            # The name's ordering stamp must be monotonic
+            # per store, not raw wall time (prod9-a): after
+            # a clock jump backwards, a newer checkpoint at
+            # the same logical time carried a smaller stamp
+            # and latest_checkpoint restored the older
+            # state. Stamp past every existing checkpoint
+            # under the interprocess lock so concurrent
+            # processes cannot mint the same ordering.
+            with interprocess_lock(self._path):
+                stamp = int(time.time() * 1000)
+                prefix = self._path.stem + ".checkpoint."
+                try:
+                    candidates = self._path.parent.iterdir()
+                except OSError:
+                    candidates = iter(())
+                for scanned, candidate in enumerate(candidates):
+                    if scanned > 100_000:
+                        break
+                    if not candidate.name.startswith(prefix):
+                        continue
+                    match = _CHECKPOINT_RE.search(
+                        candidate.name)
+                    if match and len(match.group(2)) <= 19:
+                        stamp = max(
+                            stamp, int(match.group(2)) + 1)
+                # Unique suffix: two checkpoints in the same
+                # millisecond at the same logical time
+                # overwrote each other.
+                checkpoint_path = self._path.with_suffix(
+                    f".checkpoint.{logical}.{stamp}"
+                    f".{uuid.uuid4().hex[:8]}.json")
+                write_text_atomic(
+                    checkpoint_path, text, mode=0o600)
         return str(checkpoint_path)
 
     def load_checkpoint(self, path: str) -> Tuple[Dict[str, Any], int]:

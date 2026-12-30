@@ -179,18 +179,65 @@ _CODE_LOADING_VARS = frozenset({
     # carries its password inline exactly like a token.
     "BEARER", "AUTH", "DATABASE_URL", "REDIS_URL",
     "MONGO_URI", "MONGODB_URI", "CONNECTION_STRING",
+    # Compiler/toolchain/interpreter substitution and
+    # TLS-verification switches (prod9-d): RUSTC/GOTOOLCHAIN
+    # name or fetch the code that runs, NODE_TLS_REJECT_
+    # UNAUTHORIZED / PYTHONHTTPSVERIFY turn off the child's
+    # certificate checks, and credential-file locators
+    # (web-identity token, vault password, private key,
+    # docker certs, composer auth) hand over the store
+    # exactly like the credential itself.  Search-path
+    # variables for code (CLASSPATH, GEM/BUNDLE/LUA/R
+    # library paths, Qt/GTK/GStreamer plugin paths) are
+    # loader variables under other runtimes' names;
+    # NODE_PATH/FONTCONFIG_* stay keepable because app/
+    # font lanes name them deliberately.
+    "RUSTC", "RUSTDOC", "CARGO_BUILD_RUSTC",
+    "CARGO_BUILD_RUSTDOC", "GOTOOLCHAIN", "GOWORK",
+    "GOENV", "BUNDLE_GEMFILE", "COMPOSER_AUTH",
+    "ANSIBLE_VAULT_PASSWORD_FILE",
+    "ANSIBLE_PRIVATE_KEY_FILE", "TF_CLI_CONFIG_FILE",
+    "UV_CONFIG_FILE", "PIP_TRUSTED_HOST",
+    "NODE_TLS_REJECT_UNAUTHORIZED", "PYTHONHTTPSVERIFY",
+    "DOCKER_CERT_PATH", "DOCKER_TLS_VERIFY",
+    "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI",
+    "AWS_CONTAINER_CREDENTIALS_FULL_URI",
+    "AWS_WEB_IDENTITY_TOKEN_FILE", "AWS_ACCESS_KEY_ID",
+    "CLASSPATH", "GEM_PATH", "BUNDLE_PATH", "LUA_PATH",
+    "LUA_CPATH", "TCLLIBPATH", "R_LIBS", "R_LIBS_USER",
+    "JULIA_DEPOT_PATH", "QT_PLUGIN_PATH",
+    "QML2_IMPORT_PATH", "GTK_PATH", "GIO_MODULE_DIR",
+    "GST_PLUGIN_PATH", "LIBPATH", "SHLIB_PATH",
+    "PERL_MM_OPT", "PERL_MB_OPT", "MODULEBUILDRC",
+    "CORECLR_ENABLE_PROFILING", "GIT_CONFIG",
+    "AMQP_URL", "CELERY_BROKER_URL",
 })
 
 
 def _code_loading_var(upper: str) -> bool:
-    return upper in _CODE_LOADING_VARS or upper.startswith(
+    if upper in _CODE_LOADING_VARS:
+        return True
+    # Bare secret names (prod9-d): API_KEY/SECRET_KEY/
+    # PRIVATE_KEY/ACCESS_KEY carry no prefix for the
+    # suffix families below to catch, and a mnemonic/
+    # recovery phrase is the wallet key spelled out.
+    if upper in ("API_KEY", "SECRET_KEY", "PRIVATE_KEY",
+                 "ACCESS_KEY", "CLIENT_SECRET",
+                 "MNEMONIC_PHRASE", "RECOVERY_PHRASE",
+                 "SEED_PHRASE"):
+        return True
+    return upper.startswith(
         ("LD_", "DYLD_", "_RLD", "LDR_",
          # GIT_CONFIG_KEY_n/VALUE_n inject arbitrary git
          # config (core.sshCommand, protocol.ext.allow)
          # into any git child (prod6-d).
          "GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_",
          # GIT_TRACE* writes child traces to a named file.
-         "GIT_TRACE")) or upper.endswith(
+         "GIT_TRACE",
+         # Profiler/startup-hook families (prod9-d):
+         # CORECLR_*/COMPlus_* select the profiler DLL a
+         # .NET child loads before its own code runs.
+         "CORECLR_", "COMPLUS_")) or upper.endswith(
         # Proxy family and secret-named variables
         # (prod7-d): extra_keep naming one must not hand a
         # helper the daemon's credentials or network path;
@@ -203,7 +250,17 @@ def _code_loading_var(upper: str) -> bool:
          # a session cookie or webhook URL is a bearer
          # credential, a wallet seed/mnemonic is the key.
          "_COOKIE", "_WEBHOOK", "_SEED", "_MNEMONIC",
-         "_SESSION", "_JWT", "_DSN"))
+         "_SESSION", "_JWT", "_DSN",
+         # Option/flag/argument families (prod9-d): any
+         # *_OPTS/*_OPTIONS/*_FLAGS/*_ARGS variable is
+         # parsed by its tool as command-line options
+         # (MAVEN_ARGS, RUSTFLAGS, CFLAGS, CATALINA_OPTS
+         # can each carry -javaagent/-toolexec/@file
+         # shapes), and a *_WEBHOOK_URL is the webhook
+         # credential with its scheme spelled out.
+         "_OPTS", "_OPTIONS", "_FLAGS", "FLAGS", "_ARGS",
+         "_WEBHOOK_URL", "_TOKEN_FILE", "_KEY_FILE",
+         "_PASSWORD_FILE", "_CREDENTIAL_FILE"))
 
 
 # Only real executable extensions may ride PATHEXT into a
@@ -517,6 +574,27 @@ def _expanded_path(path: str) -> str:
         expanded = None
     if isinstance(expanded, str) and expanded.strip() \
             and "\x00" not in expanded:
+        # An expansion that loses the root is not an
+        # expansion: GetLongPathNameW on a drive root, or a
+        # seam returning a drive-relative/relative spelling
+        # ("C:" for "C:\\"), names the drive's cwd, not
+        # the path judged -- listing there returned None
+        # for every real file under a short directory on
+        # Windows (run52). Root/drive must survive.
+        # Lexical drive parse: a Windows spelling judged
+        # on POSIX has no splitdrive drive there.
+        def _split_drive(_p):
+            if len(_p) >= 2 and _p[1] == ":" \
+                    and _p[0].isalpha():
+                return _p[:2], _p[2:]
+            return os.path.splitdrive(_p)
+        _drive, _rest = _split_drive(path)
+        _edrive, _erest = _split_drive(expanded)
+        if _drive and _edrive.casefold() != _drive.casefold():
+            return path
+        if _rest.startswith(("/", "\\")) and not \
+                _erest.startswith(("/", "\\")):
+            return path
         return expanded
     return path
 
@@ -541,6 +619,29 @@ def _canonical_short_case(path: str) -> str:
     return drive + "".join(parts)
 
 
+def _strip_device_prefix(path: str) -> str:
+    r"""Windows device-namespace spelling as its plain path.
+
+    \\?\C:\Repo and \\.\C:\Repo name the same
+    directory as C:\Repo (and \\?\UNC\srv\share is
+    \\srv\share), but compare unequal to it as strings
+    and realpath preserves the prefix, so a cwd shadow
+    spelled through the device namespace walked past the
+    which-hit fence (prod9-d).  Identity and canonical
+    return both judge the plain spelling.
+    """
+    if not isinstance(path, str):
+        return path
+    lowered = path.lower()
+    for prefix in ("\\\\?\\unc\\", "\\\\.\\unc\\"):
+        if lowered.startswith(prefix):
+            return "\\\\" + path[len(prefix):]
+    for prefix in ("\\\\?\\", "\\\\.\\"):
+        if path.startswith(prefix):
+            return path[len(prefix):]
+    return path
+
+
 def _path_key(path: str) -> str:
     """Comparison key for directory identity.
 
@@ -556,8 +657,16 @@ def _path_key(path: str) -> str:
     directory. POSIX paths stay case-sensitive.
     """
     if os.name == "nt" or _is_windows_spelling(path):
-        return _lexical_norm_path(_expanded_path(path)).replace(
+        plain = _strip_device_prefix(path)
+        key = _lexical_norm_path(
+            _expanded_path(plain)).replace(
             "\\", "/").rstrip("/").casefold() or "/"
+        # Windows strips trailing dots/spaces from each
+        # component: "Repo." and "Repo " are Repo, however
+        # the identity is spelled (prod9-d).
+        return "/".join(
+            part.rstrip(". ") or part
+            for part in key.split("/"))
     return os.path.normcase(path)
 
 
@@ -601,6 +710,15 @@ def _casefold_join(base: str, parts, _cache=None) -> Optional[str]:
     """
     display = _canonical_short_case(base)
     current = _expanded_path(base)
+    if current != base:
+        try:
+            os.listdir(current)
+        except OSError:
+            # Expanded spelling unlistable (seam/alias
+            # failure): the raw spelling is a real path
+            # Windows opens, so walk that instead of
+            # declaring every component missing.
+            current = base
     for part in parts:
         variants = _ondisk_variants(current, part, _cache)
         if variants:
@@ -670,6 +788,7 @@ def resolve_executable(name, env=None) -> Optional[str]:
     name = name.strip()
     _listing_cache: Dict[str, list] = {}
     if "/" in name or "\\" in name:
+        name = _strip_device_prefix(name)
         candidate = name if _is_absolute_path(name) \
             else os.path.abspath(name)
         if os.name == "nt":
@@ -777,43 +896,49 @@ def resolve_executable(name, env=None) -> Optional[str]:
         fs_entry = _expanded_path(entry) \
             if os.name == "nt" else entry
         display_entry = _canonical_short_case(entry)
-        for spelling in spellings:
-            candidate = os.path.join(fs_entry, spelling)
-            if os.path.isfile(candidate) and (
-                    os.name == "nt"
-                    or os.access(candidate, os.X_OK)):
-                if os.name != "nt":
-                    return os.path.join(entry, spelling)
-                for variant in _ondisk_variants(
-                        fs_entry, spelling, _listing_cache):
-                    spelled = os.path.join(fs_entry, variant)
-                    if os.path.isfile(spelled):
-                        return os.path.join(
-                            display_entry, variant)
-                return os.path.join(display_entry, spelling)
-            if os.name == "nt":
-                # Case-variant on disk (``Tool.Exe`` for the
-                # ``tool.EXE`` spelling) in PATHEXT order,
-                # before any later spelling is tried. An 8.3
-                # filename alias expands to the wanted name
-                # the same way.
-                variants = _ondisk_variants(
-                    fs_entry, spelling, _listing_cache)
-                if not variants:
-                    expanded = _expanded_path(candidate)
-                    long_part = re.split(
-                        r"[\\/]+", expanded)[-1]
-                    if long_part.casefold() \
-                            != spelling.casefold():
-                        variants = _ondisk_variants(
-                            fs_entry, long_part, _listing_cache)
-                for variant in variants:
-                    if variant == spelling:
-                        continue
-                    spelled = os.path.join(fs_entry, variant)
-                    if os.path.isfile(spelled):
-                        return os.path.join(
-                            display_entry, variant)
+        # Expansion failure must not hide a real file: the
+        # raw short entry is itself a path Windows opens,
+        # so search it as a fallback spelling too.
+        _fs_entries = [fs_entry] if fs_entry == entry \
+            else [fs_entry, entry]
+        for fs_entry in _fs_entries:
+            for spelling in spellings:
+                candidate = os.path.join(fs_entry, spelling)
+                if os.path.isfile(candidate) and (
+                        os.name == "nt"
+                        or os.access(candidate, os.X_OK)):
+                    if os.name != "nt":
+                        return os.path.join(entry, spelling)
+                    for variant in _ondisk_variants(
+                            fs_entry, spelling, _listing_cache):
+                        spelled = os.path.join(fs_entry, variant)
+                        if os.path.isfile(spelled):
+                            return os.path.join(
+                                display_entry, variant)
+                    return os.path.join(display_entry, spelling)
+                if os.name == "nt":
+                    # Case-variant on disk (``Tool.Exe`` for the
+                    # ``tool.EXE`` spelling) in PATHEXT order,
+                    # before any later spelling is tried. An 8.3
+                    # filename alias expands to the wanted name
+                    # the same way.
+                    variants = _ondisk_variants(
+                        fs_entry, spelling, _listing_cache)
+                    if not variants:
+                        expanded = _expanded_path(candidate)
+                        long_part = re.split(
+                            r"[\\/]+", expanded)[-1]
+                        if long_part.casefold() \
+                                != spelling.casefold():
+                            variants = _ondisk_variants(
+                                fs_entry, long_part, _listing_cache)
+                    for variant in variants:
+                        if variant == spelling:
+                            continue
+                        spelled = os.path.join(fs_entry, variant)
+                        if os.path.isfile(spelled):
+                            return os.path.join(
+                                display_entry, variant)
     return None
 
 
@@ -842,7 +967,7 @@ def acceptable_which_hit(found, wanted) -> Optional[str]:
             or "\x00" in found or not isinstance(wanted, str) \
             or not wanted.strip():
         return None
-    found = found.strip()
+    found = _strip_device_prefix(found.strip())
     if not _is_absolute_path(found):
         return None
     wanted_base = re.split(r"[\\/]+", wanted.strip())[-1]
@@ -914,6 +1039,19 @@ def acceptable_which_hit(found, wanted) -> Optional[str]:
         except OSError:
             return None
         return spelled
+    # Whole-path walk failed: respell at least the leaf
+    # from its parent listing (expanded parent first, raw
+    # short parent as fallback). The listing itself is
+    # the existence proof -- on a case-sensitive host
+    # simulating Windows, isfile(raw upper spelling) is
+    # False for the real npm.cmd, and gating on it
+    # returned None for a real program (run52).
+    _parent = os.path.dirname(found)
+    for _dir in (_expanded_path(_parent), _parent):
+        for _variant in _ondisk_variants(_dir, found_base):
+            if os.path.isfile(os.path.join(_dir, _variant)):
+                return os.path.join(
+                    _canonical_short_case(_parent), _variant)
     if os.path.isfile(found) or os.path.isfile(
             _expanded_path(found)):
         return _canonical_short_case(found)

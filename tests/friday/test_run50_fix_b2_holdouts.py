@@ -102,7 +102,10 @@ def test_close_cached_locks_idle_only_and_reacquire(
     target = tmp_path / "state.json"
     with interprocess_lock(target, timeout_s=2):
         # Held locks are never touched by the release.
-        assert atomic_io.close_cached_locks() == 0
+        # Scoped to this tree: a global release rightly
+        # closes other tests' idle cached fds, so an exact
+        # global count is order-dependent, not semantics.
+        assert atomic_io.close_cached_locks(tmp_path) == 0
         os.fstat(atomic_io._IPC_FDS[_key(target)][1])
     assert _key(target) in atomic_io._IPC_FDS
     # Scoped release misses other trees, hits this one.
@@ -115,7 +118,8 @@ def test_close_cached_locks_idle_only_and_reacquire(
     with interprocess_lock(target, timeout_s=2):
         pass
     assert (tmp_path / "state.json.lock").is_file()
-    atomic_io.close_cached_locks()
+    # Scoped cleanup: do not close other tests' idle fds.
+    atomic_io.close_cached_locks(tmp_path)
 
 
 # ------------------------------------------------ close-walk shapes

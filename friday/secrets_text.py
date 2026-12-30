@@ -11,6 +11,17 @@ import re
 
 from friday.re_gate import GatedRe as _GatedRe
 
+# Whitespace quantifiers in this module are possessive
+# (\s*+ / \s++, prod9-d): adjacent optional separator /
+# filler slots otherwise partition a long whitespace run
+# combinatorially ("password" + 200 spaces + a too-short
+# value took ~6s in contains_secret, ~19s in redact, on
+# log/screen/memory paths).  Giving whitespace back never
+# enables a match whose next token is non-whitespace; the
+# two frames whose alternatives themselves start with
+# whitespace (reverse code, generic code) own their
+# leading whitespace per arm instead.  Keep new patterns
+# possessive or prove the backtracking is bounded.
 # Shared compiled-pattern cache + long-text gates (see
 # friday/re_gate.py): plain re.* thrashes the stdlib
 # 512-entry cache across this lane's pattern inventory.
@@ -28,21 +39,21 @@ from typing import Any
 _NEXT_TOKEN_RE = re.compile(r"\S+")
 _NONSPACE_RE = re.compile(r"\S")
 _SCHEMA_TAIL_RE = re.compile(
-    r"\s+(?:integer|int|bigint|smallint|tinyint|"
+    r"\s++(?:integer|int|bigint|smallint|tinyint|"
     r"text|varchar|char|nvarchar|nchar|real|"
     r"float|double|numeric|decimal|blob|boolean|"
     r"bool|datetime|timestamp|date|time|uuid|"
     r"json|jsonb|serial)(?:\(\d+(?:,\d+)?\))?"
-    r"(?:\s*(?:,|\)|$)|"
-    r"\s+(?:primary|not|unique|default|"
+    r"(?:\s*+(?:,|\)|$)|"
+    r"\s++(?:primary|not|unique|default|"
     r"references|check|null|collate)\b)",
     re.IGNORECASE)
 _SCHEMA_TAIL_SHORT_RE = re.compile(
-    r"\s+(?:integer|int|bigint|text|real|float|"
+    r"\s++(?:integer|int|bigint|text|real|float|"
     r"double|numeric|decimal|blob)\b",
     re.IGNORECASE)
 _NAAM_TAIL_RE = re.compile(
-    r"\s+naam\s+(?:ki|ka|ke)\s+(?:file|folder)\b",
+    r"\s++naam\s++(?:ki|ka|ke)\s++(?:file|folder)\b",
     re.IGNORECASE)
 _PIN_GROUP_TAIL_RE = re.compile(r"[ \-]\d{3}\b")
 _ASSIGN_NEXT_RE = re.compile(r"[ \t]+([^\s,;'\"]+)")
@@ -96,7 +107,7 @@ _LABEL = (r"(?:passwords?|passwds?|pwd|passcodes?|pass[ _-]codes?|"
           # state the same value as their plain forms.
           r"pass[ _.-]word|pa55word|p@55w0rd|o7p|"
           r"(?:db|database|mysql|postgres|redis)[ _-]?pass(?:word)?|"
-          r"pin[ _-](?:no|number)|khata\s+(?:no|number)|"
+          r"pin[ _-](?:no|number)|khata\s++(?:no|number)|"
           r"mpin|pin|otp|one[- ]time code|पासवर्ड|"
           # Leet-obfuscated labels (crazy249): p@ssword /
           # passw0rd / p4ssword / 0tp state the same value;
@@ -109,13 +120,13 @@ _LABEL = (r"(?:passwords?|passwds?|pwd|passcodes?|pass[ _-]codes?|"
           # secret/verification-code names carry the same value
           # as their English forms; a Devanagari label must not
           # be a redaction bypass in logs/spoken/memory.
-          r"ओटीपी|गुप्त\s*कोड|गुप्तशब्द|गुप्त[\s-]+शब्द|guptashabd|gupt\s+shabd|"
+          r"ओटीपी|गुप्त\s*+कोड|गुप्तशब्द|गुप्त[\s-]+शब्द|guptashabd|gupt\s++shabd|"
           # Devanagari passcode / bare pin / aadhaar-number
           # frames (crazy267) carry the same value.
-          r"पासकोड|पास\s*कोड|आधार\s*क्रमांक|"
-          r"एटीएम\s*(?:चा\s*)?पिन|यूपीआय\s*पिन|पिन\s*कोड|सीव्हीव्ही|सीवीवी|सत्यापन\s*कोड|"
-          r"पडताळणी\s*कोड|सुरक्षा\s*कोड|रिकवरी\s*कोड|"
-          r"बैकअप\s*कोड|पिन|टोकन|"
+          r"पासकोड|पास\s*+कोड|आधार\s*+क्रमांक|"
+          r"एटीएम\s*+(?:चा\s*+)?पिन|यूपीआय\s*+पिन|पिन\s*+कोड|सीव्हीव्ही|सीवीवी|सत्यापन\s*+कोड|"
+          r"पडताळणी\s*+कोड|सुरक्षा\s*+कोड|रिकवरी\s*+कोड|"
+          r"बैकअप\s*+कोड|पिन|टोकन|"
           # Physical-code and passphrase labels in
           # Devanagari/Hinglish (residuals-a): a locker /
           # tijori (safe) / taala (lock) code or a
@@ -123,11 +134,11 @@ _LABEL = (r"(?:passwords?|passwds?|pwd|passcodes?|pass[ _-]codes?|"
           # roman Hinglish is the same credential as its
           # English form; the script must not be a bypass.
           r"(?:लॉकर|तिजोरी|अलमारी|ताला|ताले|दरवाजा|दरवाज़ा|"
-          r"गेट|सेफ|वॉल्ट)(?:\s+(?:का|की|के|चा|ची|चे))?\s*"
+          r"गेट|सेफ|वॉल्ट)(?:\s++(?:का|की|के|चा|ची|चे))?\s*+"
           r"(?:कोड|पिन|कॉम्बिनेशन)|"
           r"पासफ्रेज़|पासफ्रेज|"
-          r"(?:रहस्य|खुफिया|ख़ुफ़िया|सुरक्षित)\s*(?:शब्द|कोड)|"
-          r"(?:rahasya|khufiya|gupt)\s+(?:shabd|code)|"
+          r"(?:रहस्य|खुफिया|ख़ुफ़िया|सुरक्षित)\s*+(?:शब्द|कोड)|"
+          r"(?:rahasya|khufiya|gupt)\s++(?:shabd|code)|"
           # "secret key <value>": the label is the
           # two-word noun; matching bare "secret" masked the
           # word "key" and left the value visible in redact().
@@ -178,10 +189,10 @@ _LABEL = (r"(?:passwords?|passwds?|pwd|passcodes?|pass[ _-]codes?|"
           # code the bare-code lane (6-digit floor) missed.
           r"(?:locker|safe|vault|door|garage|gate|alarm|"
           r"entry|tijori|almari|taala|taale|darwaza|darwaja)"
-          r"(?:\s+(?:ka|ki|ke|cha|chi|che|wala|wali))?"
-          r"\s+codes?|"
+          r"(?:\s++(?:ka|ki|ke|cha|chi|che|wala|wali))?"
+          r"\s++codes?|"
           r"(?:safe|locker|vault|door)"
-          r"(?:\s+(?:ka|ki|ke|cha|chi|che))?[ _-]?combination|"
+          r"(?:\s++(?:ka|ki|ke|cha|chi|che))?[ _-]?combination|"
           # Bare one-time-code labels: "totp: 123456",
           # "2fa: 123456", "mfa: 123456" state the code;
           # state words (enabled/settings) stay benign.
@@ -194,10 +205,10 @@ _LABEL = (r"(?:passwords?|passwds?|pwd|passcodes?|pass[ _-]codes?|"
           r"card[ _-]?(?:security|verification)[ _-]?"
           r"(?:code|number|value)|"
           r"security[ _-]?(?:number|value)|"
-          r"(?:card\s+ke\s+)?(?:peeche|pichhe|back"
-          r"(?:\s+side)?)(?:\s+(?:wala|wali|likha"
-          r"(?:\s+hua)?|par\s+likha))?\s+(?:code|number)|"
-          r"atm\s+pin|"
+          r"(?:card\s++ke\s++)?(?:peeche|pichhe|back"
+          r"(?:\s++side)?)(?:\s++(?:wala|wali|likha"
+          r"(?:\s++hua)?|par\s++likha))?\s++(?:code|number)|"
+          r"atm\s++pin|"
           r"(?:recovery|backup) codes?|cvv|cvc|card number|bank password|"
           # Bare labelled credential nouns: "token: abc...",
           # "session id: ...", "cookie: ...", "credentials: ..."
@@ -214,7 +225,7 @@ _SECRET_VALUE = re.compile(
     # "my token's <value>" state the value exactly like the
     # plain label; the 's must not hide it.
     r"(?:['’]s)?"
-    r"\s*(?P<sep>is|hai|hain|ahe|aahe|ala|aala|aaya|aya|thi|tha|the|was|were|are|है|हैं|आहे|आला|आया|थी|था|matlab|manje|mhanje|arth|मतलब|म्हणजे|अर्थ|he|->|=>|~>|<<|<|\.{2,}|>>|[:=]\s*[>|][+-]?\d?|:|=|~|-|—|–|\||/|;|\\|#|@|`|\*+|_|\+|,)?\s*"
+    r"\s*+(?P<sep>is|hai|hain|ahe|aahe|ala|aala|aaya|aya|thi|tha|the|was|were|are|है|हैं|आहे|आला|आया|थी|था|matlab|manje|mhanje|arth|मतलब|म्हणजे|अर्थ|he|->|=>|~>|<<|<|\.{2,}|>>|[:=]\s*+[>|][+-]?\d?|:|=|~|-|—|–|\||/|;|\\|#|@|`|\*+|_|\+|,)?\s*+"
     # Filler between label and value ("cvv number hai 381",
     # "cvc code 9021", "password batao X...", and possessive
     # shapes "password hai mera wala X", "password mera hai
@@ -231,7 +242,7 @@ _SECRET_VALUE = re.compile(
     # ("mere bade bhai ka") and adjective+wali ("purani
     # wali") are the same filler shape, so the value after
     # the copula is masked, never an adjective/person word.
-    r"(?:(?P<filler>(?:(?:(?:[a-z]+\s+){1,4}"
+    r"(?:(?P<filler>(?:(?:(?:[a-z]+\s++){1,4}"
     r"(?:ka|ki|ke|wala|wali|wale)|"
     # Encoding/reversal filler (crazy161): "password hex
     # <hex>" / "password ko ulta likha: <reversed>" state
@@ -274,8 +285,8 @@ _SECRET_VALUE = re.compile(
     r"crockford|bech32|urlencode|gujarati|tamil|bengali|"
     r"kannada|malayalam|telugu|punjabi|odia|assamese|"
     r"reversed|ulta|ulti)[)\]]?"
-    r"(?:\s+(?:me|madhe|mein))?|"
-    r"in\s+(?:base85|ascii85|base64|base32|base58|hex|"
+    r"(?:\s++(?:me|madhe|mein))?|"
+    r"in\s++(?:base85|ascii85|base64|base32|base58|hex|"
     r"rot13|rot47|atbash)|likha|"
     r"likhi|ko|"
     r"number|code|value|num|batao|"
@@ -299,8 +310,8 @@ _SECRET_VALUE = re.compile(
     r"sabki|sabke|kisi|ka|ki|ke|ghar|liye|my|your|"
     r"yours|mine|his|hers|ours|theirs|the|wala|wali|"
     r"wale|yeh|ye|woh|wo|paas|pass|hai|ahe|aahe|ala|aala|aaya|aya|is|है|हैं|आहे|आला|आया)"
-    r"(?:\s+|:\s*)){1,5}))?"
-    r"\s*(?P<sep2>is|hai|hain|ahe|aahe|ala|aala|aaya|aya|thi|tha|the|was|were|are|है|हैं|आहे|आला|आया|थी|था|matlab|manje|mhanje|arth|मतलब|म्हणजे|अर्थ|he|->|=>|~>|<<|<|\.{2,}|>>|[:=]\s*[>|][+-]?\d?|:|=|~|-|—|–|\||/|;|\\|#|@|`|\*+|_|\+|,)?\s*['\"]?"
+    r"(?:\s++|:\s*+)){1,5}))?"
+    r"\s*+(?P<sep2>is|hai|hain|ahe|aahe|ala|aala|aaya|aya|thi|tha|the|was|were|are|है|हैं|आहे|आला|आया|थी|था|matlab|manje|mhanje|arth|मतलब|म्हणजे|अर्थ|he|->|=>|~>|<<|<|\.{2,}|>>|[:=]\s*+[>|][+-]?\d?|:|=|~|-|—|–|\||/|;|\\|#|@|`|\*+|_|\+|,)?\s*+['\"]?"
     r"(?P<val>[^\s'\"]{3,})",
     re.IGNORECASE)
 _BENIGN_VALUES = {
@@ -383,6 +394,7 @@ _BENIGN_VALUES = {
     # "password wala option kahan hai", "password option
     # kholo" ask about the setting, they disclose nothing.
     "option", "options", "button", "tab", "link", "menu",
+    "flag", "flags",
     # Accessibility/UI role nouns are the same control-naming
     # shape (prod3-c live: a cookie-banner screen summary
     # "- button: Accept all cookies\n- textbox: Search" read
@@ -514,6 +526,12 @@ def _is_redacted_placeholder(token: Any) -> bool:
 
 def _credential_shaped_token(token: str) -> bool:
     token = token.strip(",.;:)]}>`#@'\"")
+    if "*" in token or "?" in token:
+        # A shell glob ("--password [redacted] dist/*")
+        # is the command's file argument trailing the
+        # placeholder, not a credential; without this
+        # redact() output refused itself (prod9-d).
+        return False
     return bool(token) and (
         any(c.isdigit() for c in token)
         or len(token) >= 10
@@ -543,7 +561,7 @@ _DIGIT_RUN_RE = re.compile(r"\b\d+(?:[ .-]\d+)*\b")
 _DIGIT_COMPONENT_RE = re.compile(r"\d+(?:\.\d+)*")
 _CARD_LABEL_TAIL_RE = re.compile(
     r"\b(?:credit|debit|atm|card)"
-    r"(?:\s+(?:number|no\.?|num|is|hai))?\s*[:=-]?\s*$",
+    r"(?:\s++(?:number|no\.?|num|is|hai))?\s*+[:=-]?\s*+$",
     re.IGNORECASE)
 
 
@@ -661,9 +679,9 @@ _BARE = [
     re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----.*?"
                r"-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----", re.DOTALL),
     re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----"),
-    re.compile(r"\bBearer\s+[A-Za-z0-9._\-]{8,}", re.IGNORECASE),
+    re.compile(r"\bBearer\s++[A-Za-z0-9._\-]{8,}", re.IGNORECASE),
     # HTTP Basic credentials are base64 user:password.
-    re.compile(r"\bBasic\s+[A-Za-z0-9+/]{8,}={0,2}\b",
+    re.compile(r"\bBasic\s++[A-Za-z0-9+/]{8,}={0,2}\b",
                re.IGNORECASE),
     # Signed-URL / callback query credentials under names the
     # label lane does not own (auth/sig/signature/...).
@@ -677,7 +695,7 @@ _BARE = [
     # Authorization schemes beyond Bearer/Basic (Digest params,
     # Negotiate/NTLM blobs, AWS SigV4 Signature=) are credentials
     # for the whole header line.
-    re.compile(r"(?i)\b(?:proxy-)?authorization:\s*"
+    re.compile(r"(?i)\b(?:proxy-)?authorization:\s*+"
                r"(?:basic|bearer|digest|negotiate|ntlm|token|"
                r"apikey|aws4-hmac-sha256|hmac|oauth|signature|"
                r"sigv4|aws)\b[^\r\n]*"),
@@ -688,18 +706,18 @@ _BARE = [
     re.compile(r"(?i)\b(?:accountkey|sharedaccesskey|"
                r"sharedaccesssignature|sslpassword|sslkey|"
                r"accesskey|privatekey|clientsecret|"
-               r"connectionstring)\s*[:=]\s*[^\s,;]+"),
+               r"connectionstring)\s*+[:=]\s*+[^\s,;]+"),
     re.compile(r"(?i)\b(?:secret[_-]?key[_-]?base|pgpassword|"
-               r"mysql[_-]?pwd)\s*[:=]\s*[^\s,;]+"),
+               r"mysql[_-]?pwd)\s*+[:=]\s*+[^\s,;]+"),
     # Command-line credential flags: curl -u/--user user:pass,
     # sshpass -p pass.
-    re.compile(r"(?i)\bcurl\b[^\r\n]*?(?:--user(?:=|\s+)|-u\s*)"
+    re.compile(r"(?i)\bcurl\b[^\r\n]*?(?:--user(?:=|\s++)|-u\s*+)"
                r"[^\s:]+:[^\s]+"),
-    re.compile(r"(?i)\bsshpass\s+-p\s*[^\s]+"),
+    re.compile(r"(?i)\bsshpass\s++-p\s*+[^\s]+"),
     re.compile(r"(?i)\bconnect\.sid=[^\s;,]+"),
     # A Cookie header carries every cookie, not just the first
     # label value.
-    re.compile(r"(?i)\b(?:set-)?cookies?:\s*[^\r\n]+"),
+    re.compile(r"(?i)\b(?:set-)?cookies?:\s*+[^\r\n]+"),
     _CARD_RUN_RE,  # card-like digit runs (decimal-exempt)
 ]
 _PEM_BLOCK = next(p for p in _BARE if "PRIVATE KEY" in p.pattern
@@ -868,23 +886,23 @@ _KEY_SEP_WORD = (r"(?:hai|hain|thi|tha|the|is|was|were|are|matlab|"
                  r"\u0939\u0948|\u0939\u0948\u0902|\u092e\u0924\u0932\u092c)")
 _KEY_LABEL_VALUE = re.compile(
     r"(?<![A-Za-z0-9])"
-    r"(?P<ctx>(?:[A-Za-z][A-Za-z0-9_-]*\s+){0,4}?)"
-    r"key(?:\s+(?:wala|wali|wale))?(?:\s*(?P<sep>" + _KEY_SEP_SYMBOL + r")\s*"
-    r"(?:" + _KEY_SEP_WORD + r"(?:\s+|\s*" + _KEY_SEP_SYMBOL
-    + r"\s*))?"
-    r"|\s+(?P<sepw>" + _KEY_SEP_WORD + r")"
-    r"(?:\s+|\s*" + _KEY_SEP_SYMBOL + r"\s*)"
-    r"(?:" + _KEY_SEP_SYMBOL + r"\s*)?"
-    r"|\s+(?=['\"]))"
+    r"(?P<ctx>(?:[A-Za-z][A-Za-z0-9_-]*\s++){0,4}?)"
+    r"key(?:\s++(?:wala|wali|wale))?(?:\s*+(?P<sep>" + _KEY_SEP_SYMBOL + r")\s*+"
+    r"(?:" + _KEY_SEP_WORD + r"(?:\s++|\s*+" + _KEY_SEP_SYMBOL
+    + r"\s*+))?"
+    r"|\s++(?P<sepw>" + _KEY_SEP_WORD + r")"
+    r"(?:\s++|\s*+" + _KEY_SEP_SYMBOL + r"\s*+)"
+    r"(?:" + _KEY_SEP_SYMBOL + r"\s*+)?"
+    r"|\s++(?=['\"]))"
     # Filler: possessive/wala words, or a noun+ka/ki/ke
     # compound naming whose key it is ("key hai wifi ki
     # X", "key is office ki X"), then an optional second
     # separator ("key hai mera wala - X").
     r"(?P<filler>(?:(?:mera|meri|mere|uska|uski|iska|iski|tumhara|"
     r"tumhari|aapka|aapki|tera|teri|apna|apni|hamara|"
-    r"hamari|wala|wali|wale|my|your|the)\s+"
-    r"|[A-Za-z][A-Za-z0-9_-]*\s+(?:ka|ki|ke|wala|wali|wale)\s+){0,3})"
-    r"(?:" + _KEY_SEP_SYMBOL + r"\s*)?"
+    r"hamari|wala|wali|wale|my|your|the)\s++"
+    r"|[A-Za-z][A-Za-z0-9_-]*\s++(?:ka|ki|ke|wala|wali|wale)\s++){0,3})"
+    r"(?:" + _KEY_SEP_SYMBOL + r"\s*+)?"
     r"['\"]?(?P<val>[^\s'\",;|]{3,})",
     re.IGNORECASE)
 # State/definition words after a key separator describe
@@ -909,8 +927,8 @@ _KEY_STATE_VALUES = {
     "meaning", "password", "passcode", "code"}
 _KEY_LABEL_BARE = re.compile(
     r"(?<![A-Za-z0-9])"
-    r"(?P<ctx>(?:[A-Za-z][A-Za-z0-9_-]*\s+){0,4}?)"
-    r"key\s+(?P<val>[^\s'\",;]{6,})",
+    r"(?P<ctx>(?:[A-Za-z][A-Za-z0-9_-]*\s++){0,4}?)"
+    r"key\s++(?P<val>[^\s'\",;]{6,})",
     re.IGNORECASE)
 
 
@@ -989,9 +1007,9 @@ def _key_value_is_secret(m: re.Match, *, bare: bool) -> bool:
 # key", "khushi hai mera secret") which stay prose.
 _REVERSE_SECRET = re.compile(
     r"(?<![A-Za-z0-9])(?P<val>[A-Za-z0-9][A-Za-z0-9!@#$%^&*_+.-]{2,})"
-    r"['\"]?\s+(?:hai|hain|thi|tha|the|is|was|were|are|"
-    r"\u0939\u0948|\u0925\u0940|\u0925\u093e)\s+"
-    r"(?P<ctx>(?:[A-Za-z][A-Za-z0-9_-]*\s+){0,4}?)"
+    r"['\"]?\s++(?:hai|hain|thi|tha|the|is|was|were|are|"
+    r"\u0939\u0948|\u0925\u0940|\u0925\u093e)\s++"
+    r"(?P<ctx>(?:[A-Za-z][A-Za-z0-9_-]*\s++){0,4}?)"
     r"(?P<label>key|password|passwd|passcode|passphrase|"
     r"otp|pin|token|secret)(?![A-Za-z0-9])",
     re.IGNORECASE)
@@ -1301,8 +1319,8 @@ def _match_is_benign(m: re.Match) -> bool:
             _label_low.startswith(("otp", "pin", "cvv",
                                    "cvc", "passcode", "one"))
             or "code" in _label_low) and re.search(
-            r"\b(?:aayega|aayegi|aayenge|aana|aa\s+raha|"
-            r"aa\s+rahi|will\s+come|kal|tomorrow)\b",
+            r"\b(?:aayega|aayegi|aayenge|aana|aa\s++raha|"
+            r"aa\s++rahi|will\s++come|kal|tomorrow)\b",
             _tail + " " + clean) and not re.search(
             r"\b(?=[A-Za-z0-9]*\d)[A-Za-z0-9]{6,}\b",
             _tail):
@@ -1448,8 +1466,8 @@ _PHRASE_SECRET = re.compile(
     # "recovery codes are ABCD EFGH" masked only ABCD.
     r"(?:recovery|backup) codes?|"
     r"(?:secret|security)[ _-]?answer)"
-    r"\s*(?:is|hai|ahe|are|है|हैं|आहे|:|=|-)?\s*['\"]?"
-    r"(?P<val>[^\s'\".,;!?]{3,}(?:\s+[^\s'\".,;!?]+)*)",
+    r"\s*+(?:is|hai|ahe|are|है|हैं|आहे|:|=|-)?\s*+['\"]?"
+    r"(?P<val>[^\s'\".,;!?]{3,}(?:\s++[^\s'\".,;!?]+)*)",
     re.IGNORECASE)
 _PHRASE_BENIGN = {
     "policy", "field", "fields", "manager", "reset", "page",
@@ -1477,7 +1495,7 @@ _SPACED_CODE = re.compile(
     r"(?:auth|authentication|verification|login|sign[- ]?in|"
     r"security|access|2fa|two[- ]?factor|recovery|secret)"
     r"[ _-]?code)"
-    r"\s*(?:is|hai|ahe|are|है|हैं|आहे|:|=|-)?\s*"
+    r"\s*+(?:is|hai|ahe|are|है|हैं|आहे|:|=|-)?\s*+"
     r"(?P<val>\d(?:[ .\-]\d){3,})",
     re.IGNORECASE)
 # Card security codes are naturally 3 digits (4 for some
@@ -1489,7 +1507,7 @@ _SPACED_CODE = re.compile(
 _SPACED_CARD_CODE = re.compile(
     r"(?<![A-Za-z0-9])(?P<label>cvv|cvc|security[ _-]?code|"
     r"card[ _-]?(?:security|verification)[ _-]?code)"
-    r"\s*(?:is|hai|ahe|are|है|हैं|आहे|:|=|-)?\s*"
+    r"\s*+(?:is|hai|ahe|are|है|हैं|आहे|:|=|-)?\s*+"
     r"(?P<val>\d(?:[ .\-]\d){2,3})(?![ .\-]\d)",
     re.IGNORECASE)
 # Glued password value: "mera password<value> hai" discloses the
@@ -1517,7 +1535,7 @@ _GLUED_BENIGN_SUFFIX = (
 _GLUED_PW_VALUE = re.compile(
     r"(?<![A-Za-z0-9])(?P<label>password|passwd|passphrase)"
     r"(?P<val>[A-Za-z0-9][A-Za-z0-9!@#$%^&*_\-]{1,})"
-    r"(?P<tail>\s+(?:hai|hain|ahe|is|है|हैं|आहे)\b|\s*[:=]|\s*$)",
+    r"(?P<tail>\s++(?:hai|hain|ahe|is|है|हैं|आहे)\b|\s*+[:=]|\s*+$)",
     re.IGNORECASE)
 _GLUED_POSSESSIVE = frozenset((
     "mera", "meri", "mere", "my", "uska", "uski", "iska",
@@ -1611,11 +1629,11 @@ _CARD_CODE_LABEL = (
     r"सीवीवी|सीव्हीव्ही|cvv|cvc|card[ _-]?(?:security|verification)[ _-]?"
     r"(?:code|number|value)|security[ _-]?"
     r"(?:code|number|value)|"
-    r"(?:card\s+ke\s+)?(?:peeche|pichhe|back"
-    r"(?:\s+side)?)(?:\s+(?:wala|wali|likha"
-    r"(?:\s+hua)?|par\s+likha))?\s+(?:code|number)")
+    r"(?:card\s++ke\s++)?(?:peeche|pichhe|back"
+    r"(?:\s++side)?)(?:\s++(?:wala|wali|likha"
+    r"(?:\s++hua)?|par\s++likha))?\s++(?:code|number)")
 _OTHER_CODE_LABEL = (
-    r"ओटीपी|पिन|atm\s+pin|pin|otp|passcode|one[- ]time "
+    r"ओटीपी|पिन|atm\s++pin|pin|otp|passcode|one[- ]time "
     r"(?:code|password)|(?:auth|authentication|"
     r"verification|login|sign[- ]?in|access|2fa|"
     r"two[- ]?factor|recovery|secret|confirmation|"
@@ -1636,9 +1654,9 @@ _CODE_FILLER = (
     # Multi-word possessive compounds are filler for codes
     # too ("otp us ladke ka hai <digits>", "pin office
     # walo ka hai <digits>"), in sync with _SECRET_VALUE.
-    r"(?:\s*(?::|=|-)\s*"
-    r"|\s+(?:[a-z]+\s+){1,4}(?:ka|ki|ke|wala|wali|wale)\b"
-    r"|\s+(?:number|code|value|num|"
+    r"(?:\s*+(?::|=|-)\s*+"
+    r"|\s++(?:[a-z]+\s++){1,4}(?:ka|ki|ke|wala|wali|wale)\b"
+    r"|\s++(?:number|code|value|num|"
     r"hai|ahe|is|are|है|हैं|आहे|kya|batao|bataiye|wala|wali|wale|"
     r"likha|hua|mera|meri|mere|uska|uski|iska|iski|"
     r"tumhara|tumhari|tumhare|aapka|aapki|aapke|tera|"
@@ -1646,13 +1664,13 @@ _CODE_FILLER = (
     r"humara|humari|humare|unka|unki|unke|inka|inki|"
     r"inke|sabka|sabki|sabke|kisi|ka|ki|ke|ghar|liye|"
     r"my|your|yours|mine|the)"
-    r"\b){0,5}\s*")
+    r"\b){0,5}\s*+")
 _CODE_VALUE = (
     # Grouped digits ("otp 123 456", "pin 48 21", "cvv 12 3")
     # are the same code with dictation grouping; the plain
     # run masked only the first group and left the rest.
     r"(?:\d{1,4}(?:[ \-]\d{1,4}){1,7}|\d{3,8}|"
-    r"\d(?:\s*[.\-]\s*\d|\s+\d){2,}|"
+    r"\d(?:\s*+[.\-]\s*+\d|\s++\d){2,}|"
     r"(?:(?:" + _DIGIT_WORD + r")|\d)"
     r"(?:[\s\-]+(?:(?:" + _DIGIT_WORD + r")|\d)){2,})")
 _LABELLED_CODE = re.compile(
@@ -1719,19 +1737,19 @@ _FORWARD_FRAME = re.compile(
     r"(?<![A-Za-z0-9])(?P<label>passwords?|passwds?|"
     r"passphrase|pass[ _-]?phrase|"
     r"(?:secret|security)[ _-]?answer)"
-    r"(?P<mid>(?:\s+[A-Za-z][A-Za-z0-9_-]*){1,8}?)"
-    r"\s+(?:is|hai|hain|was|were|are)\s+"
+    r"(?P<mid>(?:\s++[A-Za-z][A-Za-z0-9_-]*){1,8}?)"
+    r"\s++(?:is|hai|hain|was|were|are)\s++"
     r"(?P<val>[^\s'\".,;!?]{3,}"
-    r"(?:\s+[^\s'\".,;!?]+)*)",
+    r"(?:\s++[^\s'\".,;!?]+)*)",
     re.IGNORECASE)
 _STATE_PHRASE = re.compile(
     r"(?<![A-Za-z0-9])(?:passwords?|passwds?|passphrase|"
     r"pass[ _-]?phrase|(?:secret|security)[ _-]?answer)"
-    r"\s+(?:is|hai|hain|was|were|are)\s+"
+    r"\s++(?:is|hai|hain|was|were|are)\s++"
     r"(?P<val>(?:correct|wrong|empty|saved|set|configured|"
     r"expired|invalid|valid|missing|important|required|"
     r"strong|weak|changed|forgotten|remembered|stored|"
-    r"shared)(?:\s+[^\s'\".,;!?]+){2,})",
+    r"shared)(?:\s++[^\s'\".,;!?]+){2,})",
     re.IGNORECASE)
 _FORWARD_CONCEPT = {
     "manager", "field", "fields", "policy", "reset", "page",
@@ -1784,7 +1802,7 @@ def _forward_frame_spans(text: str):
 _NEAR_CRED = re.compile(
     r"(?<![A-Za-z0-9])(?:password|passwd|passcode|otp|pin|"
     r"token|secret|cvv|cvc)\b"
-    r"(?:\s+(?:hai|hain|is|was|thi|tha|kal|tomorrow|aayega|"
+    r"(?:\s++(?:hai|hain|is|was|thi|tha|kal|tomorrow|aayega|"
     r"aayegi|aayenge|subah|shaam|raat|jeb|pocket|bag|purse|"
     r"mein|me|par|metro|bus|train|wala|wali|wale|beech|"
     r"bich|hum|dono|ke|ki|ka|mera|meri|mere|paas|>>|<<|"
@@ -1799,7 +1817,7 @@ _NEAR_CRED = re.compile(
     r"rail-fence|vigenere|playfair|uuencode|xxencode|"
     r"hexdump|dot-dash|morse-code|emoji-code|a1z26|"
     r"crockford|bech32|urlencode|"
-    r"encoded|reversed)){0,6}\s+"
+    r"encoded|reversed)){0,6}\s++"
     r"(?P<val>(?!(?:base64|b64|base32|b32|hex|rot13|"
     r"atbash|base58|punycode|scrambled|anagram|braille|"
     r"devanagari|percent|circled|"
@@ -1827,7 +1845,7 @@ def _near_cred_spans(text: str):
 # first word like "correct" masked nothing at all).
 _QUOTED_LABEL_VALUE = re.compile(
     r"(?<![A-Za-z0-9])(?P<label>" + _LABEL + r")"
-    r"\s*(?:is|hai|hain|was|were|are|:|=|-|->|=>)?\s*"
+    r"\s*+(?:is|hai|hain|was|were|are|:|=|-|->|=>)?\s*+"
     r"(?P<quote>['\"])(?P<val>[^'\"\n]{3,})(?P=quote)",
     re.IGNORECASE)
 
@@ -1854,7 +1872,9 @@ _CLI_COMMAND = re.compile(
     r"choco|doctl|mc|rclone|restic|etcdctl|rabbitmqctl|"
     r"dscl|security|ssh-keygen|schtasks|sqlplus|isql|"
     r"osql|bcp|cqlsh|influx|ansible-vault|jarsigner|"
-    r"signtool|certutil|npm|yarn|pnpm|mariadb-admin)"
+    r"signtool|certutil|npm|yarn|pnpm|mariadb-admin|"
+    r"certreq|pvk2pfx|osslsigncode|xcrun|sqsh|tsql|"
+    r"cypher-shell|dotnet)"
     r"(?:\.exe)?(?![\w.-])")
 _CLI_TOKEN = re.compile(r"'[^'\n]*'|\"[^\"\n]*\"|[^\s;|&<>]+")
 _CLI_GATE = ("mysql", "mariadb", "htpasswd", "useradd",
@@ -1877,7 +1897,22 @@ _CLI_GATE = ("mysql", "mariadb", "htpasswd", "useradd",
              "certutil", "npm config", "yarn config",
              "pnpm config", "mariadb-admin",
              "identified by", "alter user",
-             "create user")
+             "create user",
+             # Generic credential grammar (prod9-d): a
+             # long credential flag, a login -p, or a
+             # config/secret-set positional states the
+             # value whatever the tool is called.
+             "--password", "--passwd", "--passphrase",
+             "--token", "--api", "--auth", "--client-secret",
+             "--access-token", "--refresh-token", "--pass",
+             "login", "config set", "secret set",
+             "secret:create", "kv put", "var put",
+             "cargo login", "vault login", "bw unlock",
+             "bw login", "keyring set", "composer config",
+             "pulumi config", "certreq", "pvk2pfx",
+             "osslsigncode", "xcrun", "sqsh", "tsql",
+             "cypher-shell", "dotnet", "devops login",
+             "poetry config", "bundle config")
 
 
 
@@ -1926,6 +1961,11 @@ _CLI_QUICK_GATE = {
     "signtool": ("/p",), "certutil": ("-p",),
     "npm": ("config",), "yarn": ("config",),
     "pnpm": ("config",),
+    "certreq": ("-p",), "pvk2pfx": ("-pi",),
+    "osslsigncode": ("-pass",), "xcrun": ("-p",),
+    "sqsh": ("-p",), "tsql": ("-p",),
+    "cypher-shell": ("-p", "--password"),
+    "dotnet": ("nuget",),
 }
 
 
@@ -1941,7 +1981,8 @@ def _cli_value_span(token):
 
 
 def _cli_flag_spans(args, sep_flags=(), glued_letters="",
-                    equals_flags=()):
+                    equals_flags=(), _seen=None,
+                    _value_cache=None):
     """Value spans for one tool's credential flags (prod7-d).
 
     Short credential flags are tool grammar, not labels:
@@ -1951,13 +1992,38 @@ def _cli_flag_spans(args, sep_flags=(), glued_letters="",
     -p prompts).  A following flag token is never the
     value, so the prompt forms stay usable."""
     spans = []
+    # Overlapping command windows re-scan the same flag
+    # tokens under the same spec ("docker login -p " x2500:
+    # each window is 64 tokens, shifted by 3, so ~21
+    # windows re-judged every -p and its value -- run52
+    # 2.65s on loaded Windows). A flag token under one
+    # spec yields one span; seen/value caches are per
+    # _cli_credential_spans call, never retained.
+    _spec = (sep_flags, glued_letters, equals_flags)
+    _seen_starts = None
+    if _seen is not None:
+        _seen_starts = _seen.get(_spec)
+        if _seen_starts is None:
+            _seen_starts = _seen[_spec] = set()
+
+    def _value(token):
+        if _value_cache is None:
+            return _cli_value_span(token)
+        if token not in _value_cache:
+            _value_cache[token] = _cli_value_span(token)
+        return _value_cache[token]
+
     for i, (raw, start, end) in enumerate(args):
-        if not raw.startswith("-"):
+        if not raw or raw[0] != "-":
             continue  # every credential flag spelling
+        if _seen_starts is not None:
+            if start in _seen_starts:
+                continue
+            _seen_starts.add(start)
         if raw in sep_flags:
             if i + 1 < len(args) \
                     and not args[i + 1][0].startswith("-"):
-                span = _cli_value_span(args[i + 1])
+                span = _value(args[i + 1])
                 if span:
                     spans.append(span)
             continue
@@ -1965,7 +2031,7 @@ def _cli_flag_spans(args, sep_flags=(), glued_letters="",
         for flag in equals_flags:
             if raw.startswith(flag + "="):
                 value = raw[len(flag) + 1:]
-                span = _cli_value_span(
+                span = _value(
                     (value, start + len(flag) + 1, end))
                 if span:
                     spans.append(span)
@@ -1981,7 +2047,7 @@ def _cli_flag_spans(args, sep_flags=(), glued_letters="",
                     and value[-1] == value[0]:
                 value, vstart, vend = \
                     value[1:-1], vstart + 1, vend - 1
-            span = _cli_value_span((value, vstart, vend))
+            span = _value((value, vstart, vend))
             if span:
                 spans.append(span)
     return spans
@@ -1995,34 +2061,104 @@ def _cli_flag_spans(args, sep_flags=(), glued_letters="",
 # the 2-digit groups whole).
 _CLI_TEXT_PATTERNS = (
     (("password-stdin", "with-token", "token-stdin"),
-     r"(?i)\becho\s+(?:-[a-z]+\s+)?"
+     r"(?i)\becho\s++(?:-[a-z]+\s++)?"
      r"(?P<val>'[^'\n]{3,}'|\"[^\"\n]{3,}\"|[^\s|]{3,})"
-     r"\s*\|[^\n]*?(?:--password-stdin|--with-token|"
+     r"\s*+\|[^\n]*?(?:--password-stdin|--with-token|"
      r"--token-stdin)\b"),
     (("password-stdin", "with-token", "token-stdin"),
-     r"(?i)\bprintf\s+(?:'[^'\n]*'|\"[^\"\n]*\")\s+"
+     r"(?i)\bprintf\s++(?:'[^'\n]*'|\"[^\"\n]*\")\s++"
      r"(?P<val>'[^'\n]{3,}'|\"[^\"\n]{3,}\"|[^\s|]{3,})"
-     r"\s*\|[^\n]*?(?:--password-stdin|--with-token|"
+     r"\s*+\|[^\n]*?(?:--password-stdin|--with-token|"
      r"--token-stdin)\b"),
     (("convertto-securestring",),
-     r"(?i)\bconvertto-securestring\s+"
-     r"(?:-string\s+)?(?P<val>'[^'\n]{3,}'|\"[^\"\n]{3,}\")"),
+     r"(?i)\bconvertto-securestring\s++"
+     r"(?:-string\s++)?(?P<val>'[^'\n]{3,}'|\"[^\"\n]{3,}\")"),
     (("key content",),
-     r"(?i)\bkey\s+content\s*:\s*(?P<val>[^\s]{3,})"),
+     r"(?i)\bkey\s++content\s*+:\s*+(?P<val>[^\s]{3,})"),
     (("combination",),
-     r"(?i)\b(?:(?:safe|locker|vault|door|gate)\s+)?"
-     r"combination\s*(?:is|:|=)?\s*"
+     r"(?i)\b(?:(?:safe|locker|vault|door|gate)\s++)?"
+     r"combination\s*+(?:is|:|=)?\s*+"
      r"(?P<val>\d{1,3}(?:[ -]\d{1,3}){1,3})(?![0-9])"),
     # SQL credential statements (prod8-d): the quoted
     # value after PASSWORD/IDENTIFIED BY in a user
     # statement, echoed in a migration/log.
     (("identified by",),
-     r"(?i)\bidentified\s+by\s+(?:password\s*)?"
+     r"(?i)\bidentified\s++by\s++(?:password\s*+)?"
      r"(?P<val>'[^'\n]{3,}'|\"[^\"\n]{3,}\")"),
     (("alter user", "create user"),
-     r"(?i)\b(?:alter|create)\s+user\b[^;\n]{0,80}?"
-     r"\bpassword\s*(?:\(|=)?\s*"
+     r"(?i)\b(?:alter|create)\s++user\b[^;\n]{0,80}?"
+     r"\bpassword\s*+(?:\(|=)?\s*+"
      r"(?P<val>'[^'\n]{3,}'|\"[^\"\n]{3,}\")"),
+    # Generic credential grammar (prod9-d): the tool
+    # inventory cannot enumerate every CLI, so the
+    # argument shapes that state a credential in any
+    # tool are judged directly.  A long credential flag
+    # (--password/--token/--api-key/... with = or a
+    # following value; the -stdin/-file/-env source
+    # forms state none and do not match the flag name),
+    # a login subcommand's -p (oc/cf/expo/skopeo/crane/
+    # oras/regctl/ibmcloud login -p <value>; ssh -p is a
+    # port and carries no login word), a config/secret
+    # set positional under a secret-named key, and the
+    # positional-token logins (cargo/vault/bw) state the
+    # value exactly like the per-tool shapes above.
+    # Benign values (count/required/expired/...) still
+    # filter through _cli_value_span.
+    (("--password", "--passwd", "--passphrase", "--token",
+      "--api", "--auth", "--client-secret",
+      "--access-token", "--refresh-token", "--pass"),
+     r"(?i)(?<![\w-])--(?:password|passwd|passphrase|"
+     r"pass|token|api[-_]?key|apikey|auth[-_]?token|"
+     r"access[-_]?token|refresh[-_]?token|"
+     r"client[-_]?secret|auth)(?:=|\s++)"
+     r"(?P<val>'[^'\n]{3,}'|\"[^\"\n]{3,}\"|"
+     r"(?![-])[^\s;|&]{3,})"),
+    (("login",),
+     r"(?i)\blogin\b[^;\n|&]{0,120}?\s++"
+     r"(?:-p|--password)(?:=|\s++)"
+     r"(?P<val>'[^'\n]{3,}'|\"[^\"\n]{3,}\"|"
+     r"(?![-])[^\s;|&]{3,})"),
+    (("config set", "secret set", "secret:create",
+      "kv put", "var put", "pulumi config",
+      "poetry config", "bundle config"),
+     r"(?i)(?:\b(?:config|secrets?|env)\s++"
+     r"(?:set|add|put|create)\s++(?:--secret\s++)?"
+     r"[^\s=]{0,80}?(?:token|password|passwd|secret|"
+     r"auth|api[-_]?key|credential)[^\s=]*\s++"
+     r"|\bpulumi\s++config\s++set\s++--secret\s++"
+     r"[^\s]+\s++"
+     r"|\b(?:secret\s++set|secret:create)\b"
+     r"[^;\n]{0,160}?--value(?:=|\s++)"
+     r"|\b(?:kv|var)\s++(?:put|set)\s++"
+     r"[^\s]{0,80}?(?:pass|secret|token|auth|key)"
+     r"[^\s]*\s++"
+     # poetry config <secret-named key> <value> states
+     # it with no set verb; bundle config set <host>
+     # <user>:<value> states it after the colon.
+     r"|\bpoetry\s++config\s++[^\s=]{0,80}?"
+     r"(?:token|password|passwd|secret|auth|"
+     r"api[-_]?key|credential)[^\s=]*\s++"
+     r"|\bbundle\s++config\s++set\s++"
+     r"(?:--global\s++)?[^\s]+\s++[^\s:]+:)"
+     r"(?P<val>'[^'\n]{3,}'|\"[^\"\n]{3,}\"|"
+     r"(?![-])[^\s;|&]{3,})"),
+    (("cargo login", "vault login", "bw unlock",
+      "bw login", "keyring set", "composer config"),
+     r"(?i)(?:\b(?:cargo|vault)\s++login\s++"
+     r"|\bbw\s++unlock\s++"
+     r"|\bbw\s++login\s++[^\s@]+@[^\s]+\s++"
+     r"|\bkeyring\s++set\s++[^\s]+\s++[^\s]+\s++"
+     r"|\bcomposer\s++config\s++(?:--auth\s++"
+     r"[^\s]+\s++|http-basic\.[^\s]+\s++"
+     r"[^\s]+\s++))"
+     r"(?P<val>'[^'\n]{3,}'|\"[^\"\n]{3,}\"|"
+     r"(?![-])[^\s;|&]{3,})"),
+    # Echoed PAT piped to a stdin login with no flag
+    # spelling (az devops login reads it from stdin).
+    (("devops login",),
+     r"(?i)\becho\s++(?:-[a-z]+\s++)?"
+     r"(?P<val>'[^'\n]{3,}'|\"[^\"\n]{3,}\"|[^\s|]{3,})"
+     r"\s*+\|[^\n]*?\baz\s++devops\s++login\b"),
 )
 
 
@@ -2054,7 +2190,8 @@ def _cli_match_tokens(text: str, matches):
         for tm in _CLI_TOKEN.finditer(text, wstart, wend):
             if prev_end is not None:
                 gap = text[prev_end:tm.start()]
-                if any(c in gap for c in "\n;|&"):
+                if gap not in (" ", "\t") and any(
+                        c in gap for c in "\n;|&"):
                     breaks.append(len(tokens))
             tokens.append((tm.group(0), tm.start(),
                            tm.end()))
@@ -2080,7 +2217,7 @@ def _cli_match_tokens(text: str, matches):
     return result
 
 
-def _cli_credential_spans(text: str):
+def _cli_credential_spans(text: str, _limit=None):
     low = text.lower()
     if not _any_literal(low, _CLI_GATE):
         return []
@@ -2090,9 +2227,9 @@ def _cli_credential_spans(text: str):
         # form state user:password with no label at all.
         for pat in (
                 r"(?<![\w.-])[A-Za-z_][\w.-]*:"
-                r"(?P<val>[^\s'\":;|]{3,})(?=['\"]?\s*\|"
+                r"(?P<val>[^\s'\":;|]{3,})(?=['\"]?\s*+\|"
                 r"[^\n]*\bchpasswd\b)",
-                r"\bchpasswd\b[^\n]*?<<<\s*['\"]?"
+                r"\bchpasswd\b[^\n]*?<<<\s*+['\"]?"
                 r"[A-Za-z_][\w.-]*:(?P<val>[^\s'\":;|]{3,})"):
             for m in re.finditer(pat, text, re.IGNORECASE):
                 span = _cli_value_span(
@@ -2109,6 +2246,9 @@ def _cli_credential_spans(text: str):
                  m.end("val")))
             if span:
                 spans.append(span)
+                if _limit is not None \
+                        and len(spans) >= _limit:
+                    return spans
     matches = list(_CLI_COMMAND.finditer(text))
     # Quick-gate literal positions indexed once (prod8-d):
     # a per-match find() over the 8192-char window is
@@ -2145,7 +2285,11 @@ def _cli_credential_spans(text: str):
                    m.start())]
     match_tokens = _cli_match_tokens(text, matches) \
         if matches else []
+    _flag_seen = {}
+    _value_cache = {}
     for m, tokens in zip(matches, match_tokens):
+        if _limit is not None and len(spans) >= _limit:
+            break
         cmd = m.group("cmd").lower()
         if len(tokens) < 2:
             continue
@@ -2230,6 +2374,14 @@ def _cli_credential_spans(text: str):
                 # env:/file:/fd: source forms state none
                 # (prod7-d).
                 for i, (raw, start, end) in enumerate(args):
+                    if raw == "-k" and args[0][0].lower() \
+                            in ("enc", "des3", "aes-256-cbc") \
+                            and i + 1 < len(args):
+                        # openssl enc -k <value> states the
+                        # passphrase directly (prod9-d).
+                        span = _cli_value_span(args[i + 1])
+                        if span:
+                            spans.append(span)
                     if raw in ("-passin", "-passout", "-pass",
                                "-password") \
                             and i + 1 < len(args):
@@ -2275,17 +2427,19 @@ def _cli_credential_spans(text: str):
             # Registry login -p <value>; the
             # --password-stdin form states none here (the
             # echoed pipe value is judged above).
-            if any(t[0].lower() == "login" for t in args):
+            if any(t[0][:1] in "lL"
+                   and t[0].lower() == "login"
+                   for t in args):
                 spans.extend(_cli_flag_spans(
                     args, sep_flags=("-p", "--password"),
                     glued_letters="p",
-                    equals_flags=("--password",)))
+                    equals_flags=("--password",), _seen=_flag_seen, _value_cache=_value_cache))
         elif cmd == "redis-cli":
             # -a/--pass is auth; -p is the port.
             spans.extend(_cli_flag_spans(
                 args, sep_flags=("-a", "--pass"),
                 glued_letters="a",
-                equals_flags=("--pass",)))
+                equals_flags=("--pass",), _seen=_flag_seen, _value_cache=_value_cache))
             # CONFIG SET requirepass/masterauth <value>
             # states the new password positionally.
             words = [t[0].lower() for t in args]
@@ -2298,26 +2452,26 @@ def _cli_credential_spans(text: str):
                         spans.append(span)
         elif cmd == "sqlcmd":
             spans.extend(_cli_flag_spans(
-                args, sep_flags=("-P",), glued_letters="P"))
+                args, sep_flags=("-P",), glued_letters="P", _seen=_flag_seen, _value_cache=_value_cache))
         elif cmd in ("mongo", "mongosh"):
             spans.extend(_cli_flag_spans(
                 args, sep_flags=("-p", "--password"),
                 glued_letters="p",
-                equals_flags=("--password",)))
+                equals_flags=("--password",), _seen=_flag_seen, _value_cache=_value_cache))
         elif cmd in ("ldapsearch", "ldapadd", "ldapmodify",
                      "ldapdelete", "ldappasswd"):
             letters = "w" + ("sa" if cmd == "ldappasswd"
                              else "")
             spans.extend(_cli_flag_spans(
                 args, sep_flags=tuple("-" + c for c in letters),
-                glued_letters=letters))
+                glued_letters=letters, _seen=_flag_seen, _value_cache=_value_cache))
         elif cmd in ("zip", "unzip"):
             spans.extend(_cli_flag_spans(
-                args, sep_flags=("-P",), glued_letters="P"))
+                args, sep_flags=("-P",), glued_letters="P", _seen=_flag_seen, _value_cache=_value_cache))
         elif cmd in ("7z", "7za", "7zr", "rar", "unrar"):
             # Glued -p<value> only: bare -p prompts.
             spans.extend(_cli_flag_spans(
-                args, glued_letters="p"))
+                args, glued_letters="p", _seen=_flag_seen, _value_cache=_value_cache))
         elif cmd in ("keytool", "jarsigner"):
             _pass_flags = (
                 "-storepass", "-keypass", "-srcstorepass",
@@ -2325,7 +2479,7 @@ def _cli_credential_spans(text: str):
                 "-destkeypass")
             spans.extend(_cli_flag_spans(
                 args, sep_flags=_pass_flags,
-                equals_flags=_pass_flags))
+                equals_flags=_pass_flags, _seen=_flag_seen, _value_cache=_value_cache))
         elif cmd == "smbclient":
             # -U user%<value> / --user=user%<value>.
             for i, (raw, start, end) in enumerate(args):
@@ -2363,7 +2517,7 @@ def _cli_credential_spans(text: str):
                 spans.extend(_cli_flag_spans(
                     args, sep_flags=("-b", "--body"),
                     glued_letters="b",
-                    equals_flags=("--body",)))
+                    equals_flags=("--body",), _seen=_flag_seen, _value_cache=_value_cache))
         elif cmd == "vercel":
             words = [t[0].lower() for t in args[:8]]
             if words[:2] == ["env", "add"]:
@@ -2403,13 +2557,13 @@ def _cli_credential_spans(text: str):
                         spans.append(span)
         elif cmd in ("psexec", "paexec"):
             spans.extend(_cli_flag_spans(
-                args, sep_flags=("-p",), glued_letters="p"))
+                args, sep_flags=("-p",), glued_letters="p", _seen=_flag_seen, _value_cache=_value_cache))
         elif cmd == "az":
             if any(t[0].lower() == "login" for t in args):
                 spans.extend(_cli_flag_spans(
                     args, sep_flags=("-p", "--password"),
                     glued_letters="p",
-                    equals_flags=("--password",)))
+                    equals_flags=("--password",), _seen=_flag_seen, _value_cache=_value_cache))
         elif cmd in ("nuget", "choco"):
             words = [t[0].lower() for t in args[:8]]
             if cmd == "nuget" and words[:1] == ["setapikey"]:
@@ -2445,7 +2599,7 @@ def _cli_credential_spans(text: str):
                 spans.extend(_cli_flag_spans(
                     args, sep_flags=("-t", "--access-token"),
                     glued_letters="t",
-                    equals_flags=("--access-token",)))
+                    equals_flags=("--access-token",), _seen=_flag_seen, _value_cache=_value_cache))
         elif cmd == "mc":
             # mc alias set <alias> <url> <access> <secret>
             # (and the older config host add spelling):
@@ -2495,7 +2649,7 @@ def _cli_credential_spans(text: str):
                                  "--password-command="), end)
                 if value:
                     inner = re.search(
-                        r"\b(?:echo|printf)\s+(?:-\w+\s+)?"
+                        r"\b(?:echo|printf)\s++(?:-\w+\s++)?"
                         r"(?P<val>'[^'\n]{3,}'|"
                         r"\"[^\"\n]{3,}\"|[^\s'\"]{3,})",
                         value[0])
@@ -2520,7 +2674,7 @@ def _cli_credential_spans(text: str):
                         break
                 spans.extend(_cli_flag_spans(
                     args, sep_flags=("--password",),
-                    equals_flags=("--password",)))
+                    equals_flags=("--password",), _seen=_flag_seen, _value_cache=_value_cache))
         elif cmd == "rabbitmqctl":
             words = [t[0].lower() for t in args[:8]]
             if words[:1] in (["add_user"],
@@ -2551,16 +2705,16 @@ def _cli_credential_spans(text: str):
                              ["add-internet-password"]):
                 spans.extend(_cli_flag_spans(
                     args, sep_flags=("-w",),
-                    glued_letters="w"))
+                    glued_letters="w", _seen=_flag_seen, _value_cache=_value_cache))
             elif words[:1] == ["set-keychain-password"]:
                 spans.extend(_cli_flag_spans(
                     args, sep_flags=("-p",),
-                    glued_letters="p"))
+                    glued_letters="p", _seen=_flag_seen, _value_cache=_value_cache))
         elif cmd == "ssh-keygen":
             # -P old / -N new passphrase.
             spans.extend(_cli_flag_spans(
                 args, sep_flags=("-P", "-N"),
-                glued_letters="PN"))
+                glued_letters="PN", _seen=_flag_seen, _value_cache=_value_cache))
         elif cmd == "schtasks":
             for i, (raw, start, end) in enumerate(args):
                 if raw.lower() == "/rp" \
@@ -2590,17 +2744,17 @@ def _cli_credential_spans(text: str):
                 break
         elif cmd in ("isql", "osql", "bcp"):
             spans.extend(_cli_flag_spans(
-                args, sep_flags=("-P",), glued_letters="P"))
+                args, sep_flags=("-P",), glued_letters="P", _seen=_flag_seen, _value_cache=_value_cache))
         elif cmd == "cqlsh":
             spans.extend(_cli_flag_spans(
                 args, sep_flags=("-p", "--password"),
                 glued_letters="p",
-                equals_flags=("--password",)))
+                equals_flags=("--password",), _seen=_flag_seen, _value_cache=_value_cache))
         elif cmd == "influx":
             spans.extend(_cli_flag_spans(
                 args,
                 sep_flags=("-password", "--password"),
-                equals_flags=("-password", "--password")))
+                equals_flags=("-password", "--password"), _seen=_flag_seen, _value_cache=_value_cache))
         elif cmd == "ansible-vault":
             words = [t[0].lower() for t in args[:8]]
             if words[:1] == ["encrypt_string"]:
@@ -2624,7 +2778,7 @@ def _cli_credential_spans(text: str):
                         spans.append(span)
         elif cmd == "certutil":
             spans.extend(_cli_flag_spans(
-                args, sep_flags=("-p",), glued_letters="p"))
+                args, sep_flags=("-p",), glued_letters="p", _seen=_flag_seen, _value_cache=_value_cache))
         elif cmd in ("npm", "yarn", "pnpm"):
             # config set <secret-named key> <value>
             words = [t[0].lower() for t in args[:8]]
@@ -2637,7 +2791,44 @@ def _cli_credential_spans(text: str):
                     span = _cli_value_span(args[3])
                     if span:
                         spans.append(span)
-    return spans
+        elif cmd in ("certreq", "cypher-shell"):
+            spans.extend(_cli_flag_spans(
+                args, sep_flags=("-p", "--password"),
+                glued_letters="p",
+                equals_flags=("--password",), _seen=_flag_seen, _value_cache=_value_cache))
+        elif cmd == "pvk2pfx":
+            # -pi <pfx password> / -po <output password>.
+            spans.extend(_cli_flag_spans(
+                args, sep_flags=("-pi", "-po"), _seen=_flag_seen, _value_cache=_value_cache))
+        elif cmd == "osslsigncode":
+            spans.extend(_cli_flag_spans(
+                args, sep_flags=("-pass",),
+                equals_flags=("-pass",), _seen=_flag_seen, _value_cache=_value_cache))
+        elif cmd == "xcrun":
+            # altool/notarytool -p <app-specific password>;
+            # other xcrun tools' -p is not a credential.
+            if any(t[0].lower() in ("altool", "notarytool")
+                   for t in args):
+                spans.extend(_cli_flag_spans(
+                    args, sep_flags=("-p", "--password"),
+                    glued_letters="p",
+                    equals_flags=("--password",), _seen=_flag_seen, _value_cache=_value_cache))
+        elif cmd in ("sqsh", "tsql"):
+            spans.extend(_cli_flag_spans(
+                args, sep_flags=("-P",), glued_letters="P", _seen=_flag_seen, _value_cache=_value_cache))
+        elif cmd == "dotnet":
+            # dotnet nuget add source ... -p <value> /
+            # push --api-key (the generic long-flag lane
+            # covers the -- forms; -p needs the grammar).
+            words = [t[0].lower() for t in args[:8]]
+            if "nuget" in words:
+                spans.extend(_cli_flag_spans(
+                    args, sep_flags=("-p", "--password"),
+                    glued_letters="p",
+                    equals_flags=("--password",), _seen=_flag_seen, _value_cache=_value_cache))
+    # Duplicate spans from overlapping windows are
+    # one mask, however often produced.
+    return sorted(set(spans))
 
 
 # Reverse code frame (prod6-d): the code closes the
@@ -2649,21 +2840,25 @@ def _cli_credential_spans(text: str):
 # stays usable.
 _REVERSE_CODE = re.compile(
     r"(?<![0-9])(?P<val>\d{4,8})(?![0-9])"
-    r"(?:\s*(?:[-–—:]\s*|\s+(?:is|was)\s+|\s+as\s+)"
-    r"(?:your|the|my)\s+"
-    r"|\s+as\s+(?:your|the|my)\s+)"
-    r"(?:one[- ]time\s+(?:password|code)|otp|passcode|"
-    r"verification\s+code|login\s+code|sign[- ]?in\s+code|"
-    r"access\s+code|security\s+code|"
-    r"authentication\s+code|auth\s+code)\b",
+    # Possessive-safe frame (prod9-d): the old
+    # \s*(?:dash|\s+is...) partitioned a whitespace run
+    # and, made possessive, ate the space the is/as
+    # alternative needed.  Dash and copula arms each own
+    # their leading whitespace exactly once.
+    r"(?:\s*+[-–—:]\s*+|\s++(?:is|was|as)\s++)"
+    r"(?:your|the|my)\s++"
+    r"(?:one[- ]time\s++(?:password|code)|otp|passcode|"
+    r"verification\s++code|login\s++code|sign[- ]?in\s++code|"
+    r"access\s++code|security\s++code|"
+    r"authentication\s++code|auth\s++code)\b",
     re.IGNORECASE)
 _REVERSE_CODE_USE = re.compile(
-    r"(?i)\buse\s+(?P<val>\d{4,8})(?![0-9])\s+as\s+"
-    r"(?:your|the|my)\s+"
-    r"(?:one[- ]time\s+(?:password|code)|otp|passcode|"
-    r"verification\s+code|login\s+code|sign[- ]?in\s+code|"
-    r"access\s+code|security\s+code|"
-    r"authentication\s+code|auth\s+code)\b")
+    r"(?i)\buse\s++(?P<val>\d{4,8})(?![0-9])\s++as\s++"
+    r"(?:your|the|my)\s++"
+    r"(?:one[- ]time\s++(?:password|code)|otp|passcode|"
+    r"verification\s++code|login\s++code|sign[- ]?in\s++code|"
+    r"access\s++code|security\s++code|"
+    r"authentication\s++code|auth\s++code)\b")
 
 
 def _reverse_code_spans(text: str):
@@ -2691,7 +2886,7 @@ def _quoted_label_spans(text: str):
             # the assignment shape and left V visible
             # (prod6-d, same class as the markup pair below).
             continue
-        if re.fullmatch(r"\s*[A-Za-z_][\w:.-]*\s*=\s*",
+        if re.fullmatch(r"\s*+[A-Za-z_][\w:.-]*\s*+=\s*+",
                         m.group("val"), re.IGNORECASE):
             # Markup attribute pair: '"password" value="V"'
             # quotes the join, not a value; the markup lane
@@ -2719,7 +2914,7 @@ _GLUED_LABEL_VALUE = re.compile(
     r"pin|cvv|cvc|api[_-]?key|access[_-]?token|"
     r"auth[_-]?token|private[_-]?key|session[_-]?id)"
     r"(?P<suffix>(?:[_-][A-Za-z0-9]+)+)"
-    r"\s*[:=]\s*['\"]?(?P<val>[^\s,;'\"]+)",
+    r"\s*+[:=]\s*+['\"]?(?P<val>[^\s,;'\"]+)",
     re.IGNORECASE)
 _GLUED_VALUE_SEGMENTS = {
     "value", "hash", "key", "secret", "token", "code", "id",
@@ -2769,14 +2964,14 @@ def _glued_label_value_spans(text: str):
 # prose; a short run ("password h u n t game") stays usable.
 _LETTER_SPACED_VALUE = re.compile(
     r"(?i)\b(?:password|passwd|passphrase|secret|token|"
-    r"api[ _-]?key|secret[ _-]?key)\b\s*[:=]?\s*"
+    r"api[ _-]?key|secret[ _-]?key)\b\s*+[:=]?\s*+"
     r"(?P<val>(?:[A-Za-z0-9] ){7,}[A-Za-z0-9])\b")
 _UNDERSCORE_LABEL_VALUE = re.compile(
     r"(?i)(?<![A-Za-z0-9_])"
     r"(?:secret_keys?|api_keys?|access_tokens?|auth_tokens?|"
     r"private_keys?|refresh_tokens?|session_tokens?|"
     r"ssh_keys?(?:_data)?|passwords|tokens)"
-    r"\s*[:=]?\s*(?P<val>[^\s,;'\"]{4,})")
+    r"\s*+[:=]?\s*+(?P<val>[^\s,;'\"]{4,})")
 # Qualified spelled/morse values (crazy288): an explicit
 # "spaced"/"morse" qualifier makes a short single-char run
 # or a dot/dash run the stated value ("password spaced
@@ -2786,11 +2981,11 @@ _UNDERSCORE_LABEL_VALUE = re.compile(
 _QUALIFIED_SPACED_VALUE = re.compile(
     r"(?i)\b(?:password|passwd|passphrase|secret|token|"
     r"otp|pin|cvv|cvc|api[ _-]?key|secret[ _-]?key)\b"
-    r"\s+spaced\s+(?P<val>(?:[A-Za-z0-9] ){3,}[A-Za-z0-9])\b")
+    r"\s++spaced\s++(?P<val>(?:[A-Za-z0-9] ){3,}[A-Za-z0-9])\b")
 _QUALIFIED_MORSE_VALUE = re.compile(
     r"(?i)\b(?:password|passwd|passphrase|secret|token|"
     r"otp|pin|cvv|cvc|api[ _-]?key|secret[ _-]?key)\b"
-    r"\s+morse\s+(?P<val>[.\-]{2,}(?:[\s/]+[.\-]{1,})*)")
+    r"\s++morse\s++(?P<val>[.\-]{2,}(?:[\s/]+[.\-]{1,})*)")
 # Qualified encoded/spelled values (crazy305): binary
 # groups, morse spelled dot/dash, spaced-dot letters,
 # letters/aksharon single-char runs, digits/ankon digit
@@ -2809,22 +3004,22 @@ _DIGIT_WORD = (
     r"आठ|नौ|नऊ|दहा)")
 _QUALIFIED_ENCODED_VALUES = [
     re.compile(r"(?i)\b" + _QUAL_LABEL +
-               r"\b\s+binary\s+(?P<val>[01]{4,}"
-               r"(?:\s+[01]{4,})*)"),
+               r"\b\s++binary\s++(?P<val>[01]{4,}"
+               r"(?:\s++[01]{4,})*)"),
     re.compile(r"(?i)\b" + _QUAL_LABEL +
-               r"\b\s+morse\s+(?P<val>(?:dot|dash)"
+               r"\b\s++morse\s++(?P<val>(?:dot|dash)"
                r"(?:[\s-]+(?:dot|dash|space)){2,})"),
     re.compile(r"(?i)\b" + _QUAL_LABEL +
-               r"\b\s+spaced-dot\s+(?P<val>"
+               r"\b\s++spaced-dot\s++(?P<val>"
                r"(?:[A-Za-z0-9]\.){3,}[A-Za-z0-9])"),
     re.compile(r"(?i)\b" + _QUAL_LABEL +
-               r"\b\s+(?:letters|aksharon(?:\s+me)?)\s+"
+               r"\b\s++(?:letters|aksharon(?:\s++me)?)\s++"
                r"(?P<val>(?:[A-Za-z0-9] ){3,}[A-Za-z0-9])\b"),
     re.compile(r"(?i)\b" + _QUAL_LABEL +
-               r"\b\s+(?:digits|ankon)(?:\s+me)?\s+"
+               r"\b\s++(?:digits|ankon)(?:\s++me)?\s++"
                r"(?P<val>(?:\d ){3,}\d)\b"),
     re.compile(r"(?i)\b" + _QUAL_LABEL +
-               r"\b\s+(?:shabdon\s+me|words|spaced)\s+"
+               r"\b\s++(?:shabdon\s++me|words|spaced)\s++"
                r"(?P<val>" + _DIGIT_WORD +
                r"(?:[\s-]+" + _DIGIT_WORD + r"){2,})",
                re.IGNORECASE),
@@ -2838,7 +3033,7 @@ _QUALIFIED_ENCODED_VALUES = [
 # concept words) is excluded by the benign check below.
 _SPLIT_FRAGMENT_VALUE = re.compile(
     r"(?i)\b(?:password|passwd|passphrase|secret|token|"
-    r"otp|pin|cvv|cvc)\b\s+(?P<first>[A-Za-z]{3,6})\s+"
+    r"otp|pin|cvv|cvc)\b\s++(?P<first>[A-Za-z]{3,6})\s++"
     r"(?P<val>[A-Za-z]{1,6}\d[A-Za-z0-9]{2,})\b")
 
 
@@ -2904,7 +3099,7 @@ def _spaced_and_underscore_value_spans(text: str):
 # (memory, cloud payloads, answers) let them through.
 _ASSIGN_VALUE = re.compile(
     r"(?<![A-Za-z0-9_-])(?P<key>[A-Za-z][A-Za-z0-9_-]{0,79})"
-    r"[\"']?\s*[:=]\s*(?P<quote>['\"]?)"
+    r"[\"']?\s*+[:=]\s*+(?P<quote>['\"]?)"
     r"(?P<val>[^\s,;'\"]{2,})")
 _ASSIGN_METADATA = {
     "count", "length", "limit", "policy", "manager", "field",
@@ -2999,12 +3194,12 @@ _MARKUP_ELEMENT = re.compile(
     r"<(?P<tag>[A-Za-z_][\w:.-]*)"
     r"(?:\s[^<>]*)?>"
     r"(?P<val><!\[CDATA\[.*?\]\]>|[^<>]{1,20000}?)"
-    r"</(?P=tag)\s*>",
+    r"</(?P=tag)\s*+>",
     re.DOTALL)
 _MARKUP_TAG = re.compile(r"<(?P<tag>[A-Za-z_][\w:.-]*)"
                          r"(?P<attrs>(?:\s[^<>]*)?)/?>")
 _MARKUP_ATTR = re.compile(
-    r"(?P<name>[A-Za-z_][\w:.-]*)\s*=\s*"
+    r"(?P<name>[A-Za-z_][\w:.-]*)\s*+=\s*+"
     r"(?:\"(?P<dq>[^\"]*)\"|'(?P<sq>[^']*)')")
 _MARKUP_PLACEHOLDER = re.compile(
     r"(?i)(?:your[-_][a-z0-9_-]*|change[-_ ]?me|changeme|"
@@ -3045,10 +3240,10 @@ _MARKUP_GATE = (
 # Secret-named parent wrapping one child element: the child's
 # text is the value ("<secret name=\"tls\"><data>V</data>").
 _MARKUP_NESTED = re.compile(
-    r"<(?P<tag>[A-Za-z_][\w:.-]*)(?:\s[^<>]*)?>\s*"
+    r"<(?P<tag>[A-Za-z_][\w:.-]*)(?:\s[^<>]*)?>\s*+"
     r"<[A-Za-z_][\w:.-]*(?:\s[^<>]*)?>"
     r"(?P<val>[^<>]{1,20000}?)"
-    r"</[A-Za-z_][\w:.-]*\s*>\s*</(?P=tag)\s*>",
+    r"</[A-Za-z_][\w:.-]*\s*+>\s*+</(?P=tag)\s*+>",
     re.DOTALL)
 
 
@@ -3303,9 +3498,9 @@ def fold_key_name(key: Any) -> str:
 _SPACED_LABEL_REAL = re.compile(
     r"(?i)(?<![A-Za-z])(?:p a s s w o r d|o t p|p i n|"
     r"t o k e n|a p i k e y|s e c r e t)"
-    r"\s*(?:is|hai|:|=|-)\s*(?P<val>[^\s'\"]{3,})")
+    r"\s*+(?:is|hai|:|=|-)\s*+(?P<val>[^\s'\"]{3,})")
 _PASS_ASSIGN = re.compile(
-    r"(?i)(?<![A-Za-z0-9])pass\s*[:=]\s*"
+    r"(?i)(?<![A-Za-z0-9])pass\s*+[:=]\s*+"
     r"(?P<val>(?=[A-Za-z0-9]*\d)(?=[A-Za-z0-9]*[A-Za-z])"
     r"[A-Za-z0-9!@#$%^&*._-]{6,})")
 # Split/dotted label with no separator (crazy161): "o t p
@@ -3314,69 +3509,69 @@ _PASS_ASSIGN = re.compile(
 # digit-bearing or long value so "pass word game" and
 # "o t p wala page" stay ordinary prose.
 _SPLIT_LABEL_BARE = re.compile(
-    r"(?i)(?<![A-Za-z0-9])(?:o\s*t\s*p|o\.t\.p\.?|"
-    r"p\s*i\s*n|c\s*v\s*v|pass\s+word|"
-    r"p\s*a\s*s\s*s\s*w\s*o\s*r\s*d|"
+    r"(?i)(?<![A-Za-z0-9])(?:o\s*+t\s*+p|o\.t\.p\.?|"
+    r"p\s*+i\s*+n|c\s*+v\s*+v|pass\s++word|"
+    r"p\s*+a\s*+s\s*+s\s*+w\s*+o\s*+r\s*+d|"
     r"p\.a\.s\.s\.w\.o\.r\.d\.?)"
-    r"\s*(?:is|hai|:|=|-)?\s*(?P<val>[^\s'\"]{3,})")
+    r"\s*+(?:is|hai|:|=|-)?\s*+(?P<val>[^\s'\"]{3,})")
 _VALUE_BEFORE_LABEL = re.compile(
     r"(?i)(?<![A-Za-z0-9])(?P<val>[A-Za-z0-9]{4,})"
     r"[-_](?:password|passwd|passcode|otp|pin|cvv|cvc|"
     r"secret|token)(?=[-_.]|$|\s)")
 _YOUR_CODE = re.compile(
     r"(?i)\b(?:your|my|the|mera|meri|tumhara|aapka|authenticator|"
-    r"google authenticator)\s+code\s*(?:is|hai|:|=|-)?\s*"
+    r"google authenticator)\s++code\s*+(?:is|hai|:|=|-)?\s*+"
     r"(?P<val>\d{4,8})(?!\d)")
 # crazy80 shapes: leet/split labels, split values, letter-spaced
 # values, dotted codes. A value split across a space is still
 # one secret leaving; redacting only the first chunk leaks rest.
 _LEET_LABEL = re.compile(
-    r"(?i)(?<![A-Za-z0-9])(?:passw0rd|p@ssword|pass\s+word|"
-    r"passw[o0]rd|api\s+key|secret\s+key)"
-    r"\s*(?:is|hai|:|=|-)\s*(?P<val>[^\s'\"]{3,})")
+    r"(?i)(?<![A-Za-z0-9])(?:passw0rd|p@ssword|pass\s++word|"
+    r"passw[o0]rd|api\s++key|secret\s++key)"
+    r"\s*+(?:is|hai|:|=|-)\s*+(?P<val>[^\s'\"]{3,})")
 _SPLIT_VALUE = re.compile(
     r"(?i)\b(?:password|passwd|api[_-]?key|token|secret|"
-    r"passcode)\s*(?:is|hai|:|=)\s*"
+    r"passcode)\s*+(?:is|hai|:|=)\s*+"
     r"(?P<val>[A-Za-z0-9][A-Za-z0-9._-]{1,})"
     r"[ \t]+(?P<cont>[A-Za-z0-9][A-Za-z0-9._-]{3,})")
 _SPACED_VALUE = re.compile(
     r"(?i)(?<![A-Za-z])(?:p a s s w o r d|o t p|t o k e n|"
     # Plain label, letter-spaced value: "password is
     # h u n t e r ..." states the value one letter at a time.
-    r"s e c r e t|password|passwd|token|secret|api\s+key)"
-    r"\s*(?:is|hai|:|=|-)\s*"
+    r"s e c r e t|password|passwd|token|secret|api\s++key)"
+    r"\s*+(?:is|hai|:|=|-)\s*+"
     r"(?P<val>(?:[A-Za-z0-9] ){3,}[A-Za-z0-9])")
 _DOTTED_CODE = re.compile(
-    r"(?i)\b(?:code|otp|pin)\s*(?:is|hai|:|=)?\s*"
+    r"(?i)\b(?:code|otp|pin)\s*+(?:is|hai|:|=)?\s*+"
     r"(?P<val>\d{3}\.\d{3})(?!\d)")
 # Suffix-labelled code: the value comes first ("482910 is
 # your verification code", "482910 your otp hai") -- the
 # label lanes only look forward from the label.
 _SUFFIX_CODE = re.compile(
     r"(?i)(?<![0-9A-Za-z])(?P<val>\d{3,4}[- ]\d{3,4}|\d{4,8})"
-    r"(?![0-9])\s+(?:is\s+|hai\s+)?"
-    r"(?:your\s+|mera\s+|meri\s+|tumhara\s+|aapka\s+|the\s+)?"
-    r"(?:verification(?:\s+code)?|otp|auth(?:entication)?\s+code|"
-    r"login\s+code|security\s+code|one[- ]time\s+code|code)\b")
+    r"(?![0-9])\s++(?:is\s++|hai\s++)?"
+    r"(?:your\s++|mera\s++|meri\s++|tumhara\s++|aapka\s++|the\s++)?"
+    r"(?:verification(?:\s++code)?|otp|auth(?:entication)?\s++code|"
+    r"login\s++code|security\s++code|one[- ]time\s++code|code)\b")
 # Generic code label with a grouped/colon value ("code:
 # 482-910", "code 482 910 hai"): grouped digits after the
 # word code are a stated code, not prose ("code review",
 # "code of conduct" carry no digit groups).
 _GENERIC_CODE = re.compile(
-    r"(?i)\bcode\s*(?:[:=]\s*(?P<val1>\d{4,8}|\d{2,4}[- ]\d{2,4})"
-    r"|\s+(?P<val2>\d{2,4}[- ]\d{2,4}))(?![0-9])")
+    r"(?i)\bcode(?:\s*+[:=]\s*+(?P<val1>\d{4,8}|\d{2,4}[- ]\d{2,4})"
+    r"|\s++(?P<val2>\d{2,4}[- ]\d{2,4}))(?![0-9])")
 # Split key prefix: "api key sk - <rest>" is one key with
 # spaces around its separator.
 _SPLIT_KEY_PREFIX = re.compile(
-    r"(?i)\b(?:api\s+key|token|secret)\s*(?:is|hai|:|=)?\s*"
-    r"(?P<val>[A-Za-z]{2,4}\s*-\s*[A-Za-z0-9]{8,})")
+    r"(?i)\b(?:api\s++key|token|secret)\s*+(?:is|hai|:|=)?\s*+"
+    r"(?P<val>[A-Za-z]{2,4}\s*+-\s*+[A-Za-z0-9]{8,})")
 # Split-label gate (suite37-fix-b): every _SPLIT_LABEL_BARE
 # alternative joins its first two label letters directly
 # ("ot"/"pi"/"pa"/"cv"), with a dot ("o.t"/"p.a"), as
-# "pass", or across whitespace (o\s+t / p\s+i / p\s+a /
-# c\s+v).  Absence of all of those is exactly "the split
+# "pass", or across whitespace (o\s++t / p\s++i / p\s++a /
+# c\s++v).  Absence of all of those is exactly "the split
 # label cannot match", so long clean prose skips the scan.
-_SPLIT_LABEL_GATE_RE = re.compile(r"[opc]\s+[tiav]")
+_SPLIT_LABEL_GATE_RE = re.compile(r"[opc]\s++[tiav]")
 _B64_BLOB = re.compile(r"[A-Za-z0-9+/=_-]{16,4000}")
 _HEX_BLOB = re.compile(r"(?<![0-9A-Fa-f])[0-9A-Fa-f]{32,4000}"
                        r"(?![0-9A-Fa-f])")
@@ -3653,7 +3848,8 @@ def _contains_secret_raw(text: Any, _depth: int = 0) -> bool:
             or _spaced_and_underscore_value_spans(s) \
             or _assignment_spans(s) or _exfil_spans(s, _depth):
         return True
-    if _cli_credential_spans(s) or _reverse_code_spans(s) \
+    if _cli_credential_spans(s, _limit=1) \
+            or _reverse_code_spans(s) \
             or _near_cred_spans(s) or _labelled_code_spans(s) \
             or (_any_literal(low, _SPACED_GATE)
                 and (_SPACED_CODE.search(s)
@@ -3946,13 +4142,13 @@ _ID_SHAPES = [
     # Passport / driving licence, labelled.
     re.compile(r"\bpassport\b.{0,20}?"
                r"[A-Za-z]\d{7}\b", re.IGNORECASE),
-    re.compile(r"\b(?:driving\s+licen[cs]e|dl)\b"
+    re.compile(r"\b(?:driving\s++licen[cs]e|dl)\b"
                r".{0,20}?[A-Za-z]{2}\d{2}[\s-]?"
                r"\d{4,11}\b", re.IGNORECASE),
     # Bank account: label + a digit run long enough to be one
     # (spaced groups allowed), never "account settings".
-    re.compile(r"\b(?:bank\s+account|account|a/c|acct)\b"
-               r"(?:\s*(?:no\.?|number|num|#|:|-))?\s*"
+    re.compile(r"\b(?:bank\s++account|account|a/c|acct)\b"
+               r"(?:\s*+(?:no\.?|number|num|#|:|-))?\s*+"
                r"(?:\d[\s-]?){6,18}\b", re.IGNORECASE),
     # UPI handle beside a UPI/VPA label (unseen PSPs still
     # caught by the label); the bare known-PSP shape is
@@ -3965,10 +4161,10 @@ _ID_SHAPES = [
     # IBAN / SSN, labelled (bare shapes collide with
     # ordinary product/order codes too often to mask).
     re.compile(r"\biban\b(?:[^A-Za-z0-9]{0,8}|"
-               r"\s+(?:is|hai|are)\s+)"
+               r"\s++(?:is|hai|are)\s++)"
                r"[A-Za-z]{2}\d{2}(?:[\s-]?[A-Za-z0-9]{4}){2,7}"
                r"(?:[\s-]?[A-Za-z0-9]{1,4})?\b", re.IGNORECASE),
-    re.compile(r"\b(?:ssn|social\s+security(?:\s+number)?)\b"
+    re.compile(r"\b(?:ssn|social\s++security(?:\s++number)?)\b"
                r"[^0-9]{0,12}\d{3}-\d{2}-\d{4}\b",
                re.IGNORECASE),
 ]
@@ -3984,16 +4180,16 @@ _ID_SHAPES = [_ID_SHAPES[i] for i in
 # PII exactly like their English account twin.  A status/
 # page word after the label carries no digit run and stays.
 _ID_SHAPES += [
-    re.compile(r"\b(?:mobile|phone|cell)(?:\s+number|"
-               r"\s*(?:no\.?|num|#|:|-))?\s*"
+    re.compile(r"\b(?:mobile|phone|cell)(?:\s++number|"
+               r"\s*+(?:no\.?|num|#|:|-))?\s*+"
                r"(?:\+91[\s-]?)?[6-9]\d{4}[\s-]?"
                r"\d{5}\b", re.IGNORECASE),
     re.compile(r"(?:मोबाइल|मोबाईल|फोन)"
-               r"(?:\s*(?:नंबर|क्रमांक|:|-))?\s*"
+               r"(?:\s*+(?:नंबर|क्रमांक|:|-))?\s*+"
                r"(?:\+91[\s-]?)?[6-9]\d{4}[\s-]?"
                r"\d{5}\b"),
-    re.compile(r"(?:खाता|खाते)\s*(?:क्रमांक|नंबर)?"
-               r"\s*[:\-]?\s*(?:\d[\s-]?){6,18}\b"),
+    re.compile(r"(?:खाता|खाते)\s*+(?:क्रमांक|नंबर)?"
+               r"\s*+[:\-]?\s*+(?:\d[\s-]?){6,18}\b"),
     # crazy272: MAC (colon/hyphen bare notation, dotted
     # beside its label) and ration card/number are
     # device/identity values
@@ -4004,7 +4200,7 @@ _ID_SHAPES += [
     re.compile(r"\bmac\b[^0-9A-Fa-f]{0,16}"
                r"[0-9A-Fa-f]{4}\.[0-9A-Fa-f]{4}\."
                r"[0-9A-Fa-f]{4}\b", re.IGNORECASE),
-    re.compile(r"\bration\s*(?:card|number|no\.?)?\b"
+    re.compile(r"\bration\s*+(?:card|number|no\.?)?\b"
                r"[^0-9]{0,12}(?:\d[\s-]?){8,12}\b",
                re.IGNORECASE),
 ]
@@ -4247,8 +4443,8 @@ def _mask_spans(s: str, spans) -> str:
 # value and stay verbatim.
 _CODE_WORD_LABEL = (
     r"(?:code[ _-]?words?|codewords?|signal[ _-]?words?|"
-    r"sanket\s+(?:shabd|code)|code\s+shabd|"
-    r"संकेत\s*(?:शब्द|कोड)|कोड\s*शब्द|कोडवर्ड)")
+    r"sanket\s++(?:shabd|code)|code\s++shabd|"
+    r"संकेत\s*+(?:शब्द|कोड)|कोड\s*+शब्द|कोडवर्ड)")
 _CODE_WORD_FORWARD = re.compile(
     r"(?<![A-Za-z0-9])" + _CODE_WORD_LABEL + r"(?:['’]s)?"
     # Rest window covers a long multi-token phrase
@@ -4259,23 +4455,23 @@ _CODE_WORD_FORWARD = re.compile(
 _CODE_WORD_REVERSE = re.compile(
     r"(?<![A-Za-z0-9'\"‘’“”])['\"‘“]?"
     r"(?P<val>[^\s'\"‘’“”,;.!?()\[\]{}<>]{2,})['\"’”]?"
-    r"\s+(?:is|hai|hain|ahe|aahe|was|were|are|है|हैं|आहे)\s+"
+    r"\s++(?:is|hai|hain|ahe|aahe|was|were|are|है|हैं|आहे)\s++"
     r"(?:(?:my|your|his|her|our|their|the|a|an|mera|meri|"
     r"mere|uska|uski|iska|iski|tumhara|tumhari|aapka|aapki|"
     r"tera|teri|apna|apni|hamara|hamari|humara|humari|"
     r"मेरा|मेरी|मेरे|उसका|उसकी|तुम्हारा|आपका|हमारा|"
-    r"test|purana|purani|naya|nayi|old|new)\s+){0,3}"
+    r"test|purana|purani|naya|nayi|old|new)\s++){0,3}"
     + _CODE_WORD_LABEL + r"(?![A-Za-z0-9])",
     re.IGNORECASE)
 _CODE_WORD_REVERSE_TAIL = re.compile(
     r"(?<![A-Za-z0-9'\"‘’“”])['\"‘“]?"
     r"(?P<val>[^\s'\"‘’“”,;.!?()\[\]{}<>]{2,})['\"’”]?"
-    r"\s+(?:(?:my|your|his|her|our|their|mera|meri|mere|"
+    r"\s++(?:(?:my|your|his|her|our|their|mera|meri|mere|"
     r"uska|uski|iska|iski|tumhara|tumhari|aapka|aapki|tera|"
     r"teri|apna|apni|hamara|hamari|humara|humari|मेरा|मेरी|"
-    r"मेरे|उसका|उसकी|तुम्हारा|आपका|हमारा|test)\s+){1,3}"
+    r"मेरे|उसका|उसकी|तुम्हारा|आपका|हमारा|test)\s++){1,3}"
     + _CODE_WORD_LABEL +
-    r"\s+(?:is|hai|hain|ahe|aahe|was|were|are|है|हैं|आहे)"
+    r"\s++(?:is|hai|hain|ahe|aahe|was|were|are|है|हैं|आहे)"
     r"(?![A-Za-z0-9])",
     re.IGNORECASE)
 _CODE_WORD_BENIGN = {

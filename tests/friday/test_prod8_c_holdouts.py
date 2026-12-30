@@ -59,7 +59,12 @@ def test_classifier_question_shape_still_reaches_model():
 # ---- (2) repair bare exact context line ------------------------
 
 def _propose(tmp_path, name, content, diff):
-    (tmp_path / name).write_text(content)
+    # newline="": the stated content is the file, on
+    # every host -- Windows text mode would translate
+    # LF to CRLF and the proposal would (correctly)
+    # preserve CRLF instead of the LF asserted (run52).
+    (tmp_path / name).write_text(
+        content, encoding="utf-8", newline="")
     return propose_model_patch(
         f"AssertionError in {name}: guard missing",
         source_root=tmp_path,

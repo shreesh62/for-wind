@@ -596,6 +596,7 @@ class TaskLedger:
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.Lock()
+        self.last_anchor_error = ""
 
     def _recover_torn_tail(self) -> str:
         """Recover a crash-torn final line; return append prefix.
@@ -685,6 +686,33 @@ class TaskLedger:
                         raise ValueError(
                             "task ledger tail is corrupt; refusing "
                             "to append")
+            # Head anchor (prod9-a): a truncated/forked
+            # chain is a valid prefix and used to verify
+            # True, then fork silently on the next append.
+            # Refuse to append unless the anchor is absent
+            # (legacy), names this head, or names a prefix
+            # of this chain (crash before anchor update).
+            from friday.atomic_io import read_chain_anchor
+            anchor = read_chain_anchor(self.path)
+            if anchor is False:
+                raise ValueError(
+                    "task ledger head anchor is corrupt; "
+                    "refusing to append")
+            if anchor is None:
+                base_count = len(self._chain_hashes()) \
+                    if prev else 0
+            elif anchor[1] == prev:
+                base_count = anchor[0]
+            else:
+                hashes = self._chain_hashes()
+                if 0 < anchor[0] <= len(hashes) and \
+                        hashes[anchor[0] - 1] == anchor[1]:
+                    base_count = len(hashes)
+                else:
+                    raise ValueError(
+                        "task ledger was truncated or "
+                        "forked since its last committed "
+                        "append; refusing to append")
             def _bounded_label(value, limit):
                 # Overlong labels hash-suffix instead of truncating
                 # into an alias of a different task/status.
@@ -712,7 +740,37 @@ class TaskLedger:
                 # (or leave the torn tail recovery above to
                 # guess whether it committed).
                 os.fsync(fh.fileno())
+            try:
+                from friday.atomic_io import write_chain_anchor
+                write_chain_anchor(
+                    self.path, base_count + 1, entry["hash"])
+            except OSError as exc:
+                # Append is committed; a lost anchor update
+                # leaves the anchor naming a prefix, which
+                # verify/record accept. Reporting failure
+                # here would invite a duplicate retry.
+                self.last_anchor_error = type(exc).__name__
             return entry
+
+    def _chain_hashes(self) -> List[str]:
+        """Entry hashes in order ('' for unparseable rows);
+        caller holds the interprocess lock."""
+        from friday.bounded_io import iter_lines_capped
+        hashes = []
+        if not self.path.is_file():
+            return hashes
+        for line in iter_lines_capped(self.path):
+            if not line.strip():
+                continue
+            try:
+                parsed = _strict_ledger_loads(line)
+                digest = parsed.get("hash") \
+                    if isinstance(parsed, dict) else None
+            except ValueError:
+                digest = None
+            hashes.append(
+                digest if isinstance(digest, str) else "")
+        return hashes
 
     def entries(self, limit: int = 50) -> List[dict]:
         if not self.path.is_file():
@@ -758,11 +816,19 @@ class TaskLedger:
         # visits every entry, but never materialises the file.
         from friday.bounded_io import iter_lines_capped
         prev = ""
+        from friday.atomic_io import read_chain_anchor
         if not self.path.exists() and not self.path.is_symlink():
-            return True
+            # A missing ledger with a surviving head anchor
+            # was deleted/truncated away, not never written.
+            return read_chain_anchor(self.path) is None
         if not self.path.is_file() or self.path.is_symlink():
             # A directory/broken link is not an empty ledger.
             return False
+        anchor = read_chain_anchor(self.path)
+        if anchor is False:
+            return False
+        count = 0
+        anchor_head_seen = anchor is None
         for line in iter_lines_capped(self.path):
             if not line.strip():
                 continue
@@ -782,7 +848,16 @@ class TaskLedger:
             ).hexdigest()[:16] != digest:
                 return False
             prev = digest
-        return True
+            count += 1
+            if anchor is not None and count == anchor[0]:
+                anchor_head_seen = digest == anchor[1]
+        # Truncation to a valid prefix / fork replacement:
+        # the chain must still contain the anchored head
+        # at its recorded count (prod9-a). An anchor one
+        # entry behind (crash before its update) names a
+        # prefix and passes.
+        return anchor_head_seen and \
+            (anchor is None or count >= anchor[0])
 
 
 # ---------------------------------------------------------- Jan

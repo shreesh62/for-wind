@@ -2271,7 +2271,10 @@ def _expect_scan(haystack: str, expect: str):
                         # have not landed. Naming the state
                         # in the expect itself still passes.
                         "जारी", "प्रगतीवर", "प्रगति", "पाठवत",
-                        "होत", "jaari", "jari"}
+                        "होत", "jaari", "jari",
+                        # Romanised failure (prod9-b):
+                        # "payment fail zala" false-oked.
+                        "fail", "asafal", "ayashasvi"}
                     _tail = after[1:] if after[0] in (
                         "has", "have", "was", "is", "were",
                         "got") else after
@@ -2332,8 +2335,23 @@ def _expect_scan(haystack: str, expect: str):
                         "होता", "होती", "होते", "गया", "गई",
                         "गए", "हुआ", "हुई", "हुए", "राहिला",
                         "राहिली", "hua", "hui", "gaya",
-                        "gayi", "zala", "zali", "zale"}
-                    for _i, _w in enumerate(after[:3]):
+                        "gayi", "zala", "zali", "zale",
+                        # Completion participles the negation
+                        # bridges over (prod9-b): "संदेश
+                        # पाठवला नाही", "संदेश भेजा नहीं
+                        # गया", "अपलोड पूर्ण झाला नाही",
+                        # "फाइल सेव्ह झाली नाही", "order
+                        # confirm/place nahi hua", "message
+                        # delivered nahi hua" all false-oked
+                        # because only auxiliaries bridged.
+                        "पाठवला", "पाठवली", "पाठवले", "भेजा",
+                        "भेजी", "भेजे", "मिळाला", "मिळाली",
+                        "मिळाले", "पूर्ण", "सेव्ह", "जतन",
+                        "बुक", "जमा", "confirm", "confirmed",
+                        "complete", "completed", "done",
+                        "delivered", "sent", "booked", "paid",
+                        "place", "placed", "save", "saved"}
+                    for _i, _w in enumerate(after[:4]):
                         if _w in _NEG_POSTPOSED and all(
                                 a in _aux
                                 for a in after[:_i]):

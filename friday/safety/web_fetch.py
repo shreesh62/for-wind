@@ -377,15 +377,19 @@ def _ip_refusal(ip, *, allow_loopback: bool) -> Optional[str]:
         # ipaddress judges some multicast scopes "global";
         # a multicast group is never a fetch target.
         return f"multicast address {ip}"
-    if isinstance(judged, ipaddress.IPv6Address) and any(
-            judged in ipaddress.ip_network(net) for net in (
-                "5f00::/16", "3fff::/20", "64:ff9b:1::/48",
-                "100::/64", "2001:2::/48", "2001:10::/28",
-                "2001:20::/28")):
+    if any(judged in ipaddress.ip_network(net) for net in (
+            "5f00::/16", "3fff::/20", "64:ff9b:1::/48",
+            "100::/64", "2001:2::/48", "2001:10::/28",
+            "2001:20::/28", "2001:30::/28",
+            "192.88.99.0/24")):
         # SRv6 SIDs, documentation, local-use NAT64,
-        # discard-only, benchmarking and ORCHID space:
-        # ipaddress judges some "global" by spelling, none
-        # is a public host (crazy129).
+        # discard-only, benchmarking, ORCHID and Drone
+        # Remote ID entity-tag space, and the deprecated
+        # 6to4 relay anycast block: ipaddress judges some
+        # "global" by spelling, none is a public host
+        # (crazy129; DET/deprecated-relay prod9-d).  The
+        # globally-reachable anycast assignments (AS112,
+        # AMT, PCP/TURN) stay destinations.
         return f"special-use address {ip}"
     if judged.is_global:
         return None

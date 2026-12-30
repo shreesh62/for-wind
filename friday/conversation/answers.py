@@ -576,6 +576,35 @@ def is_personal_question(text: str) -> bool:
     if re.search(rf"\b{_GENERIC_ADVICE}\b", low):
         return False
 
+    # Mechanism question about a topic noun is public even
+    # when a later clause carries a wh word (live prod9-c:
+    # "phone charge hote time garam kyun hota hai, kya ye
+    # normal hai?" routed personal -- phone is a stored
+    # noun and the distant "kya" matched the lane below --
+    # so no free model was eligible and the question went
+    # unanswered). A why/how-process shape with no
+    # possessive, no genitive stored noun and no adjacent
+    # stored-fact ask ("exam kab hai", "phone number kya
+    # hai") asks how the world works, not for a stored
+    # fact about the user.
+    _mechanism = re.search(
+        r"\b(kyun|kyu|kaise|kasa|kashi|kase|why)\b", low) \
+        or re.search(r"(क्यों|कैसे|कशामुळे|का होते|का होतो)", low)
+    if _mechanism and not re.search(
+            rf"\b{_POSSESSIVE}\b", low) and not re.search(
+            _POSSESSIVE_DEV, low) and not re.search(
+            rf"\b{_GENITIVE}\s+(?:{_STORED_NOUNS})\b", low) \
+            and not re.search(
+            rf"\b(?:{_STORED_NOUNS})\b[^.?!]{{0,25}}"
+            r"\b(kab|kitna|kitni|kitne|kahan|kevha|kiti|"
+            r"kuthe)\b", low) and not re.search(
+            rf"\b(?:{_STORED_NOUNS})\b\s+(?:number\s+)?"
+            r"(?:kya|kay)\s+(?:hai|ahe)\b", low) \
+            and not re.search(
+            rf"(?:{_STORED_NOUNS_DEV})[^.?!]{{0,25}}"
+            r"(कब|कितना|कितनी|कहाँ|केव्हा|किती|कुठे)", low):
+        return False
+
     # -- stored-fact shapes without a possessive -----------------
     # Wh + stored noun either order: "exam kab hai", "deadline
     # kya hai", "salary kitni hai", "address kya hai". This beats
@@ -675,8 +704,22 @@ def _contains_personal_content_compute(text: str) -> bool:
                  rf"\b(?:{_PERSONAL_NOUNS})\b", low):
         return True
     if re.search(rf"\b(?:{_STORED_NOUNS})\b[^.?!]{{0,30}}"
-                 r"(?:\b\d{1,2}[-/ ]\d{1,2}|\b\d{3,}\b|"
-                 r"\b(?:hai|hain|is|are|ahe|aahe)\b)", low):
+                 r"(?:\b\d{1,2}[-/ ]\d{1,2}|\b\d{3,}\b)", low):
+        return True
+    # Stored noun + copula is a declarative stored fact
+    # ("address ... hai"), unless the copula is the process
+    # verb of a mechanism question with no possessive
+    # ("email kyun bounce hota hai, kya karu", prod9-c
+    # class): that asks how email works, not for the
+    # user's address, and routing it personal left no
+    # eligible free model.
+    if re.search(rf"\b(?:{_STORED_NOUNS})\b[^.?!]{{0,30}}"
+                 r"\b(?:hai|hain|is|are|ahe|aahe)\b", low) \
+            and not (re.search(
+                r"\b(kyun|kyu|kaise|kasa|kashi|kase|why)\b",
+                low) and not re.search(
+                rf"\b{_POSSESSIVE}\b", low)
+                and not is_personal_question(low)):
         return True
     # Declarative preference/identity/language content is
     # personal even beside a public question (crazy152):

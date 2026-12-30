@@ -202,6 +202,62 @@ def _pid_alive(pid: int) -> bool:
         return True
 
 
+def _pid_started_epoch(pid: int) -> Optional[float]:
+    """Wall-clock epoch when ``pid`` started, or None when
+    unknown. PID-reuse evidence: a live pid that started
+    long after the holder record was written is provably
+    not the holder (the holder process predates its own
+    record), however fresh the heartbeat reads."""
+    if os.name == "nt":
+        try:
+            import ctypes
+            kernel32 = ctypes.WinDLL(
+                "kernel32", use_last_error=True)
+            kernel32.OpenProcess.restype = ctypes.c_void_p
+            kernel32.OpenProcess.argtypes = [
+                ctypes.c_ulong, ctypes.c_int, ctypes.c_ulong]
+            kernel32.GetProcessTimes.argtypes = [
+                ctypes.c_void_p] + [ctypes.c_void_p] * 4
+            kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+            handle = kernel32.OpenProcess(
+                0x1000, False, pid)  # QUERY_LIMITED_INFORMATION
+            if not handle:
+                return None
+            try:
+                creation = ctypes.c_ulonglong(0)
+                rest = [ctypes.c_ulonglong(0) for _ in range(3)]
+                ok = kernel32.GetProcessTimes(
+                    handle, ctypes.byref(creation),
+                    *[ctypes.byref(r) for r in rest])
+                if not ok or not creation.value:
+                    return None
+                # FILETIME: 100ns ticks since 1601-01-01.
+                return creation.value / 1e7 - 11644473600.0
+            finally:
+                kernel32.CloseHandle(handle)
+        except (OSError, AttributeError, ValueError,
+                OverflowError):
+            return None  # unknown fails closed
+    try:
+        with open("/proc/stat", encoding="utf-8") as fh:
+            boot = next(
+                int(line.split()[1]) for line in fh
+                if line.startswith("btime "))
+        with open(f"/proc/{pid}/stat", encoding="utf-8") as fh:
+            stat_text = fh.read()
+        # comm may contain spaces/parens; fields after the
+        # final ')' start at field 3, starttime is field 22.
+        fields = stat_text.rsplit(")", 1)[1].split()
+        start_ticks = int(fields[19])
+        ticks_per_s = os.sysconf("SC_CLK_TCK")
+        if ticks_per_s <= 0:
+            return None
+        return boot + start_ticks / ticks_per_s
+    except (OSError, ValueError, IndexError, StopIteration,
+            OverflowError):
+        return None  # unknown fails closed
+
+
 def _holder_pid(holder: dict) -> Optional[int]:
     pid = holder.get("pid")
     if isinstance(pid, bool):
@@ -332,15 +388,17 @@ class SingleInstanceLock:
             logger.warning("daemon lock %s", self.last_error)
             return {}
 
-    def _read_own_record(self) -> dict:
+    def _read_own_record(self, fh=None) -> dict:
         """Read the record through our own handle: on Windows
         a separate open cannot read past our mandatory lock,
         and the record must be verified before clearing or
         heartbeating over someone else's."""
-        if self._fh is None:
+        if fh is None:
+            fh = self._fh
+        if fh is None:
             return {}
-        self._fh.seek(0)
-        raw = self._fh.read(_RECORD_BYTES)
+        fh.seek(0)
+        raw = fh.read(_RECORD_BYTES)
         if isinstance(raw, bytes):
             raw = raw.decode("utf-8", "replace")
         return self._parse_record(raw or "")
@@ -350,9 +408,29 @@ class SingleInstanceLock:
             return True
         if _same_host(holder):
             pid = _holder_pid(holder)
-            if pid is not None and pid != os.getpid() \
-                    and not _pid_alive(pid):
-                return True
+            if pid is not None and pid != os.getpid():
+                if not _pid_alive(pid):
+                    return True
+                # PID reuse (prod9-a): the owner died, its
+                # pid was recycled by an unrelated live
+                # process, and the fresh heartbeat blocked
+                # promotion for the whole stale window even
+                # though the guard flock was free. A process
+                # that started well after the holder record
+                # cannot be the holder. The stale window is
+                # the tolerance, so a holder whose clock ran
+                # behind ours is not falsely declared reused;
+                # and a live guard holder still refuses via
+                # the flock regardless of this verdict.
+                started = holder.get("started_epoch")
+                if isinstance(started, (int, float)) \
+                        and not isinstance(started, bool) \
+                        and math.isfinite(float(started)):
+                    proc_started = _pid_started_epoch(pid)
+                    if proc_started is not None and \
+                            proc_started > float(started) \
+                            + self.stale_after_s:
+                        return True
         beat = _holder_beat(holder)
         if beat is None:
             # No usable heartbeat: only the flock can arbitrate,
@@ -494,6 +572,22 @@ class SingleInstanceLock:
         with self._mutex:
             if self.held:
                 return dict(self.holder or {})
+            if self._fh is not None or \
+                    self._guard_fh is not None:
+                # A handle was closed behind our back (or a
+                # prior release stopped partway): held is
+                # False, but a surviving guard handle still
+                # flocks the sidecar, so acquiring over the
+                # residue would collide with ourselves.
+                # Clean it up first; only a handle release()
+                # could not close blocks re-acquisition.
+                self.release()
+                if self._fh is not None or \
+                        self._guard_fh is not None:
+                    raise LockUnavailable(
+                        self.last_error or
+                        "previous lock handles could not "
+                        "be closed")
             holder = self._read_holder()
             if holder and holder.get("token") != self.token and \
                     not (force_stale is True
@@ -674,7 +768,16 @@ class SingleInstanceLock:
             try:
                 self._fh.seek(0)
                 self._fh.write(payload.ljust(_RECORD_BYTES))
+                # Normalise an oversized foreign/corrupt
+                # record file (prod9-a): writing the fixed
+                # record over the head left trailing junk
+                # forever, so whole-file readers never
+                # parsed the record again. Truncating after
+                # the write (never before) keeps the
+                # old-or-new reader guarantee.
                 self._fh.flush()
+                os.ftruncate(
+                    self._fh.fileno(), _RECORD_BYTES)
                 break
             except OSError as exc:
                 if not _is_contention(exc) or \
@@ -698,8 +801,7 @@ class SingleInstanceLock:
         or taken over -- never clobber another holder and
         never raise into the heartbeat loop."""
         with self._mutex:
-            if self._fh is None or self._guard_fh is None \
-                    or self.holder is None:
+            if not self.held or self.holder is None:
                 return False
             try:
                 if not self._still_linked(self._fh) or \
@@ -749,17 +851,34 @@ class SingleInstanceLock:
             ok = True
             if self._fh is not None:
                 fh = self._fh
+                # A record handle closed behind our back
+                # cannot clear the record, and leaving our
+                # fresh-heartbeat record behind would make
+                # the next instance refuse a lock nobody
+                # holds. Reopen the record to clear it: the
+                # token check below still proves the record
+                # is ours before anything is overwritten,
+                # so a successor's record is never cleared.
+                clear_fh = fh
+                reopened = None
                 try:
+                    if getattr(fh, "closed", False):
+                        reopened = self._open_lock_file()
+                        clear_fh = reopened
                     # Only clear our own record, verified
                     # through our own handle.
-                    if self._read_own_record().get(
+                    if self._read_own_record(clear_fh).get(
                             "token") == self.token:
                         for attempt in range(
                                 _CONTENTION_ATTEMPTS):
                             try:
-                                fh.seek(0)
-                                fh.write(" " * _RECORD_BYTES)
-                                fh.flush()
+                                clear_fh.seek(0)
+                                clear_fh.write(
+                                    " " * _RECORD_BYTES)
+                                clear_fh.flush()
+                                os.ftruncate(
+                                    clear_fh.fileno(),
+                                    _RECORD_BYTES)
                                 break
                             except OSError as exc:
                                 if not _is_contention(exc) or \
@@ -774,6 +893,8 @@ class SingleInstanceLock:
                         f"holder clear failed: {_note(exc)}"
                     logger.warning("daemon lock %s",
                                    self.last_error)
+                finally:
+                    self._close_quietly(reopened)
                 try:
                     fh.close()
                 except Exception as exc:  # noqa: BLE001
@@ -790,7 +911,20 @@ class SingleInstanceLock:
                 self._fh = None
             if self._guard_fh is not None:
                 guard_fh = self._guard_fh
+                if getattr(guard_fh, "closed", False):
+                    # Closed behind our back: the flock is
+                    # already gone, so this was not a clean
+                    # held-until-release. Cleanup below
+                    # still runs; the verdict stays honest.
+                    ok = False
+                    self.last_error = (
+                        "guard handle closed externally; "
+                        "single-instance lock already lost")
+                    logger.warning("daemon lock %s",
+                                   self.last_error)
                 for attempt in range(_CONTENTION_ATTEMPTS):
+                    if getattr(guard_fh, "closed", False):
+                        break  # unlock is moot once closed
                     try:
                         self._funlock(guard_fh)
                         break
@@ -830,7 +964,13 @@ class SingleInstanceLock:
 
     @property
     def held(self) -> bool:
-        # The guard handle is the arbitration proof; a
-        # handle closed behind our back holds no flock.
-        return self._guard_fh is not None and not getattr(
-            self._guard_fh, "closed", False)
+        # Both handles are the holding proof since the
+        # guard/record split: the guard flock arbitrates,
+        # the record handle publishes/heartbeats the
+        # holder. Either one missing or closed behind our
+        # back means this instance no longer holds the
+        # lock as a whole, whatever the survivor proves.
+        return self._fh is not None and not getattr(
+            self._fh, "closed", False) and \
+            self._guard_fh is not None and not getattr(
+                self._guard_fh, "closed", False)

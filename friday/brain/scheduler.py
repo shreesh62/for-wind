@@ -852,6 +852,23 @@ class Scheduler:
             self.missed_grace = float(value)
         return float(value)
 
+    def _lease_expiry(self, claim_until, now=None):
+        """Live lease expiry or None. A lease stamped more
+        than the maximum mintable lease (86400s) past now
+        cannot be a lease this scheduler minted on a
+        correct clock: a skewed claimer clock (or corrupt
+        row) otherwise blocks the job effectively forever
+        (prod9-a). It reads as expired, exactly as a lease
+        whose window has passed; a plausible live lease
+        still blocks."""
+        now = self._now() if now is None else now
+        if isinstance(claim_until, (int, float)) \
+                and not isinstance(claim_until, bool) \
+                and _is_finite_number(claim_until) \
+                and now < claim_until <= now + 86400:
+            return float(claim_until)
+        return None
+
     def _live_lease(self, job_id: str):
         """Live claim lease expiry for a job, or None. Pause/
         resume/skip/edit preserve it: clearing it while a run
@@ -861,12 +878,7 @@ class Scheduler:
             "SELECT claim_until FROM jobs WHERE id=?",
             (job_id,)).fetchone()
         claim_until = row[0] if row else None
-        if isinstance(claim_until, (int, float)) \
-                and not isinstance(claim_until, bool) \
-                and _is_finite_number(claim_until) \
-                and claim_until > self._now():
-            return float(claim_until)
-        return None
+        return self._lease_expiry(claim_until)
 
     def _prune_terminal(self) -> int:
         """Bounded terminal retention: keep the newest
@@ -1108,11 +1120,7 @@ class Scheduler:
                 "SELECT claim_until FROM jobs WHERE id=?",
                 (job_id,)).fetchone()
             claim_until = claim[0] if claim else None
-            live_lease = claim_until if (
-                isinstance(claim_until, (int, float))
-                and not isinstance(claim_until, bool)
-                and _is_finite_number(claim_until)
-                and claim_until > self._now()) else None
+            live_lease = self._lease_expiry(claim_until)
             schedule_fields = ("kind", "run_at",
                                "interval_seconds", "daily_time",
                                "weekday", "month_day",
@@ -1240,11 +1248,7 @@ class Scheduler:
                 "SELECT claim_until FROM jobs WHERE id=?",
                 (job_id,)).fetchone()
             claim_until = claim[0] if claim else None
-            live_lease = claim_until if (
-                isinstance(claim_until, (int, float))
-                and not isinstance(claim_until, bool)
-                and _is_finite_number(claim_until)
-                and claim_until > self._now()) else None
+            live_lease = self._lease_expiry(claim_until)
             # Extending a paused timer grows its frozen
             # remaining time; max(now, ...) would erase it.
             _base231 = (job.next_run
@@ -1305,11 +1309,7 @@ class Scheduler:
                 "SELECT claim_until FROM jobs WHERE id=?",
                 (job_id,)).fetchone()
             claim_until = claim[0] if claim else None
-            live_lease = claim_until if (
-                isinstance(claim_until, (int, float))
-                and not isinstance(claim_until, bool)
-                and _is_finite_number(claim_until)
-                and claim_until > self._now()) else None
+            live_lease = self._lease_expiry(claim_until)
             tz = getattr(job, "tz_name", "") or self.timezone_name
             now = self._now()
             # Skip advances past now: an overdue job skipped
@@ -1689,8 +1689,9 @@ class Scheduler:
             cur = self._conn.execute(
                 "UPDATE jobs SET claim_token=?, claim_until=?"
                 " WHERE id=? AND status='active'"
-                " AND (claim_until IS NULL OR claim_until<?)",
-                (token, until, job.id, now))
+                " AND (claim_until IS NULL OR claim_until<?"
+                " OR claim_until>?)",
+                (token, until, job.id, now, now + 86400))
             self._conn.commit()
             if cur.rowcount > 0:
                 job._claim_token = token  # type: ignore[attr-defined]

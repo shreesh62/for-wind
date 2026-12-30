@@ -3824,6 +3824,7 @@ class AuditTrail:
             # an exception escaping construction.
             pass
         self._lock = _audit_lock_for(self.path)
+        self.last_anchor_error = ""
 
     def _last_hash(self) -> str:
         if not self.path.exists():
@@ -3850,6 +3851,64 @@ class AuditTrail:
                 else "corrupt"
         except ValueError:
             return "corrupt"
+
+    def _recover_torn_tail(self) -> str:
+        """Recover a crash-torn final line; return append
+        prefix (mirrors TaskLedger, prod9-a). A final line
+        with no terminating newline was never committed:
+        parseable means only the newline was lost; otherwise
+        it is truncated back to the last committed line.
+        The trail previously appended prev="corrupt" onto
+        the torn line and bricked verify() forever while
+        reporting success. Caller holds the locks."""
+        try:
+            size = self.path.stat().st_size
+        except OSError:
+            return ""
+        if size == 0:
+            return ""
+        with self.path.open("rb+") as fh:
+            fh.seek(size - 1)
+            if fh.read(1) in (b"\n", b"\r"):
+                return ""
+            window = min(size, 1024 * 1024)
+            fh.seek(size - window)
+            raw = fh.read(window)
+            cut = max(raw.rfind(b"\n"), raw.rfind(b"\r"))
+            tail = raw[cut + 1:]
+            if cut < 0 and window < size:
+                raise ValueError(
+                    "audit trail tail is corrupt; refusing "
+                    "to append")
+            try:
+                parsed = _strict_json_loads(
+                    tail.decode("utf-8"))
+            except (ValueError, UnicodeDecodeError):
+                parsed = None
+            if isinstance(parsed, dict) and parsed.get("hash"):
+                return "\n"
+            fh.truncate(size - len(tail))
+            fh.flush()
+            os.fsync(fh.fileno())
+            return ""
+
+    def _chain_hashes(self) -> list:
+        from friday.bounded_io import iter_lines_capped
+        hashes = []
+        if not self.path.is_file():
+            return hashes
+        for line in iter_lines_capped(self.path):
+            if not line.strip():
+                continue
+            try:
+                parsed = _strict_json_loads(line)
+                digest = parsed.get("hash") \
+                    if isinstance(parsed, dict) else None
+            except ValueError:
+                digest = None
+            hashes.append(
+                digest if isinstance(digest, str) else "")
+        return hashes
 
     def record(self, event: str, **fields: Any) -> dict:
         if self.path.exists() and not self.path.is_file():
@@ -3920,30 +3979,57 @@ class AuditTrail:
                 safe_fields["_truncated"] = True
             elif _trunc_state:
                 safe_fields["_truncated"] = True
+            # Torn-tail recovery + head anchor (prod9-a):
+            # recover an uncommitted torn tail, refuse
+            # committed corruption instead of appending
+            # prev="corrupt", and refuse to fork from a
+            # truncated/replaced chain.
+            prefix = self._recover_torn_tail() \
+                if self.path.is_file() else ""
+            prev = self._last_hash()
+            if prev == "corrupt":
+                raise ValueError(
+                    "audit trail tail is corrupt; refusing "
+                    "to append")
+            from friday.atomic_io import read_chain_anchor
+            anchor = read_chain_anchor(self.path)
+            if anchor is False:
+                raise ValueError(
+                    "audit trail head anchor is corrupt; "
+                    "refusing to append")
+            if anchor is None:
+                base_count = len(self._chain_hashes()) \
+                    if prev != "genesis" else 0
+            elif anchor[1] == prev:
+                base_count = anchor[0]
+            else:
+                hashes = self._chain_hashes()
+                if 0 < anchor[0] <= len(hashes) and \
+                        hashes[anchor[0] - 1] == anchor[1]:
+                    base_count = len(hashes)
+                else:
+                    raise ValueError(
+                        "audit trail was truncated or "
+                        "forked since its last committed "
+                        "append; refusing to append")
             entry = {"ts": _now(),
                      "event": _redact(event, 200), **safe_fields,
-                     "prev": self._last_hash()}
+                     "prev": prev}
             entry["hash"] = _sha(json.dumps(
                 entry, sort_keys=True).encode())[:24]
-            # A torn previous write left no trailing
-            # newline: appending straight onto it fused two
-            # entries into one corrupt line and lost both.
-            needs_newline = False
-            try:
-                if self.path.exists() \
-                        and self.path.stat().st_size > 0:
-                    with self.path.open("rb") as fh:
-                        fh.seek(-1, os.SEEK_END)
-                        needs_newline = fh.read(1) != b"\n"
-            except OSError:
-                needs_newline = False
             with self.path.open("a", encoding="utf-8",
                                 newline="") as fh:
-                if needs_newline:
-                    fh.write("\n")
-                fh.write(json.dumps(entry) + "\n")
+                fh.write(prefix + json.dumps(entry) + "\n")
                 fh.flush()
                 os.fsync(fh.fileno())
+            try:
+                from friday.atomic_io import write_chain_anchor
+                write_chain_anchor(
+                    self.path, base_count + 1, entry["hash"])
+            except OSError as exc:
+                # Anchor behind = accepted prefix; the
+                # failure stays observable on the trail.
+                self.last_anchor_error = type(exc).__name__
             return entry
 
     def entries(self, limit: int = 5000) -> List[dict]:
@@ -3997,11 +4083,17 @@ class AuditTrail:
     def _verify_locked(self) -> bool:
         from friday.bounded_io import iter_lines_capped
         prev = "genesis"
+        from friday.atomic_io import read_chain_anchor
         if not self.path.exists() and not self.path.is_symlink():
-            return True
+            return read_chain_anchor(self.path) is None
         if not self.path.is_file() or self.path.is_symlink() \
                 or self.path.stat().st_nlink > 1:
             return False
+        anchor = read_chain_anchor(self.path)
+        if anchor is False:
+            return False
+        count = 0
+        anchor_head_seen = anchor is None
         for line in iter_lines_capped(self.path):
             if not line.strip():
                 continue
@@ -4032,7 +4124,13 @@ class AuditTrail:
             if entry.get("hash") != expect:
                 return False
             prev = entry["hash"]
-        return True
+            count += 1
+            if anchor is not None and count == anchor[0]:
+                anchor_head_seen = prev == anchor[1]
+        # Truncated-to-prefix / fork replacement must not
+        # verify as the whole history (prod9-a).
+        return anchor_head_seen and \
+            (anchor is None or count >= anchor[0])
 
 
 # ---------------------------------------------------------------- pipeline

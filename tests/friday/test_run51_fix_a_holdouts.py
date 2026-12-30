@@ -444,7 +444,8 @@ def test_promotion_after_owner_process_killed(tmp_path):
     owner = subprocess.Popen(
         [sys.executable, "-c", script, str(path)],
         cwd=str(ROOT), env=env, stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT, text=True)
+        stderr=subprocess.STDOUT, text=True,
+        encoding="utf-8", errors="replace")
     try:
         assert owner.stdout.readline().strip() == "ready"
         waiter = SingleInstanceLock(path)

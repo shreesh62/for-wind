@@ -116,7 +116,7 @@ def test_stale_toast_lane_never_erases_or_resurrects(tmp_path):
     # Stale lane deferring after the flush must not
     # resurrect A/B; only its own new toast is held.
     assert stale.send("C", "three").status == "deferred"
-    data = json.loads(queue.read_text())
+    data = json.loads(queue.read_text(encoding="utf-8"))
     assert data["entries"] == [["C", "three"]]
     assert owner.deferred_count == 1
 
@@ -140,7 +140,7 @@ for i in range(15):
     fresh = _toast_lane(queue, sent, paused=True)
     # Bounded queue: 20 entries + 10 coalesced overflow.
     assert fresh.deferred_count == 30
-    data = json.loads(queue.read_text())
+    data = json.loads(queue.read_text(encoding="utf-8"))
     assert len(data["entries"]) == 20
     assert data["overflow"] == 10
 
@@ -166,7 +166,7 @@ def test_unknown_ui_stale_save_merges_and_refreshes(tmp_path):
     stale = _hook(cache, "Open")
     _lookup(first, "L1", "save", ["Save", "Cancel"])
     _lookup(stale, "L2", "open", ["Open", "Cancel"])
-    assert len(json.loads(cache.read_text())) == 2
+    assert len(json.loads(cache.read_text(encoding="utf-8"))) == 2
     # The stale instance now hits the other's learned
     # screen from cache instead of researching again.
     def forbidden(query):
@@ -184,11 +184,11 @@ def test_unknown_ui_corrupt_cache_quarantined(tmp_path):
     quarantined = list(tmp_path.glob(
         "unknown-ui-cache.json.corrupt-*"))
     assert len(quarantined) == 1
-    assert quarantined[0].read_text() == "{corrupt"
+    assert quarantined[0].read_text(encoding="utf-8") == "{corrupt"
     _lookup(hook, "L9", "save", ["Save"])
     # Save replaced the cache only after preserving it.
-    assert len(json.loads(cache.read_text())) == 1
-    assert quarantined[0].read_text() == "{corrupt"
+    assert len(json.loads(cache.read_text(encoding="utf-8"))) == 1
+    assert quarantined[0].read_text(encoding="utf-8") == "{corrupt"
 
 
 # --------------------------------------------------------- ledgers
@@ -268,13 +268,13 @@ def test_cleanup_ledger_corrupt_quarantined(tmp_path):
     assert ledger.corrupt is True
     quarantined = list(tmp_path.glob("ledger.json.corrupt-*"))
     assert len(quarantined) == 1
-    assert quarantined[0].read_text() == "{corrupt"
+    assert quarantined[0].read_text(encoding="utf-8") == "{corrupt"
     ledger.record_file("C:/tmp/four.txt")
     fresh = CleanupLedger(str(path))
     fresh.load()
     assert [e["path"] for e in fresh.entries] == [
         "C:/tmp/four.txt"]
-    assert quarantined[0].read_text() == "{corrupt"
+    assert quarantined[0].read_text(encoding="utf-8") == "{corrupt"
 
 
 # ---------------------------------------------------- browser cfg
@@ -297,7 +297,7 @@ for i in range(30):
     for proc in procs:
         _finish(proc)
     data = json.loads(
-        (tmp_path / "config.json").read_text())
+        (tmp_path / "config.json").read_text(encoding="utf-8"))
     assert data["chrome_profile"] == "Profile 29"
     assert data["chrome_user_data_dir"] == "C:/Users/x/29"
 

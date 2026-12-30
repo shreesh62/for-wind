@@ -238,40 +238,72 @@ def _env_value(text: str, key: str) -> str:
 
 _FILE_ATTRIBUTE_REPARSE_POINT = 0x400
 
+# Reparse tags that redirect path resolution to another
+# object: symlink, mount point/junction, WSL symlink and
+# app-exec link. Other reparse flavours (cloud-file
+# placeholder, dedup, WOF/compression) do not redirect:
+# a plain directory under OneDrive carries the reparse
+# bit with a cloud tag and is still the folder named.
+_LINK_REPARSE_TAGS = frozenset({
+    0xA000000C,  # IO_REPARSE_TAG_SYMLINK
+    0xA0000003,  # IO_REPARSE_TAG_MOUNT_POINT (junction)
+    0xA000001D,  # IO_REPARSE_TAG_LX_SYMLINK (WSL)
+    0x8000001B,  # IO_REPARSE_TAG_APPEXECLINK
+})
+# Known non-redirecting tags: cloud placeholders and
+# storage optimisation. Unknown tags with the reparse
+# bit still refuse (identity unproven).
+_NONLINK_REPARSE_TAGS = frozenset({
+    0x9000001A,  # IO_REPARSE_TAG_CLOUD
+    0x9000101A, 0x9000201A, 0x9000301A,
+    0x9000401A, 0x9000501A, 0x9000601A,
+    0x9000701A, 0x9000801A, 0x9000901A,
+    0x9000A01A, 0x9000B01A, 0x9000C01A,
+    0x9000D01A, 0x9000E01A, 0x9000F01A,
+    0x80000013,  # IO_REPARSE_TAG_DEDUP
+    0x80000017,  # IO_REPARSE_TAG_WOF
+    0x80000018,  # IO_REPARSE_TAG_WCI
+})
+
 
 def _is_link_or_reparse(path) -> bool:
-    """True when path itself is a symlink, junction or any
-    other reparse point.
+    """True when path itself redirects elsewhere: a
+    symlink, junction or other link-like reparse point.
 
-    Path.is_symlink() alone misses Windows junctions: a
-    junction carries the mount-point reparse tag, not the
-    symlink tag, so setup wrote .env/.env.lock into the
-    real folder behind a junction ROOT. The reparse
-    attribute from lstat (st_file_attributes on win32)
-    covers symlink, junction and every other reparse
-    flavour; POSIX lstat has no such attribute and the
-    symlink check carries there. A path that cannot be
-    lstat'ed for a reason other than absence counts as
-    refused: setup must not write through a path whose
-    identity it could not establish, and must say so
-    plainly instead of leaking a raw Errno to the user."""
+    One lstat decides. Path.is_symlink()/isjunction()
+    alone are not the verdict: isjunction reads only
+    st_reparse_tag, so a plain directory whose tag field
+    is stale/absent-but-reported (and every directory
+    on some win32 reports) read as a junction and setup
+    refused a normal folder (run52:
+    FILE_ATTRIBUTE_DIRECTORY|ARCHIVE, no reparse bit).
+    The reparse attribute is the gate: no reparse bit,
+    no redirect, whatever the tag field says; reparse
+    bit with a link-like or unknown tag refuses; a
+    known non-redirecting tag (OneDrive cloud
+    placeholder, dedup/WOF) is the named object itself.
+    POSIX lstat has no attributes and the symlink mode
+    carries there. A path that cannot be lstat'ed for a
+    reason other than absence counts as refused: setup
+    must not write through a path whose identity it
+    could not establish, and must say so plainly instead
+    of leaking a raw Errno to the user."""
+    import stat as _stat
     try:
-        if Path(path).is_symlink():
-            return True
-        isjunction = getattr(os.path, "isjunction", None)
-        if isjunction is not None and isjunction(path):
-            return True
-    except OSError:
-        return True
-    try:
-        attrs = getattr(os.lstat(path),
-                        "st_file_attributes", 0)
+        result = os.lstat(path)
     except FileNotFoundError:
         return False
     except OSError:
         return True
-    return bool(attrs
-                and attrs & _FILE_ATTRIBUTE_REPARSE_POINT)
+    if _stat.S_ISLNK(getattr(result, "st_mode", 0)):
+        return True
+    attrs = getattr(result, "st_file_attributes", 0) or 0
+    if not attrs & _FILE_ATTRIBUTE_REPARSE_POINT:
+        return False
+    tag = getattr(result, "st_reparse_tag", 0) or 0
+    if tag in _NONLINK_REPARSE_TAGS:
+        return False
+    return True
 
 
 def _has_link_ancestor(path: Path) -> bool:
@@ -456,6 +488,23 @@ def _env_lock(env_path: Path):
         raise OSError(f"{env_path} is a symlink/junction; "
                       "refusing to create the setup lock "
                       "through it")
+    # The lock leaf itself (prod9-d): a pre-planted
+    # .env.lock symlink/junction/reparse point, or a
+    # folder/FIFO wearing that name, is not a lock setup
+    # may open -- the interprocess lock checks is_symlink
+    # only, which misses a junction/reparse leaf exactly
+    # as it missed junction parents before run51.  Refuse
+    # cleanly here, before any lock byte is written
+    # through it; a regular existing lock file is the
+    # normal settled state and proceeds.
+    lock_path = env_path.with_name(env_path.name + ".lock")
+    if _is_link_or_reparse(lock_path) or (
+            lock_path.exists()
+            and not lock_path.is_file()):
+        raise OSError(
+            f"{lock_path} is a symlink/junction or not a "
+            "regular file; refusing to lock through it -- "
+            "remove it, then run setup again")
     import contextlib
     try:
         try:

@@ -32,6 +32,7 @@ See docs/release-signing.md.
 from __future__ import annotations
 
 import argparse
+import io
 import json
 import re
 import shutil
@@ -604,6 +605,15 @@ _FORBIDDEN_SHIPPED_SUFFIXES = (
     # private key is not payload however it is named.
     ".der", ".p8", ".gpg", ".asc", ".age", ".keytab",
     ".env",
+    # Database / log / capture families under their other
+    # suffixes (prod9-d): a memory DB renamed .db3/.sdb/
+    # .mdb, a LevelDB .ldb/.sst with its .wal/.shm, a
+    # packet capture or crash dump carrying session
+    # material, and an HTTP archive (.har) are runtime
+    # state, never payload, however they are named.
+    ".db3", ".sdb", ".mdb", ".accdb", ".ldb", ".sst",
+    ".wal", ".shm", ".pcap", ".pcapng", ".dmp", ".mdmp",
+    ".hprof", ".heapdump", ".etl", ".evtx", ".har",
 )
 _FORBIDDEN_SHIPPED_TOP_DIRS = {"memory", "kernel-memory",
                                "profiles", "daemon",
@@ -627,6 +637,7 @@ _CONTENT_SCAN_SUFFIXES = (
     # scripts scan clean). .html/.js/.py stay bare-key only:
     # panel.html legitimately contains label data.
     ".sh", ".ps1", ".bat", ".cmd", ".crt", ".cer",
+    ".sql",
 )
 _BARE_KEY_SCAN_SUFFIXES = (
     ".html", ".htm", ".js", ".ts", ".py", ".dat",
@@ -885,17 +896,47 @@ def _archive_magic_kind(head: bytes):
                         b"Rar!\x1a\x07", b"MSCF",
                         b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1",
                         b"\x28\xb5\x2f\xfd",
-                        b"\x04\x22\x4d\x18")):
+                        b"\x04\x22\x4d\x18",
+                        # Container/db families with no
+                        # stdlib reader (prod9-d): a SQLite
+                        # memory DB renamed .dat, an ar/cpio
+                        # archive, squashfs/WIM images are
+                        # unprovable payload exactly like 7z;
+                        # their entries/pages cannot be
+                        # judged by the scans below.
+                        b"SQLite format 3\x00", b"!<arch>\n",
+                        b"070701", b"070702", b"070707",
+                        b"hsqs", b"sqsh", b"MSWIM\x00\x00\x00")):
         return "unscannable"
+    if len(head) > 32774 and head[32769:32774] == b"CD001":
+        return "unscannable"  # ISO9660 image
     if len(head) > 262 and head[257:262] == b"ustar":
         return "tar"
     return None
 
 
+def _is_zip_payload(source) -> bool:
+    """Zip container by end-of-central-directory record.
+
+    A self-extracting / prefixed zip (SFX stub, CRX
+    header, shell-script prefix) carries no PK magic at
+    offset 0, so the magic scan read it as a binary
+    payload and its entries shipped unscanned
+    (prod9-d).  zipfile locates the EOCD from the tail
+    exactly as an extractor does; a clean prefixed zip
+    still scans clean and ships.
+    """
+    import zipfile
+    try:
+        return zipfile.is_zipfile(source)
+    except Exception:  # noqa: BLE001 - unprovable
+        return False
+
+
 def _path_archive_magic(path: Path):
     try:
         with path.open("rb") as fh:
-            return _archive_magic_kind(fh.read(512))
+            return _archive_magic_kind(fh.read(34816))
     except OSError:
         return "unscannable"  # unreadable: fail closed
 
@@ -929,7 +970,8 @@ def _entry_has_secret(name: str, raw: bytes,
             raw.decode("latin-1", errors="ignore")):
         return True
     if _is_archive_name(name) \
-            or _archive_magic_kind(raw[:512]):
+            or _archive_magic_kind(raw[:34816]) \
+            or _is_zip_payload(io.BytesIO(raw)):
         if depth >= 2:
             return True  # nested past proof: fail closed
         return _archive_bytes_has_secret(raw, name, depth + 1)
@@ -972,7 +1014,7 @@ def _archive_bytes_has_secret(raw: bytes, name: str,
     # Magic decides the family when the name lies
     # (prod8-d): a zip renamed .dat is judged as a zip,
     # a 7z renamed .txt fails closed as unscannable.
-    kind = _archive_magic_kind(raw[:512])
+    kind = _archive_magic_kind(raw[:34816])
     if kind == "unscannable" or (
             kind is None
             and lowered.endswith(_UNSCANNABLE_SUFFIXES)):
@@ -1003,17 +1045,37 @@ def _archive_bytes_has_secret(raw: bytes, name: str,
                 else lzma.LZMAFile
             with stream_cls(fileobj=_io.BytesIO(raw)) as fh:
                 entry = fh.read(_ARCHIVE_MAX_TOTAL_BYTES + 1)
+                # The gzip header names the inner file: a
+                # .env gzipped and renamed .dat is judged
+                # by that name, not the outer one
+                # (prod9-d).
+                header_name = getattr(fh, "name", None)
             if len(entry) > _ARCHIVE_MAX_TOTAL_BYTES:
                 return True
             inner = lowered.rsplit(".", 1)[0] \
                 if lowered.endswith(
                     _SINGLE_COMPRESSED_SUFFIXES) else lowered
+            if isinstance(header_name, str) \
+                    and header_name.strip():
+                inner = header_name.strip()
             return _entry_has_secret(inner, entry, depth)
-        if kind == "zip" or (
+        if kind == "zip" or _is_zip_payload(
+                io.BytesIO(raw)) or (
                 kind is None
                 and lowered.endswith(_ZIP_SUFFIXES)):
             import zipfile
             with zipfile.ZipFile(io.BytesIO(raw)) as archive:
+                # Archive/entry comments are payload text
+                # an extractor shows; a password there
+                # shipped while every entry scanned clean
+                # (prod9-d).
+                if archive.comment and (
+                        _BARE_KEY_SHAPE.search(
+                            archive.comment.decode(
+                                "latin-1", errors="ignore"))
+                        or _prose_has_secret(
+                            archive.comment)):
+                    return True
                 infos = archive.infolist()
                 if len(infos) > _ARCHIVE_MAX_ENTRIES:
                     return True
@@ -1027,6 +1089,14 @@ def _archive_bytes_has_secret(raw: bytes, name: str,
                         return True  # symlink entry
                     total += info.file_size
                     if total > _ARCHIVE_MAX_TOTAL_BYTES:
+                        return True
+                    if info.comment and (
+                            _BARE_KEY_SHAPE.search(
+                                info.comment.decode(
+                                    "latin-1",
+                                    errors="ignore"))
+                            or _prose_has_secret(
+                                info.comment)):
                         return True
                     entry = archive.read(info)
                     if _entry_has_secret(
@@ -1049,6 +1119,14 @@ def _archive_bytes_has_secret(raw: bytes, name: str,
                 total += member.size
                 if total > _ARCHIVE_MAX_TOTAL_BYTES:
                     return True
+                for _pax_value in (
+                        member.pax_headers or {}).values():
+                    if isinstance(_pax_value, str) and (
+                            _BARE_KEY_SHAPE.search(_pax_value)
+                            or _prose_has_secret(
+                                _pax_value.encode(
+                                    "utf-8", "ignore"))):
+                        return True
                 handle = archive.extractfile(member)
                 if handle is None:
                     return True
@@ -1084,7 +1162,8 @@ def _content_has_secret(path: Path) -> bool:
     suffix = Path(path.name.strip().rstrip(
         ".")).suffix.lower()
     if _is_archive_name(path.name) \
-            or _path_archive_magic(path):
+            or _path_archive_magic(path) \
+            or _is_zip_payload(path):
         return _archive_has_secret(path) \
             or _bare_key_in_bytes(path)
     if suffix not in _CONTENT_SCAN_SUFFIXES:
@@ -1220,7 +1299,8 @@ def _dist_inventory():
             forbidden.append(rel_posix)
             continue
         if _is_archive_name(path.name) \
-                or _path_archive_magic(path):
+                or _path_archive_magic(path) \
+                or _is_zip_payload(path):
             # Archive entries judged like loose files
             # (prod6-d): compression hid a shipped .env
             # from every name/content scan.  Magic too
@@ -2086,6 +2166,24 @@ def _expanded_path(path: str) -> str:
         expanded = None
     if isinstance(expanded, str) and expanded.strip() \
             and "\x00" not in expanded:
+        # Root/drive must survive expansion (run52): a
+        # drive-relative "C:" for "C:\\" names the
+        # drive cwd, and listing there hid every real
+        # tool under a short directory.
+        # Lexical drive parse: a Windows spelling judged
+        # on POSIX has no splitdrive drive there.
+        def _split_drive(_p):
+            if len(_p) >= 2 and _p[1] == ":" \
+                    and _p[0].isalpha():
+                return _p[:2], _p[2:]
+            return _os.path.splitdrive(_p)
+        _drive, _rest = _split_drive(path)
+        _edrive, _erest = _split_drive(expanded)
+        if _drive and _edrive.casefold() != _drive.casefold():
+            return path
+        if _rest.startswith(("/", "\\")) and not \
+                _erest.startswith(("/", "\\")):
+            return path
         return expanded
     return path
 
@@ -2104,10 +2202,39 @@ def _canonical_short_case(path: str) -> str:
     return drive + "".join(parts)
 
 
+def _strip_device_prefix(path: str) -> str:
+    r"""Device-namespace spelling as its plain path.
+
+    Standalone copy of the resolver rule (prod9-d):
+    \\\\?\\C:\\Repo / \\\\.\\C:\\Repo are C:\\Repo, and
+    \\\\?\\UNC\\srv\\share is \\\\srv\\share, however the
+    cwd shadow is spelled.
+    """
+    if not isinstance(path, str):
+        return path
+    lowered = path.lower()
+    for prefix in ("\\\\?\\unc\\", "\\\\.\\unc\\"):
+        if lowered.startswith(prefix):
+            return "\\\\" + path[len(prefix):]
+    for prefix in ("\\\\?\\", "\\\\.\\"):
+        if path.startswith(prefix):
+            return path[len(prefix):]
+    return path
+
+
 def _dir_key(path: str) -> str:
-    """Directory identity: lexical, 8.3-expanded, folded."""
-    return _lexical_norm_path(_expanded_path(path)).replace(
+    """Directory identity: lexical, 8.3-expanded, folded.
+
+    Device-namespace prefixes and trailing dots/spaces
+    per component are the same directory Windows opens
+    (prod9-d), so they fold away here exactly as in the
+    resolver's _path_key.
+    """
+    key = _lexical_norm_path(
+        _expanded_path(_strip_device_prefix(path))).replace(
         "\\", "/").rstrip("/").casefold() or "/"
+    return "/".join(
+        part.rstrip(". ") or part for part in key.split("/"))
 
 
 def _ondisk_case_path(path: str):
@@ -2139,7 +2266,16 @@ def _ondisk_case_path(path: str):
         try:
             names = _os.listdir(current)
         except OSError:
-            return None
+            # Expanded spelling unlistable: walk the raw
+            # display spelling, a real path Windows opens,
+            # before declaring the component missing.
+            if current == display:
+                return None
+            current = display
+            try:
+                names = _os.listdir(current)
+            except OSError:
+                return None
         variants = [name for name in names
                     if name.casefold() == part.casefold()]
         if variants:
@@ -2193,6 +2329,8 @@ def _resolve_tool(name: str):
         # file is not a tool either -- on Windows a missing
         # drive-letter path is missing, not unstatable.
         found = shutil.which(name)
+        if isinstance(found, str):
+            found = _strip_device_prefix(found)
         try:
             from friday.bounded_subprocess import (
                 acceptable_which_hit)
@@ -2262,6 +2400,22 @@ def _resolve_tool(name: str):
             except OSError:
                 return None
             return _spelled
+        _parent = _os.path.dirname(found)
+        _leaf = re.split(r"[\\/]+", found)[-1]
+        for _dir in (_expanded_path(_parent), _parent):
+            try:
+                _names = _os.listdir(_dir)
+            except OSError:
+                continue
+            for _variant in sorted(
+                    (n for n in _names
+                     if n.casefold() == _leaf.casefold()),
+                    key=lambda n: (n != _leaf, n)):
+                if _os.path.isfile(
+                        _os.path.join(_dir, _variant)):
+                    return _os.path.join(
+                        _canonical_short_case(_parent),
+                        _variant)
         if _os.path.isfile(found) or _os.path.isfile(
                 _expanded_path(found)):
             return _canonical_short_case(found)
