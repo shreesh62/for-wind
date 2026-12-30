@@ -2165,13 +2165,19 @@ def _expect_scan(haystack: str, expect: str):
                         "will", "shall", "about", "yet") \
                         and words[-back] not in _exp_tokens \
                         and all(
-                            w in _NEG_BRIDGE
+                            # "queued for upload" (prod5-b):
+                            # the pending marker bridges the
+                            # function word for, like to/be.
+                            w in _NEG_BRIDGE | {"for"}
                             for w in words[
                                 len(words) - back + 1:]):
                     _negated = True
                     break
         if not _negated and words and words[0] in (
-                "no", "zero", "0") and len(words) <= 3 and \
+                "no", "zero", "0",
+                # "nothing found" / "none found" (prod5-b)
+                # is the same empty-result absence.
+                "nothing", "none") and len(words) <= 3 and \
                 exp.split()[0] in (
                     "results", "result", "items", "item",
                     "matches", "match", "found",
@@ -2181,6 +2187,7 @@ def _expect_scan(haystack: str, expect: str):
                           "item", "matches", "match",
                           "found", "available", "shown",
                           "displayed", "listed", "were",
+                          "nothing", "none",
                           "was", "are", "is",
                           # Title+body repeat the same
                           # empty marker ("0 results 0
@@ -2232,12 +2239,41 @@ def _expect_scan(haystack: str, expect: str):
                         # noun is the same unlanded state as
                         # before it. Naming it in the expect
                         # itself still passes (checked below).
-                        "pending", "processing", "queued"}
+                        "pending", "processing", "queued",
+                        # "upload paused" (prod5-b) has not
+                        # landed either.
+                        "paused"}
                     _tail = after[1:] if after[0] in (
                         "has", "have", "was", "is", "were",
                         "got") else after
                     if _tail and _tail[0] in _fail_after \
                             and _tail[0] not in _exp_tokens:
+                        _negated = True
+                    if len(_tail) >= 2 and _tail[0] == "not" \
+                            and _tail[1] in (
+                                "completed", "complete",
+                                "done", "finished", "saved",
+                                "sent", "delivered",
+                                "uploaded", "processed",
+                                "confirmed", "approved",
+                                "verified", "paid", "booked",
+                                "started") \
+                            and "not" not in _exp_tokens:
+                        # Negated completion after the noun
+                        # (prod5-b): "payment not completed"
+                        # contains "payment" but reports the
+                        # opposite end state.
+                        _negated = True
+                    if len(_tail) >= 2 and (
+                            (_tail[0] == "जा" and _tail[1] in (
+                                "रहा", "रही", "रहे"))
+                            or (_tail[0] == "हो" and _tail[1]
+                                in ("रहा", "रही", "रहे"))
+                            or _tail[0] == "चालू"):
+                        # Indic progressive (prod5-b):
+                        # "भेजा जा रहा है" is still sending,
+                        # never sent; "पाठवणे चालू आहे" is
+                        # still in flight.
                         _negated = True
                     if len(_tail) >= 2 and _tail[0] == "in" \
                             and _tail[1] == "progress" \

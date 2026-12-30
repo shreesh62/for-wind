@@ -1,6 +1,8 @@
 """Daemon CLI: python -m friday.daemon run|status|pause|...
 
-Control actions write control.json into the profile daemon dir;
+Control actions queue a command file under control.d/ in the
+profile daemon dir (unique per command, so concurrent CLI
+invocations cannot overwrite each other);
 the running daemon polls it. Status reads heartbeat.json. This
 is the same path voice/chat use, so every surface agrees.
 
@@ -17,7 +19,6 @@ import json
 import os
 import sys
 import time
-import uuid
 from pathlib import Path
 from typing import Optional, Tuple
 
@@ -261,18 +262,21 @@ def main(argv=None) -> int:
             # not an installed autostart.
             return 0 if result.get(key) is True and not \
                 _explicit_failure(result) else 1
-        # pause/resume/kill/reset-kill/stop via control file
-        from friday.daemon.core import _atomic_write_json
+        # pause/resume/kill/reset-kill/stop via queued control
+        # file: unique per command, so a concurrent CLI
+        # invocation cannot overwrite this one before the
+        # daemon's next poll (both used to report success
+        # while one command silently never ran).
+        from friday.daemon.core import write_control_request
         action = args.action.replace("-", "_")
         _payload, _code, freshness = _heartbeat_assessment(
             state_dir)
         if freshness == "fresh" and _code != 0:
             freshness = "stale"
-        _atomic_write_json(state_dir / "control.json", {
-            "action": action, "source": "cli",
-            "ts": time.time(), "id": uuid.uuid4().hex})
+        queued = write_control_request(
+            state_dir, action, source="cli")
         out = {"requested": action,
-               "control_file": str(state_dir / "control.json"),
+               "control_file": str(queued),
                "daemon_heartbeat": freshness}
         if freshness in ("absent", "stale", "corrupt",
                          "unknown"):

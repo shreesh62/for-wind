@@ -14645,10 +14645,9 @@ class ConversationEngine:
         # Model classifier suggestion for ambiguous text, validated.
         if parsed.confidence < 0.6 and self.classifier is not None:
             suggestion = self.classifier(original)
-            if suggestion and suggestion.get("intent") in INTENTS \
-                    and suggestion["intent"] not in (
-                        "kill", "kill_reset", "approval_decide",
-                        "memory_forget"):
+            if suggestion and isinstance(suggestion, dict) \
+                    and suggestion.get("intent") \
+                    in _MODEL_CLASSIFIER_INTENTS:
                 reparsed = self._parse(original)
                 reparsed.intent = suggestion["intent"]
                 reparsed.confidence = 0.7
@@ -14722,28 +14721,64 @@ class ConversationEngine:
             answer_intent="question", status="no_model")
 
 
+# Intents a model suggestion may ever name: read-only status
+# plus the two general lanes (operator task / answer) whose
+# own gates re-validate the goal. Every mutating intent
+# (settings/profile/toggle/schedule/memory/sign-in/terminal/
+# pause/kill/confirm/...) needs deterministic parser evidence
+# in the user's own words; a free model naming one is a
+# guess, and live 2026-12-30 (prod5-c) lightning named
+# chrome_profile_set for "chrome kholo aur kettle descaling
+# search karo", which would have switched the Chrome profile
+# instead of searching.
+_MODEL_CLASSIFIER_INTENTS = frozenset((
+    "operator_task", "answer", "status", "help", "briefing",
+    "ability_list", "ability_status", "toggle_status",
+    "key_status", "chrome_profile_status", "schedule_list",
+    "memory_list", "approval_list"))
+
+
 def model_classifier(router_adapter) -> Callable:
     """Strict-JSON intent suggestion via the real router.
 
     Fakes in tests inject transport; live use is opt-in by key
-    presence. Output is allowlist-validated in the engine and
-    dangerous intents are never accepted from the model.
+    presence. Sensitivity follows the command text (a public
+    command must reach the free cloud classifier; hardcoding
+    personal left no eligible NVIDIA/OpenRouter model, live
+    2026-12-30 prod5-c), and the adapter's sensitivity
+    upgrade re-scans the outbound prompt as a second layer.
+    Only _MODEL_CLASSIFIER_INTENTS are ever returned.
     """
     def classify(text: str) -> Optional[dict]:
+        if not isinstance(text, str) or not text.strip():
+            return None
+        from friday.conversation.answers import (
+            contains_personal_content, is_personal_question)
+        sensitivity = (
+            "personal" if is_personal_question(text)
+            or contains_personal_content(text) else "public")
         prompt = (
             "Classify this assistant command. Reply ONLY JSON "
-            '{"intent": "<one of ' + ", ".join(INTENTS) + '>"}.\n'
+            '{"intent": "<one of '
+            + ", ".join(sorted(_MODEL_CLASSIFIER_INTENTS))
+            + '>"}.\n'
             f"Command: {text[:500]}")
         result = router_adapter.complete_text(
-            prompt, role="classifier", sensitivity="personal")
+            prompt, role="classifier", sensitivity=sensitivity)
         if getattr(result, "ok", None) is not True:
             return None
         match = re.search(r"\{.*\}", result.text or "", re.DOTALL)
         if not match:
             return None
         try:
-            data = json.loads(match.group(0))
-        except ValueError:
+            from friday.router.adapter import parse_strict_json
+            data = parse_strict_json(match.group(0))
+        except (ValueError, TypeError):
             return None
-        return data if isinstance(data, dict) else None
+        if not isinstance(data, dict) \
+                or set(data) != {"intent"} \
+                or data.get("intent") \
+                not in _MODEL_CLASSIFIER_INTENTS:
+            return None
+        return data
     return classify

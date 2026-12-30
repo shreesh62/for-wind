@@ -7,6 +7,7 @@ import logging
 import os
 import threading
 import time
+from pathlib import Path
 from types import SimpleNamespace
 
 
@@ -587,8 +588,10 @@ def test_cli_control_writes_id_and_warns_when_no_daemon(
     profile = tmp_path / "profile"
     code = main(["pause", "--profile-dir", str(profile)])
     out = json.loads(capsys.readouterr().out)
+    # prod5-a: commands queue as unique files under control.d/
+    # (concurrent CLI invocations overwrote the single slot).
     control = json.loads(
-        (profile / "daemon" / "control.json").read_text(encoding="utf-8"))
+        Path(out["control_file"]).read_text(encoding="utf-8"))
     assert control.get("id")
     assert code == 1  # requested, but no daemon heartbeat: not applied
     assert out.get("warning")
@@ -618,6 +621,7 @@ def test_cli_control_ambiguous_profiles_refuses(tmp_path, capsys,
     monkeypatch.setenv("JARVIS_PROFILES_ROOT", str(root))
     assert main(["kill"]) == 2
     assert not list(root.glob("*/daemon/control.json"))
+    assert not list(root.glob("*/daemon/control.d/*.json"))
     json.loads(capsys.readouterr().out)
 
 

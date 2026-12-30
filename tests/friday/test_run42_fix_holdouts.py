@@ -61,18 +61,46 @@ def _lane(state, calls, queue_path=None):
 
 def test_boot_and_resume_flush_ordered_exactly_once(tmp_path):
     # Boot flush queued while paused, resume flush queued
-    # after it, presence probe slow: one worker, in
-    # order, exactly once, pending truthful throughout.
+    # after it while the boot flush is still in flight:
+    # one worker, in order, exactly once, pending
+    # truthful throughout. The boot flush is gated in
+    # flight (suite41): ungated, it is trivial while held
+    # and can drain before the resume enqueue under load,
+    # in which case the resume flush correctly respawns
+    # a worker and thread identity alone proves nothing.
+    # That drained interleaving is pinned separately in
+    # test_suite41_fix_c_holdouts.
     state = {"paused": True}
     calls = []
     lane = _lane(state, calls, tmp_path / "q.json")
     assert lane.send("held one").status == "deferred"
+    entered = threading.Event()
+    release = threading.Event()
+    checks = {"n": 0}
+
+    def gated_paused():
+        checks["n"] += 1
+        if checks["n"] == 1:
+            # Boot flush deciding while still paused.
+            entered.set()
+            release.wait(timeout=10)
+            return True
+        return state["paused"]
+
+    lane.paused_fn = gated_paused
     panel = _panel_double(lane)
     panel._flush_deferred_toasts_async()  # boot, still held
     boot_thread = panel._toast_thread
-    state["paused"] = False
-    panel._flush_deferred_toasts_async()  # resume
-    assert panel._toast_thread is boot_thread
+    try:
+        assert entered.wait(timeout=10)
+        assert panel._toast_pending is True
+        assert calls == []
+        state["paused"] = False
+        panel._flush_deferred_toasts_async()  # resume
+        assert panel._toast_thread is boot_thread
+        assert panel._toast_pending is True
+    finally:
+        release.set()
     panel._toast_thread.join(timeout=10)
     assert not panel._toast_thread.is_alive()
     assert calls == ["held one"]

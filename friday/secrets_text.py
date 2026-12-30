@@ -95,6 +95,7 @@ _LABEL = (r"(?:passwords?|passwds?|pwd|passcodes?|pass[ _-]codes?|"
           # pass-word, pa55word, p@55w0rd, o7p and pin-no
           # state the same value as their plain forms.
           r"pass[ _.-]word|pa55word|p@55w0rd|o7p|"
+          r"(?:db|database|mysql|postgres|redis)[ _-]?pass(?:word)?|"
           r"pin[ _-](?:no|number)|khata\s+(?:no|number)|"
           r"mpin|pin|otp|one[- ]time code|पासवर्ड|"
           # Leet-obfuscated labels (crazy249): p@ssword /
@@ -102,7 +103,7 @@ _LABEL = (r"(?:passwords?|passwds?|pwd|passcodes?|pass[ _-]codes?|"
           # benign following words still filter as usual.
           # Deep-gaps C: heavier leet p455w0rd / t0ken /
           # s3cret / api_k3y likewise, benign guards intact.
-          r"p[@4]ssword|passw0rd|0tp|"
+          r"p[@4]ssword|p[@4]ssw0rd|passw0rd|0tp|"
           r"p455w0rds?|t0kens?|s3crets?|api[ _-]?k3ys?|"
           # Translated labels (crazy129): Hindi/Marathi OTP and
           # secret/verification-code names carry the same value
@@ -213,7 +214,7 @@ _SECRET_VALUE = re.compile(
     # "my token's <value>" state the value exactly like the
     # plain label; the 's must not hide it.
     r"(?:['’]s)?"
-    r"\s*(?P<sep>is|hai|hain|ahe|aahe|ala|aala|aaya|aya|thi|tha|the|was|were|are|है|हैं|आहे|आला|आया|थी|था|matlab|manje|mhanje|arth|मतलब|म्हणजे|अर्थ|he|->|=>|~>|<<|<|\.{2,}|>>|:|=|~|-|—|–|\||/|;|\\|#|@|`|\*+|_|\+|,)?\s*"
+    r"\s*(?P<sep>is|hai|hain|ahe|aahe|ala|aala|aaya|aya|thi|tha|the|was|were|are|है|हैं|आहे|आला|आया|थी|था|matlab|manje|mhanje|arth|मतलब|म्हणजे|अर्थ|he|->|=>|~>|<<|<|\.{2,}|>>|[:=]\s*[>|][+-]?\d?|:|=|~|-|—|–|\||/|;|\\|#|@|`|\*+|_|\+|,)?\s*"
     # Filler between label and value ("cvv number hai 381",
     # "cvc code 9021", "password batao X...", and possessive
     # shapes "password hai mera wala X", "password mera hai
@@ -299,7 +300,7 @@ _SECRET_VALUE = re.compile(
     r"yours|mine|his|hers|ours|theirs|the|wala|wali|"
     r"wale|yeh|ye|woh|wo|paas|pass|hai|ahe|aahe|ala|aala|aaya|aya|is|है|हैं|आहे|आला|आया)"
     r"(?:\s+|:\s*)){1,5}))?"
-    r"\s*(?P<sep2>is|hai|hain|ahe|aahe|ala|aala|aaya|aya|thi|tha|the|was|were|are|है|हैं|आहे|आला|आया|थी|था|matlab|manje|mhanje|arth|मतलब|म्हणजे|अर्थ|he|->|=>|~>|<<|<|\.{2,}|>>|:|=|~|-|—|–|\||/|;|\\|#|@|`|\*+|_|\+|,)?\s*['\"]?"
+    r"\s*(?P<sep2>is|hai|hain|ahe|aahe|ala|aala|aaya|aya|thi|tha|the|was|were|are|है|हैं|आहे|आला|आया|थी|था|matlab|manje|mhanje|arth|मतलब|म्हणजे|अर्थ|he|->|=>|~>|<<|<|\.{2,}|>>|[:=]\s*[>|][+-]?\d?|:|=|~|-|—|–|\||/|;|\\|#|@|`|\*+|_|\+|,)?\s*['\"]?"
     r"(?P<val>[^\s'\"]{3,})",
     re.IGNORECASE)
 _BENIGN_VALUES = {
@@ -576,7 +577,7 @@ _BARE = [
     # A Cookie header carries every cookie, not just the first
     # label value.
     re.compile(r"(?i)\b(?:set-)?cookies?:\s*[^\r\n]+"),
-    re.compile(r"\b(?:\d[ -]?){13,19}\b"),  # card-like digit runs
+    re.compile(r"\b(?:\d[ .-]?){13,19}\b"),  # card-like digit runs
 ]
 _PEM_BLOCK = next(p for p in _BARE if "PRIVATE KEY" in p.pattern
                   and ".*?" in p.pattern)
@@ -987,6 +988,14 @@ def _match_is_benign(m: re.Match) -> bool:
     """Label+word that names a concept, not a secret value.
     Shared by contains_secret and redact so they never drift."""
     sep, val = m.group("sep"), m.group("val")
+    if re.fullmatch(r"(?:[a-z][a-z-]{0,15}|[A-Z][A-Z-]{0,15})=",
+                    val):
+        # Markup attribute join ("<secret name=\"tls\">",
+        # '<add key="password" value="V"/>'): the join is
+        # not a value; the markup lane owns the real one.
+        # Masking it also made contains_secret(redact(x))
+        # refuse its own output (prod5-d).
+        return True
     if re.fullmatch(
             r"[_-]?(?:count|length|limit|attempts|budget|"
             r"usage|window|age|days)=[0-9]+", (sep or "") + val,
@@ -1657,6 +1666,12 @@ def _quoted_label_spans(text: str):
         return []
     spans = []
     for m in _QUOTED_LABEL_VALUE.finditer(text):
+        if re.fullmatch(r"\s*[A-Za-z_][\w:.-]*\s*=\s*",
+                        m.group("val"), re.IGNORECASE):
+            # Markup attribute pair: '"password" value="V"'
+            # quotes the join, not a value; the markup lane
+            # owns V in the next quoted string (prod5-d).
+            continue
         words = m.group("val").split()
         first = words[0].lower().strip(",.;")
         if (first in _BENIGN_VALUES
@@ -1925,6 +1940,142 @@ def _compound_secret_key_raw(key: str) -> bool:
 
 def _compound_secret_key(key) -> bool:
     return _key_memo('compound', key, _compound_secret_key_raw)
+
+
+# Markup config shapes (prod5-d): XML/HTML state a credential
+# as element text ("<password>V</password>", CDATA, namespaced
+# or compound tags), as a key/value attribute pair in either
+# order ('<add key="password" value="V"/>', web.config), as a
+# form field ('<input type="password" value="V">'), or as a
+# value/content attribute on a secret-named tag.  The label
+# lanes saw none of these (element text leaked whole; the
+# attribute pair masked the " value=" join and left V
+# visible), so a shipped config.xml also passed the installer
+# content scan, which judges text through contains_secret.
+# A secret-named element's text IS its value in config, so
+# plain-word passphrases mask too; only placeholder values
+# and state/prose neighbours ("field is required", "count")
+# stay usable, via the same benign vocabulary as other lanes.
+_MARKUP_ELEMENT = re.compile(
+    r"<(?P<tag>[A-Za-z_][\w:.-]*)"
+    r"(?:\s[^<>]*)?>"
+    r"(?P<val><!\[CDATA\[.*?\]\]>|[^<>]{1,20000}?)"
+    r"</(?P=tag)\s*>",
+    re.DOTALL)
+_MARKUP_TAG = re.compile(r"<(?P<tag>[A-Za-z_][\w:.-]*)"
+                         r"(?P<attrs>(?:\s[^<>]*)?)/?>")
+_MARKUP_ATTR = re.compile(
+    r"(?P<name>[A-Za-z_][\w:.-]*)\s*=\s*"
+    r"(?:\"(?P<dq>[^\"]*)\"|'(?P<sq>[^']*)')")
+_MARKUP_PLACEHOLDER = re.compile(
+    r"(?i)(?:your[-_][a-z0-9_-]*|change[-_ ]?me|changeme|"
+    r"insert[-_][a-z0-9_-]*|replace[-_][a-z0-9_-]*|"
+    r"example[-_][a-z0-9_-]*|placeholder|todo|xxx+|\*+|"
+    r"<[^>\n]{1,64}>|\$\{[^}\n]{1,64}\}|\{\{[^}\n]{1,64}\}\})")
+
+
+_MARKUP_PROSE_WORDS = {
+    "field", "fields", "required", "policy", "count", "is",
+    "are", "was", "were", "the", "a", "an", "not", "no",
+    "manager", "reset", "page", "screen", "box", "input",
+    "forgot", "change", "status", "settings", "expired",
+    "invalid", "pending", "sent", "received", "generated",
+    "please", "enter", "your", "must", "should", "be"}
+
+
+def _markup_value_is_secret(val: str) -> bool:
+    v = val.strip()
+    if len(v) < 3 or _is_redacted_placeholder(v) \
+            or _MARKUP_PLACEHOLDER.fullmatch(v):
+        return False
+    words = v.lower().strip(",.;:").split()
+    if len(words) == 1:
+        return words[0] not in _BENIGN_VALUES
+    # Multi-word element text: a passphrase in config, prose
+    # only when it reads as a state sentence about the label
+    # ("field is required"); a benign-listed passphrase word
+    # ("correct horse") is still the stated value.
+    return not any(w.strip(",.;:") in _MARKUP_PROSE_WORDS
+                   for w in words)
+
+
+_MARKUP_GATE = (
+    "pass", "pwd", "secret", "token", "api", "otp", "pin",
+    "credential", "cookie", "session", "private", "auth",
+    "bearer", "cvv", "cvc", "key", "seed", "mnemonic")
+# Secret-named parent wrapping one child element: the child's
+# text is the value ("<secret name=\"tls\"><data>V</data>").
+_MARKUP_NESTED = re.compile(
+    r"<(?P<tag>[A-Za-z_][\w:.-]*)(?:\s[^<>]*)?>\s*"
+    r"<[A-Za-z_][\w:.-]*(?:\s[^<>]*)?>"
+    r"(?P<val>[^<>]{1,20000}?)"
+    r"</[A-Za-z_][\w:.-]*\s*>\s*</(?P=tag)\s*>",
+    re.DOTALL)
+
+
+def _markup_spans(text: str):
+    if "<" not in text:
+        return []
+    # Gate before the tag scans: ordinary HTML carries none
+    # of these literals and must not pay per-tag attr parsing
+    # on the hot redact path (500k of benign HTML, prod5-d).
+    low = text.lower()
+    if not _any_literal(low, _MARKUP_GATE):
+        return []
+    spans = []
+    for m in _MARKUP_ELEMENT.finditer(text):
+        local = m.group("tag").rsplit(":", 1)[-1]
+        if not is_secret_key(local):
+            continue
+        start, end = m.start("val"), m.end("val")
+        raw = m.group("val")
+        if raw.startswith("<![CDATA[") and raw.endswith("]]>"):
+            start, end = start + 9, end - 3
+            raw = raw[9:-3]
+        stripped = raw.strip()
+        if not _markup_value_is_secret(stripped):
+            continue
+        lead = len(raw) - len(raw.lstrip())
+        spans.append((start + lead,
+                      start + lead + len(stripped)))
+    for m in _MARKUP_NESTED.finditer(text):
+        local = m.group("tag").rsplit(":", 1)[-1]
+        if not is_secret_key(local):
+            continue
+        raw = m.group("val")
+        stripped = raw.strip()
+        if not _markup_value_is_secret(stripped):
+            continue
+        lead = len(raw) - len(raw.lstrip())
+        spans.append((m.start("val") + lead,
+                      m.start("val") + lead + len(stripped)))
+    for m in _MARKUP_TAG.finditer(text):
+        attrs = []
+        for a in _MARKUP_ATTR.finditer(
+                text, m.start("attrs"), m.end("attrs")):
+            group = "dq" if a.group("dq") is not None else "sq"
+            attrs.append((a.group("name").lower(),
+                          a.group(group),
+                          a.start(group), a.end(group)))
+        if not attrs:
+            continue
+        local = m.group("tag").rsplit(":", 1)[-1]
+        # The label may ride in a key/name/id/type attribute
+        # or in the tag name itself; the value then rides in
+        # value/content, whichever order they are written.
+        labelled = is_secret_key(local) or any(
+            name in ("key", "name", "id", "type")
+            and is_secret_key(val.rsplit(":", 1)[-1])
+            for name, val, _, _ in attrs)
+        for name, val, start, end in attrs:
+            if name in ("key", "name", "id", "type"):
+                continue
+            if (labelled and name in ("value", "content",
+                                      "placeholder")) \
+                    or is_secret_key(name):
+                if _markup_value_is_secret(val):
+                    spans.append((start, end))
+    return spans
 
 
 def _assignment_spans(text: str):
@@ -2429,7 +2580,8 @@ def _contains_secret_raw(text: Any, _depth: int = 0) -> bool:
             _phrase_match_is_secret(m)
             for m in _PHRASE_SECRET.finditer(s)):
         return True
-    if _forward_frame_spans(s) or _key_label_spans(s) \
+    if _markup_spans(s) or _forward_frame_spans(s) \
+            or _key_label_spans(s) \
             or _quoted_label_spans(s) \
             or _glued_label_value_spans(s) \
             or _spaced_and_underscore_value_spans(s) \
@@ -3184,6 +3336,9 @@ def _redact_raw(text: Any, *,
     # "[redacted]", which cannot form a gate literal across
     # the join, so a stale ``low`` can open a gate
     # unnecessarily but never close one that would match.
+    # Markup first: the label lanes masked the ' value="'
+    # join of an attribute pair and left the value visible.
+    s = _mask_spans(s, _markup_spans(s))
     low = s.lower()
     if _any_literal(low, _PHRASE_GATE):
         s = _PHRASE_SECRET.sub(_phrase_sub, s)

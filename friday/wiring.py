@@ -329,8 +329,21 @@ def upgrade_sensitivity(sensitivity: str, messages) -> str:
                 from friday.planner._constraints import (
                     positive_text, prohibited_text)
                 negated = prohibited_text(t)
-                if negated and not re.search(
+                # Supplied-content transforms ("translate
+                # this note: main kal nahi aa paunga...")
+                # carry personal content across the negation
+                # split; the rescue below is only for a bare
+                # prohibited-surface mention.
+                _supplied = re.search(
+                    r"\b(?:translate|rewrite|summarise|"
+                    r"summarize|explain|polish|proofread|"
+                    r"forward)\b[^.]{0,30}\b(?:this|"
+                    r"following)\s+(?:note|letter|message|"
+                    r"email|text|paragraph|document|chat)\b",
+                    t, re.IGNORECASE)
+                if negated and not _supplied and not re.search(
                         r"\d|@|\b(?:my|mera|meri|majha|maza|"
+                        r"main|mai|mujhe|mala|"
                         r"माझा|माझी|मेरा|मेरी)\b", negated,
                         re.IGNORECASE):
                     positive = positive_text(t)
@@ -340,7 +353,7 @@ def upgrade_sensitivity(sensitivity: str, messages) -> str:
             except Exception as exc:
                 log.warning(
                     "positive-text scan failed, treating as "
-                    "personal: %s", exc)
+                    "personal: %s", _exc_note(exc))
                 return True
             return True
 

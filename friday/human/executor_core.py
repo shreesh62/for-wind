@@ -922,7 +922,10 @@ _UNEXPECTED_PHRASES = (
         "content is for subscribers",
         "subscribe kelyashivay", "fakt subscribers",
         "premium sadasyansathi", "sadasyansathi fakt",
-        "paise bhara pudhe janyasathi")),
+        "paise bhara pudhe janyasathi",
+        # prod5-b: free-trial signup is the same
+        # money-about-to-move wall as subscribe.
+        "start your free trial", "start free trial")),
     ("permission", (
         "allow notifications", "allow camera access",
         "allow location", "allow microphone",
@@ -944,7 +947,13 @@ _UNEXPECTED_PHRASES = (
         # without the word allow/permission.
         "share your location",
         "enable notifications to continue",
-        "turn on notifications to continue")),
+        "turn on notifications to continue",
+        # prod5-b: access-needed/off prompts without the
+        # word allow/permission typed behind them.
+        "camera access needed", "location access needed",
+        "microphone access needed",
+        "camera access is off", "location access is off",
+        "microphone access is off")),
     ("security_prompt", (
         "user account control",
         "allow this app to make changes",
@@ -953,6 +962,9 @@ _UNEXPECTED_PHRASES = (
         "verify your identity to continue",
         # prod3-b: identity check without the tail.
         "verify your identity", "confirm your identity",
+        # prod5-b: bare identity-check prompt shape.
+        "verify it's you", "verify its you",
+        "verify it is you", "confirm it's you",
         "account locked", "account has been locked",
         "your account is locked", "खाते बंद केले",
         "admin parvangi", "parvangi havi ahe",
@@ -1017,7 +1029,14 @@ _UNEXPECTED_PHRASES = (
         "this will delete", "will delete all",
         "सर्व फाईली हटवल्या जातील",
         # prod4-b: Marathi delete-confirmation question.
-        "फाइल हटवायची का", "फाईल हटवायची का")),
+        "फाइल हटवायची का", "फाईल हटवायची का",
+        # prod5-b: Indic cancel-subscription / leave-group
+        # confirmations are the same modal shape.
+        "सदस्यता रद्द करायची", "सदस्यता रद्द करें",
+        "सदस्यता रद्द करायची का", "ग्रुप सोडायचा",
+        "ग्रुप छोड़ना", "समूह छोड़ना",
+        "cancel your subscription?",
+        "leave this group?", "leave group?")),
     ("update_restart", (
         "update available", "restart required",
         "restart now to", "update is ready",

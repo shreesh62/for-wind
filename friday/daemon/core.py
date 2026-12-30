@@ -12,7 +12,8 @@ health) for the tray/orb/CLI. Voice/chat pause/kill/resume and
 the CLI control file converge on the same methods.
 
 Ownership rules (daemon24 audit): only a daemon that actually
-started writes heartbeat.json or consumes control.json. A
+started writes heartbeat.json or consumes queued
+control commands. A
 second instance that failed to acquire the lock (or merely
 constructed a JarvisDaemon) must never overwrite the owner's
 heartbeat, eat its pending control command, stop its voice
@@ -43,6 +44,15 @@ logger = logging.getLogger(__name__)
 _CONTROL_ACTIONS = ("pause", "resume", "kill", "reset_kill",
                     "stop", "status")
 _CONTROL_MAX_BYTES = 65_536
+# Control commands queue as unique files under control.d/:
+# the old single control.json slot meant two commands issued
+# inside one 2s poll window (concurrent CLI processes, a
+# script doing kill+pause) overwrote each other -- both
+# writers reported success, one command silently never ran
+# (prod5-a). The legacy slot is still honoured on read so an
+# older CLI/tray build keeps working against a newer daemon.
+_CONTROL_QUEUE_DIR = "control.d"
+_CONTROL_TICK_MAX = 64
 _HEARTBEAT_MAX_BYTES = 1_048_576
 # Distinct from True (added) / False (duplicate): notification
 # delivery failed and the caller may retry on a later tick.
@@ -60,6 +70,40 @@ def _explicit_failure(result: Any) -> bool:
 def _atomic_write_json(path: Path, data: dict) -> None:
     from friday.atomic_io import write_text_atomic
     write_text_atomic(path, json.dumps(data, indent=2))
+
+
+def write_control_request(state_dir: Path, action: str, *,
+                          source: str = "cli",
+                          ts: Optional[float] = None) -> Path:
+    """Queue one control command for the daemon owning
+    ``state_dir``; returns the queued file path.
+
+    Every command gets its own timestamp-prefixed file, so
+    concurrent writers can never overwrite an unclaimed
+    command (the single-slot control.json lost exactly that
+    race). Ordering is by the embedded timestamp, then name.
+    """
+    if action not in _CONTROL_ACTIONS:
+        raise ValueError(f"unknown daemon action {action!r}")
+    stamp = _finite_float(ts) if ts is not None else None
+    if stamp is None or stamp <= 0:
+        stamp = time.time()
+    queue = Path(state_dir) / _CONTROL_QUEUE_DIR
+    if queue.is_symlink():
+        # A planted symlink would redirect kill/pause commands
+        # outside the profile daemon dir; refuse, never follow.
+        raise OSError("control queue path is a symlink; "
+                      "refusing to follow it")
+    queue.mkdir(parents=True, exist_ok=True)
+    if queue.is_symlink() or not queue.is_dir():
+        raise OSError("control queue path is not a directory")
+    cid = uuid.uuid4().hex
+    path = queue / f"{int(stamp * 1000):013d}-{cid}.json"
+    _atomic_write_json(path, {
+        "action": action,
+        "source": _safe_text(source, cap=80) or "cli",
+        "ts": stamp, "id": cid})
+    return path
 
 
 def _finite_float(value: Any) -> Optional[float]:
@@ -686,29 +730,50 @@ class JarvisDaemon:
 
     def request(self, action: str, *, source: str = "cli") -> dict:
         """Write a control request for a daemon in another process."""
-        if action not in _CONTROL_ACTIONS:
-            raise ValueError(f"unknown daemon action {action!r}")
-        _atomic_write_json(self.state_dir / "control.json", {
-            "action": action,
-            "source": _safe_text(source, cap=80) or "cli",
-            "ts": self._now(), "id": uuid.uuid4().hex})
+        path = write_control_request(
+            self.state_dir, action, source=source,
+            ts=self._now())
         return {"requested": action,
-                "source": _safe_text(source, cap=80) or "cli"}
+                "source": _safe_text(source, cap=80) or "cli",
+                "control_file": str(path)}
 
     def _control_requested_stop(self) -> bool:
         return getattr(self, "_stop_requested", False) is True
 
-    def _claim_control_file(self) -> Optional[Path]:
-        """Atomically claim control.json by rename.
+    def _control_queue_dir(self) -> Path:
+        return self.state_dir / _CONTROL_QUEUE_DIR
+
+    def _queued_control_paths(self, limit: int) -> list:
+        """Oldest queued command files first (timestamp-prefixed
+        names sort chronologically), bounded so a flooded or
+        planted queue cannot stall the control loop. A symlinked
+        queue dir or file is never followed: commands must come
+        from inside this profile's daemon dir."""
+        queue = self._control_queue_dir()
+        try:
+            if queue.is_symlink() or not queue.is_dir():
+                return []
+            import heapq
+            names = heapq.nsmallest(limit, (
+                entry.name for entry in queue.iterdir()
+                if entry.name.endswith(".json")
+                and not entry.name.startswith(".")
+                and not entry.is_symlink()
+                and entry.is_file()))
+        except OSError as exc:
+            self._note_error("control queue list", exc)
+            return []
+        return [queue / name for name in names]
+
+    def _claim_path(self, path: Path) -> Optional[Path]:
+        """Atomically claim one command file by rename.
 
         Read-then-unlink races the writer: a command written
         between our read and unlink would be deleted without
         ever executing. Renaming first means we execute exactly
-        the file we claimed; a newer write lands at control.json
-        and is handled next tick.
-        """
-        path = self.state_dir / "control.json"
-        claimed = self.state_dir / (
+        the file we claimed; newer writes land at fresh names
+        and are handled next tick."""
+        claimed = path.parent / (
             f".control-claimed-{uuid.uuid4().hex}.json")
         try:
             os.replace(path, claimed)
@@ -750,22 +815,70 @@ class JarvisDaemon:
             self._control_seen_id = cid
             if cid not in self._control_seen_ids:
                 self._control_seen_ids.append(cid)
-                del self._control_seen_ids[:-32]
+                del self._control_seen_ids[:-256]
 
     def _baseline_control(self, *, delete: bool) -> None:
+        """Baseline to commands queued before this daemon owned
+        the loops: remember their ids/timestamps so they cannot
+        replay, and (only when this daemon is the owner) clear
+        them. Read-only baselining in a second instance must not
+        eat the running owner's pending commands."""
         if delete:
-            # Clear claim leftovers from a crash mid-tick.
+            # Clear claim leftovers from a crash mid-tick, in
+            # both the state dir (legacy slot) and the queue.
+            for folder in (self.state_dir,
+                           self._control_queue_dir()):
+                try:
+                    for stale in list(folder.glob(
+                            ".control-claimed-*.json"))[:50]:
+                        stale.unlink(missing_ok=True)
+                except OSError as exc:
+                    self._note_error(
+                        "stale control claim clear", exc)
+            # Drain every pre-start command, bounded per pass
+            # so a planted flood cannot hang start() forever;
+            # anything beyond the bound is still baselined by
+            # id on later passes before loops tick.
+            for _pass in range(20):
+                paths = [self.state_dir / "control.json"] + \
+                    self._queued_control_paths(_CONTROL_TICK_MAX)
+                claimed_any = False
+                for path in paths:
+                    claimed = self._claim_path(path)
+                    if claimed is None:
+                        continue
+                    claimed_any = True
+                    try:
+                        data = self._read_control_record(claimed)
+                        ts = _finite_float(data.get("ts")) or 0.0
+                        cid = data.get("id")
+                        self._remember_control(
+                            ts, cid if isinstance(cid, str)
+                            else "")
+                    except Exception as exc:  # noqa: BLE001
+                        self._note_error(
+                            "stale control baseline", exc)
+                        try:
+                            self._remember_control(
+                                claimed.stat().st_mtime, "")
+                        except OSError:
+                            pass
+                    finally:
+                        try:
+                            claimed.unlink(missing_ok=True)
+                        except OSError as exc:
+                            self._note_error(
+                                "control claim clear", exc)
+                if not claimed_any:
+                    break
+            return
+        paths = [self.state_dir / "control.json"] + \
+            self._queued_control_paths(_CONTROL_TICK_MAX)
+        for path in paths:
             try:
-                for stale in list(self.state_dir.glob(
-                        ".control-claimed-*.json"))[:50]:
-                    stale.unlink(missing_ok=True)
-            except OSError as exc:
-                self._note_error("stale control claim clear", exc)
-            claimed = self._claim_control_file()
-            if claimed is None:
-                return
-            try:
-                data = self._read_control_record(claimed)
+                if not path.exists() or path.is_symlink():
+                    continue
+                data = self._read_control_record(path)
                 ts = _finite_float(data.get("ts")) or 0.0
                 cid = data.get("id")
                 self._remember_control(
@@ -774,50 +887,48 @@ class JarvisDaemon:
                 self._note_error("stale control baseline", exc)
                 try:
                     self._remember_control(
-                        claimed.stat().st_mtime, "")
+                        path.stat().st_mtime, "")
                 except OSError:
                     pass
+
+    def _control_tick(self) -> None:
+        """Apply every queued command in timestamp order.
+
+        Concurrent writers each queue their own file, so a
+        kill and a pause issued inside one poll window both
+        run (the old single slot silently dropped one). A
+        corrupt record is noted and skipped; it never blocks
+        the commands behind it."""
+        paths = [self.state_dir / "control.json"] + \
+            self._queued_control_paths(_CONTROL_TICK_MAX)
+        records = []
+        for path in paths:
+            claimed = self._claim_path(path)
+            if claimed is None:
+                continue
+            try:
+                try:
+                    data = self._read_control_record(claimed)
+                except Exception as exc:  # noqa: BLE001
+                    # Corrupt control != no command: record it
+                    # once (the claimed file is deleted below,
+                    # so this cannot spam every tick) -- the
+                    # command, whatever it was, did NOT run.
+                    self._note_error("control read", exc)
+                    continue
             finally:
                 try:
                     claimed.unlink(missing_ok=True)
                 except OSError as exc:
                     self._note_error("control claim clear", exc)
-            return
-        path = self.state_dir / "control.json"
-        try:
-            if not path.exists():
-                return
-            data = self._read_control_record(path)
-            ts = _finite_float(data.get("ts")) or 0.0
-            cid = data.get("id")
-            self._remember_control(
-                ts, cid if isinstance(cid, str) else "")
-        except Exception as exc:  # noqa: BLE001
-            self._note_error("stale control baseline", exc)
-            try:
-                self._remember_control(path.stat().st_mtime, "")
-            except OSError:
-                pass
+            ts = _finite_float(data.get("ts"))
+            records.append((ts if ts is not None else 0.0,
+                            path.name, data))
+        records.sort(key=lambda item: (item[0], item[1]))
+        for _ts, _name, data in records:
+            self._dispatch_control(data)
 
-    def _control_tick(self) -> None:
-        claimed = self._claim_control_file()
-        if claimed is None:
-            return
-        try:
-            try:
-                data = self._read_control_record(claimed)
-            except Exception as exc:  # noqa: BLE001
-                # Corrupt control != no command: record it once
-                # (the claimed file is deleted below, so this
-                # cannot spam every tick) -- the command,
-                # whatever it was, did NOT run.
-                self._note_error("control read", exc)
-                return
-        finally:
-            try:
-                claimed.unlink(missing_ok=True)
-            except OSError as exc:
-                self._note_error("control claim clear", exc)
+    def _dispatch_control(self, data: dict) -> None:
         action = data.get("action")
         source = data.get("source", "cli")
         ts = _finite_float(data.get("ts"))
@@ -838,6 +949,18 @@ class JarvisDaemon:
         source = _safe_text(source, cap=80) or "cli"
         if cid and cid in self._control_seen_ids:
             return  # replay of an already-consumed command
+        started = _finite_float(
+            getattr(self, "started_at", None))
+        if started is not None and ts < started - 300.0:
+            # Queued before this daemon owned the loops (a
+            # restored queue folder, a flood beyond the
+            # baseline drain bound): pre-start commands are
+            # discarded by contract, never replayed -- an old
+            # reset_kill/resume must not undo a later kill.
+            self._note_error(
+                "control record",
+                ValueError("pre-start control record ignored"))
+            return
         if cid and self._control_seen and \
                 ts < self._control_seen - 300.0:
             # An id proves a fresh write only near its own

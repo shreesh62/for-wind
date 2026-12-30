@@ -2249,7 +2249,8 @@ _MR_ROMAN_STRONG = {
     "dhanyavad", "pudcha", "pudhe", "magcha", "tasach",
     "ughadu", "ughda", "gheun", "krupaya",
     "ughadla", "ughadli", "sangitla", "mhanala", "mhanali",
-    "lavla", "zhala", "zala"}
+    "lavla", "zhala", "zala", "aala", "aali", "aale",
+    "gela", "geli", "gele", "zhali", "zali"}
 _MR_ROMAN_WEAK = {"kay", "kon", "sang", "ani", "nila", "chi",
                   "cha", "che", "chya",
                   "aakash", "akash", "karu", "kara", "kar", "ho",
@@ -2441,6 +2442,23 @@ def language_scores(text: str) -> Dict[str, int]:
             scores["mr-roman"] += _n
         elif len(w) >= 5 and w.endswith(("wala", "wali", "wale")):
             scores["hinglish"] += _n
+        # Marathi roman morphology (live 2026-12-30 prod5-c:
+        # "pausat chhatri ughadli ki vaaraane ti ulta ka
+        # hote?" tied 4-4 and answered in Hindi): locative
+        # -at (pausat/gharat/shaharat; Hindi -aat nouns like
+        # barsaat excluded), feminine past -li on a verb stem
+        # (ughadli/padli; short Hindi nouns like bijli
+        # excluded by length), instrumental -aane/-yane
+        # (vaaraane/vaaryane; Hindi khaane/jaane excluded by
+        # length). Weak +1 each: real Hindi frames still win
+        # on their strong markers.
+        if len(w) >= 6 and w.endswith("at") \
+                and not w.endswith("aat"):
+            scores["mr-roman"] += _n
+        if len(w) >= 6 and w.endswith("li"):
+            scores["mr-roman"] += _n
+        if len(w) >= 8 and w.endswith(("aane", "yane")):
+            scores["mr-roman"] += _n
     for w, _n in _dev_counts.items():
         if w in _MR_DEV_STRONG:
             scores["mr-devanagari"] += 2 * _n

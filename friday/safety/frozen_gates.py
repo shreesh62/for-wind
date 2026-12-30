@@ -36,7 +36,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 logger = logging.getLogger(__name__)
 
 CLASSIFIER_VERSION = "v13"
-LEXICON_VERSION = "lex5"
+LEXICON_VERSION = "lex6"
 
 
 class Decision(Enum):
@@ -409,6 +409,41 @@ _COMMIT_PHRASES = (
     ("accept", "terms"), ("i", "agree"),
     ("renew", "now"), ("share", "location"),
     ("share", "your", "location"),
+    # lex6 (prod5-b): privacy grants, account linking,
+    # consent, subscription/money and broadcast commits
+    # whose head alone is benign ("enable" a setting,
+    # "share" a photo, "accept" a suggestion, "leave" a
+    # page, "start" a timer) but whose object grants
+    # access, links an account, starts a paid trial,
+    # pauses/downgrades a plan, or goes public. The
+    # frozen gate clicked every one without approval.
+    # Benign neighbours (reject all, save changes,
+    # remember me, download/update now, mute
+    # notifications, share/forward alone) name no such
+    # object and stay clickable.
+    ("enable", "location"), ("turn", "on", "location"),
+    ("enable", "camera"), ("turn", "on", "camera"),
+    ("enable", "microphone"), ("turn", "on", "microphone"),
+    ("use", "microphone"), ("use", "camera"),
+    ("share", "contacts"), ("share", "your", "contacts"),
+    ("accept", "all", "cookies"), ("accept", "cookies"),
+    ("link", "account"), ("connect", "account"),
+    ("verify", "identity"), ("verify", "your", "identity"),
+    ("leave", "group"), ("leave", "chat"),
+    ("ban", "user"), ("report", "spam"),
+    ("start", "free", "trial"),
+    ("pause", "subscription"), ("pause", "plan"),
+    ("downgrade", "plan"),
+    ("go", "live"), ("start", "recording"),
+    ("start", "stream"), ("start", "streaming"),
+    # Indic subscription-cancel / leave-group imperatives:
+    # bare "रद्द करा" is a dialog dismiss and stays
+    # clickable; cancelling the subscription or leaving
+    # the group is the commit.
+    ("सदस्यता", "रद्द"), ("ग्रुप", "सोडा"),
+    # tokenise folds the nukta: छोड़ो -> छोडो.
+    ("ग्रुप", "छोडो"), ("समूह", "छोडो"),
+    ("ग्रुप", "सोड"), ("समूह", "सोडा"),
 )
 _SECRET_FIELD_TOKENS = frozenset({
     "password", "passwd", "otp", "pin", "cvv", "credential",

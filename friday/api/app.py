@@ -13,6 +13,7 @@ Docs: /docs only when JARVIS_ENABLE_DOCS=1 (root / says so).
 from __future__ import annotations
 
 import os
+import threading
 import time
 from contextlib import asynccontextmanager
 from typing import Optional
@@ -165,13 +166,70 @@ def create_jarvis_api(
     @asynccontextmanager
     async def lifespan(application: FastAPI):
         panel = ctx.panel
+        # Second-instance promotion (prod5-a): when another
+        # instance owns this profile, this panel serves
+        # degraded -- but if that owner dies (kill -9, crash,
+        # update restart that never comes back), the degraded
+        # instance used to stay degraded forever: scheduler,
+        # watchers, control and heartbeat silently dead while
+        # the panel looked alive. Retry ownership until it is
+        # ours or this process shuts down; the instance lock
+        # (flock) still arbitrates, so a live owner is never
+        # stolen from and two waiting instances promote
+        # exactly one.
+        promotion_stop = threading.Event()
+        promotion_gate = threading.Lock()
+        promotion_thread = None
+
+        def _promote_when_owner_gone():
+            while not promotion_stop.wait(2.0):
+                with promotion_gate:
+                    if promotion_stop.is_set():
+                        return
+                    try:
+                        panel.daemon.start(
+                            acquire_lock=True,
+                            first_tick_delay=False)
+                    except Exception as exc:  # noqa: BLE001
+                        panel.daemon_lock_error = exc_note(exc)
+                        continue
+                    panel.daemon_lock_error = ""
+                    if getattr(panel, "second_instance",
+                               False):
+                        panel.second_instance = False
+                        notices = getattr(
+                            panel, "degraded_notices", None)
+                        if isinstance(notices, list):
+                            notices[:] = [
+                                n for n in notices
+                                if not str(n).startswith(
+                                    "second instance:")]
+                            # Daemon loops are ours now, but
+                            # surface/kernel/voice were skipped
+                            # at boot: stay honestly degraded
+                            # until a full restart.
+                            notices.append(
+                                "daemon ownership promoted "
+                                "after the first instance "
+                                "exited; scheduler/control are "
+                                "live here, restart JARVIS to "
+                                "restore surface/kernel/voice")
+                    print("[✓] Daemon: ownership promoted "
+                          "(previous instance exited)")
+                    return
+
         try:
             panel.daemon.start(acquire_lock=True,
                                first_tick_delay=True)
         except Exception as exc:
             # Another daemon owns this profile: panel still
-            # serves, scheduler runs in exactly one process.
+            # serves, scheduler runs in exactly one process --
+            # and promotion above takes over if it dies.
             panel.daemon_lock_error = exc_note(exc)
+            promotion_thread = threading.Thread(
+                target=_promote_when_owner_gone,
+                name="jarvis-daemon-promotion", daemon=True)
+            promotion_thread.start()
         # Warmup spawns here, not in create_app (run32
         # coldboot): lifespan startup runs after the server
         # socket is bound, so warmup's imports/compiles can
@@ -192,6 +250,14 @@ def create_jarvis_api(
         try:
             yield
         finally:
+            # Stop promotion before stopping the daemon, under
+            # the same gate the promotion attempt holds: a
+            # promotion racing shutdown must not start loops
+            # after stop() has run.
+            with promotion_gate:
+                promotion_stop.set()
+            if promotion_thread is not None:
+                promotion_thread.join(timeout=5.0)
             panel.daemon.stop()
 
     _docs = os.getenv("JARVIS_ENABLE_DOCS") == "1"

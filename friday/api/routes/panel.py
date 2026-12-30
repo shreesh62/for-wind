@@ -2322,10 +2322,21 @@ class PanelState:
         # thread instead of racing claims and clobbering
         # _toast_thread/_toast_pending.
         self._toast_lock = threading.Lock()
+        self._toast_cond = threading.Condition(
+            self._toast_lock)
         self._toast_jobs = []
         self._toast_claimed = None
         self._toast_pending = False
         self._toast_worker_active = False
+        self._toast_worker_idle = False
+        # Bounded idle window (suite41): burst triggers
+        # (boot flush, resume flush, presence-poll flush,
+        # notification sends) coalesce on the one worker
+        # instead of churning a thread per trigger when an
+        # earlier trivial job drains first. After the
+        # window the worker exits and a later enqueue
+        # respawns cleanly, as before.
+        self._toast_worker_idle_s = 1.0
         self._toast_thread = None
         from friday.toast import ToastLane
         self.toast_lane = ToastLane(
@@ -5933,13 +5944,50 @@ class PanelState:
         running job from the caller's point of view, so
         urgent priority only ever reorders work that is
         genuinely still pending.
+
+        A drained worker lingers idle for a bounded window
+        (suite41) so near-simultaneous burst triggers --
+        boot flush then resume flush, a presence-poll
+        flush racing a resume click -- coalesce on the
+        same worker even when the first trivial job (a
+        held flush) drains before the next trigger is
+        enqueued. Pending is False while idle (no work is
+        in flight); the job that wakes the idle worker is
+        claimed synchronously, exactly as at spawn, so a
+        later urgent cannot jump it either. Once the
+        window expires the worker exits and the next
+        enqueue respawns: thread identity is promised
+        only while work is in flight or the idle window
+        is open, never across an arbitrary idle gap, and
+        exactly-once/order hold in both cases because
+        every transition is serialised on the same lock.
         """
         lock = self.__dict__.get("_toast_lock")
         if lock is None:
             lock = threading.Lock()
             self._toast_lock = lock
+            self._toast_cond = threading.Condition(lock)
+        cond = self.__dict__.get("_toast_cond")
+        if cond is None:
+            cond = threading.Condition(lock)
+            self._toast_cond = cond
         with lock:
             jobs = self.__dict__.setdefault("_toast_jobs", [])
+            if self.__dict__.get("_toast_worker_active") \
+                    and self.__dict__.get(
+                        "_toast_worker_idle") \
+                    and not jobs \
+                    and self.__dict__.get(
+                        "_toast_claimed") is None:
+                # Wake the idle worker: claim this job as
+                # the running job before returning (run43
+                # semantics), pending queue stays empty
+                # for genuinely pending work behind it.
+                self._toast_claimed = (urgent is True, job)
+                self._toast_worker_idle = False
+                self._toast_pending = True
+                cond.notify_all()
+                return
             if urgent is True:
                 # Behind urgent jobs already pending, ahead
                 # of everything else.
@@ -5951,6 +5999,7 @@ class PanelState:
                 jobs.append((False, job))
             self._toast_pending = True
             if self.__dict__.get("_toast_worker_active"):
+                cond.notify_all()
                 return
             # Claim the head job now, not when the new
             # thread first gets scheduled. A job claimed
@@ -5977,20 +6026,69 @@ class PanelState:
                 # spawn, pending stays truthful.
                 self._toast_claimed = claimed
                 self._toast_worker_active = False
+                self._toast_worker_idle = False
                 _log_swallowed("os toast worker spawn", exc)
 
     def _toast_worker(self, job=None) -> None:
         while True:
             if job is None:
                 lock = self.__dict__["_toast_lock"]
+                cond = self.__dict__.get("_toast_cond")
+                if cond is None:
+                    cond = threading.Condition(lock)
+                    self._toast_cond = cond
+                # Bounded idle linger (suite41): pending
+                # goes False as soon as the queue drains
+                # (truthful: nothing in flight), but the
+                # worker stays claimable for the window so
+                # a burst trigger enqueued just after a
+                # trivial job drained reuses this thread
+                # instead of respawning. A corrupt window
+                # value falls back to the default rather
+                # than hanging or stranding the worker;
+                # an explicit 0 restores exit-on-drain.
+                linger = self.__dict__.get(
+                    "_toast_worker_idle_s", 1.0)
+                if isinstance(linger, bool) \
+                        or not isinstance(
+                            linger, (int, float)) \
+                        or not math.isfinite(linger) \
+                        or linger < 0 or linger > 30:
+                    linger = 1.0
+                deadline = None
                 with lock:
-                    jobs = self.__dict__.get(
-                        "_toast_jobs") or []
-                    if not jobs:
+                    while True:
+                        claimed = self.__dict__.get(
+                            "_toast_claimed")
+                        if claimed is not None:
+                            # Claimed at idle-wake (or left
+                            # claimed by a failed spawn and
+                            # handed to this worker): runs
+                            # ahead of the pending queue.
+                            self._toast_claimed = None
+                            self._toast_worker_idle = False
+                            self._toast_pending = True
+                            job = claimed[1]
+                            break
+                        jobs = self.__dict__.get(
+                            "_toast_jobs") or []
+                        if jobs:
+                            self._toast_worker_idle = False
+                            self._toast_pending = True
+                            job = jobs.pop(0)[1]
+                            break
                         self._toast_pending = False
-                        self._toast_worker_active = False
-                        return
-                    job = jobs.pop(0)[1]
+                        if deadline is None:
+                            deadline = time.monotonic() \
+                                + float(linger)
+                        remaining = deadline \
+                            - time.monotonic()
+                        if remaining <= 0:
+                            self._toast_worker_idle = False
+                            self._toast_worker_active = False
+                            return
+                        self._toast_worker_idle = True
+                        cond.wait(timeout=remaining)
             try:
                 job()
             except Exception as exc:  # noqa: BLE001

@@ -274,6 +274,9 @@ _PRONOUN_TARGETS = frozenset((
 # dictation is exempt: the user asked for those words.
 _POLLUTED_TEXT_RE = re.compile(
     r"\bno\s+wait\b|\bsorry\s*,?\s+(?:type|open|click)\b|"
+    # Retraction markers (prod5-b): "hello, scratch that,
+    # type bye" typed the superseded hello plus the marker.
+    r"\b(?:scratch|ignore|forget|strike)\s+that\b|"
     r"\binstead\s*$|"
     r"\b(?:bhejo|bhej|send|delete|kholo|open|band)\s+mat\b|"
     r"\bmat\s+(?:karo|karna|kara)\b|"
@@ -330,6 +333,7 @@ _QUERY_FUNCTION_WORDS = frozenset((
     "google", "youtube", "lekin", "but", "mat", "nahi",
     "nako", "for", "the", "a", "an", "please", "do", "it"))
 _QUERY_POLLUTED_RE = re.compile(
+    r"\b(?:scratch|ignore|forget|strike)\s+that\b|"
     r"\b(?:search\s+for|search\s+karo|google\s+par|"
     r"mat\s+karo|actually|instead)\b|,\s*(?:no|wait)\s*,|"
     # Verb-first Hinglish search (prod3-b): "search karo
@@ -406,7 +410,17 @@ _DIRECTION_TARGET_RE = re.compile(
 # only: "type hello there" is dictation and stays.
 _REFERENTIAL_CONTENT = frozenset((
     "it", "it there", "there", "here", "wahan", "yahan",
-    "tithe", "ithe", "usko", "isko", "that", "this"))
+    "tithe", "ithe", "usko", "isko", "that", "this",
+    # Same-referent content (prod5-b): "type the same
+    # thing" / "type wahi" typed the reference itself; the
+    # content lives in a prior turn/screen, not the goal.
+    # Exact-match only: "type same day meeting" and other
+    # longer dictation stays content.
+    "same", "the same", "same thing", "the same thing",
+    "same one", "the same one", "wahi", "wohi",
+    "wahi wala", "wahi wali", "woh", "yeh", "te", "ti",
+    "to", "ha", "he", "वह", "यह", "ते", "ती", "तो",
+    "हा", "हे", "तेच", "तोच", "तीच"))
 _GENERIC_CLICK_RE = re.compile(
     r"^(?:the\s+)?(?:blue|red|green|yellow|black|white|"
     r"big|small|large|lal|nila|hara|kala|pandhra|"
@@ -733,6 +747,28 @@ def _polluted_step_reason(goal: str, steps,
             action == "click"
             and _search_anchored_list_click(
                 goal_text, steps, _index, target))
+        if action == "open" and not target.startswith(
+                ("http://", "https://")) and re.search(
+                r"\bnot\s+\w", target):
+            # Exclusion swallowed as identity (prod5-b):
+            # "open calculator not notepad" opened an app
+            # literally named that. Open targets only: a
+            # click label "Do not disturb" is a real toggle.
+            return (f"exclusion swallowed as open target "
+                    f"{target!r}; not acting on a guess")
+        if action == "media" and not quoted_texts and \
+                re.search(
+                    r"\b(?:woh|wo|yeh|ye|te|ti|to|ha|he)\s+"
+                    r"(?:gana|gaana|song|track)\b|"
+                    r"(?:वह|यह|ते|ती|तो|हा|हे)\s+"
+                    r"(?:गाना|गाणं|गाणे)", goal_text):
+            # Demonstrative song (prod5-b): "yeh gana bajao"
+            # resumed generic playback and "woh gana bajao"
+            # searched Spotify for "woh"; which song it is
+            # lives on the screen/prior turn, not the goal.
+            # A named title carries no demonstrative.
+            return ("demonstrative song has no title "
+                    "identity; not acting on a guess")
         if action in ("open", "click") and not _form_exact and (
                 target in _PRONOUN_TARGETS
                 or target in _CONTENTLESS
@@ -784,6 +820,99 @@ def _polluted_step_reason(goal: str, steps,
             return (f"write target surface {target!r} is "
                     "never opened by the plan; not typing "
                     "wherever focus happens to be")
+        # Explicit browser identity (live 2026-12-30
+        # prod5-c): goal said "open Chrome", model plan
+        # opened brave (expect even said "Chrome window
+        # opened") and was accepted. A different known
+        # browser than the one the goal named is the wrong
+        # surface (profile/logins differ); decline whole.
+        # The last explicit mention wins (corrections).
+        if action == "open" and target in (
+                "chrome", "brave", "firefox", "edge"):
+            _named = re.findall(
+                r"\b(?:open|launch|kholo|ughad|ughda|use|in|"
+                r"mein|madhe)\s+(?:the\s+)?(?:google\s+)?"
+                r"(chrome|brave|firefox|edge)\b"
+                r"|\b(chrome|brave|firefox|edge)\s+"
+                r"(?:kholo|ughad|ughda|open|launch)\b",
+                goal_text)
+            _named = [a or b for a, b in _named]
+            # Compound two-browser goals name both vehicles
+            # ("cats in Chrome and dogs in Brave"); only a
+            # correction ("chrome actually firefox") makes
+            # the last mention the sole vehicle.
+            _allowed = {_named[-1]} if re.search(
+                r"\b(?:actually|instead|no wait|nahi|"
+                r"nahin|nako)\b", goal_text) else set(_named)
+            if _named and target not in _allowed:
+                return (f"plan opens {target} but the goal "
+                        f"named {_named[-1]}; not acting on "
+                        "the wrong browser")
+        # Placeholder file/typed content (live 2026-12-29/30
+        # prod4-c/prod5-c): "[Steps found from search
+        # results]" / "[extracted umbrella care tips from
+        # article]" was accepted as write_file/type text --
+        # the saved file would literally contain the
+        # placeholder. Bracket/angle/template/placeholder shapes
+        # and "found/extracted from ..." stand-ins name
+        # content that does not exist yet; quoted dictation
+        # in the goal stays exempt.
+        if action in ("type", "write_file"):
+            _content = str(getattr(step, "text", "") or "")
+            _stripped = _content.strip()
+            if _stripped and _stripped not in quoted_texts \
+                    and (
+                        re.fullmatch(r"\[.*\]", _stripped,
+                                     re.DOTALL)
+                        or re.fullmatch(r"<[^<>]{1,200}>",
+                                        _stripped)
+                        or re.fullmatch(r"\{\{.*\}\}",
+                                        _stripped, re.DOTALL)
+                        or re.match(
+                            r"(?:todo|tbd|fixme|placeholder|"
+                            r"lorem ipsum)\b",
+                            _stripped, re.IGNORECASE)
+                        or re.fullmatch(
+                            r"(?:insert|add|fill in|write)"
+                            r"\s+.{0,60}\bhere\.?",
+                            _stripped, re.IGNORECASE)
+                        or re.search(
+                            r"\b(?:steps|tips|content|"
+                            r"summary|results?|information|"
+                            r"extracted)\b[^.]{0,40}\b"
+                            r"(?:found|extracted|taken)\s+"
+                            r"from\b",
+                            _stripped, re.IGNORECASE)
+                        or " ".join(
+                            _stripped.lower().split())
+                        in _PLACEHOLDER):
+                return ("placeholder content swallowed as "
+                        f"{action} content; not acting on "
+                        "a polluted plan")
+        # Search/read -> save dataflow (live 2026-12-30
+        # prod5-c): a substantive write_file body fixed at
+        # plan time, after a read step, cannot contain what
+        # the read finds -- it is invented provenance. The
+        # honest shape is decline/replan after reading.
+        # Dictated/quoted content and short labels pass.
+        if action == "write_file":
+            _body = str(getattr(step, "text", "") or "")
+            if len(_body.strip()) > 40 \
+                    and _body.strip() not in quoted_texts \
+                    and _body.strip().lower() \
+                    not in goal_text \
+                    and any(
+                        str(getattr(s, "action", "") or "")
+                        == "read"
+                        for s in steps[:_index]) \
+                    and re.search(
+                        r"\b(?:search|look up|find|read|"
+                        r"research|shodha|shodh|khojo|"
+                        r"search karo)\b|शोधा|खोजो|ढूंढो",
+                        goal_text):
+                return ("file content was invented before "
+                        "the search/read result existed; "
+                        "not acting on a polluted plan")
         if action in ("type", "media"):
             text = str(getattr(step, "text", "") or "")
             if text.strip() in quoted_texts:
@@ -812,6 +941,14 @@ def _polluted_step_reason(goal: str, steps,
             # direction word over a generic media noun is
             # transport in any language, never a recording
             # identity; a named title stays a search.
+            if action == "media" and re.fullmatch(
+                    r"(?:woh|wo|yeh|ye|te|ti|to|ha|he|wahi|"
+                    r"wohi|वह|यह|ते|ती|तो|हा|हे)"
+                    r"(?:\s+(?:wala|wali|gaana|gana|song|"
+                    r"track|video|file|गाणं|गाना|गाणे))?",
+                    " ".join(text.strip().lower().split())):
+                return ("demonstrative searched as a "
+                        "title; not acting on a polluted plan")
             if action == "media" and re.fullmatch(
                     r"(?:next|previous|prev|agla|agli|agle|"
                     r"pichla|pichli|pichle|pudcha|pudhcha|"

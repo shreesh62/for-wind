@@ -152,7 +152,7 @@ def classify_privacy(goal: str) -> PrivacyClass:
         # Fail closed: whole-goal scan is the stricter reading.
         log.warning(
             "positive-text extraction failed, scanning whole "
-            "goal: %s", exc)
+            "goal: %s", exc_note(exc))
         _positive = goal
     if not isinstance(_positive, str) or not _positive.strip():
         _positive = goal

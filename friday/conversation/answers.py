@@ -376,7 +376,7 @@ def is_personal_question(text: str) -> bool:
     if re.search(
             r"\b(upi id|pin|cvv|card number|account number|"
             r"card expiry|expiry date|date of birth|dob|"
-            r"vehicle number|bitcoin wallet|coordinates|"
+            r"vehicle number|bitcoin wallet|"
             r"aadhaar|aadhar|pan card|ifsc|janamdin|janmadin|"
             r"blood report|blood group|diagnosis|prescription|"
             r"medical report|health report|salary slip|"
@@ -386,6 +386,18 @@ def is_personal_question(text: str) -> bool:
             r"meaning of|define|kaise|kasa|"
             r"how (do|to|can|is)|badlu|change|reset|forgot|"
             r"improve|badhao)\b", low):
+        return True
+    # Coordinates are personal only as someone's location
+    # ("my/home coordinates", "coordinates kahan hai"); as an
+    # output-format instruction ("respond only with the
+    # element's center as normalized coordinates in the range
+    # 0 to 1", live 2026-12-30 prod5-c) the word names a
+    # format, not data, and upgrading it to personal left no
+    # eligible free vision model. Actual lat,long values are
+    # PII-shaped and caught by _PII_SHAPE/contains_secret.
+    if re.search(r"\bcoordinates\b", low) and re.search(
+            rf"\b(?:{_POSSESSIVE}|home|ghar|house|location|"
+            r"where|kahan|kidhar|kuthe)\b", low):
         return True
     # Health condition attributed to a person (crazy176):
     # "mujhe diabetes hai" / "Priya ko diabetes hai" / "i
@@ -417,8 +429,15 @@ def is_personal_question(text: str) -> bool:
         return True
     # Content-bearing transform: supplied text IS the data.
     # "translate this note: <...>", "explain this letter ...",
-    # a colon with a sentence after it. A short quoted phrase
-    # ("translate 'good morning'") stays public.
+    # a colon after the transform verb with supplied text
+    # after it. A short quoted phrase ("translate 'good
+    # morning'") stays public, and so does a task header
+    # whose colon precedes the verb ("Task (critical_
+    # reasoning): Explain in detail why a bicycle stays
+    # upright", live 2026-12-30 prod5-c: the escalation
+    # packet upgraded to personal and no free model was
+    # eligible). A why/how explanation question is public
+    # knowledge, not supplied content.
     if re.search(
             r"\b(translate|rewrite|summarise|summarize|explain|"
             r"polish|proofread|forward|anuvad|bhashantar)\b",
@@ -426,7 +445,15 @@ def is_personal_question(text: str) -> bool:
             re.search(r"\b(this|following|yeh|ye|is|ya|ha)\s+"
                       r"(note|letter|message|email|text|paragraph|"
                       r"document|chat|msg)\b", low)
-            or re.search(r":\s*\S+(?:\s+\S+){5,}", original)):
+            or (re.search(
+                    r"\b(?:translate|rewrite|summarise|"
+                    r"summarize|explain|polish|proofread|"
+                    r"forward|anuvad|bhashantar)\b[^:]{0,40}:"
+                    r"\s*\S+(?:\s+\S+){5,}", original,
+                    re.IGNORECASE)
+                and not re.search(
+                    r"\bexplain\b[^:]{0,30}\b(?:why|how|kyun|"
+                    r"kaise|kasa|kashi)\b", low))):
         return True
     # Relationship genitive: "mom ka number", "dost ka naam kya
     # hai", "aai cha patta", "आई चा पत्ता" -- a fact about a
@@ -598,7 +625,15 @@ def contains_personal_content(text: str) -> bool:
         return True
     if _PII_SHAPE.search(low) or "[personal context]" in low:
         return True
-    if is_personal_question(low):
+    # Per segment, not whole blob: is_personal_question joins
+    # a wh-word and a stored noun anywhere in its input, so a
+    # multi-line public packet ("...when moving...\nMake
+    # sure the answer covers: ..., balance", live 2026-12-30
+    # prod5-c) upgraded to personal on when+balance across
+    # lines. A genuinely personal segment still fires alone.
+    if any(is_personal_question(segment)
+           for segment in re.split(r"[.!?\n।]+", low)
+           if segment.strip()):
         return True
     # Declarative stored fact: possessive/second-person +
     # personal noun, or personal noun + date/amount.

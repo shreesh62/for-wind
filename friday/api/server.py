@@ -551,6 +551,7 @@ def create_app():
             else:
                 os.environ["JARVIS_NO_SURFACE"] = previous
         panel.daemon_lock_error = lock_error
+        panel.second_instance = True
         panel.degraded_notices.append(
             "second instance: surface/voice/scheduler owned by "
             "the first JARVIS instance for this profile")
@@ -662,6 +663,13 @@ def _port_refusal_message(host, port, exc) -> str:
             + alternative)
 
 
+class _BootStorageError(OSError):
+    """OSError while building the app (profile/state storage),
+    distinct from a bind OSError from uvicorn: a permission
+    error creating the profile must not be reported as a
+    reserved-port refusal just because both are EACCES."""
+
+
 def start_server(host: str = None, port: int = None):
     """Start the JARVIS API server (validated host/port)."""
     import uvicorn
@@ -688,7 +696,14 @@ def start_server(host: str = None, port: int = None):
     print("=" * 50)
     print("  JARVIS API Server")
     print("=" * 50)
-    app = create_app()
+    try:
+        app = create_app()
+    except OSError as exc:
+        wrapped = _BootStorageError(
+            exc.errno, exc.strerror or str(exc),
+            exc.filename)
+        wrapped.original = exc
+        raise wrapped from exc
     print(f"[🌐] Starting at http://{host}:{port}")
     if os.getenv("JARVIS_ENABLE_DOCS") == "1":
         print(f"[📖] Docs at http://{host}:{port}/docs")
@@ -799,6 +814,20 @@ def main(argv=None) -> int:
           "section and press Test (saved is not green).")
     try:
         start_server(host=host, port=port)
+    except _BootStorageError as exc:
+        # Corrupt/unwritable state storage (profiles root is a
+        # file, read-only profile dir, disk full during first
+        # save) bricked boot with a raw traceback (prod5-a).
+        # Same contract as every other boot refusal: named
+        # cause, next step, exit 2, no traceback.
+        print(f"JARVIS could not start: its profile/state "
+              "storage is unusable ("
+              f"{exc_note(getattr(exc, 'original', exc))}). "
+              "Check "
+              "that JARVIS_PROFILES_ROOT points at a writable "
+              "folder (not a file) with free disk space, "
+              "then run this again. See docs/QUICKSTART.md.")
+        return 2
     except OSError as exc:
         # The probe above cannot reserve the port: another
         # process can take it during the (seconds-long) app

@@ -550,12 +550,27 @@ def test_jarvis_api_server_delegates_and_runs_as_main(
         "create_app", "main", "start_server"]
 
     # `python -m jarvis.api.server` exits with main()'s code.
-    monkeypatch.setattr(friday_server, "main", lambda: 42)
+    # The shim is a CLI launcher, so it forwards sys.argv[1:]
+    # explicitly (prod3-a/suite40): friday main(argv=None)
+    # means "no arguments" for programmatic callers and must
+    # never inherit the host process's argv, while --help and
+    # unknown flags on the command line still reach the one
+    # validator. A zero-argument double here was stale.
+    seen = []
+
+    def fake_main(argv):
+        seen.append(argv)
+        return 42
+
+    monkeypatch.setattr(friday_server, "main", fake_main)
+    monkeypatch.setattr(
+        sys, "argv", ["jarvis.api.server", "--help"])
     monkeypatch.delitem(sys.modules, "jarvis.api.server",
                         raising=False)
     with pytest.raises(SystemExit) as excinfo:
         runpy.run_module("jarvis.api.server", run_name="__main__")
     assert excinfo.value.code == 42
+    assert seen == [["--help"]]
 
 
 # --------------------------------------------------------- import health
