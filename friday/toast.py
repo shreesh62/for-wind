@@ -19,7 +19,10 @@ quarantined with a visible error, never silently emptied
 and overwritten. Claimed entries are removed from the
 durable queue before they are attempted, so a crash
 mid-flush cannot re-show them after restart (attempted
-once, inbox keeps the notice).
+once, inbox keeps the notice); entries that were never
+persisted at all (persist refused from the first defer,
+reported "in memory only") have no durable copy to
+resurrect, so they still flush exactly once in memory.
 Urgent safety/kill confirmations (urgent=True, only a real
 True counts) bypass pause/kill/quiet so a kill can always
 confirm itself, but never the settings toggle. Unknown
@@ -489,6 +492,45 @@ class ToastLane:
                 "in memory only, a restart would lose them "
                 "(panel inbox keeps the notices)")
 
+    def _durable_resurrection_risk(self, entries,
+                                   overflow) -> bool:
+        """Would a restart re-show these claimed toasts?
+
+        The exactly-once claim rule binds only when a
+        durable copy of the claimed entries/overflow stands
+        on disk: if the claim-clear persist failed but the
+        entries were never persisted at all (queue parent
+        is a file, disk refused from the first defer, or
+        the on-disk queue is empty), sending the in-memory
+        queue once cannot duplicate after a restart --
+        nothing durable exists to resurrect, and the defer
+        already reported "in memory only" honestly
+        (suite48: prod11 claim semantics vs the older
+        in-memory flush contract). An unreadable-but-
+        present queue file is unknown durable state, so it
+        counts as risk; a readable queue with no claimed
+        entry/overflow in it does not. Caller holds _lock
+        (and the interprocess lock when available), so the
+        on-disk queue cannot change under the check.
+        """
+        if self.queue_path is None:
+            return False
+        try:
+            durable_entries, durable_overflow = \
+                self._parse_queue()
+        except ValueError:
+            # Corrupt queue bytes are quarantined on load,
+            # never re-shown as toasts.
+            return False
+        except Exception:  # noqa: BLE001 - unknown durable
+            from pathlib import Path
+            path = Path(self.queue_path)
+            return path.is_symlink() or path.exists()
+        if overflow and durable_overflow:
+            return True
+        durable = set(durable_entries)
+        return any(entry in durable for entry in entries)
+
     def _note_queue_lock_failure(self, exc) -> None:
         self._queue_dirty = True
         self.persistence_error = (
@@ -656,8 +698,10 @@ class ToastLane:
                         self._deferred_overflow = 0
                         self._persist_queue_locked()
                         if self.queue_path is not None \
-                                and self._queue_dirty:
-                            # The drop never landed: the
+                                and self._queue_dirty \
+                                and self._durable_resurrection_risk(
+                                    held, held_overflow):
+                            # The drop never landed and the
                             # on-disk queue still holds
                             # these, so dropping in memory
                             # only resurrects them after a
@@ -665,7 +709,10 @@ class ToastLane:
                             # once the toggle is back on).
                             # Keep them held and retry the
                             # drop on the next flush while
-                            # the toggle stays off.
+                            # the toggle stays off. Entries
+                            # that were never persisted have
+                            # nothing to resurrect: the
+                            # in-memory drop is complete.
                             self._deferred = held
                             self._deferred_overflow = \
                                 held_overflow
@@ -712,13 +759,20 @@ class ToastLane:
                     self._persist_queue_locked()
                     if self.queue_path is not None \
                             and self._queue_dirty \
-                            and (entries or overflow):
+                            and (entries or overflow) \
+                            and self._durable_resurrection_risk(
+                                entries, overflow):
                         # The claim never landed (disk full /
-                        # permission / linked queue): sending
-                        # now leaves the on-disk queue intact,
+                        # permission / linked queue) and a
+                        # durable copy stands: sending now
+                        # leaves the on-disk queue intact,
                         # so a restart re-shows every toast
                         # just shown. Stay held instead; the
                         # next flush retries the claim.
+                        # Never-persisted entries have no
+                        # durable copy to resurrect, so the
+                        # in-memory queue flushes exactly
+                        # once below.
                         self._deferred = entries
                         self._deferred_overflow = overflow
                         return [self._finish(ToastResult(
@@ -745,36 +799,25 @@ class ToastLane:
             return []
         results = []
         for index, (title, body) in enumerate(entries):
-            # Pause/kill can re-trip mid-flush: unattempted
-            # entries go back to the front, unshown, rather
-            # than surfacing behind a fresh pause.
+            # Pause/kill/toggle can re-trip mid-flush:
+            # unattempted entries go back to the front,
+            # unshown, rather than surfacing behind a fresh
+            # pause or a toggle the user just turned off
+            # (prod12-a: the toggle was only checked before
+            # the claim, so the rest of the queue still
+            # surfaced after the user refused toasts).
+            if not self._enabled():
+                self._requeue_claimed(entries[index:], overflow)
+                results.append(self._finish(ToastResult(
+                    "disabled",
+                    "OS toast toggle off or unreadable; "
+                    "remaining held toasts stay held for "
+                    "the durable drop, notices kept in "
+                    "panel inbox")))
+                return results
             reason = self._hold_reason()
             if reason is not None:
-                with self._lock:
-                    remaining = entries[index:]
-                    try:
-                        with self._queue_lock():
-                            self._refresh_queue_locked()
-                            merged = list(remaining)
-                            for held in self._deferred:
-                                if held not in merged:
-                                    merged.append(held)
-                            excess = len(merged) \
-                                - self.max_deferred
-                            self._deferred = merged[
-                                :self.max_deferred]
-                            self._deferred_overflow += \
-                                overflow + max(0, excess)
-                            self._persist_queue_locked()
-                    except Exception as exc:  # noqa: BLE001
-                        merged = list(remaining)
-                        for held in self._deferred:
-                            if held not in merged:
-                                merged.append(held)
-                        self._deferred = merged[
-                            :self.max_deferred]
-                        self._deferred_overflow += overflow
-                        self._note_queue_lock_failure(exc)
+                self._requeue_claimed(entries[index:], overflow)
                 results.append(self._finish(ToastResult(
                     "deferred",
                     f"{reason}; remaining held toast(s) "
@@ -782,11 +825,62 @@ class ToastLane:
                 return results
             results.append(self._send_now(title, body))
         if overflow:
+            # The coalesced summary is a toast like any
+            # other: a pause/toggle landing during the
+            # last entry must hold it too (prod12-a: it
+            # surfaced behind the fresh pause).
+            if not self._enabled():
+                self._requeue_claimed([], overflow)
+                results.append(self._finish(ToastResult(
+                    "disabled",
+                    "OS toast toggle off or unreadable; "
+                    "held-toast summary stays held for "
+                    "the durable drop, notices kept in "
+                    "panel inbox")))
+                return results
+            reason = self._hold_reason()
+            if reason is not None:
+                self._requeue_claimed([], overflow)
+                results.append(self._finish(ToastResult(
+                    "deferred",
+                    f"{reason}; held-toast summary "
+                    "re-queued for resume")))
+                return results
             results.append(self._send_now(
                 "More JARVIS notices",
                 f"{overflow} more notice(s) were held while "
                 "paused/quiet; see the panel inbox"))
         return results
+
+    def _requeue_claimed(self, remaining, overflow) -> None:
+        """Put claimed-but-unattempted toasts back at the
+        front of the held queue, merging whatever a peer
+        queued during the flush, and persist. Overflow
+        beyond the cap coalesces into the summary count,
+        never silently dropped."""
+        with self._lock:
+            try:
+                with self._queue_lock():
+                    self._refresh_queue_locked()
+                    merged = list(remaining)
+                    for held in self._deferred:
+                        if held not in merged:
+                            merged.append(held)
+                    excess = len(merged) - self.max_deferred
+                    self._deferred = merged[:self.max_deferred]
+                    self._deferred_overflow += \
+                        overflow + max(0, excess)
+                    self._persist_queue_locked()
+            except Exception as exc:  # noqa: BLE001
+                merged = list(remaining)
+                for held in self._deferred:
+                    if held not in merged:
+                        merged.append(held)
+                excess = len(merged) - self.max_deferred
+                self._deferred = merged[:self.max_deferred]
+                self._deferred_overflow += \
+                    overflow + max(0, excess)
+                self._note_queue_lock_failure(exc)
 
     def _send_now(self, clean_title: str,
                   clean_body: str) -> ToastResult:

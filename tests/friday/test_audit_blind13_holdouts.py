@@ -179,6 +179,11 @@ preference_resolver to decision_point (canonical decision
 identity lives with DecisionPoint); its one fail-closed blind
 handler moved with it, net remainder unchanged
 (decision_point 3->4, preference_resolver 2->1).
+Suite48 fix-a: classify_privacy's whole-goal secret scan
+retired the separate tail-chunk handler (brain/providers
+3 -> 2); toast's durable-resurrection check adds one
+fail-closed blind handler (unreadable durable queue ->
+stay held, never shown on a guess), pinned below.
 """
 from __future__ import annotations
 
@@ -248,7 +253,7 @@ _LEGIT_REMAINDER = {
     ('friday/brain/memory.py', 'OSError', False, True): 1,
     ('friday/brain/memory.py', 'sqlite3.IntegrityError', False, True): 1,
     ('friday/brain/planner.py', 'Exception', True, False): 1,
-    ('friday/brain/providers.py', 'Exception', True, False): 3,
+    ('friday/brain/providers.py', 'Exception', True, False): 2,  # suite48 whole-goal scan retired tail handler
     ('friday/brain/providers.py', 'TypeError', False, True): 1,
     ('friday/brain/scheduler.py', 'Exception', True, False): 5,  # prod6 superseded lease release, logged
     ('friday/bounded_subprocess.py', 'subprocess.TimeoutExpired', False, True): 1,
@@ -415,6 +420,7 @@ _LEGIT_REMAINDER = {
     # toast.py entry retired residuals-C: governor reads
     # consolidated into one typed handler, backend
     # failure names its exception type.
+    ('friday/toast.py', 'Exception', True, False): 1,  # suite48 unreadable durable queue -> stay held
     ('friday/toast.py', 'Exception', True, True): 1,  # prod8-a deferred_count wedged-lock read fallback
     ('friday/terminal/runner.py', 'Exception', True, False): 1,
     ('friday/verdict.py', 'Exception', True, False): 2,

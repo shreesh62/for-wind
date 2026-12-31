@@ -713,8 +713,34 @@ class interprocess_lock:
         self._fd: Optional[int] = None
         self._nested = False
         self._cached = False
+        # Per-object hold depth + owner (prod12-a): the
+        # registry alone could not tell "this object entered
+        # again" from "another object nested", so re-entering
+        # the SAME object leaked the flock on the outer exit
+        # (nested branch, never unlocked), and a forked child
+        # exiting the parent's inherited context unlocked
+        # the parent's flock. Depth counts this object's
+        # enters; the owner pid makes an inherited context
+        # a no-op in the child, never an unlock.
+        self._depth = 0
+        self._owner_pid: Optional[int] = None
+        self._owner_ident: Optional[int] = None
 
     def __enter__(self) -> "interprocess_lock":
+        if self._depth > 0:
+            if self._owner_pid != os.getpid():
+                # Inherited hold from the parent process:
+                # forget it without closing/unlocking the
+                # inherited fd, then arbitrate honestly.
+                self._depth = 0
+                self._fd = None
+                self._nested = False
+                self._cached = False
+                self._owner_pid = None
+                self._owner_ident = None
+            elif self._owner_ident == threading.get_ident():
+                self._depth += 1
+                return self
         # Hardlinked state file: the other name is a
         # different path with a different sidecar, and an
         # atomic replace through either name diverges the
@@ -752,6 +778,9 @@ class interprocess_lock:
                 if held is not None and held[0] == ident:
                     held[1] += 1
                     self._nested = True
+                    self._depth = 1
+                    self._owner_pid = os.getpid()
+                    self._owner_ident = ident
                     return self
                 if held is None:
                     _IPC_LOCKS[self._key] = [ident, 1, None]
@@ -772,6 +801,10 @@ class interprocess_lock:
                     del _IPC_LOCKS[self._key]
             raise
         self._fd = fd
+        self._nested = False
+        self._depth = 1
+        self._owner_pid = os.getpid()
+        self._owner_ident = ident
         with _IPC_LOCKS_GUARD:
             held = _IPC_LOCKS.get(self._key)
             if held is not None and held[0] == ident:
@@ -888,20 +921,42 @@ class interprocess_lock:
                     self._cached = False
 
     def __exit__(self, *exc) -> bool:
+        if self._depth <= 0:
+            return False  # never entered (or already exited)
+        if self._owner_pid != os.getpid():
+            # Forked child exiting the parent's inherited
+            # context: unlocking/closing here releases the
+            # PARENT's flock (prod12-a). Forget the hold;
+            # the inherited fd is never touched.
+            self._depth = 0
+            self._fd = None
+            self._nested = False
+            self._cached = False
+            self._owner_pid = None
+            self._owner_ident = None
+            return False
+        if self._depth > 1:
+            self._depth -= 1
+            return False
+        self._depth = 0
+        self._owner_pid = None
+        self._owner_ident = None
         if self._nested:
+            self._nested = False
             with _IPC_LOCKS_GUARD:
                 held = _IPC_LOCKS.get(self._key)
                 if held is not None and held[1] > 1:
                     held[1] -= 1
             return False
         fd, self._fd = self._fd, None
+        cached, self._cached = self._cached, False
         with _IPC_LOCKS_GUARD:
             held = _IPC_LOCKS.get(self._key)
             if held is not None and held[2] == fd:
                 del _IPC_LOCKS[self._key]
         if fd is not None:
             _ipc_unlock(fd)
-            if not self._cached:
+            if not cached:
                 os.close(fd)
         return False
 

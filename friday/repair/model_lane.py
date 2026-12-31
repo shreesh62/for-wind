@@ -456,6 +456,19 @@ def _apply_diff(contents: Dict[str, str], diff: str):
                     body = " "  # empty context line
                 tag, text = body[0], body[1:]
                 if tag == " ":
+                    if pos < len(src) and src[pos] != text \
+                            and text.strip() \
+                            and src[pos].strip() == text.strip():
+                        # Indent-dropped context (live prod12-c,
+                        # twice: ' return price + tax' for the
+                        # indented file line -- the model ate
+                        # the indent after the diff tag and the
+                        # strict parser refused a correct fix,
+                        # then the retry repeated it). Position
+                        # + stripped content exact is proof of
+                        # the same line; the file's original
+                        # bytes are kept, never the model's.
+                        text = src[pos]
                     if pos >= len(src) or src[pos] != text:
                         # Name the offending line (redacted,
                         # capped): the format retry is the
@@ -472,6 +485,12 @@ def _apply_diff(contents: Dict[str, str], diff: str):
                     out.append(text)
                     pos += 1
                 elif tag == "-":
+                    if pos < len(src) and src[pos] != text \
+                            and text.strip() \
+                            and src[pos].strip() == text.strip():
+                        # Same indent-drop on a deleted line:
+                        # position + stripped content exact.
+                        text = src[pos]
                     if pos >= len(src) or src[pos] != text:
                         return None, (
                             f"deleted-line mismatch in {rel}: "

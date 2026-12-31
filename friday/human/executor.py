@@ -2078,6 +2078,10 @@ _NEG_BRIDGE = {"to", "be", "been", "yet", "still", "fully",
                "count", "cast", "renew", "export",
                "install", "update", "delete", "remove",
                "add", "load", "fetch", "reach",
+               # prod12-b: "couldn't claim reward" /
+               # "unable to claim reward" false-oked.
+               "claim", "clear", "cancel", "activate",
+               "donate", "tip", "redeem",
                "successfully", "able", "is", "was", "are",
                "were", "the", "a", "an",
                # Empty-result nouns (prod2-b): "no results
@@ -2317,7 +2321,15 @@ def _expect_scan(haystack: str, expect: str):
                                 # counted" false-oked.
                                 "counted", "cast",
                                 "registered", "recorded",
-                                "started") \
+                                "started",
+                                # prod12-b: tip/reward/
+                                # card/chat/ride/premium
+                                # not-completed false-oked.
+                                "added", "claimed",
+                                "cleared", "cancelled",
+                                "canceled", "activated",
+                                "renewed", "deleted",
+                                "redeemed", "donated") \
                             and "not" not in _exp_tokens:
                         # Negated completion after the noun
                         # (prod5-b): "payment not completed"
@@ -2412,6 +2424,15 @@ def _expect_scan(haystack: str, expect: str):
                         "export", "counted", "cast",
                         "pathavnyat", "pathavta",
                         "karata", "ala", "aala",
+                        # prod12-b: added/verified/
+                        # cleared/cancelled participles
+                        # ("कार्ड जोडले गेले नाही",
+                        # "order cancel zala nahi",
+                        # "email verify zala nahi").
+                        "जोडले", "जोडला", "जोडली",
+                        "पडताळणी", "साफ", "रद्द",
+                        "jodle", "jodla", "jodli",
+                        "milale", "verify", "cancel",
                         "गेला", "गेली",
                         "गेले", "दिला", "दिली", "दिले",
                         "केला", "केली", "केले", "ठेवला",
@@ -3735,6 +3756,7 @@ class HumanOperator:
                    task_id, agent, preapproved) -> TaskResult:
         self._ctx.task_id = task_id
         self._ctx.repair_replans = 0
+        self._ctx.post_read_replan_done = False
         self._ctx.lane = lane
         self._ctx.depth = 0
         self._ctx.via_routine = False
@@ -4474,6 +4496,9 @@ class HumanOperator:
                     # via the injectable sleeper so tests and
                     # cancellation-aware sleepers are honoured.
                     self._sleep(0.7)
+                if step.action == "read" and depth == 0:
+                    self._post_read_replan(
+                        goal, steps, index, final_text, replan)
             if not result.ok and _flag(step, "optional"):
                 if _flag(step, "exact") \
                         and step.action == "click" and step.target \
@@ -4757,6 +4782,75 @@ class HumanOperator:
         return StepResult(step, False, detail, attempt,
                           effect="none", escalation="ask",
                           status="needs_approval")
+
+    def _post_read_replan(self, goal, steps, index, read_text,
+                          replan) -> None:
+        """Fill a label-only write_file from verified read findings.
+
+        Research plans carry a short label body at plan time
+        (the findings cannot exist before the read runs), so
+        without this trigger the saved file was the label --
+        planner semantics existed, the executor trigger did
+        not (prod11 residual). Once per run, bounded by the
+        repair-replan budget: hand the replanner exactly
+        what the verified read saw and accept back only a
+        write_file for the already-planned target with a
+        real findings body. Anything else -- no replanner,
+        thin read text, a tail that wants other actions, a
+        body still label-sized (ungrounded, normalised back
+        by the planner) -- keeps the planned label step
+        untouched and the task proceeds honestly.
+        """
+        if replan is None or kill_switch_blocked(self.kill):
+            return
+        if getattr(self._ctx, "post_read_replan_done", False):
+            return
+        text = read_text if isinstance(read_text, str) else ""
+        if len(text.strip()) < 80:
+            return
+        pending = [
+            (j, st) for j, st in enumerate(steps)
+            if j > index and st.action == "write_file"
+            and not _flag(st, "exact")
+            and not _flag(st, "optional")
+            and 0 < len((st.text or "").strip()) <= 40]
+        if not pending:
+            return
+        used = getattr(self._ctx, "repair_replans", 0)
+        used = used if isinstance(used, int) \
+            and not isinstance(used, bool) else 0
+        if used >= 3:
+            return
+        self._ctx.post_read_replan_done = True
+        self._ctx.repair_replans = used + 1
+        obs = Observation(
+            "browser", steps[index].target or "read results",
+            "", (), text[:8000], source="read-evidence")
+        try:
+            fixed = replan(goal, obs)
+        except Exception as exc:
+            if self._is_cancelled_exc(exc):
+                raise
+            log.warning("post-read replan failed: %s",
+                        _exc_note(exc))
+            return
+        fixed, _err = _validate_steps(fixed)
+        if _err or not fixed:
+            return
+        for j, st in pending:
+            for cand in fixed:
+                if cand.action == "write_file" \
+                        and cand.target == st.target \
+                        and 40 < len((cand.text or "").strip()) \
+                        <= 8000:
+                    steps[j] = RoutineStep(
+                        action=st.action, target=st.target,
+                        text=cand.text, expect=st.expect)
+                    self._emit(
+                        "note", index,
+                        detail="findings from the read filled "
+                               f"{st.target}")
+                    break
 
     def _replan_repair(self, step, replan, goal, obs, completed,
                        *, toggle, lane, attempt):
@@ -5899,6 +5993,32 @@ class HumanOperator:
                     "no element matching "
                     f"{_redact_cap(step.target, 200)!r} "
                     "on surface")
+            # Resolved-label gate (prod12-b): the frozen
+            # gate classified the step target, but fuzzy
+            # grounding can land on a longer commit kin
+            # ("Tip" -> "Tip now", "Add" -> "Add card",
+            # "Go" -> "Go premium") and click it without
+            # the approval its own label demands. An exact
+            # label was already gated as the target; a
+            # different label must pass the same gate, or
+            # the short target launders the commit.
+            _label = " ".join(
+                str(getattr(element, "label", "") or "")
+                .lower().split())
+            _want = " ".join(
+                str(step.target or "").lower().split())
+            if _label and _label != _want:
+                from friday.safety.frozen_gates import (
+                    PlannedAction, classify_v13)
+                _resolved = classify_v13(PlannedAction(
+                    verb="click", target=_label, kind="ui"))
+                if getattr(_resolved, "allowed", False) \
+                        is not True:
+                    raise LookupError(
+                        f"ambiguous: {_want!r} only matches "
+                        f"commit label {_label!r}; refusing "
+                        "to click a different control "
+                        "without exact approval")
             self._cursor_to(step, element, obs, "click")
             self.surface.click(element)
         elif action == "type":

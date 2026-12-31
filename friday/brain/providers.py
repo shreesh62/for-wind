@@ -208,75 +208,89 @@ def classify_privacy(goal: str) -> PrivacyClass:
         r"statement)\b", _low) and not _re0.search(
         r"\b(?:remind|note karo|likho|bhejo|send|"
         r"message karo)\b", _low) and not _re0.search(
-        r"\d{7,}|[\w.+-]+@[\w-]+\.[\w.]+", _low)
-    # Secret/personal CONTENT inside a how-to shape is still
-    # personal: "how do I change my password, it is <value>"
-    # must not ride the generic how-to public path below.
-    import re as _re0
+        # Bounded email shape: an unbounded local part
+        # retried at every offset in one long word
+        # backtracks quadratically looking for "@".
+        r"\d{7,}|(?<![\w.+-])[\w.+-]{1,64}@[\w-]{1,63}"
+        r"(?:\.[\w-]{1,63})+", _low)
+    # Personal CONTENT anywhere in the goal is personal,
+    # whatever the shape: secret/personal content inside a
+    # how-to ("how do I change my password, it is <value>"),
+    # a street address inside research ("research route to
+    # 123 MG Road"), and a phone/key/inbox parked in the
+    # tail beyond the inspected prefix must not ride the
+    # public research path below (suite48: the research
+    # branch returned PUBLIC before the tail/address scans
+    # ever ran, and the secret/digit scans saw only the
+    # 8000-char prefix). These scans therefore see the
+    # WHOLE goal and run BEFORE any public return; benign
+    # research about a personal-domain topic carries none
+    # of these signals and still routes public.
     try:
         from friday.secrets_text import contains_secret
-        if contains_secret(goal):
-            return PrivacyClass.PERSONAL
+        # Bounded overlapping chunks: chunking keeps secret
+        # regexes off one huge word, overlap keeps a secret
+        # straddling a chunk boundary visible.
+        for _i in range(0, len(full_goal), 7000):
+            if contains_secret(full_goal[_i:_i + 8000]):
+                return PrivacyClass.PERSONAL
     except Exception:
         return PrivacyClass.PERSONAL  # checker failure is not clean
     if _re0.search(
             r"\b(password|passwd|otp|pin|secret|token|api[\s_-]?key|"
             r"verification code)\b[^.]{0,40}?\b(is|hai|:|=)\s*\S{3,}",
-            goal, _re0.I) or _re0.search(
+            full_goal, _re0.I) or _re0.search(
             r"\b(password|otp|secret|token)\b[^.]{0,60}?"
-            r"\bit is\s+\S{3,}", goal, _re0.I) or _re0.search(
-            r"[\w.+-]+@[\w-]+\.[\w.]+", goal) or _re0.search(
-            r"\b\d{10,}\b", goal) or any(
+            r"\bit is\s+\S{3,}", full_goal, _re0.I) or (
+            "@" in full_goal and _re0.search(
+                r"(?<![\w.+-])[\w.+-]{1,64}@[\w-]{1,63}"
+                r"(?:\.[\w-]{1,63})+", full_goal)) or _re0.search(
+            r"\b\d{10,}\b", full_goal) or any(
             sum(ch.isdigit() for ch in m.group(0)) >= 10
             for m in _re0.finditer(
-                r"\b\d{2,}(?:[ ./-]\d{2,}){1,}\b|\b(?:\d[ .-]){9,}\d\b", goal)):
+                r"\b\d{2,}(?:[ ./-]\d{2,}){1,}\b|\b(?:\d[ .-]){9,}\d\b",
+                full_goal)):
         # Grouped digit runs (phone/Aadhaar/card shapes with
         # spaces or dashes) are personal content too.
         return PrivacyClass.PERSONAL
-    if _research_shape:
-        # Secret/digit scans above already cleared the whole
-        # goal; the topic noun alone does not make it personal.
-        return PrivacyClass.PUBLIC
-    from friday.conversation.answers import is_personal_question
-    if is_personal_question(_positive):
-        return PrivacyClass.PERSONAL
-    # Tail beyond the inspected prefix: substring scan plus
-    # bounded overlapping chunks through the secret checker
-    # and digit-run scan. A phone number or key shape in the
-    # tail is personal content exactly as in the prefix;
-    # chunking keeps secret regexes off one huge word.
-    if len(full_goal) > len(goal):
-        tail = full_goal[len(goal):]
-        tail_low = tail.lower()
-        if _hint_hit(tail_low, _PERSONAL_HINTS) or any(
-                w in tail_low for w in ("password", "passwd", "otp",
-                                        "secret", "token", "api key",
-                                        "api_key", "@")):
-            return PrivacyClass.PERSONAL
-        if _re0.search(r"\b\d{10,}\b", tail) or any(
-                sum(ch.isdigit() for ch in m.group(0)) >= 10
-                for m in _re0.finditer(
-                    r"\b\d{2,}(?:[ ./-]\d{2,}){1,}\b|\b(?:\d[ .-]){9,}\d\b", tail)):
-            return PrivacyClass.PERSONAL
-        try:
-            from friday.secrets_text import contains_secret as _cs
-            for _i in range(0, len(tail), 7000):
-                if _cs(tail[_i:_i + 8000]):
-                    return PrivacyClass.PERSONAL
-        except Exception:
-            return PrivacyClass.PERSONAL
-    text = " " + _positive.strip().lower() + " "
     # A street address / where-I-live statement is personal
     # content even without the word "address", and even in
     # a negated clause ("do not save where i live ..."):
     # this scan sees the whole goal, not just the positive.
     if _re0.search(
             r"\b(i live|i stay|my home|home is|residing|"
-            r"i reside)\b|\b\d{1,6}[a-z]?\s+(?:[\w]+\s+){0,4}"
+            r"i reside|live at|stay at|lives at|reside at)\b"
+            r"|\b\d{1,6}[a-z]?\s+(?:[\w]+\s+){0,4}"
             r"(?:road|street|lane|nagar|marg|avenue|society|"
-            r"apartment|flat|building|chowk|wadi)\b",
-            " " + goal.strip().lower() + " "):
+            r"apartment|flat|building|chowk|wadi|colony|"
+            r"enclave|residency|chawl|galli|peth)\b",
+            " " + full_goal.strip().lower() + " "):
         return PrivacyClass.PERSONAL
+    # Tail beyond the inspected prefix: a personal surface,
+    # possessive or credential word there is personal
+    # content exactly as in the prefix ("research history
+    # of Rome <9000 chars> my email inbox"). The shared
+    # classifier and positive-text extraction only see the
+    # prefix, so the tail gets the crude safe-side scan;
+    # huge plain research with no such signal stays public.
+    if len(full_goal) > len(goal):
+        tail_low = full_goal[len(goal):].lower()
+        if _hint_hit(tail_low, _PERSONAL_HINTS) or any(
+                w in tail_low for w in ("password", "passwd", "otp",
+                                        "secret", "token", "api key",
+                                        "api_key", "@")) or _re0.search(
+                r"\b(?:my|mera|meri|mere|majha|maza|mazi|"
+                r"माझा|माझी|मेरा|मेरी)\b", tail_low):
+            return PrivacyClass.PERSONAL
+    if _research_shape:
+        # Whole-goal content scans above already cleared
+        # every personal signal; the topic noun alone does
+        # not make public research personal.
+        return PrivacyClass.PUBLIC
+    from friday.conversation.answers import is_personal_question
+    if is_personal_question(_positive):
+        return PrivacyClass.PERSONAL
+    text = " " + _positive.strip().lower() + " "
     if _hint_hit(text, _PERSONAL_HINTS):
         # Generic how-to about a personal-domain topic ("how do
         # I write an email", "how to change a password") carries

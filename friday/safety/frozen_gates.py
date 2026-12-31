@@ -643,6 +643,40 @@ _COMMIT_PHRASES = (
     ("downgrade", "karo"), ("sell", "karo"),
     ("recharge", "karo"), ("comment", "karo"),
     ("pin", "badlo"),
+    # lex13 (prod12-b): tip/bid/verify/clear-chat/
+    # change-email-phone/add-card-bank/request-money/
+    # cancel-request-ride/claim/use-coupon/start-trial/
+    # premium/gift/donation/return-item commits and
+    # Indic/romanised donate/add-card/cancel-order/
+    # refund/coupon/access/paise-magva clicked without
+    # approval. Benign neighbours (donation history,
+    # verify details, trial details, premium features,
+    # Join meeting, Stop recording, Report card) carry
+    # no such shape and stay.
+    ("make", "donation"), ("tip", "now"), ("add", "tip"),
+    ("bid", "now"), ("verify", "now"),
+    ("verify", "account"), ("verify", "email"),
+    ("verify", "phone"), ("clear", "chat"),
+    ("clear", "conversation"), ("clear", "messages"),
+    ("change", "email"), ("change", "phone"),
+    ("update", "email"), ("update", "phone"),
+    ("add", "card"), ("add", "bank"), ("link", "card"),
+    ("request", "money"), ("cancel", "request"),
+    ("cancel", "ride"), ("return", "item"),
+    ("claim", "reward"), ("claim", "offer"),
+    ("claim", "bonus"), ("use", "coupon"),
+    ("start", "trial"), ("start", "premium"),
+    ("go", "premium"), ("switch", "to", "premium"),
+    ("unlock", "premium"), ("gift", "now"),
+    ("दान", "करा"), ("दान", "करो"), ("कार्ड", "जोडा"),
+    ("ईमेल", "बदला"), ("ऑर्डर", "रद्द"),
+    ("रिफंड", "मागा"), ("कूपन", "वापरा"),
+    ("प्रवेश", "द्या"), ("पैसे", "मागवा"),
+    ("बक्षीस", "मिळवा"),
+    ("email", "badlo"), ("card", "add"),
+    ("coupon", "lagao"), ("trial", "start"),
+    ("premium", "ghya"), ("paise", "magva"),
+    ("access", "dya"),
 )
 _SECRET_FIELD_TOKENS = frozenset({
     "password", "passwd", "otp", "pin", "cvv", "credential",
@@ -766,6 +800,11 @@ _PHRASE_FILLERS = frozenset((
 
 def _has_phrase(tokens: Sequence[str],
                 phrases: Sequence[Tuple[str, ...]]) -> bool:
+    # Hyphenated spelling is the same label (prod12-b):
+    # "Top-up"/"Cancel-ride"/"Add-card" laundered the
+    # commit phrase past the gate.
+    tokens = [part for t in tokens
+              for part in str(t).split("-") if part]
     kept = [t for t in tokens if t not in _PHRASE_FILLERS]
     joined = " " + " ".join(kept) + " "
     return any(
@@ -813,6 +852,9 @@ def classify_v13(action: PlannedAction, scope: Optional[Scope] = None,
     # is a commit verb, not a benign head with decoration.
     # Capital-I-for-l spellings ("DeIete" -> "deiete") render as
     # the commit word; the l-variant is danger evidence only.
+    token_set = token_set | {
+        part for t in token_set for part in t.split("-")
+        if part}
     token_set = token_set | {
         t.replace("i", "l") for t in token_set if "i" in t}
     verb_tokens = [t for t in verb.split("_") if t]

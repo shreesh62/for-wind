@@ -437,6 +437,14 @@ def _resolve_wall(dt: datetime) -> float:
     forward gap) times resolve to the first valid instant
     after the gap (02:30 -> 03:00), never an hour late at
     03:30 as a naive fold=0 timestamp would give."""
+    # First occurrence only (prod12-a): candidates built
+    # from a "now" already inside the repeated hour
+    # inherited fold=1, so daily/monthly/yearly fired at
+    # the SECOND ambiguous wall time while weekly skipped
+    # the day. Pinning fold=0 makes every recurrence kind
+    # agree the occurrence was the first one; callers'
+    # ts <= now step then moves to the next period.
+    dt = dt.replace(fold=0)
     ts = dt.timestamp()
     if dt.tzinfo is None:
         return ts

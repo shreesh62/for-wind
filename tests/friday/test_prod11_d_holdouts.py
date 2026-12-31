@@ -183,7 +183,7 @@ def test_shebang_code_args_refused(tmp_path):
     results = {}
     for name, head in cases.items():
         path = tmp_path / name
-        path.write_text(head + "print(1)\n")
+        path.write_text(head + "print(1)\n", encoding="utf-8")
         results[name] = _shebang_interpreter(str(path))
     assert results["ok.py"] is not None
     assert results["sh.sh"] is not None
@@ -311,7 +311,7 @@ def test_installer_entry_and_gzip_header_names(tmp_path):
     ok.write_bytes(buf.getvalue())
     assert not bi._content_has_secret(ok)
     loose = tmp_path / f"password={V}.txt"
-    loose.write_text("hello\n")
+    loose.write_text("hello\n", encoding="utf-8")
     assert bi._content_has_secret(loose)
 
 

@@ -37,6 +37,19 @@ from friday.cognition.reflection_layers import (
 from friday.events.event import make_event
 from friday.kernel.kernel import CognitiveKernel
 
+# Hypothesis wall-clock guards are disabled for every property
+# test in this file: HealthCheck.too_slow and the per-example
+# deadline measure generation/execution wall time, which under
+# parallel shard CPU load reflects machine contention, not
+# correctness (suite46 pattern in test_m22_cognitive_state;
+# suite48 m20 too_slow under 8-shard load, isolated 4.5s).
+# max_examples, strategy ranges/sizes and every assertion are
+# unchanged, so property coverage is identical.
+_WALL_CLOCK = dict(
+    deadline=None,
+    suppress_health_check=[HealthCheck.too_slow],
+)
+
 
 # ----------------------------------------------------------------- test doubles
 
@@ -120,7 +133,7 @@ def _publish_reflection(kernel: Any, **kwargs: Any) -> None:
 # =============================================================== Property 2
 
 
-@settings(max_examples=150)
+@settings(max_examples=150, **_WALL_CLOCK)
 @given(
     errors=st.lists(
         st.floats(min_value=0.6, max_value=1.0, allow_nan=False, allow_infinity=False),
@@ -163,7 +176,7 @@ def test_p2_longterm_crossing_threshold_emits(errors, cap, env):
     assert trend["sample_count"] == min(len(errors), 5)
 
 
-@settings(max_examples=150)
+@settings(max_examples=150, **_WALL_CLOCK)
 @given(
     errors=st.lists(
         st.floats(min_value=0.0, max_value=0.3, allow_nan=False, allow_infinity=False),
@@ -186,7 +199,7 @@ def test_p2_longterm_below_threshold_emits_none(errors):
     assert seen == []
 
 
-@settings(max_examples=100)
+@settings(max_examples=100, **_WALL_CLOCK)
 @given(count=st.integers(min_value=1, max_value=60), window=st.integers(min_value=1, max_value=10))
 def test_p2_window_strictly_bounded(count, window):
     # Feature: m20-reflection-v2, Property 2: the internal window never exceeds its
@@ -204,7 +217,7 @@ def test_p2_window_strictly_bounded(count, window):
 # =============================================================== Property 3
 
 
-@settings(max_examples=150)
+@settings(max_examples=150, **_WALL_CLOCK)
 @given(
     errors=st.lists(
         st.floats(min_value=0.0, max_value=0.2, allow_nan=False, allow_infinity=False),
@@ -247,7 +260,7 @@ def test_p3_skill_verified_low_error_emits_candidate(errors, cap):
     assert summ[cap]["mean_error"] <= 0.2 + 1e-9
 
 
-@settings(max_examples=120)
+@settings(max_examples=120, **_WALL_CLOCK)
 @given(
     errors=st.lists(
         st.floats(min_value=0.0, max_value=0.2, allow_nan=False, allow_infinity=False),
@@ -274,7 +287,7 @@ def test_p3_skill_unverified_emits_none(errors):
     assert summ["c"]["verified_rate"] == 0.0
 
 
-@settings(max_examples=100)
+@settings(max_examples=100, **_WALL_CLOCK)
 @given(count=st.integers(min_value=1, max_value=60), window=st.integers(min_value=1, max_value=10))
 def test_p3_skill_window_bounded(count, window):
     # Feature: m20-reflection-v2, Property 3: per-capability storage is bounded.
@@ -290,7 +303,7 @@ def test_p3_skill_window_bounded(count, window):
 # =============================================================== Property 4
 
 
-@settings(max_examples=150)
+@settings(max_examples=150, **_WALL_CLOCK)
 @given(
     n_caps=st.integers(min_value=2, max_value=5),
     samples_per_cap=st.integers(min_value=3, max_value=6),
@@ -333,7 +346,7 @@ def test_p4_architectural_single_advisory_deduped(n_caps, samples_per_cap, extra
     assert all(e.event_type == "reflection.architectural" for e in reflection_emitted)
 
 
-@settings(max_examples=100)
+@settings(max_examples=100, **_WALL_CLOCK)
 @given(samples=st.integers(min_value=3, max_value=15))
 def test_p4_architectural_below_threshold_no_emit(samples):
     # Feature: m20-reflection-v2, Property 4: a single hot capability (< min_capabilities)
@@ -377,8 +390,7 @@ def test_p5_module_does_not_import_memory_competence_recovery():
 # too_slow is a load health check, not a property failure:
 # generation here is tiny dicts, but a saturated host can
 # stretch it past the threshold (suite6 parallel run).
-@settings(max_examples=120,
-          suppress_health_check=[HealthCheck.too_slow])
+@settings(max_examples=120, **_WALL_CLOCK)
 @given(
     payload=st.one_of(
         st.none(),
@@ -540,7 +552,8 @@ _BELIEF_POOL = ["a", "b", "c", "d", "e"]
 # first-run 331ms vs 78ms subsequent under shard load is timing
 # variability, not a logic bound. Assertions unchanged.
 @settings(max_examples=100, deadline=None,
-          suppress_health_check=[HealthCheck.function_scoped_fixture])
+          suppress_health_check=[HealthCheck.function_scoped_fixture,
+                                 HealthCheck.too_slow])
 @given(
     expected=st.lists(st.sampled_from(_BELIEF_POOL), min_size=0, max_size=5, unique=True),
     observed=st.lists(st.sampled_from(_BELIEF_POOL), min_size=0, max_size=5, unique=True),

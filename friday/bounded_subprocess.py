@@ -322,7 +322,26 @@ def _code_loading_var(upper: str) -> bool:
          "_DOCKER_HOST", "_VERIFY", "_INSECURE",
          "_CA_BUNDLE", "_CA_CERT", "_CERT", "_PEM",
          "_KEYSTORE", "_TRUSTSTORE", "_SALT",
-         "_SIGNATURE", "_OTP", "_CONNECTION"))
+         "_SIGNATURE", "_OTP", "_CONNECTION",
+         # Credential/code, endpoint/fetch, code-naming
+         # and verification families (prod12-d):
+         # *_PASSPHRASE/*_PIN/*_TOTP state the credential,
+         # *_ENDPOINT/*_BASE_URL/*_DOWNLOAD_URL repoint
+         # the child's network/fetch, *_RUNTIME/
+         # *_INTERPRETER/*_LAUNCHER/*_WRAPPER/*_RUNNER/
+         # *_HANDLER/*_CALLBACK name code it runs, and
+         # *_CAINFO/*_KNOWN_HOSTS/*_HOST_KEY switch or
+         # repoint host verification -- exactly like the
+         # families above.  Toolchain homes a lane names
+         # deliberately (CARGO_HOME/JAVA_HOME) stay.
+         "_PASSPHRASE", "_PIN", "_MPIN", "_CVV", "_CVC",
+         "_TOTP", "_MFA", "_2FA", "_BACKUP_CODE",
+         "_SEED_PHRASE", "_RECOVERY_CODE", "_ENDPOINT",
+         "_BASE_URL", "_DOWNLOAD_URL", "_UPDATE_URL",
+         "_RUNTIME", "_INTERPRETER", "_LAUNCHER",
+         "_WRAPPER", "_RUNNER", "_HANDLER", "_CALLBACK",
+         "_SOCKET", "_CAINFO", "_CAPATH", "_KNOWN_HOSTS",
+         "_HOST_KEY", "_HOST_KEY_CHECKING", "_EXEC"))
 
 
 # Only real executable extensions may ride PATHEXT into a
@@ -856,6 +875,22 @@ def _casefold_path(candidate: str, _cache=None) -> Optional[str]:
     return _casefold_join(base, parts, _cache)
 
 
+def _file_realpath_in_cwd(candidate, cwd_key) -> bool:
+    """True when ``candidate`` is a reparse/symlink whose
+    real file lives in cwd (prod12-d): a PATH/which hit
+    spelled in a trusted directory but linking to the
+    planted cwd binary is the cwd shadow by reference,
+    exactly like a junction-spelled directory."""
+    if not cwd_key:
+        return False
+    try:
+        real_dir = os.path.dirname(
+            os.path.realpath(candidate))
+    except OSError:
+        return False
+    return bool(real_dir) and _path_key(real_dir) == cwd_key
+
+
 def resolve_executable(name, env=None) -> Optional[str]:
     """Absolute path for a bare program name, or None.
 
@@ -1006,7 +1041,8 @@ def resolve_executable(name, env=None) -> Optional[str]:
         for fs_entry in _fs_entries:
             for spelling in spellings:
                 candidate = os.path.join(fs_entry, spelling)
-                if os.path.isfile(candidate) and (
+                if os.path.isfile(candidate) and not \
+                        _file_realpath_in_cwd(candidate, cwd) and (
                         os.name == "nt"
                         or os.access(candidate, os.X_OK)):
                     if os.name != "nt":
@@ -1014,7 +1050,9 @@ def resolve_executable(name, env=None) -> Optional[str]:
                     for variant in _ondisk_variants(
                             fs_entry, spelling, _listing_cache):
                         spelled = os.path.join(fs_entry, variant)
-                        if os.path.isfile(spelled):
+                        if os.path.isfile(spelled) and not \
+                                _file_realpath_in_cwd(
+                                    spelled, cwd):
                             return os.path.join(
                                 display_entry, variant)
                     return os.path.join(display_entry, spelling)
@@ -1038,7 +1076,9 @@ def resolve_executable(name, env=None) -> Optional[str]:
                         if variant == spelling:
                             continue
                         spelled = os.path.join(fs_entry, variant)
-                        if os.path.isfile(spelled):
+                        if os.path.isfile(spelled) and not \
+                                _file_realpath_in_cwd(
+                                    spelled, cwd):
                             return os.path.join(
                                 display_entry, variant)
     return None
@@ -1070,6 +1110,12 @@ def acceptable_which_hit(found, wanted) -> Optional[str]:
             or not wanted.strip():
         return None
     found = _strip_device_prefix(found.strip())
+    if _is_windows_spelling(found):
+        # Windows strips trailing dots/spaces from the
+        # final component (prod12-d): "npm.cmd." and
+        # "npm.cmd " are npm.cmd, judged and returned
+        # under that one spelling.
+        found = found.rstrip(". ")
     if not _is_absolute_path(found):
         return None
     if found.startswith(("\\\\", "//")):
@@ -1081,7 +1127,8 @@ def acceptable_which_hit(found, wanted) -> Optional[str]:
         # volume/GLOBALROOT target after stripping has
         # no plain identity to judge, so it refuses too.
         return None
-    wanted_base = re.split(r"[\\/]+", wanted.strip())[-1]
+    wanted_base = re.split(
+        r"[\\/]+", wanted.strip())[-1].rstrip(". ")
     found_base = re.split(r"[\\/]+", found)[-1]
     if not wanted_base or not found_base:
         return None
@@ -1129,6 +1176,9 @@ def acceptable_which_hit(found, wanted) -> Optional[str]:
             return None
     except OSError:
         return None
+    if _file_realpath_in_cwd(
+            found, _path_key(os.path.realpath(cwd))):
+        return None  # symlink/reparse to the cwd shadow
     # On-disk case where listable: on Windows ``isfile``
     # already accepts the case variant, on a case-sensitive
     # host simulating Windows only the listing can prove

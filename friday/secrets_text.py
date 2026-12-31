@@ -1084,7 +1084,7 @@ _KEY_SEP_WORD = (r"(?:hai|hain|thi|tha|the|is|was|were|are|matlab|"
                  r"\u0939\u0948|\u0939\u0948\u0902|\u092e\u0924\u0932\u092c)")
 _KEY_LABEL_VALUE = re.compile(
     r"(?<![A-Za-z0-9])"
-    r"(?P<ctx>(?:[A-Za-z][A-Za-z0-9_-]*\s++){0,4}?)"
+    r"(?P<ctx>(?:[A-Za-z][A-Za-z0-9_-]{0,31}\s++){0,4}?)"
     r"key(?:\s++(?:wala|wali|wale))?(?:\s*+(?P<sep>" + _KEY_SEP_SYMBOL + r")\s*+"
     r"(?:" + _KEY_SEP_WORD + r"(?:\s++|\s*+" + _KEY_SEP_SYMBOL
     + r"\s*+))?"
@@ -1099,9 +1099,9 @@ _KEY_LABEL_VALUE = re.compile(
     r"(?P<filler>(?:(?:mera|meri|mere|uska|uski|iska|iski|tumhara|"
     r"tumhari|aapka|aapki|tera|teri|apna|apni|hamara|"
     r"hamari|wala|wali|wale|my|your|the)\s++"
-    r"|[A-Za-z][A-Za-z0-9_-]*\s++(?:ka|ki|ke|wala|wali|wale)\s++){0,3})"
+    r"|[A-Za-z][A-Za-z0-9_-]{0,31}\s++(?:ka|ki|ke|wala|wali|wale)\s++){0,3})"
     r"(?:" + _KEY_SEP_SYMBOL + r"\s*+)?"
-    r"['\"]?(?P<val>[^\s'\",;|]{3,})",
+    r"['\"]?(?P<val>[^\s'\",;|]{3,255})",
     re.IGNORECASE)
 # State/definition words after a key separator describe
 # the key, they are not its value, however credential the
@@ -1126,8 +1126,8 @@ _KEY_STATE_VALUES = {
     "meaning", "password", "passcode", "code"}
 _KEY_LABEL_BARE = re.compile(
     r"(?<![A-Za-z0-9])"
-    r"(?P<ctx>(?:[A-Za-z][A-Za-z0-9_-]*\s++){0,4}?)"
-    r"key\s++(?P<val>[^\s'\",;]{6,})",
+    r"(?P<ctx>(?:[A-Za-z][A-Za-z0-9_-]{0,31}\s++){0,4}?)"
+    r"key\s++(?P<val>[^\s'\",;]{6,255})",
     re.IGNORECASE)
 
 
@@ -1205,10 +1205,14 @@ def _key_value_is_secret(m: re.Match, *, bare: bool) -> bool:
 # ("mehnat hai meri kamyabi ki key", "success hai meri
 # key", "khushi hai mera secret") which stay prose.
 _REVERSE_SECRET = re.compile(
-    r"(?<![A-Za-z0-9])(?P<val>[A-Za-z0-9][A-Za-z0-9!@#$%^&*_+.-]{2,})"
+    # Value length bounded (prod12-d): an unbounded
+    # greedy token before the copula backtracked over
+    # the whole paste at every label start in an
+    # underscore-joined repeat ("password_" x1000).
+    r"(?<![A-Za-z0-9])(?P<val>[A-Za-z0-9][A-Za-z0-9!@#$%^&*_+.-]{2,254})"
     r"['\"]?\s++(?:hai|hain|thi|tha|the|is|was|were|are|"
     r"\u0939\u0948|\u0925\u0940|\u0925\u093e)\s++"
-    r"(?P<ctx>(?:[A-Za-z][A-Za-z0-9_-]*\s++){0,4}?)"
+    r"(?P<ctx>(?:[A-Za-z][A-Za-z0-9_-]{0,31}\s++){0,4}?)"
     r"(?P<label>key|password|passwd|passcode|passphrase|"
     r"otp|pin|token|secret)(?![A-Za-z0-9])",
     re.IGNORECASE)
@@ -2215,7 +2219,15 @@ _CLI_GATE = ("mysql", "mariadb", "htpasswd", "useradd",
              "basic", "digest", "negotiate", "ntlm",
              "password(", "password[", "password{",
              "setpassword", "config[", "passwd(",
-             "token(", "secret(")
+             "token(", "secret(",
+             # prod12-d: here-string/heredoc consumers,
+             # env-assignment frames, user:pass flags and
+             # the psk/auth/authorization flag families.
+             "<<<", "<<", "setenvironmentvariable",
+             "environ[", "-psk", "-auth", "-key",
+             "--authorization",
+             "--user", "--proxy-user", "--secret-string",
+             "-u ")
 
 
 
@@ -2391,6 +2403,78 @@ _CLI_TEXT_PATTERNS = (
      r"\bgpg\b[^\n|]*?--passphrase-fd\b|"
      r"\bopenssl\b[^\n|]*?-pass(?:in)?\s++stdin\b|"
      r"\bvault\s++login\s++-(?:\s|$))"),
+    # Here-string / heredoc to a stdin credential
+    # consumer (prod12-d): the echoed-pipe shapes above
+    # with <<< or a heredoc body instead of a pipe state
+    # the value exactly the same; a here-string to an
+    # ordinary command states none.
+    (("<<<",),
+     r"(?i)(?:\bsudo\b[^;\n|]*?(?:\s-S\b|--stdin\b)"
+     r"|\bgpg\b[^;\n|]*?--passphrase-fd\b"
+     r"|\bopenssl\b[^;\n|]*?-pass(?:in)?\s++stdin\b"
+     r"|\bvault\s++login\s++-"
+     r"|\bdocker\s++(?:login\b[^;\n|]*?--password-stdin"
+     r"|secret\s++create\b[^;\n|]*?\s-)"
+     r"|\bgh\s++auth\s++login\b[^;\n|]*?--with-token"
+     r"|\baz\s++devops\s++login\b"
+     r"|\b(?:passwd|smbpasswd)\b[^;\n|]*?"
+     r"|\b(?:pass|gopass)\s++insert\b[^;\n|]*?"
+     r"|\bage\s++-p\b[^;\n|]*?"
+     r"|\bminisign\b[^;\n|]*?\s-W\b"
+     r"|\bread\s++-s\b[^;\n|]*?"
+     r"(?:password|passwd|token|secret|passphrase)"
+     r"[^;\n|]*?)"
+     r"\s*+<<<\s*+"
+     r"(?P<val>'[^'\n]{3,}'|\"[^\"\n]{3,}\"|[^\s;|&]{3,})"),
+    (("<<",),
+     r"(?i)(?:\bsudo\b[^;\n|]*?(?:\s-S\b|--stdin\b)"
+     r"|\bgpg\b[^;\n|]*?--passphrase-fd\b"
+     r"|\bopenssl\b[^;\n|]*?-pass(?:in)?\s++stdin\b"
+     r"|\bvault\s++login\s++-"
+     r"|\bdocker\s++(?:login\b[^;\n|]*?--password-stdin"
+     r"|secret\s++create\b[^;\n|]*?\s-)"
+     r"|\bgh\s++auth\s++login\b[^;\n|]*?--with-token"
+     r"|\baz\s++devops\s++login\b"
+     r"|\b(?:passwd|smbpasswd)\b[^;\n|]*?"
+     r"|\b(?:pass|gopass)\s++insert\b[^;\n|]*?"
+     r"|\bage\s++-p\b[^;\n|]*?"
+     r"|\bminisign\b[^;\n|]*?\s-W\b"
+     r"|\bread\s++-s\b[^;\n|]*?"
+     r"(?:password|passwd|token|secret|passphrase)"
+     r"[^;\n|]*?)"
+     r"[^;\n|]*?\s*+<<-?\s*+['\"]?"
+     r"(?P<tag>[A-Za-z_][\w-]*)['\"]?"
+     r"[^\n]*\n(?P<val>[^\n]{3,})\n(?P=tag)\b"),
+    (("<<",),
+     r"(?i)\bcat\s++<<-?\s*+['\"]?(?P<tag>[A-Za-z_][\w-]*)"
+     r"['\"]?[^\n]*?\|[^\n]*?(?:--password-stdin|"
+     r"--with-token|\bsudo\b[^\n|]*?\s-S\b|"
+     r"\bvault\s++login\s++-)[^\n]*\n"
+     r"(?P<val>[^\n]{3,})\n(?P=tag)\b"),
+    # Env-assignment frames (prod12-d):
+    # os.environ['API_TOKEN'] = <value> and
+    # SetEnvironmentVariable('TOKEN', <value>) state it
+    # under a secret-named variable; PATH and kin state
+    # none.
+    (("environ[", "setenvironmentvariable"),
+     r"(?i)(?:\benviron\s*+\[\s*+['\"]"
+     r"[A-Za-z0-9_]*(?:password|passwd|secret|token|"
+     r"api[_-]?key|credential|auth|psk|private[_-]?key)"
+     r"[A-Za-z0-9_]*['\"]\s*+\]\s*+=\s*+"
+     r"|\bsetenvironmentvariable\s*+\(\s*+['\"]"
+     r"[A-Za-z0-9_]*(?:password|passwd|secret|token|"
+     r"api[_-]?key|credential|auth|psk|private[_-]?key)"
+     r"[A-Za-z0-9_]*['\"]\s*+,\s*+)"
+     r"(?P<val>'[^'\n]{3,}'|\"[^\"\n]{3,}\"|[^\s;,)]{3,})"),
+    # user:pass flag values (prod12-d): -u/--user/
+    # --login/--proxy-user bob:<value> states it after
+    # the colon; a bare username states none.
+    (("-u ", "--user", "--username", "--login",
+      "--proxy-user"),
+     r"(?i)(?<![\w-])(?:-u|--user|--username|--login|"
+     r"--proxy-user)(?:=|\s++)[^\s:'\"]{1,64}:"
+     r"(?P<val>'[^'\n]{3,}'|\"[^\"\n]{3,}\"|"
+     r"[^\s;|&'\"]{3,})"),
     # reg add ... /v <secret-named value> /d <value>
     # states it in registry grammar (prod11-d); a /v
     # naming an ordinary value states none.
@@ -2472,7 +2556,9 @@ _CLI_TEXT_PATTERNS = (
       "--access-token", "--refresh-token", "--pass",
       "--access-key", "--secret-key", "--private-token",
       "--subscription-key", "-pass", "-password",
-      "-token"),
+      "-token", "--psk", "--authorization", "--auth",
+      "--secret-string", "--shared-key", "-psk",
+      "-auth", "-key"),
      # Single-dash long flags (-pass/-password/-token,
      # the Java/Windows spelling) and the access-key /
      # secret-key / private-token / subscription-key
@@ -2491,7 +2577,16 @@ _CLI_TEXT_PATTERNS = (
      r"shared[-_]?secret|webhook[-_]?secret|"
      r"session[-_]?token|security[-_]?token|"
      r"id[-_]?token|bearer[-_]?token|"
-     r"client[-_]?secret|auth)(?:=|\s++)"
+     r"client[-_]?secret|authorization|"
+     r"basic[-_]?auth|psk|wpa[-_]?psk|"
+     r"pre[-_]?shared[-_]?key|shared[-_]?key|"
+     r"service[-_]?account[-_]?key|"
+     r"secret[-_]?key[-_]?id|"
+     r"aws[-_]?secret[-_]?access[-_]?key|"
+     r"gcp[-_]?key|gpg[-_]?key|secret[-_]?string|"
+     r"secret[-_]?value|credentials?|"
+     r"(?:[a-z][a-z0-9]*[-_])+(?:auth|psk)|"
+     r"auth)(?:=|\s++)"
      r"(?P<val>'[^'\n]{3,}'|\"[^\"\n]{3,}\"|"
      r"(?![-])[^\s;|&]{3,})"),
     # Build-property assignments (-Dpassword=<value> in
@@ -3365,7 +3460,13 @@ _GLUED_LABEL_VALUE = re.compile(
     r"(?<![A-Za-z0-9])(?:password|passwd|secret|token|otp|"
     r"pin|cvv|cvc|api[_-]?key|access[_-]?token|"
     r"auth[_-]?token|private[_-]?key|session[_-]?id)"
-    r"(?P<suffix>(?:[_-][A-Za-z0-9]+)+)"
+    # Segment count bounded (prod12-d): the unbounded
+    # suffix consumed every segment of an underscore-
+    # joined repeat at each label start, then backtracked
+    # segment by segment looking for [:=] -- quadratic.
+    # A compound name past eight segments is judged by
+    # the assignment lane's key judgement instead.
+    r"(?P<suffix>(?:[_-][A-Za-z0-9]{1,64}){1,8})"
     r"\s*+[:=]\s*+['\"]?(?P<val>[^\s,;'\"]+)",
     re.IGNORECASE)
 _GLUED_VALUE_SEGMENTS = {
@@ -5168,11 +5269,30 @@ def _redact_raw(text: Any, *,
     # group stays visible and unmatchable (crazy129).
     _labelled = _labelled_code_spans(s)
     _labelled_text = s
+    # Containment by bisect over merged labelled
+    # intervals (prod12-d): the per-span any() over
+    # every labelled span was quadratic on a grouped-
+    # code paste ("otp 482 910" x2000, ~6M checks).
+    _merged_labelled = []
+    for _la, _lb in sorted(_labelled):
+        if _merged_labelled and _la <= _merged_labelled[-1][1]:
+            _merged_labelled[-1] = (
+                _merged_labelled[-1][0],
+                max(_merged_labelled[-1][1], _lb))
+        else:
+            _merged_labelled.append((_la, _lb))
+    import bisect as _bisect_spans
+    _labelled_starts = [a for a, _b in _merged_labelled]
+
+    def _inside_labelled(span):
+        _i = _bisect_spans.bisect_right(
+            _labelled_starts, span[0]) - 1
+        return _i >= 0 and span[1] <= _merged_labelled[_i][1] \
+            and _merged_labelled[_i] != span
+
     s = _mask_spans(s, [
         span for span in _exfil_spans(s)
-        if not any(la <= span[0] and span[1] <= lb
-                   and (la, lb) != span
-                   for la, lb in _labelled)])
+        if not _inside_labelled(span)])
     s = _mask_spans(s, _forward_frame_spans(s))
     s = _mask_spans(s, _quoted_label_spans(s))
     s = _mask_spans(s, _key_label_spans(s))

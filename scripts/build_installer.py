@@ -592,6 +592,20 @@ _FORBIDDEN_SHIPPED_NAMES = {
     "tokens", "auth", "session", "password", "passwords",
     "api_key", "api-key", "apikey", "private_key",
     "private-key", "wallet.json", "session.json",
+    # prod12-d credential-store canonical names: pgpass/
+    # netrc/my.cnf/s3cfg/boto/curlrc/wgetrc/authinfo/
+    # htdigest/shadow/known_hosts/logins and the shell/
+    # REPL history files state credentials or session
+    # material by name, like .htpasswd above.
+    ".pgpass", "_netrc", ".my.cnf", ".s3cfg", ".boto",
+    ".curlrc", ".wgetrc", ".authinfo", "htdigest",
+    ".htdigest", "shadow", "known_hosts", "logins.json",
+    "login.keychain", ".xauthority", ".iceauthority",
+    ".bash_history", ".zsh_history", ".python_history",
+    ".mysql_history", ".psql_history",
+    ".rediscli_history", ".node_repl_history",
+    ".lesshst", ".viminfo", "rclone.conf",
+    "client.ovpn", "wireguard.conf",
 }
 _FORBIDDEN_SHIPPED_SUFFIXES = (
     ".db", ".db-wal", ".db-shm", ".sqlite", ".sqlite3",
@@ -620,11 +634,22 @@ _FORBIDDEN_SHIPPED_SUFFIXES = (
     # Terraform state carries secrets in plain JSON
     # (prod11-d), under .tfstate and its .backup twin.
     ".tfstate", ".tfstate.backup",
+    # prod12-d: keychain/keyring/ovpn/mobileprovision
+    # stores and history files under any stem.
+    ".keychain", ".keyring", ".ovpn",
+    ".mobileprovision", "_history",
 )
 _FORBIDDEN_SHIPPED_TOP_DIRS = {"memory", "kernel-memory",
                                "profiles", "daemon",
                                ".git", ".ssh", ".aws", ".gnupg",
-                               ".azure", ".kube", ".docker"}
+                               ".azure", ".kube", ".docker",
+                               # prod12-d: a credentials/
+                               # secrets/keyring directory
+                               # ships its contents whatever
+                               # each file is named.
+                               "credentials", "secrets",
+                               "keyring", "keyrings",
+                               ".password-store"}
 # Text payloads whose CONTENTS are secret-scanned (below).
 # Code payloads get only the bare high-confidence key-shape
 # scan: panel.html / pattern tables legitimately contain
@@ -725,7 +750,11 @@ def _forbidden_shipped(rel_parts) -> bool:
                     ".envrc.", "credentials.",
                     "service-account", "service_account",
                     "firebase-adminsdk", "secret.",
-                    "secrets.")) \
+                    "secrets.", "client-secret",
+                    "client_secret", "access-token",
+                    "refresh-token", "api-token",
+                    "mnemonic.", "seed.", "recovery.",
+                    "backup-codes", "otp.", "totp.")) \
                 or candidate in _FORBIDDEN_SHIPPED_NAMES \
                 or candidate.startswith((
                     "id_rsa", "id_ed25519",
@@ -893,6 +922,11 @@ _BINARY_SUFFIXES = (
     ".mp3", ".mp4", ".wav", ".ogg", ".webm", ".mov",
     ".avi", ".pdf", ".class", ".o", ".a", ".lib", ".obj",
     ".wasm", ".node", ".pyd",
+    # prod12-d media/font families: metadata text in a
+    # webp/tiff/heic/avif/flac/m4a/opus/midi or font
+    # name table shipped under no scan at all.
+    ".webp", ".tif", ".tiff", ".heic", ".heif", ".avif",
+    ".flac", ".m4a", ".aac", ".opus", ".mid", ".midi",
 )
 
 # Magic bytes a real payload of each binary family
@@ -924,6 +958,11 @@ _BINARY_MAGIC = {
     ".wav": (b"RIFF",), ".avi": (b"RIFF",),
     ".ogg": (b"OggS",), ".webm": (b"\x1aE\xdf\xa3",),
     ".pdf": (b"%PDF",), ".class": (b"\xca\xfe\xba\xbe",),
+    ".tif": (b"II*\x00", b"MM\x00*"),
+    ".tiff": (b"II*\x00", b"MM\x00*"),
+    ".flac": (b"fLaC",), ".opus": (b"OggS",),
+    ".aac": (b"\xff\xf1", b"\xff\xf9"),
+    ".mid": (b"MThd",), ".midi": (b"MThd",),
     ".a": (b"!<arch>\n",), ".lib": (b"!<arch>\n",),
     ".wasm": (b"\x00asm",),
 }
@@ -933,8 +972,12 @@ def _binary_magic_ok(suffix: str, raw: bytes) -> bool:
     """True when ``raw`` carries its binary family's
     magic (or the family is judged by a container
     offset: mp4/mov ftyp, COFF objects)."""
-    if suffix in (".mp4", ".mov"):
+    if suffix in (".mp4", ".mov", ".heic", ".heif",
+                  ".avif", ".m4a"):
         return len(raw) > 8 and raw[4:8] == b"ftyp"
+    if suffix == ".webp":
+        return len(raw) > 12 and raw[:4] == b"RIFF" \
+            and raw[8:12] == b"WEBP"
     if suffix in (".o", ".obj"):
         return raw.startswith((b"\x7fELF", b"\xfe\xed\xfa",
                                b"\xcf\xfa\xed\xfe",
@@ -1044,10 +1087,75 @@ def _prose_has_secret(raw: bytes) -> bool:
 _MEDIA_METADATA_SUFFIXES = (
     ".png", ".jpg", ".jpeg", ".gif", ".bmp", ".ico",
     ".pdf", ".mp3", ".wav", ".ogg", ".webm", ".mp4",
-    ".mov", ".icns")
+    ".mov", ".icns",
+    # prod12-d media/font metadata families.
+    ".webp", ".tif", ".tiff", ".heic", ".heif", ".avif",
+    ".flac", ".m4a", ".aac", ".opus", ".mid", ".midi",
+    ".ttf", ".otf", ".woff", ".woff2", ".eot")
+
+
+def _compressed_metadata_texts(raw: bytes):
+    """Decompressed metadata payloads (prod12-d): a PNG
+    zTXt/iTXt chunk or a PDF FlateDecode stream stating
+    a password shipped compressed under the printable-
+    run scan.  Bounded decompression, judged like the
+    plain metadata runs; a corrupt stream states none
+    here (the container scans own unprovable payloads)."""
+    import zlib
+    texts = []
+    # PNG text chunks: length, type, data, CRC.
+    if raw.startswith(b"\x89PNG\r\n\x1a\n"):
+        pos = 8
+        while pos + 8 <= len(raw) and len(texts) < 32:
+            size = int.from_bytes(raw[pos:pos + 4], "big")
+            kind = raw[pos + 4:pos + 8]
+            data = raw[pos + 8:pos + 8 + size]
+            if len(data) < size:
+                break
+            if kind in (b"zTXt", b"iTXt"):
+                # keyword NUL, then (zTXt) compression byte
+                # or (iTXt) flag/method/language/translated
+                # fields before the compressed text.
+                nul = data.find(b"\x00")
+                payload = data[nul + 1:] if nul >= 0 else b""
+                if kind == b"zTXt" and payload:
+                    payload = payload[1:]
+                elif kind == b"iTXt" and len(payload) >= 2:
+                    rest = payload[2:]
+                    for _ in range(2):
+                        cut = rest.find(b"\x00")
+                        if cut < 0:
+                            rest = b""
+                            break
+                        rest = rest[cut + 1:]
+                    payload = rest
+                try:
+                    texts.append(zlib.decompressobj().decompress(
+                        payload, 262144))
+                except zlib.error:
+                    pass
+            pos += 12 + size
+    # PDF streams: try each stream...endstream body as
+    # FlateDecode, bounded; plain streams already ride
+    # the printable-run scan.
+    if raw.startswith(b"%PDF"):
+        for match in re.finditer(
+                rb"stream\r?\n(.*?)\r?\nendstream",
+                raw[:2_000_000], re.DOTALL):
+            if len(texts) >= 32:
+                break
+            try:
+                texts.append(zlib.decompressobj().decompress(
+                    match.group(1), 262144))
+            except zlib.error:
+                continue
+    return texts
 
 
 def _media_metadata_has_secret(raw: bytes) -> bool:
+    for text in _compressed_metadata_texts(raw):
+        if _prose_has_secret(text):
+            return True
     chunks = [raw[:262144]]
     if len(raw) > 262144:
         chunks.append(raw[-262144:])
@@ -1182,6 +1290,11 @@ def _archive_bytes_has_secret(raw: bytes, name: str,
                 if _flg & 0x04 and _pos + 2 <= len(raw):
                     _xlen = int.from_bytes(
                         raw[_pos:_pos + 2], "little")
+                    # FEXTRA subfields ship as payload
+                    # text exactly like FNAME (prod12-d).
+                    _gz_texts.append(raw[
+                        _pos + 2:_pos + 2 + _xlen].decode(
+                            "utf-8", errors="ignore"))
                     _pos += 2 + _xlen
                 for _bit in (0x08, 0x10):
                     if _flg & _bit:
@@ -1288,7 +1401,11 @@ def _archive_bytes_has_secret(raw: bytes, name: str,
                 if total > _ARCHIVE_MAX_TOTAL_BYTES:
                     return True
                 for _pax_value in (
-                        member.pax_headers or {}).values():
+                        *(member.pax_headers or {}).values(),
+                        # Owner names ship as payload text
+                        # exactly like pax values (prod12-d).
+                        member.uname or "",
+                        member.gname or ""):
                     if isinstance(_pax_value, str) and (
                             _BARE_KEY_SHAPE.search(_pax_value)
                             or _prose_has_secret(

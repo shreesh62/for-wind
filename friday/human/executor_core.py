@@ -1080,6 +1080,14 @@ _UNEXPECTED_PHRASES = (
         # prod10-b: maintenance/down walls typed behind.
         "under maintenance", "scheduled maintenance",
         "maintenance tonight",
+        # prod12-b: downtime/maintenance wall shapes
+        # typed behind.
+        "scheduled downtime", "maintenance scheduled",
+        "down for maintenance", "maintenance in progress",
+        "planned maintenance", "maintenance break",
+        "undergoing maintenance", "maintenance mode",
+        "देखभाल सुरू", "मेंटेनन्स सुरू",
+        "maintenance chalu", "maintenance suru",
         "site is down", "temporarily unavailable",
         "payment failed", "transaction failed",
         "payment declined", "card declined",
@@ -1418,7 +1426,10 @@ def unexpected_screen(text, *, title="", goal="",
             "follow", "unfollow", "proceed",
             # prod11-b: vote/export/sell/archive
             # question modals typed behind them.
-            "vote", "export", "sell", "archive"}
+            "vote", "export", "sell", "archive",
+            # prod12-b: tip/donate/claim/request/clear
+            # question modals typed behind them.
+            "tip", "donate", "claim", "request", "clear"}
         _interrogative = {
             "how", "what", "why", "when", "where", "who",
             "can", "could", "should", "do", "does", "is",
@@ -1446,11 +1457,18 @@ def unexpected_screen(text, *, title="", goal="",
             # add alone is benign, its money/access
             # object is the modal.
             if "add" in _words and set(_words) & {
-                    "money", "funds", "member", "friend"}:
+                    "money", "funds", "member", "friend",
+                    # prod12-b: "Add card?" typed behind.
+                    "card", "bank", "tip"}:
                 return "confirmation_dialog"
             if "continue" in _words and set(_words) & {
                     "payment", "checkout", "subscription",
                     "booking", "purchase"}:
+                return "confirmation_dialog"
+            # "Go premium?" (prod12-b): go alone is
+            # benign navigation; go premium is the
+            # money modal.
+            if "go" in _words and "premium" in _words:
                 return "confirmation_dialog"
         # Amount-bearing commit label beside a dismiss
         # (prod10-b): a "Welcome back" banner carrying
@@ -1460,13 +1478,17 @@ def unexpected_screen(text, *, title="", goal="",
         # furniture) and the benign Open/Dismiss toast stay.
         if (_re_core.search(
                 r"\b(?:pay|subscribe|buy|checkout|renew|"
-                r"recharge|confirm payment)\b"
+                r"recharge|tip|donate|confirm payment)\b"
                 r"[^?\n]{0,24}[\u20b9$\u20ac\u00a3]\s*\d", hay)
                 or _re_core.search(
                     r"\b(?:delete|close) account\b|"
                     # prod11-b: vote/export prompts
                     # beside a dismiss typed behind.
                     r"\bvote now\b|\bexport data\b|"
+                    # prod12-b: claim/add-card/trial/
+                    # premium prompts beside a dismiss.
+                    r"\bclaim reward\b|\badd card\b|"
+                    r"\bstart trial\b|\bgo premium\b|"
                     r"\badd money\b", hay)) \
                 and _re_core.search(
                     r"\b(?:dismiss|not now|no thanks)\b",
@@ -1509,8 +1531,12 @@ def unexpected_screen(text, *, title="", goal="",
                 r"रेकॉर्डिंग\s+शुरू|"
                 r"वोट\s+कर|नूतनीकरण|एक्सपोर्ट\s+कर|"
                 r"रीस्टार्ट\s+कर|अपग्रेड\s+कर|डाउनग्रेड|"
+                # prod12-b: donate/add-card/clear-chat/
+                # claim-reward Indic questions.
+                r"दान\s+कर|जोडायच|साफ\s+कर|मिळवायच|"
                 r"\b(?:karaych\w*|dyaych\w*|sodaych\w*|"
-                r"ghaych\w*|pathvaych\w*|badlaych\w*)\s+ka\b)"
+                r"ghaych\w*|pathvaych\w*|badlaych\w*|"
+                r"jodaych\w*|milvaych\w*)\s+ka\b)"
                 r"[^?\n]{0,40}\?", hay):
             return "confirmation_dialog"
     # Privacy banner without the word cookie ("We value
@@ -1519,8 +1545,19 @@ def unexpected_screen(text, *, title="", goal="",
     if any(_phrase_live(hay, p) for p in (
             "we value your privacy",
             "we respect your privacy",
-            "your privacy choices")) \
-            and "accept" in hay \
+            "your privacy choices",
+            # prod12-b: consent walls without the word
+            # cookie/privacy typed behind them.
+            "your data, your choice", "privacy notice",
+            "consent required", "track your activity",
+            "personalise ads", "personalize ads",
+            "we value your data", "data consent",
+            "tracking consent", "ad personalisation",
+            "ad personalization", "कुकीज वापर",
+            "cookies vaparto", "cookies vaprat")) \
+            and any(w in hay for w in (
+                "accept", "reject", "decline", "allow",
+                "स्वीकारा", "नकारा")) \
             and _target not in _STEP_ANSWER_BUTTONS[
                 "cookie_consent"] \
             and not _goal_bound("cookie_consent", bound_text):

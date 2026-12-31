@@ -311,6 +311,36 @@ class SingleInstanceLock:
         self.last_error: str = ""
         self.lost = False
         self._mutex = threading.RLock()
+        # Pid that acquired (prod12-a): a forked child
+        # inherits the handles, holder record and token,
+        # and read as the owner -- its release() cleared
+        # the parent's record and unlocked its guard, so a
+        # second instance acquired while the parent held
+        # the lock. Ownership is per-process: in a child
+        # the inherited state is forgotten (handles never
+        # closed/unlocked -- they are the parent's flock)
+        # and the token is re-minted, so the child
+        # arbitrates as the second instance it is.
+        self._owner_pid: Optional[int] = None
+
+    def _forget_inherited(self) -> bool:
+        """True when this object was acquired by another
+        process (fork) and its inherited ownership has
+        been forgotten without touching the parent's
+        handles, record or guard."""
+        if self._owner_pid is None \
+                or self._owner_pid == os.getpid():
+            return False
+        self._owner_pid = None
+        self._fh = None
+        self._guard_fh = None
+        self.holder = None
+        self.lost = False
+        self.token = uuid.uuid4().hex
+        # The inherited mutex may have been locked at fork
+        # time by a thread that does not exist here.
+        self._mutex = threading.RLock()
+        return True
 
     @property
     def guard_path(self) -> Path:
@@ -579,6 +609,7 @@ class SingleInstanceLock:
                              type(exc).__name__)
 
     def acquire(self, *, force_stale: bool = True) -> dict:
+        self._forget_inherited()
         with self._mutex:
             if self.held:
                 return dict(self.holder or {})
@@ -729,6 +760,7 @@ class SingleInstanceLock:
                     continue
                 self._fh = fh
                 self._guard_fh = guard_fh
+                self._owner_pid = os.getpid()
                 self.lost = False
                 self.holder = {
                     "pid": os.getpid(),
@@ -810,6 +842,8 @@ class SingleInstanceLock:
         False (with last_error/lost) when not held, replaced,
         or taken over -- never clobber another holder and
         never raise into the heartbeat loop."""
+        if self._forget_inherited():
+            return False  # parent's lock, not ours to beat
         with self._mutex:
             if not self.held or self.holder is None:
                 return False
@@ -853,6 +887,10 @@ class SingleInstanceLock:
         violation during clear/unlock is retried bounded,
         then recorded -- cleanup never raises, and the guard
         close still frees arbitration for promotion."""
+        if self._forget_inherited():
+            # Parent's lock: clearing/unlocking here would
+            # steal it. Not a clean release of ours either.
+            return False
         with self._mutex:
             if self._fh is None and self._guard_fh is None:
                 # Not held because the lock was LOST is not a
@@ -961,6 +999,7 @@ class SingleInstanceLock:
                     return False
                 self._guard_fh = None
             self.holder = None
+            self._owner_pid = None
             self.lost = False
             return ok
 
@@ -980,6 +1019,11 @@ class SingleInstanceLock:
         # holder. Either one missing or closed behind our
         # back means this instance no longer holds the
         # lock as a whole, whatever the survivor proves.
+        # An inherited hold (fork) is the parent's, not
+        # this process's (prod12-a).
+        if self._owner_pid is not None \
+                and self._owner_pid != os.getpid():
+            return False
         return self._fh is not None and not getattr(
             self._fh, "closed", False) and \
             self._guard_fh is not None and not getattr(

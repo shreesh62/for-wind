@@ -105,6 +105,180 @@ def _is_linked(path: Path) -> bool:
         return False
 
 
+# A metadata signature is not corrupt-file identity: merely
+# reading a file can move its ctime (relatime atime update on
+# btrfs/overlayfs, suite48), and chmod/utime/antivirus do the
+# same, so a signature captured before the open that proved
+# corruption routinely mismatches by quarantine time with the
+# corrupt bytes untouched. Treating that mismatch as "a peer
+# already recovered" left the corrupt DB in place, degraded
+# the store to a recovered sibling, and reported
+# quarantined=None. Identity for quarantine is therefore the
+# content: a digest of the judged-corrupt bytes (when the
+# header already proves corruption, so healthy DBs are never
+# hashed on the boot path) plus, under the lock, a fresh
+# corruption verdict on whatever stands at the path now.
+_DIGEST_CAP_BYTES = 256 * 1024 * 1024
+
+
+def _digest_file(path):
+    """(blake2b-128 digest, size) streamed, or (None, size)
+    when unreadable or past the cap."""
+    import hashlib
+    try:
+        size = Path(path).stat().st_size
+    except OSError:
+        return None, None
+    if size > _DIGEST_CAP_BYTES:
+        return None, size
+    hasher = hashlib.blake2b(digest_size=16)
+    try:
+        with Path(path).open("rb") as fh:
+            for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+                hasher.update(chunk)
+    except OSError:
+        return None, size
+    return hasher.digest(), size
+
+
+def _corrupt_identity(path):
+    """(digest, size) when the header alone proves the file
+    is not SQLite; (None, size-or-None) otherwise. Healthy
+    and integrity-only-corrupt DBs are not hashed here."""
+    path = Path(path)
+    try:
+        size = path.stat().st_size
+        if size == 0 or not path.is_file():
+            return None, size
+        with path.open("rb") as fh:
+            head = fh.read(16)
+    except OSError:
+        return None, None
+    if head == b"SQLite format 3\x00":
+        return None, size
+    return _digest_file(path)
+
+
+def _db_state(path) -> str:
+    """absent / empty / valid / corrupt_header /
+    corrupt_integrity / inconclusive, for whatever stands
+    at ``path`` right now. A peer's fresh store is empty or
+    valid (header + integrity), never corrupt_header; an
+    operational failure is inconclusive, never corrupt."""
+    path = Path(path)
+    try:
+        if not path.exists():
+            return "absent"
+        if not path.is_file():
+            return "inconclusive"
+        if path.stat().st_size == 0:
+            return "empty"
+        with path.open("rb") as fh:
+            head = fh.read(16)
+    except OSError:
+        return "inconclusive"
+    if head != b"SQLite format 3\x00":
+        return "corrupt_header"
+    try:
+        conn = sqlite3.connect(
+            "file:" + quote(str(path)) + "?mode=ro", uri=True)
+        try:
+            deadline = time.monotonic() + _INTEGRITY_DEADLINE_S
+            conn.set_progress_handler(
+                lambda: 1 if time.monotonic() > deadline
+                else 0, 1000)
+            row = conn.execute(
+                "PRAGMA integrity_check(1)").fetchone()
+        finally:
+            conn.close()
+    except sqlite3.DatabaseError as exc:
+        return "inconclusive" if _is_operational(exc) \
+            else "corrupt_integrity"
+    except (OSError, ValueError, sqlite3.Error):
+        return "inconclusive"
+    return "valid" if row and row[0] == "ok" \
+        else "corrupt_integrity"
+
+
+def _find_quarantine_evidence(path, expected_digest=None,
+                              expected_size=None, since=None):
+    """The peer's quarantine artifact for the corrupt bytes
+    we judged, or None. The race loser must report the
+    preserved copy, not quarantined=None over a store that
+    did lose its data. Exact digest match wins; otherwise
+    same size and renamed since we started looking (rename
+    moves ctime, the corrupt bytes' mtime does not). An old
+    unrelated artifact is never attributed."""
+    path = Path(path)
+    if expected_digest is None and expected_size is None:
+        return None
+    prefix = f"{path.stem}.corrupt-"
+    candidates = []
+    try:
+        entries = list(_scandir_capped(path.parent))
+    except OSError:
+        return None
+    for entry in entries:
+        name = entry.name
+        if not name.startswith(prefix) \
+                or not name.endswith(path.suffix) \
+                or name.endswith(
+                    ("-wal", "-shm", "-journal")):
+            continue
+        try:
+            if not entry.is_file(follow_symlinks=False):
+                continue
+            st = entry.stat(follow_symlinks=False)
+        except OSError:
+            continue
+        candidates.append((st.st_ctime, Path(entry.path),
+                           st.st_size))
+    if expected_digest is not None:
+        for _ctime, cand, size in candidates[:64]:
+            if expected_size is not None \
+                    and size != expected_size:
+                continue
+            digest, _size = _digest_file(cand)
+            if digest is not None \
+                    and digest == expected_digest:
+                return str(cand)
+    if expected_size is not None and since is not None:
+        fresh = [(ctime, cand) for ctime, cand, size
+                 in candidates
+                 if size == expected_size
+                 and ctime >= since - 2.0]
+        if fresh:
+            return str(max(fresh)[1])
+    return None
+
+
+class _QuarantineSignature(tuple):
+    """A file_signature tuple carrying the judged-corrupt
+    content identity, so quarantine_db_files keeps its
+    (path, expected_signature) call shape: peer-race
+    wrappers and other callers forwarding the signature
+    forward the identity with it. Equality with the plain
+    signature tuple is unchanged."""
+    def __new__(cls, sig, digest=None, size=None,
+                since=None):
+        self = super().__new__(cls, sig or ())
+        self.digest = digest
+        self.size = size
+        self.since = since
+        return self
+
+
+def _with_identity(sig, digest, size, since):
+    if sig is None:
+        # Absent at capture: no corrupt bytes were judged,
+        # so the failure is about the file init itself
+        # created; quarantine keeps its unconditional
+        # move for that shape.
+        return None
+    return _QuarantineSignature(
+        sig, digest=digest, size=size, since=since)
+
+
 def quarantine_if_corrupt(path) -> Optional[str]:
     path = Path(path)
     if _is_linked(path):
@@ -117,9 +291,49 @@ def quarantine_if_corrupt(path) -> Optional[str]:
             path.name)
         return "unmovable"
     if not path.is_file() or path.stat().st_size == 0:
-        return None
+        # Orphan sidecars (prod12-a): main absent/empty
+        # (crash, partial restore, torn copy) beside a
+        # non-empty -wal/-journal is not "no store" --
+        # opening a fresh DB there makes SQLite discard
+        # the sidecar, destroying the only recovery copy
+        # of committed rows. Quarantine the sidecars
+        # aside instead. A zero-byte -wal is the normal
+        # checkpointed state and stays clean; -shm holds
+        # no data. The recheck and move hold the
+        # interprocess lock so a cooperating peer creating
+        # its fresh store cannot interleave.
+        def _orphan_sidecar() -> bool:
+            for suffix in ("-wal", "-journal"):
+                side = Path(str(path) + suffix)
+                try:
+                    info = side.lstat()
+                except OSError:
+                    continue
+                import stat as _stat
+                if _stat.S_ISREG(info.st_mode) \
+                        and info.st_size > 0:
+                    return True
+            return False
+
+        if not _orphan_sidecar():
+            return None
+        from friday.atomic_io import interprocess_lock
+        try:
+            with interprocess_lock(path):
+                if (not path.is_file()
+                        or path.stat().st_size == 0) \
+                        and _orphan_sidecar():
+                    return quarantine_db_files(path)
+                return None  # peer's fresh store stands
+        except OSError as exc:
+            logger.warning(
+                "sqlite orphan-sidecar quarantine failed "
+                "(%s)", type(exc).__name__)
+            return "unmovable"
     from friday.atomic_io import file_signature
     sig = file_signature(path)
+    since = time.time()
+    digest, size = _corrupt_identity(path)
     bad = False
     try:
         with path.open("rb") as fh:
@@ -169,24 +383,38 @@ def quarantine_if_corrupt(path) -> Optional[str]:
         return None
     if not bad:
         return None
-    return quarantine_db_files(path, sig)
+    if digest is None:
+        # Integrity-proven corruption: digest the judged
+        # bytes now so a peer race can still be told apart
+        # from a metadata-only signature move.
+        digest, size = _digest_file(path)
+    return quarantine_db_files(
+        path, _with_identity(sig, digest, size, since))
 
 
-def quarantine_db_files(path, expected_signature=None) \
+def quarantine_db_files(path, expected_signature=None,
+                        expected_digest=None,
+                        expected_size=None, since=None) \
         -> Optional[str]:
     """Move a DB and its sidecars aside under a unique name.
 
     The caller must have closed every connection first: on
     Windows an open handle makes the rename fail, which is how
     a corrupt store used to crash its own recovery path.
-    Returns the quarantine path, "unmovable", or None when
-    ``expected_signature`` no longer matches: a peer
-    instance already quarantined the corrupt DB and may
-    have created a fresh store with new rows, and moving
-    that fresh DB aside erased them (prod11-a). None
-    means reload/open what stands there now. The check
-    and moves hold the interprocess lock so a cooperating
-    peer quarantine cannot interleave."""
+    Returns the quarantine path (byte-exact: a rename, never
+    a re-encode), "unmovable", or None when what stands
+    there now is a peer's fresh/absent store with no
+    quarantine artifact to report. A signature mismatch
+    alone proves neither: reading the corrupt file moves
+    its ctime on relatime filesystems (suite48), so under
+    the lock the current file is re-judged by content --
+    still corrupt (bad header, or the exact judged bytes)
+    moves aside; valid/empty/absent is the peer's recovery
+    and is never moved (prod11-a), but the peer's preserved
+    copy is returned as evidence when it can be identified
+    by digest, or by size and rename time. The check and
+    moves hold the interprocess lock so a cooperating peer
+    quarantine cannot interleave."""
     path = Path(path)
     if path.is_symlink() or (
             path.exists() and path.is_file()
@@ -200,13 +428,60 @@ def quarantine_db_files(path, expected_signature=None) \
         return "unmovable"
     from friday.atomic_io import (
         file_signature, interprocess_lock)
+    if isinstance(expected_signature, tuple):
+        if expected_digest is None:
+            expected_digest = getattr(
+                expected_signature, "digest", None)
+        if expected_size is None:
+            expected_size = getattr(
+                expected_signature, "size", None)
+        if since is None:
+            since = getattr(expected_signature, "since",
+                            None)
+        if expected_size is None and \
+                len(expected_signature) > 2:
+            expected_size = expected_signature[2]
+        if expected_digest is None and \
+                len(expected_signature) > 5:
+            expected_digest = expected_signature[5]
+        if since is None and len(expected_signature) > 4 \
+                and isinstance(expected_signature[4], int):
+            # POSIX ctime of the judged file: the peer's
+            # rename cannot predate it. (The Windows
+            # ChangeTime is FILETIME-based and lands far
+            # outside the unix range, so it is ignored.)
+            candidate_since = expected_signature[4] / 1e9
+            if 0 < candidate_since < 4102444800:
+                since = candidate_since
     try:
         with interprocess_lock(path):
             if expected_signature is not None and \
                     file_signature(path) \
                     != expected_signature:
-                return None
-            return _quarantine_db_files_locked(path)
+                state = _db_state(path)
+                if state == "corrupt_header":
+                    pass  # same corrupt store, metadata moved
+                elif state == "corrupt_integrity" and \
+                        expected_digest is not None and \
+                        _digest_file(path)[0] \
+                        == expected_digest:
+                    pass  # exact judged bytes still stand
+                elif state in ("valid", "empty", "absent"):
+                    return _find_quarantine_evidence(
+                        path, expected_digest,
+                        expected_size, since)
+                else:
+                    # Inconclusive, or integrity-corrupt
+                    # bytes we did not judge (a peer may be
+                    # mid-write): never move it; the caller
+                    # retries the open and re-judges.
+                    return None
+            moved = _quarantine_db_files_locked(path)
+            if moved is None:
+                return _find_quarantine_evidence(
+                    path, expected_digest, expected_size,
+                    since)
+            return moved
     except OSError as exc:
         logger.warning("sqlite quarantine lock failed (%s)",
                        type(exc).__name__)
@@ -492,9 +767,21 @@ def open_resilient(path, init):
     else:
         candidates = [path]
     from friday.atomic_io import file_signature
+    linked = quarantined == "unmovable"
     open_sig = file_signature(path)
+    open_since = time.time()
+    open_digest, open_size = (None, None) if linked \
+        else _corrupt_identity(path)
     lock_deadline = time.monotonic() + 30.0
-    first_failure = True
+    # Bounded quarantine cycles, not one-shot: a signature
+    # mismatch / inconclusive verdict on the first failure
+    # used to spend the only quarantine attempt, so the
+    # retry failed on the same corrupt file and degraded
+    # to a recovered sibling with quarantined=None
+    # (suite48). Each cycle re-judges what stands there;
+    # a peer's fresh store simply opens on the retry.
+    quarantine_cycles = 0
+    degraded = False
     fallbacks = 0
     for candidate in candidates:
         conn = None
@@ -534,14 +821,57 @@ def open_resilient(path, init):
                     logger.warning(
                         "sqlite close before quarantine failed "
                         "(%s)", type(close_exc).__name__)
-            if first_failure and _is_locked(exc) \
+            if not degraded and _is_locked(exc) \
                     and time.monotonic() < lock_deadline:
                 # Another opener is mid-init on the same fresh
                 # file: wait and retry the real path instead of
                 # degrading a healthy store to "unmovable".
                 time.sleep(0.05)
                 candidates.append(candidate)
-            elif first_failure and _is_operational(exc):
+            elif not degraded and candidate == path \
+                    and not linked \
+                    and not _is_operational(exc) \
+                    and quarantine_cycles < 3:
+                quarantine_cycles += 1
+                if open_size is None and isinstance(
+                        open_sig, tuple) \
+                        and len(open_sig) > 2:
+                    open_size = open_sig[2]
+                if open_digest is None:
+                    # Integrity-proven corruption: digest
+                    # the judged bytes, but only while the
+                    # size still matches the file we
+                    # opened -- a changed size is a peer
+                    # swap, and digesting its fresh store
+                    # would misidentify the evidence.
+                    try:
+                        current_size = path.stat().st_size
+                    except OSError:
+                        current_size = None
+                    if current_size is not None and \
+                            current_size == open_size:
+                        open_digest, _size = \
+                            _digest_file(path)
+                moved = quarantine_db_files(
+                    path, _with_identity(
+                        open_sig, open_digest, open_size,
+                        open_since))
+                if moved is not None:
+                    # Our move, or the peer's preserved
+                    # copy: either way the corrupt bytes
+                    # are accounted for, never None over
+                    # a quarantined store.
+                    quarantined = moved
+                # Retry at the same path: fresh after our
+                # move, the peer's store after theirs, or
+                # a re-judgement of the same corrupt file
+                # after an inconclusive verdict.
+                open_sig = file_signature(path)
+                open_since = time.time()
+                open_digest, open_size = \
+                    _corrupt_identity(path)
+                candidates.append(path)
+            elif not degraded and _is_operational(exc):
                 # Locked/read-only/full disk: the store may be
                 # perfectly healthy. Preserve it untouched and
                 # degrade to a recovered sibling / memory with
@@ -549,28 +879,20 @@ def open_resilient(path, init):
                 logger.warning(
                     "sqlite open operational failure (%s); "
                     "original store preserved", type(exc).__name__)
-                quarantined = "unmovable"
-                first_failure = False
+                if not quarantined:
+                    quarantined = "unmovable"
+                degraded = True
                 candidates.append(path.with_name(
                     f"{path.stem}.recovered-"
                     f"{uuid.uuid4().hex[:8]}.db"))
-            elif first_failure and candidate == path:
-                moved = quarantine_db_files(path, open_sig)
-                if moved is None:
-                    # Peer already quarantined the corrupt
-                    # DB; what stands there now is its fresh
-                    # store. Open it, never move it aside.
-                    quarantined = None
-                    open_sig = file_signature(path)
-                else:
-                    quarantined = moved
-                first_failure = False
-                candidates.append(path)
-            elif first_failure:
-                # Recovered sibling (linked original): a
-                # corrupt sibling never retries the linked
-                # original path.
-                first_failure = False
+            elif not degraded:
+                # Recovered sibling (linked original), or
+                # quarantine cycles exhausted with the
+                # corrupt file still standing: degrade
+                # honestly, never quarantined=None.
+                if not quarantined:
+                    quarantined = "unmovable"
+                degraded = True
                 candidates.append(path.with_name(
                     f"{path.stem}.recovered-"
                     f"{uuid.uuid4().hex[:8]}.db"))

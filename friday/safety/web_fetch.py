@@ -173,7 +173,18 @@ _SENSITIVE_HEADER_TOKENS = frozenset({
     # like tenant/user id; request/correlation/trace ids
     # stay (they name the request, not the principal).
     "org", "workspace", "team", "member",
-    "installation", "instance"})
+    "installation", "instance",
+    # prod12-d: actor/principal/subject/identity and
+    # role/permission/scope/group/company/project/
+    # application/shop identity headers, plus the
+    # origin/host spellings a cross-origin hop must not
+    # inherit, ride exactly like org/workspace above;
+    # request/correlation/trace ids stay.
+    "actor", "principal", "subject", "identity",
+    "role", "roles", "permission", "permissions",
+    "scope", "scopes", "group", "company", "project",
+    "application", "app", "shop", "origin", "host",
+    "behalf"})
 
 
 def _is_sensitive_header(name: str) -> bool:
@@ -198,7 +209,10 @@ def _is_sensitive_header(name: str) -> bool:
             "distinctid", "anonymousid", "forwardedfor",
             "realip", "sessionkey", "secretkey",
             "masterkey", "subscriptionkey", "signingkey",
-            "encryptionkey"))
+            "encryptionkey", "projectid", "companyid",
+            "groupid", "appid", "applicationid",
+            "actorid", "principalid", "subjectid",
+            "identityid", "shopid", "storeid"))
 
 
 class FetchError(RuntimeError):

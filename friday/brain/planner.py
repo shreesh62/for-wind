@@ -272,6 +272,13 @@ _PRONOUN_TARGETS = frozenset((
     "ha", "he", "ti", "to", "te", "ye", "wo",
     # prod11-b: yah/tyanna/hyala/yala same ring.
     "yah", "tyanna", "hyala", "hila", "yala", "tila",
+    # prod12-b: yehi/yahi/usi/inko/unko/isse/usse and
+    # locative-demonstrative wala forms same ring; which
+    # surface they point at lives on the screen.
+    "yehi", "yahi", "wahi", "usi", "isi", "inko", "unko",
+    "isse", "usse", "yanna", "hyanna", "tyaanna",
+    "yehi wala", "usi ko", "tyala wala", "hila wala",
+    "idhar wala", "udhar wala", "ithe wala", "tithe wala",
     "हा", "हे", "ती", "तो", "ते", "यह", "वह"))
 # Instruction words that must never be typed/searched as
 # content: a correction ("no wait"), a trailing "instead",
@@ -361,7 +368,22 @@ _POLLUTED_TEXT_RE = re.compile(
     r"bas\s+karo|cancel\s+karo|radd\s+(?:kara|karo)|"
     r"ek\s+minit|mat|nakos|"
     r"माफ\s+करा|राहू\s+द्या|बस\s+करा|छोडो|छोड़ो|"
-    r"रहने\s+दे|मत|नका)\s+"
+    r"रहने\s+दे|मत|नका|"
+    # prod12-b: hold-up/wait-up/one-sec/thodi-der/
+    # wrong-one/delete-that/take-that-back/just-a-moment
+    # and Devanagari kin typed the superseded reading
+    # beside the marker. Marker must precede a repeated
+    # imperative; trailing dictation stays.
+    r"hold\s+up|wait\s+up|one\s+sec|thodi\s+der|"
+    r"thambaa|wrong\s+one|delete\s+that|erase\s+that|"
+    r"take\s+that\s+back|retract\s+that|mage\s+ghyaa|"
+    r"sodun\s+dyaa|visrun\s+ja|jaane\s+de|rehne\s+de|"
+    r"chhod\s+de|bas\s+kar|just\s+a\s+moment|"
+    r"correction\s+please|"
+    r"माफ\s+कर|थांबा\s+ना|एक\s+मिनिट|सोडून\s+दे|"
+    r"विसरून\s+जा|मागे\s+घ्या|अरे\s+नाही|रुको\s+जरा|"
+    r"जाने\s+दो|छोड़\s+दो|बस\s+कर|वापस\s+लो|"
+    r"गलती\s+हो\s+गई)\s+"
     r"(?:type|open|click|search|write|kholo|ughad)\b|"
     # Alternative imperatives (prod9-b): "open chrome or
     # search cats" decomposed into both branches and acted
@@ -712,9 +734,17 @@ _IDENTITY_CONTENT_RE = re.compile(
     # "type उसका जवाब / त्याचा संदेश" typed the reference.
     r"hamari|hamare|aapka|aapki|aapke|tumhara|tumhari|"
     r"tumhare|tumcha|tumchi|tumche|tyancha|tyanchi|"
-    r"tyanche|tichya|tyachya|majhya|उसका|उसकी|उसके|"
+    r"tyanche|tichya|tyachya|majhya|"
+    # prod12-b: amchya/tyanchya/aapla/inka/saglyancha
+    # and Devanagari आमचा/त्यांचा/आपका referent content
+    # typed literally.
+    r"amchya|tyanchya|aaplya|tumchya|aapla|aapli|aaple|"
+    r"apka|apki|apke|inka|inki|inke|saglyancha|"
+    r"saglyanchi|sarvanchi|उसका|उसकी|उसके|"
     r"उनका|उनकी|अपना|अपनी|हमारा|हमारी|मेरा|मेरी|"
-    r"त्याचा|तिचा|त्यांची|माझा|माझी|तुमचा|तुमची|the)"
+    r"त्याचा|तिचा|त्यांची|माझा|माझी|तुमचा|तुमची|"
+    r"आमचा|आमची|आमचे|त्यांचा|त्यांचे|आपका|आपकी|आपके|"
+    r"तिची|तिचे|माझे|माझ्या|the)"
     r"\s+(?:name|naam|nav|address|"
     r"pata|email|phone(?:\s+number)?|number|password|"
     r"जवाब|संदेश|मैसेज|ईमेल|नंबर|पता|नाम|नाव|उत्तर|"
@@ -1136,7 +1166,13 @@ def _polluted_step_reason(goal: str, steps,
                 # generic surfaces opened as apps.
                 r"hamare|aapki|aapke|tumhari|tumhare|"
                 r"tumcha|tumchi|tumche|tyancha|tyanchi|"
-                r"tyanche|tichya|tyachya|majhya)\s+"
+                # prod12-b: amchya/tyanchya/aaplya/
+                # tumchya/apki/inki/aapli generic
+                # surfaces opened as apps.
+                r"tyanche|tichya|tyachya|majhya|amchya|"
+                r"tyanchya|aaplya|tumchya|apka|apki|apke|"
+                r"inka|inki|inke|aapla|aapli|aaple|"
+                r"sarvanchi|saglyanchi|saglyancha)\s+"
                 + re.escape(target) + r"\b",
                 goal_text):
             # Possessive generic surface (prod8-b): "open
@@ -1174,7 +1210,10 @@ def _polluted_step_reason(goal: str, steps,
                     r"hamari|hamare|aapka|aapki|aapke|"
                     r"tumhara|tumhari|tumhare|tumcha|tumchi|"
                     r"tumche|tyancha|tyanchi|tyanche|tichya|"
-                    r"tyachya|majhya)\s+"
+                    r"tyachya|majhya|amchya|tyanchya|aaplya|"
+                    r"tumchya|apka|apki|apke|inka|inki|inke|"
+                    r"aapla|aapli|aaple|sarvanchi|"
+                    r"saglyanchi|saglyancha)\s+"
                     r"(?:file|folder|document|page|app|"
                     r"application|website|photo|video|"
                     r"account)",
@@ -1204,7 +1243,25 @@ def _polluted_step_reason(goal: str, steps,
                     "apni", "apne", "hamara", "hamari",
                     "hamare", "aapke", "tumhare", "tumche",
                     "tyancha", "tyanchi", "tyanche",
-                    "tichya", "tyachya", "majhya")
+                    "tichya", "tyachya", "majhya",
+                    # prod12-b bare possessives.
+                    "amchya", "tyanchya", "aaplya",
+                    "tumchya", "apka", "apki", "apke",
+                    "inka", "inki", "inke", "aapla",
+                    "aapli", "aaple", "sarvanchi",
+                    "saglyanchi", "saglyancha")
+                # Demonstrative wala/generic target
+                # (prod12-b): "open yehi wala file" /
+                # "open idhar wala" names no identity; a
+                # named surface after it keeps its name.
+                or re.fullmatch(
+                    r"(?:yehi|yahi|wahi|wohi|usi|isi|tyala|"
+                    r"hila|idhar|udhar|ithe|tithe|ha|to|"
+                    r"ye|wo)\s+"
+                    r"(?:wala|wali|wale|ko|file|folder|"
+                    r"document|page|app|application|"
+                    r"website|photo|video|account)",
+                    target)
                 # Alternative open target (prod9-b): "open
                 # chrome or/ya/kinva firefox" opened an app
                 # literally named that; which one is the
@@ -1864,6 +1921,18 @@ class GoalPlanner:
             lines.append(f"- {role}: {name}{state}".strip())
         if getattr(observation, "truncated", False) is True:
             lines.append("(element list truncated)")
+        if getattr(observation, "source", "") == "read-evidence":
+            # Post-read replan (prod12-c): the executor hands
+            # over exactly what its verified read step saw, so
+            # the findings body can be grounded in it. This
+            # is the one summary that carries page text --
+            # bounded, redacted, and only for the synthetic
+            # read-evidence observation the executor builds
+            # after a successful read, never a raw screen.
+            findings = _clean(
+                getattr(observation, "text", ""), 2500)
+            if findings:
+                lines.append("read findings: " + findings)
         return "\n".join(lines)[:3000]
 
     async def _replan(self, goal: str, observation, *,
@@ -1895,9 +1964,34 @@ class GoalPlanner:
                 r"your identity|authenticator)\b", summary):
             return []
         privacy = classify_privacy(goal)
+        _read_evidence = getattr(
+            observation, "source", "") == "read-evidence"
         if privacy is PrivacyClass.PUBLIC and summary.strip():
-            privacy = PrivacyClass.PERSONAL
+            # Screen context is personal by construction --
+            # except verified read findings for a public
+            # research goal, which are the public content
+            # the goal ordered saved. They stay public only
+            # when the personal/secret scan over the exact
+            # summary being sent is clean; any hit upgrades
+            # to personal like every other screen summary.
+            _clean_public = False
+            if _read_evidence and isinstance(summary, str):
+                from friday.conversation.answers import (
+                    contains_personal_content)
+                _clean_public = not contains_personal_content(
+                    summary)
+            if not _clean_public:
+                privacy = PrivacyClass.PERSONAL
         prompt = self._user_prompt(goal, summary, "")
+        if _read_evidence:
+            prompt += (
+                "\nThe read step already ran; its findings are "
+                "in the observation above. Return only the "
+                "remaining step(s): write the findings, "
+                "grounded in that read evidence, to the exact "
+                "file the goal names. Do not repeat the "
+                "search or invent findings the read did not "
+                "show.")
         try:
             response = await self.privacy_router.complete(
                 prompt, privacy=privacy,
@@ -2815,6 +2909,7 @@ class GoalPlanner:
         # words are the honest query. Non-roman goals are
         # exempt: a translated English query legitimately
         # shares no words with a Devanagari goal.
+        _mistranslated_goal_words = set()
         if steps and goal_text.isascii() and re.search(
                 r"\b(?:kholo|ughad|shodha|khojo|karo|kara|"
                 r"ani|madhe|jatan|pavsalyat|upay)\b",
@@ -2844,6 +2939,7 @@ class GoalPlanner:
                         and len(_query_words
                                 & _goal_word_set) <= 1:
                     s.text = " ".join(_goal_words[:8])
+                    _mistranslated_goal_words = _goal_word_set
         quoted = {
             a or b for a, b in re.findall(
                 r'"([^"\n]{1,500})"|\'([^\'\n]{1,500})\'',
@@ -2873,6 +2969,27 @@ class GoalPlanner:
             if not stripped and "empty" in goal_text:
                 continue
             if stripped and len(stripped) <= 40:
+                # Mistranslated-topic label (live prod12-c:
+                # query fixed to the goal's words but the
+                # short write label still said "AC comparison
+                # summary" for a keep-home-cool goal, so the
+                # saved file would carry the wrong topic).
+                # A label sharing no content word with the
+                # goal after a mistranslation replacement is
+                # the same wrong topic; the filename label
+                # is the honest placeholder.
+                if _mistranslated_goal_words and not (
+                        set(re.findall(
+                            r"[a-z]{4,}", stripped.lower()))
+                        & _mistranslated_goal_words):
+                    _stem = str(getattr(
+                        step, "target", "") or "") \
+                        .rsplit("/", 1)[-1].rsplit("\\", 1)[-1]
+                    _stem = _stem.rsplit(".", 1)[0] \
+                        if "." in _stem else _stem
+                    step.text = (" ".join(re.split(
+                        r"[-_\s]+", _stem.strip())).strip()
+                        or "summary")[:40]
                 continue
             if stripped and _context_words:
                 # Post-read replan semantics: a findings body
@@ -2940,6 +3057,31 @@ class GoalPlanner:
                     if _depth == 0:
                         _end = _i + 1
                         break
+        if _start >= 0 and _end < 0:
+            # Stray quote before the closing brace (live
+            # prod12-c, 2 of 5 plans: '...}]"}' -- the quote
+            # opens a string that swallows the final brace,
+            # so the balanced scan never closes and a correct
+            # plan was rejected whole). One-character repair:
+            # deleting a quote that sits immediately before a
+            # closing brace at the very end (only punctuation
+            # junk after it) and re-parsing strict JSON is
+            # proof, not fuzz; anything else stays rejected.
+            for _m in list(re.finditer(r'"\s*\}', text))[-3:]:
+                _tail = text[_m.end():]
+                if not re.fullmatch(r"[\s\"'\]}.,;:]*", _tail):
+                    continue
+                _cand = text[:_m.start()] + text[_m.start() + 1:]
+                _cand_end = _m.end() - 1
+                try:
+                    _data = json.loads(_cand[_start:_cand_end])
+                except ValueError:
+                    continue
+                if isinstance(_data, dict) and isinstance(
+                        _data.get("steps"), list):
+                    text = _cand
+                    _end = _cand_end
+                    break
         if _start < 0 or _end < 0:
             return [], ""
         from types import SimpleNamespace

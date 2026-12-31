@@ -19,8 +19,17 @@ import re
 from typing import Any, List, Optional, Tuple
 from friday.exc_note import exc_note
 
+# Scheme/host shapes are length-bounded and anchored off
+# scheme/host characters: an unbounded "[a-z0-9+.-]*" scheme
+# or label retried at every offset inside one long word
+# backtracks quadratically (50k-char page text took ~47s
+# per strip, suite48 browservision34 perception timeout).
+# Real schemes/host labels are far below these caps, and a
+# match may still start mid-host after a dot, so query
+# stripping still lands on deep-subdomain shapes.
 _URL_QUERY_RE = re.compile(
-    r"((?:[a-z][a-z0-9+.-]*:)?//[^\s?#'\"]+)[?#][^\s'\"]*",
+    r"((?<![a-z0-9+.-])(?:[a-z][a-z0-9+.-]{0,63}:)?"
+    r"//[^\s?#'\"]+)[?#][^\s'\"]*",
     re.IGNORECASE)
 
 
@@ -39,7 +48,8 @@ _HOME_RE = re.compile(
 # Greedy to the LAST @ before the path: a password may itself
 # contain @, and stopping at the first one leaked its tail.
 _USERINFO_RE = re.compile(
-    r"((?:[a-z][a-z0-9+.-]*:)?//)[^\s/?#]+@", re.IGNORECASE)
+    r"((?<![a-z0-9+.-])(?:[a-z][a-z0-9+.-]{0,63}:)?//)"
+    r"[^\s/?#]+@", re.IGNORECASE)
 # Percent-encoded URL shape (https%3A%2F%2Fuser%3Apass%40host%3Ftoken%3Dx):
 # the plain patterns above never see the separators, so the
 # credential rode through verbatim.
@@ -60,9 +70,11 @@ _ENCODED_PATH_PARAM_RE = re.compile(
     r"%3b[a-z0-9_%-]*(?:session|sid|token|auth|secret|password"
     r"|credential|csrf|jwt)[a-z0-9_%-]*%3d[^\s]*", re.IGNORECASE)
 _BACKSLASH_USERINFO_RE = re.compile(
-    r"((?:[a-z][a-z0-9+.-]*:)?\\\\)[^\s/?#]+@", re.IGNORECASE)
+    r"((?<![a-z0-9+.-])(?:[a-z][a-z0-9+.-]{0,63}:)?\\\\)"
+    r"[^\s/?#]+@", re.IGNORECASE)
 _SCHEMELESS_QUERY_RE = re.compile(
-    r"((?:[a-z0-9-]+\.)+[a-z]{2,}(?:/[^\s?#'\"]*)?)[?#][^\s'\"]*",
+    r"((?<![a-z0-9-])(?:[a-z0-9-]{1,63}\.){1,16}"
+    r"[a-z]{2,63}(?:/[^\s?#'\"]*)?)[?#][^\s'\"]*",
     re.IGNORECASE)
 # data: URLs carry their payload inline; a token/reset/verify
 # path segment carries the credential as the NEXT segment;
@@ -81,21 +93,50 @@ _DOUBLE_ENCODED_USERINFO_RE = re.compile(
 
 
 def _strip_url_secrets(raw: str) -> str:
-    for pattern, repl in (
-            (_DATA_URL_RE, "data:[redacted]"),
-            (_USERINFO_RE, r"\1[redacted]@"),
-            (_BACKSLASH_USERINFO_RE, r"\1[redacted]@"),
-            (_ENCODED_USERINFO_RE, r"\1[redacted]%40"),
-            (_DOUBLE_ENCODED_USERINFO_RE, r"\1[redacted]%2540"),
-            (_PATH_PARAM_RE, ";[redacted]"),
-            (_ENCODED_PATH_PARAM_RE, "%3b[redacted]"),
-            (_TOKEN_PATH_RE, r"\1[redacted]\2[redacted]"),
-            (_URL_QUERY_RE, r"\1?[redacted]"),
-            (_SCHEMELESS_QUERY_RE, r"\1?[redacted]"),
-            (_ENCODED_QUERY_RE, r"\1[redacted]"),
-            (_DOUBLE_ENCODED_QUERY_RE, r"\1[redacted]"),
-            (_HOME_RE, "~")):
-        raw = pattern.sub(repl, raw)
+    # Each pattern is gated on a literal it cannot match
+    # without: page text is routinely tens of thousands of
+    # chars with no URL shape at all, and scanning it with
+    # every credential pattern is the latency trap above.
+    # Gates are necessary conditions only, never sufficient,
+    # so stripping semantics are unchanged. The gate text
+    # is recomputed after a substitution only when the
+    # substitution could have created a later trigger
+    # (redaction markers introduce no URL punctuation
+    # beyond what the matched text already carried, except
+    # "[redacted]@" keeping its @), so one lower() up front
+    # plus the surviving punctuation is enough: every gate
+    # below tests punctuation/encodings that substitutions
+    # preserve or that were present in the original.
+    low = raw.lower()
+    for pattern, repl, gate in (
+            (_DATA_URL_RE, "data:[redacted]",
+             "data:" in low),
+            (_USERINFO_RE, r"\1[redacted]@",
+             "//" in low and "@" in low),
+            (_BACKSLASH_USERINFO_RE, r"\1[redacted]@",
+             "\\\\" in low and "@" in low),
+            (_ENCODED_USERINFO_RE, r"\1[redacted]%40",
+             "%2f%2f" in low and "%40" in low),
+            (_DOUBLE_ENCODED_USERINFO_RE, r"\1[redacted]%2540",
+             "%252f%252f" in low and "%2540" in low),
+            (_PATH_PARAM_RE, ";[redacted]",
+             ";" in low and "=" in low),
+            (_ENCODED_PATH_PARAM_RE, "%3b[redacted]",
+             "%3b" in low and "%3d" in low),
+            (_TOKEN_PATH_RE, r"\1[redacted]\2[redacted]",
+             "/" in low),
+            (_URL_QUERY_RE, r"\1?[redacted]",
+             "//" in low and ("?" in low or "#" in low)),
+            (_SCHEMELESS_QUERY_RE, r"\1?[redacted]",
+             "." in low and ("?" in low or "#" in low)),
+            (_ENCODED_QUERY_RE, r"\1[redacted]",
+             "%3f" in low or "%23" in low),
+            (_DOUBLE_ENCODED_QUERY_RE, r"\1[redacted]",
+             "%253f" in low or "%2523" in low),
+            (_HOME_RE, "~",
+             "users" in low or "/home/" in low)):
+        if gate:
+            raw = pattern.sub(repl, raw)
     return raw
 
 
