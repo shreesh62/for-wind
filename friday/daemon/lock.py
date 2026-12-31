@@ -322,6 +322,14 @@ class SingleInstanceLock:
         # and the token is re-minted, so the child
         # arbitrates as the second instance it is.
         self._owner_pid: Optional[int] = None
+        # Context-manager nesting (prod13-a): `with lock:`
+        # inside `with lock:` on the same object released
+        # on the inner exit, letting a second instance in
+        # while the outer context still held it. Depth
+        # counts contexts; only the outermost exit
+        # releases, and only when that context acquired.
+        self._ctx_depth = 0
+        self._ctx_owned = False
 
     def _forget_inherited(self) -> bool:
         """True when this object was acquired by another
@@ -336,6 +344,8 @@ class SingleInstanceLock:
         self._guard_fh = None
         self.holder = None
         self.lost = False
+        self._ctx_depth = 0
+        self._ctx_owned = False
         self.token = uuid.uuid4().hex
         # The inherited mutex may have been locked at fork
         # time by a thread that does not exist here.
@@ -891,6 +901,11 @@ class SingleInstanceLock:
             # Parent's lock: clearing/unlocking here would
             # steal it. Not a clean release of ours either.
             return False
+        # A direct release ends any context hold too: a
+        # later context exit must not release a successor
+        # hold acquired in between.
+        self._ctx_depth = 0
+        self._ctx_owned = False
         with self._mutex:
             if self._fh is None and self._guard_fh is None:
                 # Not held because the lock was LOST is not a
@@ -1004,10 +1019,29 @@ class SingleInstanceLock:
             return ok
 
     def __enter__(self):
+        self._forget_inherited()
+        if self._ctx_depth > 0:
+            self._ctx_depth += 1
+            return self
+        was_held = self.held
         self.acquire()
+        self._ctx_depth = 1
+        self._ctx_owned = not was_held
         return self
 
     def __exit__(self, *exc):
+        if self._ctx_depth > 1:
+            self._ctx_depth -= 1
+            return False
+        if self._ctx_depth == 1:
+            owned = self._ctx_owned
+            self._ctx_depth = 0
+            self._ctx_owned = False
+            if owned:
+                self.release()
+            return False
+        # Bare exit without a context (legacy manual
+        # pairing): release as before.
         self.release()
         return False
 

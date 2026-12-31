@@ -2082,6 +2082,17 @@ _NEG_BRIDGE = {"to", "be", "been", "yet", "still", "fully",
                # "unable to claim reward" false-oked.
                "claim", "clear", "cancel", "activate",
                "donate", "tip", "redeem",
+               # prod13-b: "couldn't freeze card" /
+               # "unable to apply coupon" / "unable to
+               # enable autopay" false-oked.
+               "freeze", "apply", "enable", "disable",
+               "change", "link", "unlink", "deploy",
+               "merge", "reschedule", "modify", "mute",
+               "restrict", "unfriend", "split", "bet",
+               "spin", "enter",
+               # suite49: keep/close/discard are the same
+               # dialog-answer verb class as delete/remove.
+               "keep", "close", "discard",
                "successfully", "able", "is", "was", "are",
                "were", "the", "a", "an",
                # Empty-result nouns (prod2-b): "no results
@@ -2095,6 +2106,73 @@ _NEG_POSTPOSED = {"nahi", "nahin", "nako", "नाही", "नहीं",
                   # "पैसे पाठवले नाहीत" is not sent.
                   "नाहीत", "nahit"}
 _NEG_PREFIXES = ("un", "dis", "in", "im", "non", "anti", "de")
+# Bridge words that are not action verbs: auxiliaries,
+# function words and the empty-result nouns.  Everything
+# else in _NEG_BRIDGE is an action verb a negation may
+# scope over ("couldn't send message").
+_NEG_BRIDGE_FN = {"to", "be", "been", "yet", "still",
+                  "fully", "successfully", "able", "is",
+                  "was", "are", "were", "the", "a", "an",
+                  "results", "result", "items", "matches"}
+_NEG_BRIDGE_VERBS = _NEG_BRIDGE - _NEG_BRIDGE_FN
+# Irregular past participles naming an end state, mapped
+# to their base verb so a same-lemma negation still binds
+# ("couldn't keep" + expect "kept" is not kept).
+_IRREGULAR_PARTICIPLES = {
+    "kept": "keep", "sent": "send", "done": "do",
+    "paid": "pay", "gone": "go", "lost": "lose",
+    "made": "make", "built": "build", "left": "leave",
+    "held": "hold", "shown": "show", "cast": "cast",
+    "read": "read", "seen": "see", "chosen": "choose",
+    "taken": "take", "written": "write", "given": "give",
+    "hidden": "hide", "forgotten": "forget",
+    "broken": "break", "spoken": "speak",
+    "drawn": "draw", "grown": "grow", "known": "know",
+    "thrown": "throw", "worn": "wear", "torn": "tear"}
+
+
+def _verb_stem(word: str) -> str:
+    w = _IRREGULAR_PARTICIPLES.get(word, word)
+    if w.endswith("ied") and len(w) > 4:
+        w = w[:-3] + "y"
+    elif w.endswith(("ed", "en")) and len(w) > 4:
+        w = w[:-2]
+    elif w.endswith("d") and len(w) > 3:
+        w = w[:-1]
+    w = w.rstrip("e")
+    if len(w) > 2 and w[-1] == w[-2] \
+            and w[-1] not in "aeiou":
+        w = w[:-1]
+    return w
+
+
+def _is_state_participle(word: str) -> bool:
+    return word in _IRREGULAR_PARTICIPLES or (
+        len(word) >= 5 and word.endswith(("ed", "en")))
+
+
+def _bridge_binds(between, exp_first: str, extra=()) -> bool:
+    """May a negation/pending marker bind the expect across
+    the words between them?  Only over bridge words, and
+    the shape must be one verb phrase: two action verbs in
+    a row are a control-label list, not a phrase ("Save
+    Don't Save Cancel closed" -- the labels do not negate
+    the closed end state), and a verb followed by a
+    different verb's state participle is a label plus a
+    status ("Don't Save closed"), not the negated object
+    ("couldn't send message" still binds, as does the
+    same lemma: "couldn't save" + "saved")."""
+    if not all(w in _NEG_BRIDGE or w in extra
+               for w in between):
+        return False
+    verbs = [w for w in between if w in _NEG_BRIDGE_VERBS]
+    if len(verbs) > 1:
+        return False
+    first = "".join(c for c in exp_first if c.isalpha())
+    if verbs and _is_state_participle(first) and \
+            _verb_stem(verbs[0]) != _verb_stem(first):
+        return False
+    return True
 
 
 def _expect_scan(haystack: str, expect: str):
@@ -2152,9 +2230,9 @@ def _expect_scan(haystack: str, expect: str):
         _negated = False
         for back in range(1, min(4, len(words)) + 1):
             if words[-back] in _NEG_WORDS | {"0", "zero"} \
-                    and all(
-                    w in _NEG_BRIDGE
-                    for w in words[len(words) - back + 1:]):
+                    and _bridge_binds(
+                        words[len(words) - back + 1:],
+                        exp.split()[0]):
                 _negated = True
                 break
         if not _negated and words and (
@@ -2184,13 +2262,12 @@ def _expect_scan(haystack: str, expect: str):
                         "pending", "processing", "queued",
                         "will", "shall", "about", "yet") \
                         and words[-back] not in _exp_tokens \
-                        and all(
+                        and _bridge_binds(
                             # "queued for upload" (prod5-b):
                             # the pending marker bridges the
                             # function word for, like to/be.
-                            w in _NEG_BRIDGE | {"for"}
-                            for w in words[
-                                len(words) - back + 1:]):
+                            words[len(words) - back + 1:],
+                            exp.split()[0], extra={"for"}):
                     _negated = True
                     break
         if not _negated and words and words[0] in (
@@ -2329,7 +2406,19 @@ def _expect_scan(haystack: str, expect: str):
                                 "cleared", "cancelled",
                                 "canceled", "activated",
                                 "renewed", "deleted",
-                                "redeemed", "donated") \
+                                "redeemed", "donated",
+                                # prod13-b: coupon/card/
+                                # member/autopay/profile
+                                # not-completed false-oked.
+                                "applied", "frozen",
+                                "removed", "enabled",
+                                "disabled", "updated",
+                                "changed", "linked",
+                                "unlinked", "revoked",
+                                "muted", "restricted",
+                                "deployed", "merged",
+                                "rescheduled", "modified",
+                                "unfriended", "split") \
                             and "not" not in _exp_tokens:
                         # Negated completion after the noun
                         # (prod5-b): "payment not completed"
@@ -2433,6 +2522,19 @@ def _expect_scan(haystack: str, expect: str):
                         "पडताळणी", "साफ", "रद्द",
                         "jodle", "jodla", "jodli",
                         "milale", "verify", "cancel",
+                        # prod13-b: applied/returned/
+                        # changed/removed participles
+                        # ("कूपन लागले नाही", "पैसे परत
+                        # मिळाले नाही", "coupon lagla
+                        # nahi", "card freeze zala nahi",
+                        # "member kadhla nahi").
+                        "लागले", "लागला", "लागली",
+                        "परत", "मिळाले", "बदलला",
+                        "बदलली", "बदलले", "काढला",
+                        "काढली", "काढले",
+                        "lagla", "lagli", "lagle",
+                        "freeze", "badla", "kadhla",
+                        "kadhli", "parat",
                         "गेला", "गेली",
                         "गेले", "दिला", "दिली", "दिले",
                         "केला", "केली", "केले", "ठेवला",

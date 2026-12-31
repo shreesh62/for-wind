@@ -2227,7 +2227,18 @@ _CLI_GATE = ("mysql", "mariadb", "htpasswd", "useradd",
              "environ[", "-psk", "-auth", "-key",
              "--authorization",
              "--user", "--proxy-user", "--secret-string",
-             "-u ")
+             "-u",
+             # prod13-d: stdin consumers / env frames /
+             # flag families below.
+             "from-literal", "consul", "cryptsetup",
+             "passwd",
+             "putenv", "setenv", "setproperty",
+             "setdefault", "set_key", "env[", "--jwt",
+             "--dsn",
+             "--connection-string", "--database-url",
+             "--salt", "--seed", "--recovery-code",
+             "--license-key", "--activation-key",
+             "http -a", "https -a")
 
 
 
@@ -2336,9 +2347,22 @@ def _cli_flag_spans(args, sep_flags=(), glued_letters="",
     for i, (raw, start, end) in enumerate(args):
         if not raw or raw[0] != "-":
             continue  # every credential flag spelling
+        if _seen_starts is not None \
+                and start in _seen_starts:
+            continue
+        if raw in sep_flags and i + 1 >= len(args):
+            # Incomplete judgement (suite49-b): the flag
+            # is the last token of this command's window,
+            # so its value sits outside it. Marking it
+            # seen poisoned the later overlapping window
+            # that does contain the value -- enough
+            # flagless repeats before a real "zip -P
+            # <value>" shielded the value whole. A later
+            # window containing flag+value is a command
+            # whose segment contains both, so leave the
+            # flag unjudged for it.
+            continue
         if _seen_starts is not None:
-            if start in _seen_starts:
-                continue
             _seen_starts.add(start)
         if raw in sep_flags:
             if i + 1 < len(args) \
@@ -2385,106 +2409,233 @@ _CLI_TEXT_PATTERNS = (
     # --passphrase-fd, openssl -pass stdin and vault
     # login - read the password from the pipe exactly
     # like --password-stdin; echo to grep/tee states none.
+    # Bounded pipe segment (prod13-d): the unbounded
+    # [^\n]*? consumer search was quadratic on a
+    # one-line paste repeating echo/printf with no
+    # consumer; a consumer past 160 chars of pipe
+    # segment is not this statement.  passwd --stdin /
+    # htpasswd -i / mkpasswd -s / chpasswd /
+    # cryptsetup --key-file - are stdin consumers
+    # exactly like sudo -S, and printf's format may be
+    # bare (%s) or itself carry the value.
     (("password-stdin", "with-token", "token-stdin",
-      "sudo", "gpg", "openssl", "vault login"),
+      "sudo", "gpg", "openssl", "vault login", "passwd",
+      "htpasswd", "mkpasswd", "chpasswd", "cryptsetup"),
      r"(?i)\becho\s++(?:-[a-z]+\s++)?"
      r"(?P<val>'[^'\n]{3,}'|\"[^\"\n]{3,}\"|[^\s|]{3,})"
-     r"\s*+\|[^\n]*?(?:--password-stdin|--with-token|"
-     r"--token-stdin|\bsudo\b[^\n|]*?\s-S\b|"
-     r"\bgpg\b[^\n|]*?--passphrase-fd\b|"
-     r"\bopenssl\b[^\n|]*?-pass(?:in)?\s++stdin\b|"
+     r"\s*+\|[^\n]{0,160}?(?:--password-stdin|"
+     r"--with-token|--token-stdin|"
+     r"\bsudo\b[^\n|]{0,80}?\s-S\b|"
+     r"\bgpg\b[^\n|]{0,80}?--passphrase-fd\b|"
+     r"\bopenssl\b[^\n|]{0,80}?-pass(?:in)?\s++stdin\b|"
+     r"\bpasswd\b[^\n|]{0,80}?--stdin\b|"
+     r"\bhtpasswd\b[^\n|]{0,80}?\s-i\b|"
+     r"\bmkpasswd\b[^\n|]{0,80}?(?:\s-s\b|--stdin\b)|"
+     r"\bchpasswd\b|"
+     r"\bcryptsetup\b[^\n|]{0,80}?--key-file(?:=|\s++)-|"
      r"\bvault\s++login\s++-(?:\s|$))"),
     (("password-stdin", "with-token", "token-stdin",
-      "sudo", "gpg", "openssl", "vault login"),
-     r"(?i)\bprintf\s++(?:'[^'\n]*'|\"[^\"\n]*\")\s++"
+      "sudo", "gpg", "openssl", "vault login", "passwd",
+      "htpasswd", "mkpasswd", "chpasswd", "cryptsetup"),
+     r"(?i)\bprintf\s++(?:'[^'\n]*'|\"[^\"\n]*\"|"
+     r"%[a-z%](?:\\n)?)\s++"
      r"(?P<val>'[^'\n]{3,}'|\"[^\"\n]{3,}\"|[^\s|]{3,})"
-     r"\s*+\|[^\n]*?(?:--password-stdin|--with-token|"
-     r"--token-stdin|\bsudo\b[^\n|]*?\s-S\b|"
-     r"\bgpg\b[^\n|]*?--passphrase-fd\b|"
-     r"\bopenssl\b[^\n|]*?-pass(?:in)?\s++stdin\b|"
+     r"\s*+\|[^\n]{0,160}?(?:--password-stdin|"
+     r"--with-token|--token-stdin|"
+     r"\bsudo\b[^\n|]{0,80}?\s-S\b|"
+     r"\bgpg\b[^\n|]{0,80}?--passphrase-fd\b|"
+     r"\bopenssl\b[^\n|]{0,80}?-pass(?:in)?\s++stdin\b|"
+     r"\bpasswd\b[^\n|]{0,80}?--stdin\b|"
+     r"\bhtpasswd\b[^\n|]{0,80}?\s-i\b|"
+     r"\bmkpasswd\b[^\n|]{0,80}?(?:\s-s\b|--stdin\b)|"
+     r"\bchpasswd\b|"
+     r"\bcryptsetup\b[^\n|]{0,80}?--key-file(?:=|\s++)-|"
+     r"\bvault\s++login\s++-(?:\s|$))"),
+    (("password-stdin", "with-token", "token-stdin",
+      "sudo", "gpg", "openssl", "vault login", "passwd",
+      "htpasswd", "mkpasswd", "chpasswd", "cryptsetup"),
+     r"(?i)\bprintf\s++"
+     r"(?P<val>'[^'\n]{3,}'|\"[^\"\n]{3,}\"|[^\s|]{3,})"
+     r"\s*+\|[^\n]{0,160}?(?:--password-stdin|"
+     r"--with-token|--token-stdin|"
+     r"\bsudo\b[^\n|]{0,80}?\s-S\b|"
+     r"\bgpg\b[^\n|]{0,80}?--passphrase-fd\b|"
+     r"\bopenssl\b[^\n|]{0,80}?-pass(?:in)?\s++stdin\b|"
+     r"\bpasswd\b[^\n|]{0,80}?--stdin\b|"
+     r"\bhtpasswd\b[^\n|]{0,80}?\s-i\b|"
+     r"\bmkpasswd\b[^\n|]{0,80}?(?:\s-s\b|--stdin\b)|"
+     r"\bchpasswd\b|"
+     r"\bcryptsetup\b[^\n|]{0,80}?--key-file(?:=|\s++)-|"
      r"\bvault\s++login\s++-(?:\s|$))"),
     # Here-string / heredoc to a stdin credential
     # consumer (prod12-d): the echoed-pipe shapes above
     # with <<< or a heredoc body instead of a pipe state
     # the value exactly the same; a here-string to an
-    # ordinary command states none.
+    # ordinary command states none.  Arguments may sit
+    # between the consumer flag and the redirection
+    # ("sudo -S id <<< <value>", prod13-d) and htpasswd
+    # -i / mkpasswd -s / cryptsetup --key-file - / a
+    # bare read -s are consumers too.  Every segment is
+    # bounded and the heredoc opener refuses a third <
+    # (prod13-d): the unbounded lazy segments made a
+    # repeated here-string/heredoc paste quadratic-to-
+    # cubic, matching shapes included, because the
+    # heredoc pattern re-scanned the whole one-line
+    # paste from every consumer start.
     (("<<<",),
-     r"(?i)(?:\bsudo\b[^;\n|]*?(?:\s-S\b|--stdin\b)"
-     r"|\bgpg\b[^;\n|]*?--passphrase-fd\b"
-     r"|\bopenssl\b[^;\n|]*?-pass(?:in)?\s++stdin\b"
-     r"|\bvault\s++login\s++-"
-     r"|\bdocker\s++(?:login\b[^;\n|]*?--password-stdin"
-     r"|secret\s++create\b[^;\n|]*?\s-)"
-     r"|\bgh\s++auth\s++login\b[^;\n|]*?--with-token"
-     r"|\baz\s++devops\s++login\b"
-     r"|\b(?:passwd|smbpasswd)\b[^;\n|]*?"
-     r"|\b(?:pass|gopass)\s++insert\b[^;\n|]*?"
-     r"|\bage\s++-p\b[^;\n|]*?"
-     r"|\bminisign\b[^;\n|]*?\s-W\b"
-     r"|\bread\s++-s\b[^;\n|]*?"
-     r"(?:password|passwd|token|secret|passphrase)"
-     r"[^;\n|]*?)"
+     r"(?i)(?:\bsudo\b[^;\n|]{0,80}?(?:\s-S\b|--stdin\b)"
+     r"[^;\n|]{0,80}?"
+     r"|\bgpg\b[^;\n|]{0,80}?--passphrase-fd\b"
+     r"[^;\n|]{0,80}?"
+     r"|\bopenssl\b[^;\n|]{0,80}?-pass(?:in)?\s++stdin\b"
+     r"[^;\n|]{0,80}?"
+     r"|\bvault\s++login\s++-[^;\n|]{0,80}?"
+     r"|\bdocker\s++(?:login\b[^;\n|]{0,80}?"
+     r"--password-stdin|secret\s++create\b"
+     r"[^;\n|]{0,80}?\s-)[^;\n|]{0,80}?"
+     r"|\bgh\s++auth\s++login\b[^;\n|]{0,80}?"
+     r"--with-token[^;\n|]{0,80}?"
+     r"|\baz\s++devops\s++login\b[^;\n|]{0,80}?"
+     r"|\b(?:passwd|smbpasswd|chpasswd)\b"
+     r"[^;\n|]{0,80}?"
+     r"|\bhtpasswd\b[^;\n|]{0,80}?\s-i\b[^;\n|]{0,80}?"
+     r"|\bmkpasswd\b[^;\n|]{0,80}?(?:\s-s\b|--stdin\b)"
+     r"[^;\n|]{0,80}?"
+     r"|\bcryptsetup\b[^;\n|]{0,80}?"
+     r"--key-file(?:=|\s++)-[^;\n|]{0,80}?"
+     r"|\b(?:pass|gopass)\s++insert\b[^;\n|]{0,80}?"
+     r"|\bage\s++-p\b[^;\n|]{0,80}?"
+     r"|\bminisign\b[^;\n|]{0,80}?\s-W\b[^;\n|]{0,80}?"
+     r"|\bread\s++-s\b[^;\n|]{0,80}?)"
      r"\s*+<<<\s*+"
      r"(?P<val>'[^'\n]{3,}'|\"[^\"\n]{3,}\"|[^\s;|&]{3,})"),
     (("<<",),
-     r"(?i)(?:\bsudo\b[^;\n|]*?(?:\s-S\b|--stdin\b)"
-     r"|\bgpg\b[^;\n|]*?--passphrase-fd\b"
-     r"|\bopenssl\b[^;\n|]*?-pass(?:in)?\s++stdin\b"
-     r"|\bvault\s++login\s++-"
-     r"|\bdocker\s++(?:login\b[^;\n|]*?--password-stdin"
-     r"|secret\s++create\b[^;\n|]*?\s-)"
-     r"|\bgh\s++auth\s++login\b[^;\n|]*?--with-token"
-     r"|\baz\s++devops\s++login\b"
-     r"|\b(?:passwd|smbpasswd)\b[^;\n|]*?"
-     r"|\b(?:pass|gopass)\s++insert\b[^;\n|]*?"
-     r"|\bage\s++-p\b[^;\n|]*?"
-     r"|\bminisign\b[^;\n|]*?\s-W\b"
-     r"|\bread\s++-s\b[^;\n|]*?"
-     r"(?:password|passwd|token|secret|passphrase)"
-     r"[^;\n|]*?)"
-     r"[^;\n|]*?\s*+<<-?\s*+['\"]?"
+     r"(?i)(?:\bsudo\b[^;\n|]{0,80}?(?:\s-S\b|--stdin\b)"
+     r"[^;\n|]{0,80}?"
+     r"|\bgpg\b[^;\n|]{0,80}?--passphrase-fd\b"
+     r"[^;\n|]{0,80}?"
+     r"|\bopenssl\b[^;\n|]{0,80}?-pass(?:in)?\s++stdin\b"
+     r"[^;\n|]{0,80}?"
+     r"|\bvault\s++login\s++-[^;\n|]{0,80}?"
+     r"|\bdocker\s++(?:login\b[^;\n|]{0,80}?"
+     r"--password-stdin|secret\s++create\b"
+     r"[^;\n|]{0,80}?\s-)[^;\n|]{0,80}?"
+     r"|\bgh\s++auth\s++login\b[^;\n|]{0,80}?"
+     r"--with-token[^;\n|]{0,80}?"
+     r"|\baz\s++devops\s++login\b[^;\n|]{0,80}?"
+     r"|\b(?:passwd|smbpasswd|chpasswd)\b"
+     r"[^;\n|]{0,80}?"
+     r"|\bhtpasswd\b[^;\n|]{0,80}?\s-i\b[^;\n|]{0,80}?"
+     r"|\bmkpasswd\b[^;\n|]{0,80}?(?:\s-s\b|--stdin\b)"
+     r"[^;\n|]{0,80}?"
+     r"|\bcryptsetup\b[^;\n|]{0,80}?"
+     r"--key-file(?:=|\s++)-[^;\n|]{0,80}?"
+     r"|\b(?:pass|gopass)\s++insert\b[^;\n|]{0,80}?"
+     r"|\bage\s++-p\b[^;\n|]{0,80}?"
+     r"|\bminisign\b[^;\n|]{0,80}?\s-W\b[^;\n|]{0,80}?"
+     r"|\bread\s++-s\b[^;\n|]{0,80}?)"
+     r"\s*+<<-?(?![<])\s*+['\"]?"
      r"(?P<tag>[A-Za-z_][\w-]*)['\"]?"
-     r"[^\n]*\n(?P<val>[^\n]{3,})\n(?P=tag)\b"),
+     r"[^\n]{0,160}\n(?P<val>[^\n]{3,})"
+     r"\n[ \t]*(?P=tag)\b"),
     (("<<",),
-     r"(?i)\bcat\s++<<-?\s*+['\"]?(?P<tag>[A-Za-z_][\w-]*)"
-     r"['\"]?[^\n]*?\|[^\n]*?(?:--password-stdin|"
-     r"--with-token|\bsudo\b[^\n|]*?\s-S\b|"
-     r"\bvault\s++login\s++-)[^\n]*\n"
-     r"(?P<val>[^\n]{3,})\n(?P=tag)\b"),
-    # Env-assignment frames (prod12-d):
-    # os.environ['API_TOKEN'] = <value> and
+     r"(?i)\bcat\s++<<-?(?![<])\s*+['\"]?"
+     r"(?P<tag>[A-Za-z_][\w-]*)"
+     r"['\"]?[^\n]{0,80}?\|[^\n]{0,80}?"
+     r"(?:--password-stdin|--with-token|"
+     r"\bsudo\b[^\n|]{0,80}?\s-S\b|"
+     r"\bpasswd\b[^\n|]{0,80}?--stdin\b|"
+     r"\bchpasswd\b|"
+     r"\bvault\s++login\s++-)[^\n]{0,160}\n"
+     r"(?P<val>[^\n]{3,})\n[ \t]*(?P=tag)\b"),
+    # Env-assignment frames (prod12-d, widened
+    # prod13-d): os.environ['API_TOKEN'] = <value>,
+    # environ.setdefault / putenv / setenv / ENV[...] /
+    # set_key / System.setProperty and
     # SetEnvironmentVariable('TOKEN', <value>) state it
     # under a secret-named variable; PATH and kin state
     # none.
-    (("environ[", "setenvironmentvariable"),
-     r"(?i)(?:\benviron\s*+\[\s*+['\"]"
+    (("environ[", "environ.setdefault",
+      "setenvironmentvariable", "putenv", "setenv",
+      "setproperty", "set_key", "env["),
+     r"(?i)(?:\b(?:os\.)?environ\s*+\[\s*+['\"]"
      r"[A-Za-z0-9_]*(?:password|passwd|secret|token|"
      r"api[_-]?key|credential|auth|psk|private[_-]?key)"
      r"[A-Za-z0-9_]*['\"]\s*+\]\s*+=\s*+"
-     r"|\bsetenvironmentvariable\s*+\(\s*+['\"]"
+     r"|\benv\s*+\[\s*+['\"]"
      r"[A-Za-z0-9_]*(?:password|passwd|secret|token|"
      r"api[_-]?key|credential|auth|psk|private[_-]?key)"
-     r"[A-Za-z0-9_]*['\"]\s*+,\s*+)"
+     r"[A-Za-z0-9_]*['\"]\s*+\]\s*+=\s*+"
+     r"|\b(?:environ\.setdefault|putenv|_putenv_s|"
+     r"setenv|setenvironmentvariable|set_key)"
+     r"\s*+\(\s*+(?:[^,()]{0,80}?,\s*+)?['\"]"
+     r"[A-Za-z0-9_]*(?:password|passwd|secret|token|"
+     r"api[_-]?key|credential|auth|psk|private[_-]?key)"
+     r"[A-Za-z0-9_]*['\"]\s*+,\s*+"
+     r"|\bputenv\s*+\(\s*+['\"]"
+     r"[A-Za-z0-9_]*(?:password|passwd|secret|token|"
+     r"api[_-]?key|credential|auth|psk|private[_-]?key)"
+     r"[A-Za-z0-9_]*=\s*+"
+     r"|\bsystem\.setproperty\s*+\(\s*+['\"]"
+     r"[A-Za-z0-9_.-]*(?:password|passwd|secret|token|"
+     r"api[_.-]?key|credential|auth|psk)"
+     r"[A-Za-z0-9_.-]*['\"]\s*+,\s*+)"
      r"(?P<val>'[^'\n]{3,}'|\"[^\"\n]{3,}\"|[^\s;,)]{3,})"),
+    # Secret-object literals (prod13-d): kubectl
+    # create secret --from-literal=k=<value> states it
+    # whatever the key is called (a configmap literal
+    # states none), and a consul/etcd kv put whose
+    # value is credential-shaped (letter+digit+symbol)
+    # states it under an innocuous key, while a plain
+    # region/config value stays usable.
+    (("from-literal",),
+     r"(?i)\bcreate\s++secret\b[^;\n]{0,120}?"
+     r"--from-literal(?:=|\s++)[^\s=]{1,64}="
+     r"(?P<val>'[^'\n]{3,}'|\"[^\"\n]{3,}\"|"
+     r"[^\s;|&]{3,})"),
+    (("consul", "etcdctl"),
+     r"(?i)\b(?:consul\s++kv|etcdctl)\s++put\s++"
+     r"[^\s]{1,128}\s++"
+     r"(?P<val>(?=[^\s;|&]*[A-Za-z])"
+     r"(?=[^\s;|&]*\d)(?=[^\s;|&]*[!@#$%^&*])"
+     r"[^\s;|&]{6,})"),
+    # httpie -a user:<value> (prod13-d), like curl -u.
+    (("http -a", "https -a", "httpie"),
+     r"(?i)\bhttps?\b[^;\n|]{0,80}?\s-a\s*+"
+     r"[^\s:'\"]{1,64}:"
+     r"(?P<val>'[^'\n]{3,}'|\"[^\"\n]{3,}\"|"
+     r"[^\s;|&'\"]{3,})"),
     # user:pass flag values (prod12-d): -u/--user/
     # --login/--proxy-user bob:<value> states it after
     # the colon; a bare username states none.
-    (("-u ", "--user", "--username", "--login",
+    (("-u", "--user", "--username", "--login",
       "--proxy-user"),
      r"(?i)(?<![\w-])(?:-u|--user|--username|--login|"
-     r"--proxy-user)(?:=|\s++)[^\s:'\"]{1,64}:"
+     r"--proxy-user)(?:=|\s*+)[^\s:'\"]{1,64}:"
      r"(?P<val>'[^'\n]{3,}'|\"[^\"\n]{3,}\"|"
      r"[^\s;|&'\"]{3,})"),
     # reg add ... /v <secret-named value> /d <value>
     # states it in registry grammar (prod11-d); a /v
-    # naming an ordinary value states none.
+    # naming an ordinary value states none.  The value
+    # name may be compound (API_TOKEN, prod13-d), /d
+    # may precede /v, and the segment is bounded: the
+    # unbounded search was quadratic on a repeated
+    # reg-add paste.
     (("reg add",),
-     r"(?i)\breg\s++add\b[^;\n]*?/v\s++[\"']?"
-     r"(?:password|passwd|passphrase|api[-_]?key|"
-     r"access[-_]?key|secret|token|credential|auth)"
-     r"[\"']?(?:\s++/t\s++[A-Za-z_]+)?\s++/d\s++"
+     r"(?i)\breg\s++add\b[^;\n]{0,160}?/v\s++[\"']?"
+     r"[A-Za-z0-9_.-]*?(?:password|passwd|passphrase|"
+     r"api[-_]?key|access[-_]?key|secret|token|"
+     r"credential|auth)[A-Za-z0-9_.-]*[\"']?"
+     r"(?:\s++/t\s++[A-Za-z_]+)?\s++/d\s++"
      r"(?P<val>'[^'\n]{3,}'|\"[^\"\n]{3,}\"|"
      r"[^\s;|&]{3,})"),
+    (("reg add",),
+     r"(?i)\breg\s++add\b[^;\n]{0,160}?/d\s++"
+     r"(?P<val>'[^'\n]{3,}'|\"[^\"\n]{3,}\"|"
+     r"[^\s;|&]{3,})\s++[^;\n]{0,80}?/v\s++[\"']?"
+     r"[A-Za-z0-9_.-]*?(?:password|passwd|passphrase|"
+     r"api[-_]?key|access[-_]?key|secret|token|"
+     r"credential|auth)[A-Za-z0-9_.-]*"),
     # A labelled .pgpass line: host:port:db:user:<value>
     # (prod11-d); the bare positional line without the
     # pgpass label is ambiguous and stays prose.
@@ -2558,7 +2709,10 @@ _CLI_TEXT_PATTERNS = (
       "--subscription-key", "-pass", "-password",
       "-token", "--psk", "--authorization", "--auth",
       "--secret-string", "--shared-key", "-psk",
-      "-auth", "-key"),
+      "-auth", "-key", "--jwt", "--dsn",
+      "--connection-string", "--database-url",
+      "--salt", "--seed", "--recovery-code",
+      "--license-key", "--activation-key"),
      # Single-dash long flags (-pass/-password/-token,
      # the Java/Windows spelling) and the access-key /
      # secret-key / private-token / subscription-key
@@ -2584,7 +2738,14 @@ _CLI_TEXT_PATTERNS = (
      r"secret[-_]?key[-_]?id|"
      r"aws[-_]?secret[-_]?access[-_]?key|"
      r"gcp[-_]?key|gpg[-_]?key|secret[-_]?string|"
-     r"secret[-_]?value|credentials?|"
+     r"secret[-_]?value|credentials?|jwt|dsn|"
+     r"connection[-_]?string|database[-_]?url|"
+     r"redis[-_]?url|mongo(?:db)?[-_]?uri|"
+     r"amqp[-_]?url|salt|seed|mnemonic|"
+     r"recovery[-_]?code|backup[-_]?code|"
+     r"licen[cs]e[-_]?key|activation[-_]?key|"
+     r"product[-_]?key|serial[-_]?key|"
+     r"consumer[-_]?key|client[-_]?key|"
      r"(?:[a-z][a-z0-9]*[-_])+(?:auth|psk)|"
      r"auth)(?:=|\s++)"
      r"(?P<val>'[^'\n]{3,}'|\"[^\"\n]{3,}\"|"
@@ -2725,11 +2886,14 @@ def _cli_credential_spans(text: str, _limit=None):
     if "chpasswd" in low:
         # "echo 'bob:<value>' | chpasswd" and the herestring
         # form state user:password with no label at all.
+        # Bounded segments (prod13-d): the unbounded
+        # consumer search was quadratic on a repeated
+        # user:value paste with no chpasswd consumer.
         for pat in (
                 r"(?<![\w.-])[A-Za-z_][\w.-]*:"
                 r"(?P<val>[^\s'\":;|]{3,})(?=['\"]?\s*+\|"
-                r"[^\n]*\bchpasswd\b)",
-                r"\bchpasswd\b[^\n]*?<<<\s*+['\"]?"
+                r"[^\n]{0,160}?\bchpasswd\b)",
+                r"\bchpasswd\b[^\n]{0,160}?<<<\s*+['\"]?"
                 r"[A-Za-z_][\w.-]*:(?P<val>[^\s'\":;|]{3,})"):
             for m in re.finditer(pat, text, re.IGNORECASE):
                 span = _cli_value_span(
@@ -2737,8 +2901,23 @@ def _cli_credential_spans(text: str, _limit=None):
                      m.end("val")))
                 if span:
                     spans.append(span)
+    # Gate literals repeat across patterns; presence in
+    # this text is one fact per distinct literal, not a
+    # fresh whole-text scan per pattern (suite49-b).
+    _lit_present = {}
+
+    def _gate_open(gate):
+        for lit in gate:
+            present = _lit_present.get(lit)
+            if present is None:
+                present = lit in low
+                _lit_present[lit] = present
+            if present:
+                return True
+        return False
+
     for gate, pat in _CLI_TEXT_PATTERNS:
-        if not _any_literal(low, gate):
+        if not _gate_open(gate):
             continue
         for m in re.finditer(pat, text):
             span = _cli_value_span(
@@ -2758,16 +2937,20 @@ def _cli_credential_spans(text: str, _limit=None):
     import bisect as _bisect
     _lit_positions = {}
 
+    def _positions(lit):
+        positions = _lit_positions.get(lit)
+        if positions is None:
+            positions = []
+            at = low.find(lit)
+            while at >= 0:
+                positions.append(at)
+                at = low.find(lit, at + 1)
+            _lit_positions[lit] = positions
+        return positions
+
     def _quick_ok(quick, start):
         for lit in quick:
-            positions = _lit_positions.get(lit)
-            if positions is None:
-                positions = []
-                at = low.find(lit)
-                while at >= 0:
-                    positions.append(at)
-                    at = low.find(lit, at + 1)
-                _lit_positions[lit] = positions
+            positions = _positions(lit)
             k = _bisect.bisect_left(positions, start)
             if k < len(positions) \
                     and positions[k] < start + 8192:
@@ -2776,13 +2959,25 @@ def _cli_credential_spans(text: str, _limit=None):
 
     # Quick-gate filter before tokenising: a paste
     # repeating a flagless command word pays no
-    # tokenisation at all (prod8-d).
-    matches = [m for m in matches
-               if not _CLI_QUICK_GATE.get(
-                   m.group("cmd").lower())
-               or _quick_ok(
-                   _CLI_QUICK_GATE[m.group("cmd").lower()],
-                   m.start())]
+    # tokenisation at all (prod8-d).  The command word
+    # is lowered once per match, and a quick gate whose
+    # literals occur nowhere in the text rejects every
+    # match of that command without a per-match bisect
+    # (suite49-b: "zip " x10000 paid both 10000 times).
+    _quick_absent = {}
+    _kept = []
+    for m in matches:
+        quick = _CLI_QUICK_GATE.get(m.group("cmd").lower())
+        if not quick:
+            _kept.append(m)
+            continue
+        absent = _quick_absent.get(quick)
+        if absent is None:
+            absent = not any(_positions(lit) for lit in quick)
+            _quick_absent[quick] = absent
+        if not absent and _quick_ok(quick, m.start()):
+            _kept.append(m)
+    matches = _kept
     match_tokens = _cli_match_tokens(text, matches) \
         if matches else []
     _flag_seen = {}

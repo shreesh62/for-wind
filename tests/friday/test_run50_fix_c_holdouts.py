@@ -324,7 +324,11 @@ def test_windows_spelling_dotdot_shadow_on_posix(monkeypatch):
             r"C:\Repo\.\NPM.CMD", "npm") is None
         assert acceptable_which_hit(
             r"c:\repo\NPM.CMD", "npm") is None
-        # Outside cwd, right name: the verdict available.
+        # Outside cwd, right name: the verdict available,
+        # returned under the one canonical spelling
+        # (prod13-d: ./../duplicate separators and
+        # trailing dots/spaces resolve lexically in
+        # every component, not just the leaf).
         assert acceptable_which_hit(
             r"C:\Tools\..\Tools\NPM.CMD", "npm") == \
-            r"C:\Tools\..\Tools\NPM.CMD"
+            r"C:\Tools\NPM.CMD"

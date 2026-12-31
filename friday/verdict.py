@@ -712,6 +712,16 @@ def explicit_failure(value, _depth=0, *,
     success claims) and ``strict_success`` (wiring required
     exactly True, not 1/"ok").
     """
+    # Exact fast path (suite49-b): the success contract
+    # values and a bare False are decided below without
+    # consulting any lane parameter -- False before the
+    # depth check, None/True after it -- so a hot caller
+    # checking every pointer sample need not rebuild the
+    # widened word/flag tuples per call.
+    if value is False:
+        return True
+    if _depth <= 4 and (value is None or value is True):
+        return False
     # Lane extras widen the base judgement, never narrow
     # it: a caller passing a subset (wiring's flag keys)
     # must not lose completed_with_errors/partial-success.

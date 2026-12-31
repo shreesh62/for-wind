@@ -211,12 +211,37 @@ def test_which_symlink_to_cwd_refused(tmp_path, monkeypatch):
         str(real), "real") == str(real)
 
 
-def test_which_trailing_dot_space_canonical():
+def test_which_trailing_dot_space_canonical(tmp_path):
     from friday.bounded_subprocess import acceptable_which_hit
-    assert acceptable_which_hit(
-        r"C:\Tools\npm.cmd.", "npm") == r"C:\Tools\npm.cmd"
-    assert acceptable_which_hit(
-        r"C:\Tools\npm.cmd ", "npm") == r"C:\Tools\npm.cmd"
+    # A spelled path that does not exist is not a program
+    # on Windows, where existence is decidable (run54/56:
+    # C:\Tools\npm.cmd is absent on the runner, so it
+    # correctly refused); on POSIX a Windows spelling
+    # cannot be stat'ed and the canonical spelling is the
+    # verdict available. On Windows a real program
+    # spelled with trailing dot/space resolves plain
+    # (on POSIX that spelling is a different file).
+    tools = tmp_path / "Tools"
+    tools.mkdir()
+    (tools / "npm.cmd").write_bytes(b"@echo off\r\n")
+    plain = str(tools / "npm.cmd")
+    if os.name == "nt":
+        assert acceptable_which_hit(
+            plain + ".", "npm") == plain
+        assert acceptable_which_hit(
+            plain + " ", "npm") == plain
+        assert acceptable_which_hit(
+            plain + ":stream", "npm") is None
+    missing = acceptable_which_hit(
+        r"C:\Tools\npm.cmd.", "npm")
+    if os.name == "nt":
+        assert missing is None
+        assert acceptable_which_hit(
+            r"C:\Tools\npm.cmd ", "npm") is None
+    else:
+        assert missing == r"C:\Tools\npm.cmd"
+        assert acceptable_which_hit(
+            r"C:\Tools\npm.cmd ", "npm") == r"C:\Tools\npm.cmd"
     assert acceptable_which_hit(
         r"C:\Tools\npm.cmd:stream", "npm") is None
 

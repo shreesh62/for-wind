@@ -99,6 +99,18 @@ _PLANNER_SHAPES = _ROUTE_SHAPES + (
     "send email to bob about the meeting",
     "send email to bob",
     "set a timer for 10 minutes",
+    # Novel research-and-save goal (prod13-c): the first
+    # model-bound goal paid ~10s of heuristic/desktop lane
+    # compilation inline (wall 13.7s vs model 3.0s) because
+    # no warmup shape fell through every deterministic lane
+    # to the model door. This shape compiles that fall-
+    # through in the background; plan_sync with no router
+    # still calls no model.
+    "open brave, compare three ways to stop bathroom "
+    "mirror fogging and save a summary to mirror-fog.md",
+    "firefox ughad, pavsalyat bhinti olepana kami "
+    "karnyache teen upay shodha ani summary "
+    "olepana-tips.md madhe jatan kara",
 )
 # OperatorPlanner shapes (deep-gaps-d): the operator lane's
 # first plan paid its own GoalParser/capability compile

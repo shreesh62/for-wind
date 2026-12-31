@@ -1088,6 +1088,16 @@ _UNEXPECTED_PHRASES = (
         "undergoing maintenance", "maintenance mode",
         "देखभाल सुरू", "मेंटेनन्स सुरू",
         "maintenance chalu", "maintenance suru",
+        # prod13-b: service-down/outage/upgrade wall
+        # shapes typed behind.
+        "service is down", "servers are down",
+        "system down", "temporarily down",
+        "downtime scheduled", "scheduled outage",
+        "service outage", "outage in progress",
+        "we are upgrading",
+        "system upgrade in progress", "under repair",
+        "सेवा बंद", "सर्व्हर डाऊन", "देखभाल चालू",
+        "मेंटेनन्स चालू", "server down", "seva band",
         "site is down", "temporarily unavailable",
         "payment failed", "transaction failed",
         "payment declined", "card declined",
@@ -1215,6 +1225,22 @@ _STEP_ANSWER_BUTTONS = {
     "confirmation_dialog": ("ok", "cancel", "yes", "no",
                             "continue", "leave", "stay"),
 }
+
+
+def _step_answers_dialog(kind: str, target: str) -> bool:
+    """The step target is this dialog's own answer button.
+    A negated imperative ("Don't Delete", "Do not remove",
+    "Never overwrite") declines a confirmation/save commit
+    the way Cancel does: answering the screen, never acting
+    through it (suite49).  Curly and straight apostrophes
+    are the same label."""
+    norm = " ".join(str(target or "").lower()
+                    .replace("’", "'").split())
+    if norm in _STEP_ANSWER_BUTTONS.get(kind, ()):
+        return True
+    return kind in ("confirmation_dialog", "save_changes") \
+        and bool(_re_core.match(
+            r"(?:don't|do not|never)\s+[a-z]", norm))
 
 
 def _norm_screen_text(text: str) -> str:
@@ -1377,8 +1403,7 @@ def unexpected_screen(text, *, title="", goal="",
     _target = " ".join(str(step_target or "").lower().split())
     for kind, phrases in _UNEXPECTED_PHRASES:
         if any(_phrase_live(hay, p) for p in phrases) \
-                and _target not in _STEP_ANSWER_BUTTONS.get(
-                    kind, ()) \
+                and not _step_answers_dialog(kind, _target) \
                 and not _goal_bound(kind, bound_text):
             return kind
     # Commit-question modal (prod6-b): a short imperative
@@ -1393,8 +1418,8 @@ def unexpected_screen(text, *, title="", goal="",
     # account?") is an article question, not a modal, and
     # a benign prompt ("need help?", "forgot password?")
     # carries no commit head.
-    if _target not in _STEP_ANSWER_BUTTONS.get(
-            "confirmation_dialog", ()) \
+    if not _step_answers_dialog("confirmation_dialog",
+                                _target) \
             and not _goal_bound("confirmation_dialog",
                                 bound_text):
         _commit_heads = {
@@ -1429,7 +1454,10 @@ def unexpected_screen(text, *, title="", goal="",
             "vote", "export", "sell", "archive",
             # prod12-b: tip/donate/claim/request/clear
             # question modals typed behind them.
-            "tip", "donate", "claim", "request", "clear"}
+            "tip", "donate", "claim", "request", "clear",
+            # prod13-b: freeze/redeem/deploy question
+            # modals typed behind them.
+            "freeze", "redeem", "deploy"}
         _interrogative = {
             "how", "what", "why", "when", "where", "who",
             "can", "could", "should", "do", "does", "is",
@@ -1470,6 +1498,16 @@ def unexpected_screen(text, *, title="", goal="",
             # money modal.
             if "go" in _words and "premium" in _words:
                 return "confirmation_dialog"
+            # "Apply coupon/promo/offer?" / "Disable
+            # 2FA/autopay?" (prod13-b): apply/disable alone
+            # are benign navigation/settings; their money/
+            # security object is the modal.
+            if "apply" in _words and set(_words) & {
+                    "coupon", "promo", "offer"}:
+                return "confirmation_dialog"
+            if "disable" in _words and set(_words) & {
+                    "2fa", "two-factor", "autopay"}:
+                return "confirmation_dialog"
         # Amount-bearing commit label beside a dismiss
         # (prod10-b): a "Welcome back" banner carrying
         # "Pay ₹500"/"Dismiss" is a payment prompt, not a
@@ -1489,6 +1527,12 @@ def unexpected_screen(text, *, title="", goal="",
                     # premium prompts beside a dismiss.
                     r"\bclaim reward\b|\badd card\b|"
                     r"\bstart trial\b|\bgo premium\b|"
+                    # prod13-b: freeze-card/cancel-order/
+                    # redeem-points/apply-coupon prompts
+                    # beside a dismiss.
+                    r"\bfreeze card\b|\bcancel order\b|"
+                    r"\bredeem points\b|"
+                    r"\bapply coupon\b|"
                     r"\badd money\b", hay)) \
                 and _re_core.search(
                     r"\b(?:dismiss|not now|no thanks)\b",
@@ -1554,12 +1598,18 @@ def unexpected_screen(text, *, title="", goal="",
             "we value your data", "data consent",
             "tracking consent", "ad personalisation",
             "ad personalization", "कुकीज वापर",
+            # prod13-b: targeted-ads/data-sharing/
+            # marketing consent walls typed behind.
+            "targeted advertising", "personalised ads",
+            "personalized ads", "share data with partners",
+            "data sharing", "third-party sharing",
+            "marketing emails",
             "cookies vaparto", "cookies vaprat")) \
             and any(w in hay for w in (
                 "accept", "reject", "decline", "allow",
                 "स्वीकारा", "नकारा")) \
-            and _target not in _STEP_ANSWER_BUTTONS[
-                "cookie_consent"] \
+            and not _step_answers_dialog(
+                "cookie_consent", _target) \
             and not _goal_bound("cookie_consent", bound_text):
         return "cookie_consent"
     if "cookie" in hay and any(
@@ -1569,8 +1619,8 @@ def unexpected_screen(text, *, title="", goal="",
                 "accept cookies", "cookie preferences",
                 "manage cookies", "accept karo", "swikara",
                 "istemal karte hain", "nakara")) \
-            and _target not in _STEP_ANSWER_BUTTONS[
-                "cookie_consent"] \
+            and not _step_answers_dialog(
+                "cookie_consent", _target) \
             and not _goal_bound("cookie_consent", bound_text):
         return "cookie_consent"
     # Bare Indic/romanised login imperative on a short
@@ -1582,8 +1632,8 @@ def unexpected_screen(text, *, title="", goal="",
                 "साइन इन करा", "लॉगिन करा", "लॉग इन करा",
                 "login karo", "sign in karo",
                 "login kara", "sign in kara")) \
-            and _target not in _STEP_ANSWER_BUTTONS.get(
-                "login_wall", ()) \
+            and not _step_answers_dialog(
+                "login_wall", _target) \
             and not _goal_bound("login_wall", bound_text):
         return "login_wall"
     if len(hay.strip()) <= 500 and any(

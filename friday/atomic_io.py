@@ -407,7 +407,7 @@ def _write_atomic(path: Union[str, Path], data: bytes,
 # process holds (or is about to open) splits arbitration across
 # two inodes, which is exactly the race it exists to prevent.
 _IPC_LOCKS_GUARD = threading.Lock()
-_IPC_LOCKS: dict = {}  # key -> [thread_id, count, fd]
+_IPC_LOCKS: dict = {}  # key -> [thread_id, count, fd, cached]
 # Open sidecar fds kept between acquisitions (run49-fix-c):
 # every panel command takes this lock for the pending
 # clarify save, and the old enter paid is_symlink + mkdir
@@ -783,7 +783,7 @@ class interprocess_lock:
                     self._owner_ident = ident
                     return self
                 if held is None:
-                    _IPC_LOCKS[self._key] = [ident, 1, None]
+                    _IPC_LOCKS[self._key] = [ident, 1, None, False]
                     break
             if not retry_sleep.wait(delay):
                 raise TimeoutError(
@@ -809,6 +809,7 @@ class interprocess_lock:
             held = _IPC_LOCKS.get(self._key)
             if held is not None and held[0] == ident:
                 held[2] = fd
+                held[3] = self._cached
         return self
 
     def _acquire_fd(self, deadline, retry_sleep=None) -> int:
@@ -935,25 +936,39 @@ class interprocess_lock:
             self._owner_pid = None
             self._owner_ident = None
             return False
+        if self._owner_ident != threading.get_ident():
+            # A thread that never entered cannot release
+            # the owner's hold by exiting its object
+            # (prod13-a): the hold stands until the owner
+            # itself exits.
+            return False
         if self._depth > 1:
             self._depth -= 1
             return False
         self._depth = 0
         self._owner_pid = None
         self._owner_ident = None
-        if self._nested:
-            self._nested = False
-            with _IPC_LOCKS_GUARD:
-                held = _IPC_LOCKS.get(self._key)
-                if held is not None and held[1] > 1:
-                    held[1] -= 1
-            return False
+        self._nested = False
         fd, self._fd = self._fd, None
         cached, self._cached = self._cached, False
+        # Out-of-order exit (prod13-a): the fd-owning
+        # outer object may exit while a nested holder is
+        # still inside. The registry count is the hold:
+        # decrement it and only the LAST exit unlocks,
+        # whichever object that turns out to be. The fd
+        # and its cached flag ride the registry entry so
+        # a nested last-exiter can finish the release.
         with _IPC_LOCKS_GUARD:
             held = _IPC_LOCKS.get(self._key)
-            if held is not None and held[2] == fd:
+            if held is not None and held[1] > 1:
+                held[1] -= 1
+                return False
+            if held is not None:
                 del _IPC_LOCKS[self._key]
+                if fd is None:
+                    fd = held[2]
+                    cached = held[3] if len(held) > 3 \
+                        else False
         if fd is not None:
             _ipc_unlock(fd)
             if not cached:

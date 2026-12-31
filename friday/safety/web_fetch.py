@@ -184,7 +184,39 @@ _SENSITIVE_HEADER_TOKENS = frozenset({
     "role", "roles", "permission", "permissions",
     "scope", "scopes", "group", "company", "project",
     "application", "app", "shop", "origin", "host",
-    "behalf"})
+    "behalf",
+    # prod13-d: username/subscription/entitlement/
+    # billing/payment, commerce (store/merchant/order/
+    # invoice/transaction/ticket/reservation/flight),
+    # health (patient/doctor/diagnosis/prescription/
+    # policy), work (teacher/manager/department/bonus/
+    # tax), method/URL override, proof/grant/voucher/
+    # coupon/invite/referral/reset, salt/hash/digest/
+    # checksum/truststore/cert, and connection/
+    # endpoint/callback/redirect/destination/upstream/
+    # cluster/namespace/region/domain/issuer/audience
+    # header names ride cross-origin exactly like the
+    # identity ring above; request/correlation/trace
+    # and client-version/platform names stay.
+    "username", "subscription", "activation",
+    "entitlement", "plan", "billing", "payment",
+    "store", "merchant", "vendor", "seller", "buyer",
+    "order", "invoice", "transaction", "ticket",
+    "reservation", "flight", "patient", "doctor",
+    "diagnosis", "prescription", "policy", "teacher",
+    "manager", "department", "bonus", "tax",
+    "original", "rewrite", "override", "method",
+    "challenge", "proof", "assertion", "grant",
+    "voucher", "coupon", "invite", "referral", "reset",
+    "salt", "hash", "digest", "checksum", "truststore",
+    "cert", "certificate", "connection", "endpoint",
+    "base", "download", "update", "callback",
+    "redirect", "return", "next", "continue",
+    "destination", "target", "upstream", "backend",
+    "gateway", "router", "broker", "cluster", "node",
+    "namespace", "region", "zone", "domain",
+    "subdomain", "issuer", "audience", "mongo",
+    "amqp", "kafka"})
 
 
 def _is_sensitive_header(name: str) -> bool:
@@ -192,6 +224,12 @@ def _is_sensitive_header(name: str) -> bool:
     session-id...) must not ride a cross-host redirect just
     because they are not literally Authorization/Cookie."""
     low = name.lower()
+    if low in ("x-user", "user", "x-client", "client",
+               "x-login", "x-account", "x-customer"):
+        # Bare principal spellings (prod13-d); the
+        # token alone would also strip User-Agent /
+        # X-Client-Version, which stay.
+        return True
     tokens = {t for t in re.split(r"[^a-z0-9]+", low) if t}
     compact = re.sub(r"[^a-z0-9]", "", low)
     return bool(tokens & _SENSITIVE_HEADER_TOKENS) or any(
@@ -212,7 +250,16 @@ def _is_sensitive_header(name: str) -> bool:
             "encryptionkey", "projectid", "companyid",
             "groupid", "appid", "applicationid",
             "actorid", "principalid", "subjectid",
-            "identityid", "shopid", "storeid"))
+            "identityid", "shopid", "storeid",
+            # prod13-d compact identity spellings:
+            # client/real IP, subscription and the
+            # social-login id families tokenise to
+            # innocuous parts exactly like userid.
+            "clientip", "connectingip", "subscriptionid",
+            "googleid", "facebookid", "microsoftid",
+            "linkedinid", "twitterid", "instagramid",
+            "youtubeid", "appleid", "githubid",
+            "gitlabid", "slackid", "discordid"))
 
 
 class FetchError(RuntimeError):

@@ -200,6 +200,47 @@ def _db_state(path) -> str:
         else "corrupt_integrity"
 
 
+# file_signature's change field is POSIX ctime_ns on POSIX
+# but NT ChangeTime on Windows: FILETIME-based ns since
+# 1601, not unix ns (run56). Both spellings convert to the
+# same unix instant here; treating the Windows value as
+# out-of-range discarded ``since`` entirely, so a plain-
+# signature caller (no digest riding along) could never
+# identify the peer's evidence and reported None.
+_FILETIME_EPOCH_OFFSET_S = 11644473600
+
+
+def _signature_since(change_ns):
+    """Unix seconds for a file_signature change field, or
+    None when it names no plausible instant either way."""
+    if not isinstance(change_ns, int) or change_ns <= 0:
+        return None
+    seconds = change_ns / 1e9
+    if 0 < seconds < 4102444800:
+        return seconds
+    seconds -= _FILETIME_EPOCH_OFFSET_S
+    if 0 < seconds < 4102444800:
+        return seconds
+    return None
+
+
+def _rename_time(path, st) -> float:
+    """When ``path`` was renamed into place, unix seconds.
+
+    POSIX ctime moves on rename; Windows st_ctime is the
+    creation time and does not, so the artifact of a store
+    created long before it corrupted looked ancient and
+    was never attributed to the peer (run56). The NT
+    ChangeTime moves on rename exactly like POSIX ctime."""
+    if os.name == "nt":
+        from friday.atomic_io import _windows_change_time_ns
+        converted = _signature_since(
+            _windows_change_time_ns(path))
+        if converted is not None:
+            return converted
+    return st.st_ctime
+
+
 def _find_quarantine_evidence(path, expected_digest=None,
                               expected_size=None, since=None):
     """The peer's quarantine artifact for the corrupt bytes
@@ -207,8 +248,8 @@ def _find_quarantine_evidence(path, expected_digest=None,
     preserved copy, not quarantined=None over a store that
     did lose its data. Exact digest match wins; otherwise
     same size and renamed since we started looking (rename
-    moves ctime, the corrupt bytes' mtime does not). An old
-    unrelated artifact is never attributed."""
+    moves the change time, the corrupt bytes' mtime does
+    not). An old unrelated artifact is never attributed."""
     path = Path(path)
     if expected_digest is None and expected_size is None:
         return None
@@ -231,8 +272,8 @@ def _find_quarantine_evidence(path, expected_digest=None,
             st = entry.stat(follow_symlinks=False)
         except OSError:
             continue
-        candidates.append((st.st_ctime, Path(entry.path),
-                           st.st_size))
+        candidates.append((_rename_time(entry.path, st),
+                           Path(entry.path), st.st_size))
     if expected_digest is not None:
         for _ctime, cand, size in candidates[:64]:
             if expected_size is not None \
@@ -444,15 +485,13 @@ def quarantine_db_files(path, expected_signature=None,
         if expected_digest is None and \
                 len(expected_signature) > 5:
             expected_digest = expected_signature[5]
-        if since is None and len(expected_signature) > 4 \
-                and isinstance(expected_signature[4], int):
-            # POSIX ctime of the judged file: the peer's
-            # rename cannot predate it. (The Windows
-            # ChangeTime is FILETIME-based and lands far
-            # outside the unix range, so it is ignored.)
-            candidate_since = expected_signature[4] / 1e9
-            if 0 < candidate_since < 4102444800:
-                since = candidate_since
+        if since is None and len(expected_signature) > 4:
+            # Change time of the judged file: the peer's
+            # rename cannot predate it. POSIX ctime_ns and
+            # Windows FILETIME-based ChangeTime both
+            # convert (run56: ignoring the Windows spelling
+            # left since=None and the evidence unfindable).
+            since = _signature_since(expected_signature[4])
     try:
         with interprocess_lock(path):
             if expected_signature is not None and \

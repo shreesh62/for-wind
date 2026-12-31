@@ -702,11 +702,25 @@ class TaskLedger:
                 base_count = len(self._chain_hashes()) \
                     if prev else 0
             elif anchor[1] == prev:
+                # Head matches but the count may not
+                # (prod13-a): a transplanted/corrupt count
+                # made verify() fail while record() minted
+                # count+1 and reported success, leaving the
+                # chain unverifiable forever. The anchor
+                # must name this exact chain length, with
+                # no corrupt rows hiding inside it.
+                hashes = self._chain_hashes()
+                if anchor[0] != len(hashes) or \
+                        not all(hashes):
+                    raise ValueError(
+                        "task ledger head anchor does not "
+                        "match its chain; refusing to append")
                 base_count = anchor[0]
             else:
                 hashes = self._chain_hashes()
                 if 0 < anchor[0] <= len(hashes) and \
-                        hashes[anchor[0] - 1] == anchor[1]:
+                        hashes[anchor[0] - 1] == anchor[1] \
+                        and all(hashes):
                     base_count = len(hashes)
                 else:
                     raise ValueError(

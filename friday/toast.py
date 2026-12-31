@@ -670,6 +670,16 @@ class ToastLane:
                 if reason is not None:
                     return self._defer(
                         clean_title, clean_body, reason)
+        # The toggle governs at send time, not only at
+        # entry (prod13-a): flushing held toasts above is
+        # a window where the user can refuse toasts, and
+        # the current toast then surfaced behind that
+        # refusal even though pause re-trip was honoured.
+        if not self._enabled():
+            return self._finish(ToastResult(
+                "disabled",
+                "OS toast toggle off or unreadable; "
+                "notice kept in panel inbox"))
         return self._send_now(clean_title, clean_body)
 
     def flush_deferred(self) -> list:

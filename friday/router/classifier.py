@@ -119,7 +119,11 @@ def _normalise(value: str) -> str:
 
 # --- Keyword sets for classification ---
 
-# Action verbs that require FRIDAY
+# Action verbs that require FRIDAY. Indic roman + Devanagari
+# imperatives are the same actions (live prod13-c: a pure
+# Marathi-roman / Hindi-Devanagari research-and-save goal
+# classified JARVIS simple-question because no English verb
+# appeared and Devanagari words were tokenised away).
 _ACTION_VERBS: Set[str] = {
     "open", "close", "click", "type", "search", "navigate",
     "send", "message", "email", "download", "upload", "install",
@@ -127,6 +131,34 @@ _ACTION_VERBS: Set[str] = {
     "play", "pause", "stop", "scroll", "focus", "switch",
     "launch", "run", "start", "minimize", "maximize",
     "screenshot", "capture", "record",
+    # Hinglish / Marathi-roman imperatives
+    "kholo", "khol", "ughad", "ughda", "shodha", "shodh",
+    "khojo", "dhundho", "jatan", "bhejo", "pathav", "pathva",
+    "liha", "likho", "banva", "banao", "chalao", "chalav",
+    "chalu", "vadhav", "dakhva", "dikhao", "padho", "vacha",
+    "tapas", "tapasa", "bagha", "paha",
+    # Devanagari imperatives (Hindi + Marathi)
+    "खोलो", "खोलें", "उघडा", "उघड", "खोजो", "शोधा", "सहेजो",
+    "जतन", "भेजो", "पाठवा", "लिहा", "लिखो", "बनाओ", "बनवा",
+    "चलाओ", "चालू", "पढ़ो", "वाचा", "दिखाओ", "दाखवा",
+    "तपासा", "बघा", "पहा",
+}
+
+# Indic conjunctions/sequencers: multi-step only beside an
+# action verb (ani/aur also open plain questions, so alone
+# they prove nothing).
+_INDIC_MULTI: Set[str] = {
+    "ani", "aur", "mag", "phir", "nantar", "tyanantar",
+    "आणि", "और", "मग", "फिर", "नंतर", "त्यानंतर",
+}
+
+# Indic question words: a question with no action verb is a
+# question even without "?" (paani kevha dyayche).
+_INDIC_QUESTION_WORDS: Set[str] = {
+    "kevha", "kadhi", "kasa", "kashi", "kuthe", "kon",
+    "kab", "kaise", "kahan", "kaun", "kyun",
+    "केव्हा", "कधी", "कसा", "कशी", "कुठे", "कोण",
+    "कब", "कैसे", "कहाँ", "कौन", "क्यों", "काय", "क्या",
 }
 
 # Multi-step indicators
@@ -158,6 +190,8 @@ _APP_TARGETS: Set[str] = {
     "notepad", "vscode", "terminal", "explorer", "settings",
     "youtube", "amazon", "twitter", "discord", "telegram",
     "excel", "word", "powerpoint", "outlook",
+    "brave", "firefox", "browser",
+    "ब्राउज़र", "ब्रेव्ह", "क्रोम", "जीमेल", "व्हाट्सअॅप",
 }
 
 
@@ -205,7 +239,10 @@ class RequestClassifier:
                 confidence=0.0,
                 reasoning="Request too long to classify safely")
         text_lower = _normalise(text)
-        words = set(re.findall(r"[a-z0-9]+", text_lower))
+        # Devanagari words tokenise too: [a-z0-9] alone made
+        # a pure Devanagari action goal wordless.
+        words = set(re.findall(
+            r"[a-z0-9]+|[\u0900-\u097f]+", text_lower))
 
         # Wake word override
         if isinstance(wake_word, str) and wake_word.strip():
@@ -215,10 +252,18 @@ class RequestClassifier:
             elif wake == "jarvis":
                 return self._classify_as_jarvis(text_lower, words, wake)
 
+        # Check for action verbs
+        has_action = bool(words & _ACTION_VERBS)
+
         # A question followed by an imperative clause is an
         # action request with a question head, not a pure
-        # question: the tail must not be dropped.
-        if self._is_question(text_lower) and not self._has_action_tail(text_lower):
+        # question: the tail must not be dropped. An Indic
+        # question word with no action verb is the same pure
+        # question without the "?".
+        if (self._is_question(text_lower)
+                or (words & _INDIC_QUESTION_WORDS
+                    and not has_action)) \
+                and not self._has_action_tail(text_lower):
             return ClassificationResult(
                 mode=RequestMode.JARVIS,
                 complexity=ComplexityLevel.SIMPLE_QUESTION,
@@ -226,14 +271,13 @@ class RequestClassifier:
                 reasoning="Detected question pattern",
             )
 
-        # Check for action verbs
-        has_action = bool(words & _ACTION_VERBS)
-
         # Check for app targets
         has_target = bool(words & _APP_TARGETS)
 
-        # Check for multi-step indicators
-        has_multi = any(indicator in text_lower for indicator in _MULTI_STEP_INDICATORS)
+        # Check for multi-step indicators; Indic conjunctions
+        # count only beside an action verb (see _INDIC_MULTI).
+        has_multi = any(indicator in text_lower for indicator in _MULTI_STEP_INDICATORS) \
+            or (has_action and bool(words & _INDIC_MULTI))
 
         # Check for complex goal indicators
         has_complex = any(indicator in text_lower for indicator in _COMPLEX_INDICATORS)
@@ -321,8 +365,11 @@ class RequestClassifier:
     def _has_action_tail(self, text: str) -> bool:
         segments = re.split(r"[?.!;]+", text)
         for segment in segments[1:]:
-            words = re.findall(r"[a-z0-9]+", segment)
-            while words and words[0] in ("please", "and", "then", "also"):
+            words = re.findall(
+                r"[a-z0-9]+|[\u0900-\u097f]+", segment)
+            while words and words[0] in (
+                    "please", "and", "then", "also",
+                    "ani", "aur", "आणि", "और"):
                 words.pop(0)
             if words and words[0] in _ACTION_VERBS:
                 return True

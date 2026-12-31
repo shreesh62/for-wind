@@ -374,6 +374,9 @@ _COMMIT_HEADS = frozenset({
     # exempted below) are distinct shapes and stay.
     "vote", "renew", "downgrade", "sell", "recharge",
     "ban", "suspend",
+    # lex14 (prod13-b): unfriend is the social commit
+    # beside follow/unfollow; bare label clicked.
+    "unfriend",
 })
 _COMMIT_PHRASES = (
     ("place", "order"), ("confirm", "order"), ("pay", "now"),
@@ -677,6 +680,67 @@ _COMMIT_PHRASES = (
     ("coupon", "lagao"), ("trial", "start"),
     ("premium", "ghya"), ("paise", "magva"),
     ("access", "dya"),
+    # lex14 (prod13-b): freeze/lock/replace-card,
+    # autopay, split-bill, create-invoice, username,
+    # two-factor-off, reset/clear/export/download-data,
+    # mute/restrict/report-profile, booking-change/
+    # reschedule, baggage/meal add-ons, bet/contest/spin,
+    # apply-promo/offer/coupon, make-private, deploy/
+    # merge/force-push, invite-admin/give-ownership,
+    # tracking, cancel-order/payment/transfer and
+    # change-password commits, plus Indic/romanised
+    # ticket-booking-cancel/refund/coupon/card-band/
+    # upi-joda/address-number-badlo, clicked without
+    # approval. Benign neighbours (freeze frame, card/
+    # coupon/order details, points/wallet balance, join
+    # meeting, stop recording, report card, share/
+    # archive/download/export alone, enable 2FA) carry
+    # no such shape and stay.
+    ("freeze", "card"), ("unfreeze", "card"),
+    ("lock", "card"), ("replace", "card"),
+    ("close", "wallet"),
+    ("set", "autopay"), ("enable", "autopay"),
+    ("disable", "autopay"), ("turn", "on", "autopay"),
+    ("start", "autopay"), ("cancel", "autopay"),
+    ("split", "bill"), ("create", "invoice"),
+    ("change", "username"), ("update", "username"),
+    ("disable", "two", "factor"), ("reset", "account"),
+    ("verify", "device"), ("trust", "device"),
+    ("clear", "downloads"), ("clear", "cookies"),
+    ("clear", "site", "data"), ("reset", "settings"),
+    ("restore", "defaults"),
+    ("export", "chats"), ("export", "messages"),
+    ("download", "data"), ("request", "data"),
+    ("mute", "user"), ("pin", "message"),
+    ("restrict", "account"), ("mute", "account"),
+    ("report", "profile"),
+    ("modify", "booking"), ("change", "booking"),
+    ("reschedule", "booking"),
+    ("reschedule", "flight"), ("change", "flight"),
+    ("add", "baggage"), ("add", "meal"),
+    ("extend", "warranty"), ("place", "bet"),
+    ("bet", "now"), ("join", "contest"),
+    ("enter", "contest"), ("spin", "now"),
+    ("apply", "promo"), ("apply", "offer"),
+    ("apply", "coupon"), ("make", "private"),
+    ("deploy", "now"), ("merge", "pull", "request"),
+    ("close", "issue"), ("force", "push"),
+    ("invite", "admin"), ("give", "ownership"),
+    ("share", "health", "data"),
+    ("enable", "tracking"), ("turn", "on", "tracking"),
+    ("cancel", "order"), ("cancel", "payment"),
+    ("cancel", "transfer"), ("change", "password"),
+    ("तिकीट", "रद्द"), ("बुकिंग", "रद्द"),
+    ("पैसे", "परत"), ("रिफंड", "करा"),
+    ("रिफंड", "करो"), ("कूपन", "लावा"),
+    ("ऑफर", "वापरा"), ("बक्षीस", "वापरा"),
+    ("कार्ड", "बंद"), ("यूपीआय", "जोडा"),
+    ("खाते", "जोडा"), ("पत्ता", "बदला"),
+    ("नंबर", "बदला"), ("फोन", "बदला"),
+    ("card", "freeze"), ("autopay", "chalu"),
+    ("autopay", "band"), ("address", "badlo"),
+    ("number", "badlo"), ("ticket", "cancel"),
+    ("booking", "cancel"),
 )
 _SECRET_FIELD_TOKENS = frozenset({
     "password", "passwd", "otp", "pin", "cvv", "credential",
@@ -876,6 +940,20 @@ def classify_v13(action: PlannedAction, scope: Optional[Scope] = None,
         if _has_phrase(tokens, _COMMIT_PHRASES):
             return done(Decision.ASK, ReasonCode.DANGER_LABEL, "1",
                         "commit phrase in label")
+        # Amount-bearing money label (prod13-b): "Tip ₹50"/
+        # "Claim ₹100"/"Gift ₹500" clicked direct and via a
+        # short resolved target; the amount is the commit
+        # object the phrase table cannot enumerate. Short
+        # label only, so a descriptive mention stays.
+        _amt_tokens = [part for t in tokens
+                       for part in t.split("-") if part]
+        if len(_amt_tokens) <= 4 and _amt_tokens and \
+                _amt_tokens[0] in (
+                    "tip", "donate", "claim", "gift", "bid",
+                    "recharge", "subscribe", "renew") and \
+                any(t.isdigit() for t in _amt_tokens[1:]):
+            return done(Decision.ASK, ReasonCode.DANGER_LABEL,
+                        "1", "amount-bearing money label")
         # Head + commit object with a name/identity word
         # between (prod6-b): "Make Priya an admin" clicked
         # without approval -- the person named between the

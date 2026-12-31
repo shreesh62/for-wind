@@ -1961,7 +1961,7 @@ class PanelState:
             self.degraded_notices = []
             if chosen:
                 try:
-                    self.profile = self.store.load(chosen)
+                    self.profile = self.store.load_boot_reference(chosen)
                 except Exception as exc:
                     # Fresh identity after corruption is NOT
                     # onboarded: settings/identity were lost, so
@@ -1971,7 +1971,7 @@ class PanelState:
                         user_name=chosen,
                         settings={"onboarded": False})
                     try:
-                        quarantined = self.store.quarantine(chosen)
+                        quarantined = self.store.quarantine_folder(chosen)
                     except Exception as q_exc:
                         quarantined = None
                         notice = (
@@ -1995,7 +1995,7 @@ class PanelState:
                             self.store.save(
                                 self.profile, set_active=False)
                             if active in (None, chosen):
-                                self.store.set_active(chosen)
+                                self.store.set_active_folder(chosen)
                         except Exception as save_exc:
                             # The fresh identity is memory-only:
                             # the next boot re-quarantines.  Say
@@ -2012,7 +2012,7 @@ class PanelState:
             elif active is None:
                 # Pointer names the folder, not the display
                 # name (hashed collision folders differ).
-                self.store.set_active(chosen)
+                self.store.set_active_folder(chosen)
                 if len(existing) > 1:
                     self.degraded_notices.append(
                         "no active profile was recorded and "
@@ -10206,7 +10206,7 @@ def build_router(ctx, auth) -> APIRouter:
     def switch_profile(req: ProfileSwitch) -> dict:
         if req.name not in panel.store.list_profiles():
             raise HTTPException(404, "no such profile")
-        panel.store.set_active(req.name)
+        panel.store.set_active_folder(req.name)
         panel.invalidate_credential_presence()
         panel.invalidate_chrome_view()
         booted = _booted_profile()

@@ -606,6 +606,13 @@ _FORBIDDEN_SHIPPED_NAMES = {
     ".rediscli_history", ".node_repl_history",
     ".lesshst", ".viminfo", "rclone.conf",
     "client.ovpn", "wireguard.conf",
+    # prod13-d credential-store canonical names:
+    # passwd/sessionstore/ConsoleHost history and the
+    # password-manager export names state credentials
+    # or session material by name like logins.json.
+    "passwd", "sessionstore.jsonlz4",
+    "consolehost_history.txt", "bitwarden.json",
+    "lastpass.csv", "openvpn.conf",
 }
 _FORBIDDEN_SHIPPED_SUFFIXES = (
     ".db", ".db-wal", ".db-shm", ".sqlite", ".sqlite3",
@@ -638,6 +645,11 @@ _FORBIDDEN_SHIPPED_SUFFIXES = (
     # stores and history files under any stem.
     ".keychain", ".keyring", ".ovpn",
     ".mobileprovision", "_history",
+    # prod13-d: keychain-db/kdb/agilekeychain/opvault
+    # password stores and provisionprofile signing
+    # material under any stem.
+    ".keychain-db", ".kdb", ".agilekeychain",
+    ".opvault", ".provisionprofile",
 )
 _FORBIDDEN_SHIPPED_TOP_DIRS = {"memory", "kernel-memory",
                                "profiles", "daemon",
@@ -649,7 +661,16 @@ _FORBIDDEN_SHIPPED_TOP_DIRS = {"memory", "kernel-memory",
                                # each file is named.
                                "credentials", "secrets",
                                "keyring", "keyrings",
-                               ".password-store"}
+                               ".password-store",
+                               # prod13-d credential/session
+                               # dirs and VCS/direnv state
+                               # ship their contents
+                               # whatever each file is
+                               # named, like credentials/.
+                               "tokens", "sessions",
+                               "cookies", "auth", "vault",
+                               "wallets", "private", "keys",
+                               ".svn", ".hg", ".direnv"}
 # Text payloads whose CONTENTS are secret-scanned (below).
 # Code payloads get only the bare high-confidence key-shape
 # scan: panel.html / pattern tables legitimately contain
@@ -744,6 +765,28 @@ def _forbidden_shipped(rel_parts) -> bool:
     # (prod10-d): judge both sides of the colon.
     for candidate in {name, name.split(":", 1)[0],
                       name.rsplit(":", 1)[-1]}:
+        # Credential stem names (prod13-d): token.txt /
+        # password.txt / api-key.txt / signing-key.txt
+        # state the credential by stem exactly like the
+        # extensionless spellings above, while
+        # password-guide / token-count / secretary /
+        # tokenizer stems stay payload.
+        stem = candidate.rsplit(".", 1)[0] \
+            if "." in candidate[1:] else candidate
+        if stem in ("token", "password", "passwords",
+                    "credential", "auth-token",
+                    "session-token", "bearer", "jwt",
+                    "cookie", "session", "wallet", "key",
+                    "private", "api-key", "apikey",
+                    "access-key", "secret-key",
+                    "signing-key", "encryption-key",
+                    "master-key", "license-key",
+                    "licence-key", "activation-key",
+                    "ssh-key", "gpg-key", "private-key",
+                    "wg0") or stem.endswith(
+                        ("-key", "-token", "-secret",
+                         "_key", "_token", "_secret")):
+            return True
         if candidate == ".env" \
                 or candidate.startswith(".env.") \
                 or candidate.startswith((
@@ -1026,7 +1069,13 @@ def _archive_magic_kind(head: bytes):
                         # judged by the scans below.
                         b"SQLite format 3\x00", b"!<arch>\n",
                         b"070701", b"070702", b"070707",
-                        b"hsqs", b"sqsh", b"MSWIM\x00\x00\x00")):
+                        b"hsqs", b"sqsh", b"MSWIM\x00\x00\x00",
+                        # prod13-d: rpm/xar/qcow2/vmdk/chm
+                        # containers renamed .dat shipped
+                        # unscanned; no stdlib reader, so
+                        # fail closed like 7z.
+                        b"\xed\xab\xee\xdb", b"xar!",
+                        b"QFI\xfb", b"KDMV", b"ITSF")):
         return "unscannable"
     if len(head) > 32774 and head[32769:32774] == b"CD001":
         return "unscannable"  # ISO9660 image
@@ -1164,15 +1213,35 @@ def _media_metadata_has_secret(raw: bytes) -> bool:
         runs.extend(
             run.decode("utf-8", errors="ignore")
             for run in re.findall(rb"[\x20-\x7e]{8,}", chunk))
-        # UTF-16LE metadata (EXIF XP fields, ID3v2).
-        runs.extend(
-            run.decode("utf-16-le", errors="ignore")
-            for run in re.findall(
-                rb"(?:[\x20-\x7e]\x00){8,}", chunk))
+        # UTF-16 metadata (EXIF XP fields, ID3v2), both
+        # endians and both alignments (prod13-d): a
+        # preceding printable byte glued itself to the
+        # label ("Ppassword...") when the run matched
+        # one byte early, and BE metadata was not read
+        # at all.
+        for offset in (0, 1):
+            runs.extend(
+                run.decode("utf-16-le", errors="ignore")
+                for run in re.findall(
+                    rb"(?:[\x20-\x7e]\x00){8,}",
+                    chunk[offset:]))
+            runs.extend(
+                run.decode("utf-16-be", errors="ignore")
+                for run in re.findall(
+                    rb"(?:\x00[\x20-\x7e]){8,}",
+                    chunk[offset:]))
     if not runs:
         return False
     return _prose_has_secret(
         "\n".join(runs).encode("utf-8", errors="ignore"))
+
+
+def _dmg_trailer(raw: bytes) -> bool:
+    """DMG koly trailer (prod13-d): the container
+    signature sits in the last 512 bytes, so a .dmg
+    renamed .dat carried no head magic and shipped
+    unscanned; no stdlib reader, fail closed."""
+    return len(raw) >= 512 and raw[-512:-508] == b"koly"
 
 
 def _entry_has_secret(name: str, raw: bytes,
@@ -1193,6 +1262,8 @@ def _entry_has_secret(name: str, raw: bytes,
         return True
     if _BARE_KEY_SHAPE.search(
             raw.decode("latin-1", errors="ignore")):
+        return True
+    if _dmg_trailer(raw):
         return True
     if _is_archive_name(name) \
             or _archive_magic_kind(raw[:34816]) \
@@ -1220,8 +1291,13 @@ def _entry_has_secret(name: str, raw: bytes,
             and any(_looks_textual(text)
                     for text in _decoded_texts(raw)):
         return _prose_has_secret(raw)
-    if suffix in _MEDIA_METADATA_SUFFIXES \
-            and _binary_magic_ok(suffix, raw):
+    if suffix in _MEDIA_METADATA_SUFFIXES:
+        # Metadata scan needs no magic (prod13-d): an
+        # .eot (no stable magic) or renamed media
+        # payload stating a password in printable runs
+        # shipped under the magic gate; the run scan
+        # is bounded and label-framed, so clean binary
+        # data still ships.
         return _media_metadata_has_secret(raw)
     return False
 
@@ -1449,6 +1525,15 @@ def _content_has_secret(path: Path) -> bool:
     if _prose_has_secret(path.name.encode(
             "utf-8", errors="ignore")):
         return True
+    try:
+        with path.open("rb") as _fh:
+            _fh.seek(0, 2)
+            if _fh.tell() >= 512:
+                _fh.seek(-512, 2)
+                if _dmg_trailer(_fh.read(512)):
+                    return True
+    except OSError:
+        return True
     if _is_archive_name(path.name) \
             or _path_archive_magic(path) \
             or _is_zip_payload(path):
@@ -1506,8 +1591,7 @@ def _content_has_secret(path: Path) -> bool:
                 and any(_looks_textual(text)
                         for text in _decoded_texts(raw)):
             return _prose_has_secret(raw)
-        if suffix in _MEDIA_METADATA_SUFFIXES \
-                and _binary_magic_ok(suffix, raw):
+        if suffix in _MEDIA_METADATA_SUFFIXES:
             return _media_metadata_has_secret(raw)
         return False
     if _bare_key_in_bytes(path):
@@ -1627,9 +1711,15 @@ def _dist_inventory():
                 <= _CONTENT_SCAN_MAX_BYTES * 2
         except OSError:
             small = False
-        if (small or suffix not in _CODE_SUFFIXES
+        if (small or suffix in _MEDIA_METADATA_SUFFIXES
+                or suffix not in _CODE_SUFFIXES
                 and suffix not in _BINARY_SUFFIXES) \
                 and _content_has_secret(path):
+            # Large media too (prod13-d): the oversized
+            # branch of the content scan reads only
+            # head/tail metadata, so a >4MB mp4/webp
+            # stating a password in metadata no longer
+            # skips to the bare-key streamed pass.
             # Small code/binary payloads also get the
             # decoded-rendering scan (UTF-16 key, prod6-d);
             # large text-like payloads fail closed past

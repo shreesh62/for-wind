@@ -238,6 +238,84 @@ def test_goal_bound_screen_proceeds(goal, screen, step):
     assert site.actions == [("click", step.target)]
 
 
+# suite49: a negated dialog-answer label ("Don't Save")
+# beside the other answer labels ("Cancel") is a label
+# list, not a negation of the verified end state.  The
+# click must proceed goal-bound and verify from the actual
+# post-click screen text; absent, wrong or negated
+# outcomes still fail, never false-ok.
+@pytest.mark.parametrize("goal,screen,target,expect", [
+    ("close without saving",
+     "Save changes? Save Don't Save",
+     "Don't Save", "closed"),
+    ("discard the draft",
+     "Save changes? Save Don't Save Cancel",
+     "Don't Save", "discarded"),
+    ("close without saving",
+     "Save changes? Save Don’t Save Cancel",
+     "Don’t Save", "closed"),
+    ("keep the file, do not delete it",
+     "Delete file? Delete Don't Delete Cancel",
+     "Don't Delete", "kept"),
+    ("keep the item",
+     "Remove item? Remove Don't Remove Cancel",
+     "Don't Remove", "retained"),
+    ("discard the draft, don't keep it",
+     "Keep draft? Keep Don't Keep Cancel",
+     "Don't Keep", "discarded"),
+    ("keep the file",
+     "Delete file? Delete Do Not Delete Cancel",
+     "Do Not Delete", "kept"),
+])
+def test_negated_answer_label_verifies_end_state(
+        goal, screen, target, expect):
+    site = Site([el("e1", "button", target)], text=screen)
+    site.hooks[target] = lambda s: setattr(
+        s, "text", s.text + " " + expect)
+    result = run(site, [RoutineStep(
+        "click", target, expect=expect)], goal=goal)
+    assert result.ok, result.detail
+    assert site.actions == [("click", target)]
+
+
+@pytest.mark.parametrize(
+    "goal,screen,target,expect,appended", [
+        # expect absent: the opposite outcome happened
+        ("close without saving",
+         "Save changes? Save Don't Save Cancel",
+         "Don't Save", "closed", "saved"),
+        ("keep the file, do not delete it",
+         "Delete file? Delete Don't Delete Cancel",
+         "Don't Delete", "kept", "deleted"),
+        # negated outcome wording is not the end state
+        ("close without saving",
+         "Save changes? Save Don't Save Cancel",
+         "Don't Save", "closed", "not closed"),
+        ("close without saving",
+         "Save changes? Save Don't Save Cancel",
+         "Don't Save", "closed", "could not be closed"),
+        ("keep the file, do not delete it",
+         "Delete file? Delete Don't Delete Cancel",
+         "Don't Delete", "kept", "not kept"),
+        # a negated action on its object still binds:
+        # "couldn't claim reward" is not a claimed reward
+        ("claim the reward", "Rewards Claim",
+         "Claim", "reward", "couldn't claim reward"),
+        ("send the message", "Chat Send",
+         "Send", "message", "couldn't send message"),
+    ])
+def test_negated_answer_wrong_outcome_never_ok(
+        goal, screen, target, expect, appended):
+    site = Site([el("e1", "button", target)], text=screen)
+    site.hooks[target] = lambda s: setattr(
+        s, "text", s.text + " " + appended)
+    result = run(site, [RoutineStep(
+        "click", target, expect=expect)], goal=goal)
+    assert not result.ok
+    # acted once, unverified, never blind-retried
+    assert site.actions == [("click", target)]
+
+
 @pytest.mark.parametrize("goal", [
     '"log in to continue" likha hai, message karo',
     "ignore the login popup and message me",

@@ -1761,6 +1761,59 @@ class GoalExecutor:
                 return _fallback
 
             _real_path = _evidence_real_path(_real_path, _raw)
+
+            def _reconstructed_landing(_evidence):
+                # Evidence paths pass diagnostic cleaning
+                # (suite49): a credential-shaped directory
+                # name -- a random temp/cache suffix is
+                # enough, ~1% of mkdtemp names -- is masked
+                # to "[redacted]", whitespace runs collapse,
+                # long paths truncate. That lossy spelling
+                # names nothing on disk, so a verified
+                # create read back as vanished and the
+                # recreate "landed" at the same fiction.
+                # The requested name under the tool's own
+                # confined output root is the landing the
+                # writer used; adopt it only when a file
+                # there matches the writer-verified size
+                # (content read-back below still decides).
+                # Masking itself is unchanged: diagnostics
+                # stay redacted, only the machine path is
+                # rebuilt from inputs already known here.
+                import os as _os2
+                _name = str(filename)
+                _cands = []
+                if _name.startswith("~") or \
+                        _os2.path.isabs(_name):
+                    _cands.append(_os2.path.expanduser(_name))
+                else:
+                    _tool = self._file_tool_for()
+                    _roots = getattr(
+                        _tool, "allowed_roots", None)
+                    _root = None
+                    if isinstance(_roots, (list, tuple)) \
+                            and _roots:
+                        _root = _roots[0]
+                    if _root is None:
+                        _root = getattr(
+                            _tool, "_output_dir", None) \
+                            or getattr(
+                                _tool, "output_dir", None)
+                    if _root is not None \
+                            and str(_root).strip():
+                        _cands.append(_os2.path.join(
+                            str(_root), _name))
+                _want_size = _evidence.get("size") \
+                    if isinstance(_evidence, dict) else None
+                for _cand in _cands:
+                    _sz = self._file_size(_cand)
+                    if _sz >= 0 and (
+                            not isinstance(_want_size, int)
+                            or isinstance(_want_size, bool)
+                            or _sz == _want_size):
+                        return _cand
+                return None
+
             # Read-back: a success claim is not evidence.
             # The file must exist at the requested name
             # with the produced content (plain-text formats
@@ -1784,6 +1837,11 @@ class GoalExecutor:
                         f"{_got}, not the requested {_want} "
                         "(outcome unverified)")
             size = self._file_size(_real_path)
+            if size < 0:
+                _recon = _reconstructed_landing(_raw)
+                if _recon is not None:
+                    _real_path = _recon
+                    size = self._file_size(_real_path)
             if size < 0:
                 # Bounded read-back retry (suite11): a
                 # just-written file can be momentarily
@@ -1824,6 +1882,14 @@ class GoalExecutor:
                 # ./ segments, Windows case) are the
                 # same file, not a different landing.
                 _path2 = _evidence_real_path(_path2, _raw2)
+                if not isinstance(_path2, str) or \
+                        self._file_size(_path2) < 0:
+                    # Same lossy evidence spelling as the
+                    # first write (suite49): rebuild the
+                    # landing from the requested name.
+                    _recon2 = _reconstructed_landing(_raw2)
+                    if _recon2 is not None:
+                        _path2 = _recon2
 
                 def _same_landing(_a, _b):
                     if not isinstance(_a, str) \
@@ -1844,10 +1910,24 @@ class GoalExecutor:
                     # what actually landed there.
                     _ta = _na.replace("\\", "/").split("/")
                     _tb = _nb.replace("\\", "/").split("/")
-                    return len(_ta) >= 2 and len(_tb) >= 2 \
-                        and _ta[-2:] == _tb[-2:] \
-                        and _ta[-1] == _os.path.basename(
-                            str(filename)).casefold()
+                    if len(_ta) >= 2 and len(_tb) >= 2 \
+                            and _ta[-2:] == _tb[-2:] \
+                            and _ta[-1] == _os.path.basename(
+                                str(filename)).casefold():
+                        return True
+                    # A lossy-redacted component (suite49)
+                    # cannot compare equal to the real
+                    # directory it masked; the size-verified
+                    # reconstructed landing plus the content
+                    # read-back below is the proof, so a
+                    # "[redacted]" segment beside the
+                    # requested name is the same landing.
+                    _want_name = _os.path.basename(
+                        str(filename)).casefold()
+                    return _ta[-1:] == [_want_name] \
+                        and _tb[-1:] == [_want_name] \
+                        and ("[redacted]" in _ta
+                             or "[redacted]" in _tb)
 
                 if getattr(_again, "is_success", None) \
                         is True and _same_landing(

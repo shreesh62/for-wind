@@ -51,9 +51,10 @@ def _finite(value, name: str) -> float:
         raise ValueError(f"{name} must be a finite number") from None
     if not math.isfinite(number):
         raise ValueError(f"{name} must be a finite number")
-    if ("point" in name or "center" in name or "start" in name
-            or "end" in name or name == "bounds") \
-            and abs(number) > 10_000_000:
+    if abs(number) > 10_000_000 and (
+            "point" in name or "center" in name
+            or "start" in name or "end" in name
+            or name == "bounds"):
         # Huge-but-finite coordinates overflow to inf/nan
         # geometry; durations/lengths clamp instead (pinned).
         raise ValueError(f"{name} must be a finite number")
@@ -165,9 +166,8 @@ def dedupe(points: Sequence[Point],
         count += 1
         if count > 20000:
             raise ValueError("path exceeds 20000 points")
+        # _finite already refused non-finite coordinates.
         pt = (_finite(p[0], "point x"), _finite(p[1], "point y"))
-        if not (math.isfinite(pt[0]) and math.isfinite(pt[1])):
-            raise ValueError(f"non-finite point {p!r}")
         if not out or math.hypot(pt[0] - out[-1][0],
                                  pt[1] - out[-1][1]) > eps:
             out.append(pt)

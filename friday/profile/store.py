@@ -367,6 +367,63 @@ class ProfileStore:
             write_text_atomic(
                 self.root / ACTIVE_FILE, folder.name)
 
+    def _exact_folder(self, folder_name: str) -> Path:
+        """Folder named exactly ``folder_name``, or raise.
+
+        Folder references (active pointer, list_profiles,
+        switch requests) are ambiguous with display names
+        under slug collision: folder "a-b" may hold
+        "A B" while display name "a-b" lives in a hashed
+        folder. Resolving a folder reference through
+        display-name identity booted/switched to the
+        wrong person (prod13-a), so folder callers use
+        the *_folder APIs and never re-interpret it."""
+        if not isinstance(folder_name, str) \
+                or not folder_name \
+                or folder_name in (".", "..") \
+                or "/" in folder_name \
+                or "\\" in folder_name \
+                or "\x00" in folder_name:
+            raise ValueError("no such profile folder")
+        folder = self.root / folder_name
+        if folder.is_symlink() or \
+                not (folder / PROFILE_FILE).is_file():
+            raise ValueError("no such profile folder")
+        return folder
+
+    def set_active_folder(self, folder_name: str) -> None:
+        """Point the active pointer at an exact folder
+        (switch/boot/create paths that already hold a
+        folder name, never a display name)."""
+        folder = self._exact_folder(folder_name)
+        from friday.atomic_io import (
+            interprocess_lock, write_text_atomic)
+        with interprocess_lock(self.root / ACTIVE_FILE):
+            write_text_atomic(
+                self.root / ACTIVE_FILE, folder.name)
+
+    def load_folder(self, folder_name: str) -> Profile:
+        """Load the profile in an exact folder (active
+        pointer / list reference), never resolving the
+        folder name as another person's display name."""
+        folder = self._exact_folder(folder_name)
+        return self._load_file(folder / PROFILE_FILE)
+
+    def load_boot_reference(self, reference: str) -> Profile:
+        """Load an active-pointer/list reference at boot.
+
+        Current pointers name the exact folder and load
+        folder-exact (slug collision must not boot the
+        display-name twin). A legacy pointer naming a
+        bare slug whose profile lives in a hashed folder
+        has no exact folder, and only then falls back to
+        display-name resolution."""
+        try:
+            folder = self._exact_folder(reference)
+        except ValueError:
+            return self.load(reference)
+        return self._load_file(folder / PROFILE_FILE)
+
     def claim_active(self, folder_name: str) -> bool:
         """Atomically claim the active pointer for a folder
         only when it is unset or already points there.
@@ -424,49 +481,87 @@ class ProfileStore:
         if problems:
             raise ValueError(
                 "invalid profile: " + "; ".join(problems))
+        # The exists-check, slug-collision folder choice
+        # and first write are one arbitration (prod13-a):
+        # concurrent creators across instances each saw
+        # "no profile yet", every one reported created,
+        # and slug-colliding names minted duplicate hashed
+        # folders splitting one person across two homes.
+        # The active-pointer lock is the profiles-root
+        # lock set_active/claim_active already serialise
+        # on, and it is reentrant for the save/claim
+        # calls inside.
+        from friday.atomic_io import interprocess_lock
+        with interprocess_lock(self.root / ACTIVE_FILE):
+            return self._create_locked(
+                profile, overwrite=overwrite,
+                make_active=make_active)
+
+    def _create_locked(self, profile: Profile, *,
+                       overwrite: bool = False,
+                       make_active: bool = None) -> Path:
+        problems = profile.validate()
+        if problems:
+            raise ValueError(
+                "invalid profile: " + "; ".join(problems))
         name = profile.user_name or "default"
         path = self.profile_dir(name)
-        if self.exists(name) and not overwrite:
-            # Slug collision ("A B" vs "a-b"): different person gets
-            # a hashed folder instead of merging profiles.
-            try:
-                existing = self.load(name)
-            except Exception:
-                existing = None
-            if existing is not None and \
-                    existing.user_name != profile.user_name:
-                problems = profile.validate()
-                if problems:
-                    raise ValueError(
-                        "invalid profile: " + "; ".join(problems))
-                path = self._collision_dir(name)
-                if (path / PROFILE_FILE).is_file():
-                    raise FileExistsError(
-                        f"profile already exists: {name}")
-                path.mkdir(parents=True, exist_ok=True)
-                (path / "memory").mkdir(exist_ok=True)
-                from friday.atomic_io import write_text_atomic
-                write_text_atomic(path / PROFILE_FILE,
-                                  dumps_toml(profile.to_dict()))
-                if make_active is True:
-                    self.set_active(path.name)
-                elif make_active is None:
-                    self.claim_active(path.name)
-                return path
-            raise FileExistsError(f"profile already exists: {name}")
+        if not overwrite:
+            # Slug collision ("A B" vs "a-b"): different
+            # person gets a hashed folder instead of
+            # merging profiles, whichever order they were
+            # created in. Judging by load(name) alone
+            # failed the reverse order: with "a-b" in the
+            # slug folder, load("A B") resolved to the
+            # not-yet-created hashed folder and raised, so
+            # "A B" read as already existing (prod13-a).
+            # Judge the folders' identities directly.
+            hashed = self._collision_dir(name)
+            if hashed != path and \
+                    (hashed / PROFILE_FILE).is_file():
+                raise FileExistsError(
+                    f"profile already exists: {name}")
+            if (path / PROFILE_FILE).is_file():
+                try:
+                    identity = self._identity_in(path)
+                except Exception:
+                    identity = name  # corrupt: never overwrite
+                if identity is not None and \
+                        identity != name:
+                    if slugify(identity) != slugify(name):
+                        raise ValueError(
+                            "profile folder identity "
+                            "mismatch; refusing to load or "
+                            "overwrite another profile")
+                    path = hashed
+                    path.mkdir(parents=True, exist_ok=True)
+                    (path / "memory").mkdir(exist_ok=True)
+                    from friday.atomic_io import (
+                        write_text_atomic)
+                    write_text_atomic(
+                        path / PROFILE_FILE,
+                        dumps_toml(profile.to_dict()))
+                    if make_active is True:
+                        self.set_active_folder(path.name)
+                    elif make_active is None:
+                        self.claim_active(path.name)
+                    return path
+                raise FileExistsError(
+                    f"profile already exists: {name}")
+        path = self._folder_for_identity(name, for_save=True)
         path.mkdir(parents=True, exist_ok=True)
         (path / "memory").mkdir(exist_ok=True)
         self.save(profile, set_active=False)
         folder = self._folder_for_identity(
             name, for_save=True).name
         if make_active is True:
-            self.set_active(folder)
+            self.set_active_folder(folder)
         elif make_active is None:
             # Fresh-install claim is atomic: two first runs
             # creating different profiles cannot both steal
             # the pointer from each other.
             self.claim_active(folder)
-        return path
+        return self.root / folder
 
     def save(self, profile: Profile, *,
              set_active: bool = True) -> Path:
@@ -589,6 +684,20 @@ class ProfileStore:
         # healthy profile aside.  The caller surfaces the
         # refusal and leaves every file untouched.
         folder = self._folder_for_identity(name)
+        return self._quarantine_in(folder)
+
+    def quarantine_folder(
+            self, folder_name: str) -> Optional[Path]:
+        """Quarantine the profile.toml in an exact folder
+        (boot path: the chosen folder may be corrupt and
+        its name may be another person's display name)."""
+        try:
+            folder = self._exact_folder(folder_name)
+        except ValueError:
+            return None
+        return self._quarantine_in(folder)
+
+    def _quarantine_in(self, folder: Path) -> Optional[Path]:
         target = folder / PROFILE_FILE
         if not target.is_file() and not target.is_symlink():
             return None

@@ -52,7 +52,7 @@ _BUTTONS = ("left", "right", "middle")
 
 
 def _checked_point(x, y) -> Point:
-    if not all(_fin(v) for v in (x, y)):
+    if not (_fin(x) and _fin(y)):
         raise MotorRefusal("non-finite pointer point")
     return (float(x), float(y))
 

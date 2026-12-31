@@ -1448,6 +1448,31 @@ def verify_result(req: EscalationRequest,
             # suffix, never a different word sharing a prefix
             # beyond the suffix allowance.
             _t = term.lower().strip()
+            # Fraction spellings are one point (live
+            # prod13-c: verify term "1/18" scored uncovered
+            # against a correct answer writing the LaTeX
+            # \frac{1}{18}). Normalise both sides before
+            # matching; the negated-mention guard below
+            # still applies to every match.
+            _frac = re.fullmatch(r"(\d+)\s*/\s*(\d+)", _t)
+            if _frac:
+                _pat = (r"(?:\\d?frac\{" + _frac.group(1)
+                        + r"\}\{" + _frac.group(2)
+                        + r"\}|(?<!\d)" + _frac.group(1)
+                        + r"\s*/\s*" + _frac.group(2)
+                        + r"(?!\d))")
+                for match in re.finditer(_pat, lowered):
+                    _before = lowered[max(
+                        0, match.start() - 40):match.start()]
+                    _words = re.findall(
+                        r"[a-z']+", _before)[-3:]
+                    if not any(w in (
+                            "not", "no", "never", "without",
+                            "isn't", "isnt", "don't", "dont")
+                            for w in _words) \
+                            or _words[-2:] == ["not", "only"]:
+                        return True
+                return False
             if _t.endswith("y") and len(_t) > 4:
                 _stem, _sfx = _t[:-1], r"(?:y|ied|ies|ying)"
             elif _t.endswith("e") and len(_t) > 4:

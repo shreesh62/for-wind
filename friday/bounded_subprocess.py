@@ -341,7 +341,51 @@ def _code_loading_var(upper: str) -> bool:
          "_RUNTIME", "_INTERPRETER", "_LAUNCHER",
          "_WRAPPER", "_RUNNER", "_HANDLER", "_CALLBACK",
          "_SOCKET", "_CAINFO", "_CAPATH", "_KNOWN_HOSTS",
-         "_HOST_KEY", "_HOST_KEY_CHECKING", "_EXEC"))
+         "_HOST_KEY", "_HOST_KEY_CHECKING", "_EXEC",
+         # Credential/endpoint/code/identity families
+         # (prod13-d): *_DATABASE_URL/*_DSN kin state a
+         # connection credential, *_HOST/*_SERVER/
+         # *_URL/*_URI repoint the child's network,
+         # *_PLUGIN/*_MODULE/*_TOOL/*_COMPILER kin name
+         # code it loads or runs, *_PROFILE/*_ACCOUNT/
+         # *_TENANT/*_ORG/*_WORKSPACE/*_LOGIN kin name
+         # the principal it acts as, and *_CODE/
+         # *_CHALLENGE/*_ANSWER/*_RECOVERY/*_GRANT kin
+         # state a one-time credential -- exactly like
+         # the families above.  Toolchain homes and
+         # locator paths a lane names deliberately
+         # (CARGO_HOME/JAVA_HOME/FONTCONFIG_FILE/
+         # NODE_PATH) stay keepable: no _HOME/_FILE/
+         # _PATH/_DIR/_ROOT suffix is claimed here.
+         "_DATABASE_URL", "_REDIS_URL", "_MONGO_URI",
+         "_MONGODB_URI", "_AMQP_URL", "_SIGNING",
+         "_ENCRYPTION", "_HOST", "_SERVER", "_URL",
+         "_URI", "_PLUGIN", "_EXTENSION", "_ADDON",
+         "_MODULE", "_LIBRARY", "_DLL", "_JAR",
+         "_PAGER", "_CA", "_CONFIG", "_RC", "_INIT",
+         "_STARTUP", "_TOOL", "_COMPILER", "_LINKER",
+         "_SDK", "_TOOLCHAIN", "_PROFILE", "_ACCOUNT",
+         "_TENANT", "_ORG", "_WORKSPACE", "_LOGIN",
+         "_USER", "_USERNAME", "_BUCKET", "_QUEUE",
+         "_TOPIC", "_REPOSITORY", "_INDEX", "_FEED",
+         "_CHANNEL", "_AGENT", "_DAEMON", "_SERVICE",
+         "_WORKER", "_DRIVER", "_ADAPTER", "_PROVIDER",
+         "_BACKEND", "_GATEWAY", "_ROUTER", "_BROKER",
+         "_CLUSTER", "_NAMESPACE", "_REGION", "_ZONE",
+         "_DOMAIN", "_SUBDOMAIN", "_ORIGIN", "_ISSUER",
+         "_AUDIENCE", "_CLIENT", "_APPLICATION", "_APP",
+         "_PROJECT", "_GROUP", "_ROLE", "_PERMISSION",
+         "_SCOPE", "_IDENTITY", "_PRINCIPAL",
+         "_SUBJECT", "_ACTOR", "_VAULT", "_WALLET",
+         "_KEYRING", "_CODE", "_VERIFICATION",
+         "_CHALLENGE", "_ANSWER", "_RECOVERY", "_RESET",
+         "_UNLOCK", "_ENCRYPTED", "_CIPHER", "_HASH",
+         "_DIGEST", "_FINGERPRINT", "_PROOF", "_GRANT",
+         "_TICKET", "_VOUCHER", "_COUPON", "_INVITE",
+         "_REFERRAL", "_MAGIC", "_LINK", "_REDIRECT",
+         "_RETURN", "_SSH", "_GPG", "_TLS", "_SSL",
+         "_TRUST", "_SKIP", "_BYPASS", "_OVERRIDE",
+         "_PRELOAD", "_INJECT", "_PATCH", "_SHIM"))
 
 
 # Only real executable extensions may ride PATHEXT into a
@@ -369,6 +413,15 @@ def _sanitised_path(value: str) -> str:
                 or cleaned.startswith(("\\\\", "//")) \
                 or any(ord(c) < 32 for c in cleaned):
             continue
+        if _is_windows_spelling(cleaned):
+            # One canonical spelling in the child PATH
+            # too (prod13-d); an ADS/reserved-device
+            # entry names no plain directory to search.
+            canon = _windows_canonical(
+                cleaned, allow_trailing_sep=True)
+            if canon is None:
+                continue
+            cleaned = canon
         marker = _path_key(cleaned)
         if marker in seen:
             continue
@@ -757,6 +810,89 @@ def _strip_device_prefix(path: str) -> str:
     return path
 
 
+_RESERVED_DEVICE_COMPONENTS = frozenset(
+    {"CON", "PRN", "AUX", "NUL", "CLOCK$"}
+    | {f"COM{i}" for i in range(1, 10)}
+    | {f"LPT{i}" for i in range(1, 10)})
+
+
+def _windows_canonical(path: str, *,
+                       allow_trailing_sep: bool = False):
+    """One canonical spelling for a Windows path, or None.
+
+    Windows strips trailing dots/spaces from EVERY
+    component and resolves ./../duplicate separators
+    lexically, so ``C:\\Tools.\\.\\npm.cmd``,
+    ``C:/Tools//npm.cmd`` and ``C:\\Tools\\npm.cmd``
+    are one file however spelled (prod13-d: only the
+    final component was canonicalised, the rest rode
+    verbatim).  A colon in any component past the drive
+    is an NTFS alternate-data-stream spelling, and a
+    reserved device component (CON/NUL/COM1/...) names
+    a device, not a directory or program: both refuse
+    rather than canonicalise into a trusted hit."""
+    if not isinstance(path, str) or not path:
+        return None
+    if path[-1:] in ("\\", "/") \
+            and not allow_trailing_sep:
+        return None
+    rest = path[2:] if len(path) >= 2 \
+        and path[1] == ":" and path[0].isalpha() else path
+    if ":" in rest:
+        return None  # ADS spelling, any component
+    normed = _lexical_norm_path(path)
+    drive, tail = "", normed
+    if len(normed) >= 2 and normed[1] == ":" \
+            and normed[0].isalpha():
+        drive, tail = normed[:2], normed[2:]
+        if not tail.startswith(("\\", "/")):
+            # Drive-relative (``C:Tools\npm.cmd``)
+            # names whatever that drive's cwd is, not
+            # the rooted path canonicalising it to
+            # ``C:\Tools\npm.cmd`` would invent.
+            return None
+    parts = []
+    for part in re.split(r"[\\/]+", tail):
+        if not part:
+            continue
+        stripped = part.rstrip(". ")
+        if not stripped:
+            return None
+        if stripped.split(".", 1)[0].upper() \
+                in _RESERVED_DEVICE_COMPONENTS:
+            return None
+        parts.append(stripped)
+    if not parts:
+        return None
+    # Separator style follows the root spelling, not a
+    # forced backslash: a drive path canonicalises to
+    # backslashes (``C:/Tools//npm.cmd`` is
+    # ``C:\Tools\npm.cmd``), a UNC spelling keeps its
+    # double-separator root so callers still refuse it
+    # as a network share instead of a rooted local
+    # path, and a forward-slash rooted path judged
+    # under simulated Windows semantics on a POSIX
+    # host stays the statable path it names --
+    # rewriting ``/tmp/.../npm.cmd`` to
+    # ``\tmp\...\npm.cmd`` made realpath() resolve it
+    # under cwd and refuse every real hit as a cwd
+    # shadow (run49-52 neighbours).
+    if drive:
+        return drive + "\\" + "\\".join(parts)
+    if path.startswith(("\\\\", "//")):
+        sep = path[0]
+        return sep * 2 + sep.join(parts)
+    # Root style from the original spelling: the
+    # lexical norm above already rewrote separators
+    # to backslashes under simulated Windows.
+    if path.startswith("/"):
+        return "/" + "/".join(parts)
+    if path.startswith("\\"):
+        return "\\" + "\\".join(parts)
+    sep = "\\" if "\\" in path else "/"
+    return sep.join(parts)
+
+
 def _path_key(path: str) -> str:
     """Comparison key for directory identity.
 
@@ -917,6 +1053,16 @@ def resolve_executable(name, env=None) -> Optional[str]:
             or "\x00" in name:
         return None
     name = name.strip()
+    if os.name == "nt":
+        # Windows strips trailing dots/spaces from the
+        # bare name too: "npm.cmd." is npm.cmd, judged
+        # and returned under that one spelling
+        # (prod13-d).  A reserved device stem is not a
+        # program however it is spelled.
+        name = name.rstrip(". ")
+        if name.split(".", 1)[0].upper() \
+                in _RESERVED_DEVICE_COMPONENTS:
+            return None
     if ":" in name and "/" not in name and "\\" not in name:
         # A bare name carrying a colon is an NTFS
         # alternate-data-stream / drive-relative spelling
@@ -926,6 +1072,16 @@ def resolve_executable(name, env=None) -> Optional[str]:
     _listing_cache: Dict[str, list] = {}
     if "/" in name or "\\" in name:
         name = _strip_device_prefix(name)
+        if _is_windows_spelling(name) or os.name == "nt":
+            # An explicit ADS/reserved-device spelling
+            # is never the plain program (prod13-d);
+            # on Windows isfile() would happily open
+            # the stream/device.  Canonicalise the
+            # rest to one spelling.
+            canon = _windows_canonical(name)
+            if canon is None:
+                return None
+            name = canon
         candidate = name if _is_absolute_path(name) \
             else os.path.abspath(name)
         if os.name == "nt":
@@ -1019,6 +1175,12 @@ def resolve_executable(name, env=None) -> Optional[str]:
         if not entry or not _is_absolute_path(entry) \
                 or entry.startswith(("\\\\", "//")):
             continue
+        if _is_windows_spelling(entry):
+            canon = _windows_canonical(
+                entry, allow_trailing_sep=True)
+            if canon is None:
+                continue  # ADS/reserved-device entry
+            entry = canon
         # An absolute PATH entry that IS the cwd (or a symlink
         # to it) is still the cwd: a planted binary there must
         # not win just because PATH spells the directory out,
@@ -1110,12 +1272,18 @@ def acceptable_which_hit(found, wanted) -> Optional[str]:
             or not wanted.strip():
         return None
     found = _strip_device_prefix(found.strip())
-    if _is_windows_spelling(found):
-        # Windows strips trailing dots/spaces from the
-        # final component (prod12-d): "npm.cmd." and
-        # "npm.cmd " are npm.cmd, judged and returned
-        # under that one spelling.
-        found = found.rstrip(". ")
+    if _is_windows_spelling(found) or os.name == "nt":
+        # Windows strips trailing dots/spaces from
+        # every component and resolves ./../duplicate
+        # separators lexically (prod12-d final
+        # component, prod13-d whole path): judged and
+        # returned under one canonical spelling.  An
+        # ADS colon in any component or a reserved
+        # device component refuses outright.
+        canon = _windows_canonical(found)
+        if canon is None:
+            return None
+        found = canon
     if not _is_absolute_path(found):
         return None
     if found.startswith(("\\\\", "//")):

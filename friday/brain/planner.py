@@ -279,6 +279,14 @@ _PRONOUN_TARGETS = frozenset((
     "isse", "usse", "yanna", "hyanna", "tyaanna",
     "yehi wala", "usi ko", "tyala wala", "hila wala",
     "idhar wala", "udhar wala", "ithe wala", "tithe wala",
+    # prod13-b: hach/hech/yach/tyach/isko/ikde/tikde/
+    # yahan/wahan/ithech demonstrative wala forms opened
+    # as apps; which surface they point at is on screen.
+    "hach", "hech", "yach", "tyach", "tich",
+    "hach wala", "hech wala", "yach wala", "tyach wala",
+    "isko wala", "usko wala", "ikde wala", "tikde wala",
+    "yahan wala", "wahan wala", "ithech wala",
+    "tithech wala",
     "हा", "हे", "ती", "तो", "ते", "यह", "वह"))
 # Instruction words that must never be typed/searched as
 # content: a correction ("no wait"), a trailing "instead",
@@ -383,7 +391,28 @@ _POLLUTED_TEXT_RE = re.compile(
     r"माफ\s+कर|थांबा\s+ना|एक\s+मिनिट|सोडून\s+दे|"
     r"विसरून\s+जा|मागे\s+घ्या|अरे\s+नाही|रुको\s+जरा|"
     r"जाने\s+दो|छोड़\s+दो|बस\s+कर|वापस\s+लो|"
-    r"गलती\s+हो\s+गई)\s+"
+    r"गलती\s+हो\s+गई|"
+    # prod13-b: pause-a-sec/one-moment-please/actually-no/
+    # scratch-it/cancel-it/back-up/rewind/start-over/
+    # my-bad/wrong-word/misspoke/rephrase, galat-bol-diya/
+    # wapas-le-lo/rehne-do-yaar kin, ek-kshan/chuklo-mi/
+    # mage-ghe/bas-zala/are-nahi/visarun-ja and Devanagari
+    # kin typed the superseded reading beside the marker;
+    # hang-on was searched as query. Marker must precede a
+    # repeated imperative; trailing dictation stays.
+    r"pause\s+a\s+sec|one\s+moment\s+please|"
+    r"actually\s+no|scratch\s+it|cancel\s+it|"
+    r"back\s+up|rewind\s+that|start\s+over|"
+    r"redo\s+that|my\s+bad|wrong\s+word|"
+    r"that'?s\s+wrong|i\s+misspoke|"
+    r"let\s+me\s+rephrase|rephrase\s+that|hang\s+on|"
+    r"galat\s+bol\s+diya|wapas\s+le\s+lo|"
+    r"(?:rehne\s+do|chhodo|jaane\s+(?:de|do))\s+yaar|"
+    r"ek\s+kshan|chuklo\s+mi|chukle\s+mi|mage\s+ghe|"
+    r"bas\s+(?:zala|zale)|are\s+nahi|visarun\s+ja|"
+    r"थांब\s+थांब|एक\s+क्षण|नको\s+ते|मागे\s+घे|"
+    r"राहू\s+दे|बस\s+(?:झाले|झाला)|रुको\s+रुको|"
+    r"गलत\s+बोल\s+दिया|वापस\s+ले\s+लो|माझी\s+चूक)\s+"
     r"(?:type|open|click|search|write|kholo|ughad)\b|"
     # Alternative imperatives (prod9-b): "open chrome or
     # search cats" decomposed into both branches and acted
@@ -740,11 +769,19 @@ _IDENTITY_CONTENT_RE = re.compile(
     # typed literally.
     r"amchya|tyanchya|aaplya|tumchya|aapla|aapli|aaple|"
     r"apka|apki|apke|inka|inki|inke|saglyancha|"
-    r"saglyanchi|sarvanchi|उसका|उसकी|उसके|"
+    # prod13-b: sabka/kisi-ka/konacha/sarvancha/
+    # saglyanche/aplya and Devanagari सबका/सगळ्यांचा/
+    # कुणाचा referent content typed literally.
+    r"saglyanchi|sarvanchi|sabka|sabki|sabke|"
+    r"kisi\s+(?:ka|ki|ke)|konacha|konachi|konache|"
+    r"kunacha|kunachi|kunache|sarvancha|sarvanche|"
+    r"saglyanche|saglyanchya|aplya|उसका|उसकी|उसके|"
     r"उनका|उनकी|अपना|अपनी|हमारा|हमारी|मेरा|मेरी|"
     r"त्याचा|तिचा|त्यांची|माझा|माझी|तुमचा|तुमची|"
     r"आमचा|आमची|आमचे|त्यांचा|त्यांचे|आपका|आपकी|आपके|"
-    r"तिची|तिचे|माझे|माझ्या|the)"
+    r"तिची|तिचे|माझे|माझ्या|सबका|सबकी|सबके|"
+    r"सगळ्यांचा|सगळ्यांचे|कुणाचा|कुणाची|"
+    r"किसी\s+(?:का|की|के)|the)"
     r"\s+(?:name|naam|nav|address|"
     r"pata|email|phone(?:\s+number)?|number|password|"
     r"जवाब|संदेश|मैसेज|ईमेल|नंबर|पता|नाम|नाव|उत्तर|"
@@ -761,6 +798,11 @@ _IDENTITY_CONTENT_RE = re.compile(
     # and "my secret recipe" carry content and stay.
     r"message|reply|answer|jawab|uttar|sandesh|secret|"
     r"token|"
+    # prod13-b: signature/location/birthday/age/salary
+    # referents typed literally; the value lives in
+    # memory/screen. Longer dictation carrying a value
+    # ("my location is thane") stays.
+    r"signature|location|birthday|age|salary|"
     r"account(?:\s+number)?|details)$", re.IGNORECASE)
 # "write hello in notepad" / "notepad mein hello likho":
 # the locative names the surface. A plan that only types
@@ -908,6 +950,46 @@ def _research_performed(steps_before) -> bool:
     return any(
         str(getattr(s, "action", "") or "") == "read"
         for s in list(steps_before or ())[query_at + 1:])
+
+
+def _goal_write_destinations(goal_text: str) -> set:
+    """Filenames the goal orders written, by frame.
+
+    One source for the wrong-file gate and the invented-
+    filename retarget. Frames: English verb..to/in/as file,
+    Indic file madhe/me save/liha/jatan, Devanagari
+    file में/मध्ये सहेजो/जतन, create/write/make file.
+    An input file merely mentioned near a save verb
+    ("readings.csv se lo aur summary save karo") matches
+    no frame and is never a destination. Live prod13-c:
+    "olepana-tips.md madhe jatan kara" matched no frame
+    (jatan missing), so an invented write target passed.
+    """
+    destinations = {
+        m.rsplit("/", 1)[-1] for m in re.findall(
+            r"\b(?:save|write|store|put|create|"
+            r"download)\b[^.!?]{0,80}?\b(?:to|in|"
+            r"into|as)\s+([\w./-]+\.[a-z0-9]{1,8})\b",
+            goal_text)}
+    destinations |= {
+        m.rsplit("/", 1)[-1] for m in re.findall(
+            r"\b([\w./-]+\.[a-z0-9]{1,8})\s+"
+            r"(?:madhe|madhye|mein|me)\s+"
+            r"(?:bhi\s+|pan\s+|suddha\s+)?"
+            r"(?:save|liha|likho|write|jatan)\b",
+            goal_text)}
+    destinations |= {
+        m.rsplit("/", 1)[-1] for m in re.findall(
+            r"([\w./-]+\.[a-z0-9]{1,8})\s+"
+            r"(?:में|मध्ये)\s+"
+            r"(?:सहेजो|सहेजें|जतन|लिहा|लिखो|सेव)",
+            goal_text)}
+    destinations |= {
+        m.rsplit("/", 1)[-1] for m in re.findall(
+            r"\b(?:create|write|make)\s+(?:a\s+|the\s+)?"
+            r"([\w./-]+\.[a-z0-9]{1,8})\b",
+            goal_text)}
+    return destinations
 
 
 def _polluted_step_reason(goal: str, steps,
@@ -1172,7 +1254,14 @@ def _polluted_step_reason(goal: str, steps,
                 r"tyanche|tichya|tyachya|majhya|amchya|"
                 r"tyanchya|aaplya|tumchya|apka|apki|apke|"
                 r"inka|inki|inke|aapla|aapli|aaple|"
-                r"sarvanchi|saglyanchi|saglyancha)\s+"
+                # prod13-b: sabka/kisi-ki/konacha/
+                # sarvancha/saglyanche/aplya generic
+                # surfaces opened as apps.
+                r"sarvanchi|saglyanchi|saglyancha|"
+                r"sabka|sabki|sabke|kisi\s+(?:ka|ki|ke)|"
+                r"konacha|konachi|konache|kunacha|"
+                r"kunachi|sarvancha|sarvanche|"
+                r"saglyanche|saglyanchya|aplya)\s+"
                 + re.escape(target) + r"\b",
                 goal_text):
             # Possessive generic surface (prod8-b): "open
@@ -1213,7 +1302,12 @@ def _polluted_step_reason(goal: str, steps,
                     r"tyachya|majhya|amchya|tyanchya|aaplya|"
                     r"tumchya|apka|apki|apke|inka|inki|inke|"
                     r"aapla|aapli|aaple|sarvanchi|"
-                    r"saglyanchi|saglyancha)\s+"
+                    # prod13-b possessive-generic ring.
+                    r"saglyanchi|saglyancha|sabka|sabki|"
+                    r"sabke|kisi\s+(?:ka|ki|ke)|konacha|"
+                    r"konachi|konache|kunacha|kunachi|"
+                    r"sarvancha|sarvanche|saglyanche|"
+                    r"saglyanchya|aplya)\s+"
                     r"(?:file|folder|document|page|app|"
                     r"application|website|photo|video|"
                     r"account)",
@@ -1249,7 +1343,13 @@ def _polluted_step_reason(goal: str, steps,
                     "tumchya", "apka", "apki", "apke",
                     "inka", "inki", "inke", "aapla",
                     "aapli", "aaple", "sarvanchi",
-                    "saglyanchi", "saglyancha")
+                    "saglyanchi", "saglyancha",
+                    # prod13-b bare possessives.
+                    "sabka", "sabki", "sabke", "kisi",
+                    "konacha", "konachi", "konache",
+                    "kunacha", "kunachi", "sarvancha",
+                    "sarvanche", "saglyanche",
+                    "saglyanchya", "aplya")
                 # Demonstrative wala/generic target
                 # (prod12-b): "open yehi wala file" /
                 # "open idhar wala" names no identity; a
@@ -1257,7 +1357,10 @@ def _polluted_step_reason(goal: str, steps,
                 or re.fullmatch(
                     r"(?:yehi|yahi|wahi|wohi|usi|isi|tyala|"
                     r"hila|idhar|udhar|ithe|tithe|ha|to|"
-                    r"ye|wo)\s+"
+                    # prod13-b demonstrative wala ring.
+                    r"hach|hech|yach|tyach|tich|isko|"
+                    r"usko|ikde|tikde|yahan|wahan|"
+                    r"ithech|tithech|ye|wo)\s+"
                     r"(?:wala|wali|wale|ko|file|folder|"
                     r"document|page|app|application|"
                     r"website|photo|video|account)",
@@ -1458,18 +1561,8 @@ def _polluted_step_reason(goal: str, steps,
                     f"step ({action} {target!r}) the goal "
                     "never named; not acting on it")
         if action == "write_file" and target:
-            _destinations = {
-                m.rsplit("/", 1)[-1] for m in re.findall(
-                    r"\b(?:save|write|store|put|create|"
-                    r"download)\b[^.!?]{0,80}?\b(?:to|in|"
-                    r"into|as)\s+([\w./-]+\.[a-z0-9]{1,8})\b",
-                    goal_text)}
-            _destinations |= {
-                m.rsplit("/", 1)[-1] for m in re.findall(
-                    r"\b([\w./-]+\.[a-z0-9]{1,8})\s+"
-                    r"(?:madhe|madhye|mein|me)\s+"
-                    r"(?:save|liha|likho|write)\b",
-                    goal_text)}
+            _destinations = _goal_write_destinations(
+                goal_text)
             _base = target.rsplit("/", 1)[-1]
             if _destinations and "." in _base \
                     and _base not in _destinations:
@@ -2873,8 +2966,60 @@ class GoalPlanner:
         """
         goal_text = " ".join(
             str(goal or "").strip().lower().split())
+        # Invented write filename (live prod13-c Marathi-
+        # roman: goal named olepana-tips.md, model wrote
+        # "summary tips.md" -- the file would exist under a
+        # name the user never asked for). When the goal
+        # names exactly one output file (creation verb near
+        # it, so an input file never qualifies) and no write
+        # step targets it, the first write step retargets to
+        # the named file. Two named files stay ambiguous and
+        # untouched.
+        if steps:
+            _destinations = _goal_write_destinations(
+                goal_text)
+            if len(_destinations) == 1:
+                _only = next(iter(_destinations))
+                if not any(
+                        getattr(s, "action", "")
+                        == "write_file"
+                        and str(getattr(
+                            s, "target", "") or "")
+                        .strip().lower()
+                        .rsplit("/", 1)[-1] == _only
+                        for s in steps):
+                    for s in steps:
+                        if getattr(s, "action", "") \
+                                == "write_file":
+                            s.target = _only
+                            break
         if not _RESEARCH_GOAL_RE.search(goal_text):
             return
+        # Repeated search cycle (live prod12-c residual:
+        # Hinglish plan typed the same query, submitted and
+        # read twice). An immediately repeated type+key+read
+        # cycle with identical fields searches the same
+        # results again; collapsing the second cycle keeps
+        # the end state. A cycle containing a click is a
+        # real second action and never collapses.
+        if steps and len(steps) >= 6:
+            def _step_key(s):
+                return (getattr(s, "action", ""),
+                        str(getattr(s, "target", "") or "")
+                        .strip().lower(),
+                        str(getattr(s, "text", "") or ""))
+            _i = 0
+            while _i + 6 <= len(steps):
+                _cycle = steps[_i:_i + 3]
+                if [getattr(s, "action", "")
+                        for s in _cycle] == [
+                            "type", "key", "read"] and [
+                        _step_key(s) for s in _cycle] == [
+                        _step_key(s)
+                        for s in steps[_i + 3:_i + 6]]:
+                    del steps[_i + 3:_i + 6]
+                else:
+                    _i += 1
         # Generic click in a research plan (live prod11-c,
         # twice): the model clicks "first result" despite
         # instructions, and the whole plan is rejected as
@@ -2938,7 +3083,11 @@ class GoalPlanner:
                 if _goal_word_set and len(_query_words) >= 4 \
                         and len(_query_words
                                 & _goal_word_set) <= 1:
-                    s.text = " ".join(_goal_words[:8])
+                    # Dedupe preserving order (live prod13-c:
+                    # filename stem repeated the topic word,
+                    # "ghar dahi jamane tareeke dahi").
+                    s.text = " ".join(list(dict.fromkeys(
+                        _goal_words))[:8])
                     _mistranslated_goal_words = _goal_word_set
         quoted = {
             a or b for a, b in re.findall(
@@ -3082,12 +3231,6 @@ class GoalPlanner:
                     text = _cand
                     _end = _cand_end
                     break
-        if _start < 0 or _end < 0:
-            return [], ""
-        from types import SimpleNamespace
-        match = SimpleNamespace(
-            start=lambda: _start, end=lambda: _end,
-            group=lambda _n=0: text[_start:_end])
         def _no_dupes(pairs):
             obj = {}
             for k, v in pairs:
@@ -3095,11 +3238,71 @@ class GoalPlanner:
                     raise ValueError("duplicate plan key")
                 obj[k] = v
             return obj
+        def _strict_steps(raw):
+            try:
+                _data = json.loads(
+                    raw, object_pairs_hook=_no_dupes)
+            except ValueError:
+                return None
+            if isinstance(_data, dict) and isinstance(
+                    _data.get("steps"), list):
+                return _data
+            return None
+        def _drop_trailing_commas(raw):
+            # Commas immediately before ] or } outside
+            # strings only; string content is never edited.
+            _out = []
+            _in = False
+            _esc = False
+            for _i, _ch in enumerate(raw):
+                if _in:
+                    _out.append(_ch)
+                    if _esc:
+                        _esc = False
+                    elif _ch == "\\":
+                        _esc = True
+                    elif _ch == '"':
+                        _in = False
+                    continue
+                if _ch == '"':
+                    _in = True
+                elif _ch == "," and re.match(
+                        r"\s*[\]}]", raw[_i + 1:]):
+                    continue
+                _out.append(_ch)
+            return "".join(_out)
+        if _start >= 0 and _end < 0:
+            # Missing final brace and/or trailing commas
+            # (classic free-model JSON slips, prod13-c
+            # offline probe): appending the one closing
+            # brace at the very end and re-parsing strict
+            # JSON with a steps list is proof, not fuzz.
+            # Prose after the object makes the strict parse
+            # fail, so a refusal tail stays rejected.
+            _raw = text[_start:].rstrip()
+            for _cand in (_raw + "}",
+                          _drop_trailing_commas(_raw) + "}"):
+                if _strict_steps(_cand) is not None:
+                    text = text[:_start] + _cand
+                    _end = len(text)
+                    break
+        if _start < 0 or _end < 0:
+            return [], ""
+        from types import SimpleNamespace
+        match = SimpleNamespace(
+            start=lambda: _start, end=lambda: _end,
+            group=lambda _n=0: text[_start:_end])
         try:
             data = json.loads(match.group(0),
                               object_pairs_hook=_no_dupes)
         except ValueError:
-            return [], ""
+            # Trailing commas in a balanced object: same
+            # proof-based repair as above, strict re-parse
+            # with a steps list or rejection stands.
+            data = _strict_steps(
+                _drop_trailing_commas(match.group(0)))
+            if data is None:
+                return [], ""
         if not isinstance(data, dict):
             return [], ""
         # Decline/partial/clarification shapes beside steps
@@ -3343,7 +3546,8 @@ class GoalPlanner:
                         and not _safe_file_arg(text_val)):
                     continue
             if steps and action in ("click", "key", "type",
-                                    "open"):
+                                    "open", "read",
+                                    "write_file"):
                 # Consecutive duplicates only (crazy147): a
                 # repeated consequential click/key, identical
                 # retype, or identical reopen with nothing in
@@ -3351,6 +3555,10 @@ class GoalPlanner:
                 # second intention. A repeat after intervening
                 # content (type hi, Send, type bye, Send) is a
                 # legit second action and must survive.
+                # Identical consecutive read/write_file is the
+                # same shape (prod13-c probe): nothing changed
+                # between them, so the second proves/writes
+                # nothing new.
                 from friday.planner._constraints import categories_in
                 _consequential = bool(categories_in(target)) or \
                     bool(re.search(
@@ -3364,7 +3572,8 @@ class GoalPlanner:
                         _last.target.strip().lower() == \
                         target.strip().lower() and \
                         _last.text == text_val and (
-                        action in ("type", "open")
+                        action in ("type", "open", "read",
+                                   "write_file")
                         or _consequential):
                     deduped_idx.add(raw_idx)
                     continue
