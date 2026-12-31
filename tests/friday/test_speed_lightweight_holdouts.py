@@ -234,7 +234,7 @@ def test_warmup_is_pure_and_one_shot():
         summary = warmup.warm_deterministic_lanes(
             sleep=lambda _s: None)
         assert summary["failed"] == []
-        # 31 parse + 4 fastpath + 11 planner + 14 operator
+        # 31 parse + 4 fastpath + 13 planner + 16 operator
         # + 4 desktop-match + 3 executor-gate + 3 memory-keys
         # + 3 secret-scan.  Was 36 before gaps-speed added
         # file/email/timer/media parse+planner shapes and the
@@ -252,7 +252,12 @@ def test_warmup_is_pure_and_one_shot():
         # was not relaxed (shape asserted exactly once in
         # test_suite45_fix_a_holdouts).
         # Exact pin kept so a silently dropped lane fails here.
-        assert summary["warmed"] == 73
+        # Prod13-c (1cc570bd) added two research-and-save
+        # planner shapes; operator inherits both, so warmed
+        # rose 73 -> 77.  Suite50 lane A updated this exact
+        # pin, it was not relaxed (shapes asserted exactly
+        # once in test_suite50_a_holdouts).
+        assert summary["warmed"] == 77
         assert warmup.start_warmup_once() is True
         assert warmup.start_warmup_once() is False
         deadline = time.time() + 30

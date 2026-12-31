@@ -597,6 +597,14 @@ class TaskLedger:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.Lock()
         self.last_anchor_error = ""
+        # Signature-validated chain-hash cache (prod14-a):
+        # record() re-scanned every entry on every append
+        # to prove the anchor count, O(n^2) over the
+        # ledger's life. The cache is only trusted when
+        # the file signature is byte-for-byte the one
+        # scanned (peer appends/replacements move it and
+        # force a rescan), and own appends extend it.
+        self._chain_cache = None
 
     def _recover_torn_tail(self) -> str:
         """Recover a crash-torn final line; return append prefix.
@@ -754,6 +762,7 @@ class TaskLedger:
                 # (or leave the torn tail recovery above to
                 # guess whether it committed).
                 os.fsync(fh.fileno())
+            self._note_chain_appended(base_count, entry["hash"])
             try:
                 from friday.atomic_io import write_chain_anchor
                 write_chain_anchor(
@@ -768,23 +777,53 @@ class TaskLedger:
 
     def _chain_hashes(self) -> List[str]:
         """Entry hashes in order ('' for unparseable rows);
-        caller holds the interprocess lock."""
+        caller holds the interprocess lock. Cached by file
+        signature: an unchanged chain is not re-parsed on
+        every append (prod14-a), a changed one always is."""
+        from friday.atomic_io import file_signature
+        sig = file_signature(self.path)
+        cache = self._chain_cache
+        if cache is not None and sig is not None \
+                and cache[0] == sig:
+            return list(cache[1])
         from friday.bounded_io import iter_lines_capped
         hashes = []
-        if not self.path.is_file():
-            return hashes
-        for line in iter_lines_capped(self.path):
-            if not line.strip():
-                continue
-            try:
-                parsed = _strict_ledger_loads(line)
-                digest = parsed.get("hash") \
-                    if isinstance(parsed, dict) else None
-            except ValueError:
-                digest = None
-            hashes.append(
-                digest if isinstance(digest, str) else "")
+        if self.path.is_file():
+            for line in iter_lines_capped(self.path):
+                if not line.strip():
+                    continue
+                try:
+                    parsed = _strict_ledger_loads(line)
+                    digest = parsed.get("hash") \
+                        if isinstance(parsed, dict) else None
+                except ValueError:
+                    digest = None
+                hashes.append(
+                    digest if isinstance(digest, str) else "")
+        if sig is not None and file_signature(self.path) == sig:
+            self._chain_cache = (sig, tuple(hashes))
+        else:
+            self._chain_cache = None
         return hashes
+
+    def _note_chain_appended(self, base_count: int,
+                             digest: str) -> None:
+        """Extend the signature cache after own append;
+        caller holds the locks and the append is fsynced.
+        A cache that does not name exactly the pre-append
+        chain is dropped, never extended on trust."""
+        from friday.atomic_io import file_signature
+        cache = self._chain_cache
+        if cache is not None and len(cache[1]) == base_count:
+            hashes = cache[1] + (digest,)
+        elif base_count == 0:
+            hashes = (digest,)
+        else:
+            self._chain_cache = None
+            return
+        sig = file_signature(self.path)
+        self._chain_cache = (sig, hashes) \
+            if sig is not None else None
 
     def entries(self, limit: int = 50) -> List[dict]:
         if not self.path.is_file():

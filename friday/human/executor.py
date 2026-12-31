@@ -2090,6 +2090,14 @@ _NEG_BRIDGE = {"to", "be", "been", "yet", "still", "fully",
                "merge", "reschedule", "modify", "mute",
                "restrict", "unfriend", "split", "bet",
                "spin", "enter",
+               # prod14-b: "unable to start sip" /
+               # "unable to archive repository"
+               # false-oked.
+               "start", "archive", "invest",
+               "rollback", "file", "raise",
+               "convert", "exchange", "restore",
+               "hide", "pin",
+               "decline", "hold", "lock",
                # suite49: keep/close/discard are the same
                # dialog-answer verb class as delete/remove.
                "keep", "close", "discard",
@@ -2418,7 +2426,16 @@ def _expect_scan(haystack: str, expect: str):
                                 "muted", "restricted",
                                 "deployed", "merged",
                                 "rescheduled", "modified",
-                                "unfriended", "split") \
+                                "unfriended", "split",
+                                # prod14-b: repository/
+                                # deployment/claim/price
+                                # not-completed false-oked.
+                                "archived", "rolled",
+                                "filed", "locked",
+                                "invested", "hidden",
+                                "pinned", "restored",
+                                "converted", "exchanged",
+                                "raised", "held") \
                             and "not" not in _exp_tokens:
                         # Negated completion after the noun
                         # (prod5-b): "payment not completed"
@@ -2529,10 +2546,19 @@ def _expect_scan(haystack: str, expect: str):
                         # nahi", "card freeze zala nahi",
                         # "member kadhla nahi").
                         "लागले", "लागला", "लागली",
-                        "परत", "मिळाले", "बदलला",
+                        "परत", "बदलला",
                         "बदलली", "बदलले", "काढला",
                         "काढली", "काढले",
                         "lagla", "lagli", "lagle",
+                        # prod14-b: active/share/filed
+                        # participles ("कार्ड सक्रिय झाले
+                        # नाही", "file share zali nahi",
+                        # "araj jama zala nahi").
+                        "सक्रिय", "शेअर", "शेयर",
+                        "दाखल", "activate", "share",
+                        "jama", "public", "invest",
+                        "archive", "register",
+                        "nondani", "नोंदणी",
                         "freeze", "badla", "kadhla",
                         "kadhli", "parat",
                         "गेला", "गेली",
@@ -5338,12 +5364,19 @@ class HumanOperator:
                                 getattr(before, "elements",
                                         ()) or ())[:128]]
                     ).lower()
+                    # ; and | separate recipients in the
+                    # header (prod14-b): excluding them
+                    # truncated "Priya; Rahul" to the
+                    # wanted name and typed into the
+                    # group draft. The whole header line
+                    # is the identity; anything else on
+                    # it fails closed.
                     _seen = [
                         " ".join(v.split()).rstrip(".")
                         for v in _re.findall(
                             r"(?i)(?<![a-z])"
                             + _hdr.group(1).lower()
-                            + r"\s*:\s*([^\n;|]{1,80})", _hay)]
+                            + r"\s*:\s*([^\n]{1,80})", _hay)]
                     _seen = [v for v in _seen if v]
                     if _seen and _seen != [_want]:
                         return self._unexpected_human(

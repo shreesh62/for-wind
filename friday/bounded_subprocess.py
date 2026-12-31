@@ -219,6 +219,9 @@ _CODE_LOADING_VARS = frozenset({
     # CLASSPATH, and NPM_CONFIG_SCRIPT_SHELL is a
     # command a child package script runs.
     "RUSTUP_TOOLCHAIN", "RUSTUP_HOME", "GOROOT",
+    # prod14-d: library-path / terminal spellings with
+    # no underscore suffix for the families below.
+    "PERLLIB", "OCAMLPATH", "TERMINAL", "ENVIRONMENT",
     # Bare credential env spellings with no underscore
     # for the suffix families (prod11-d).
     "SSHPASS", "PGPASSWORD",
@@ -233,6 +236,32 @@ _CODE_LOADING_VARS = frozenset({
 
 
 def _code_loading_var(upper: str) -> bool:
+    # Spelling variants name the same variable family
+    # (prod14-d): FOO.TOKEN / FOO-TOKEN / FOO_TOKEN_ /
+    # FOO_TOKEN2 are the token variable however the
+    # separator or trailing digit is spelled, so judge
+    # the canonical underscore form.  VIRTUAL_ENV is a
+    # toolchain home a lane names deliberately and stays
+    # keepable despite the _ENV family below.
+    upper = re.sub(r"[^A-Z0-9]+", "_", upper).strip("_")
+    upper = re.sub(r"(_[A-Z]+)\d+$", r"\1", upper)
+    if "_" not in upper:
+        upper = re.sub(r"([A-Z])\d+$", r"\1", upper)
+        if upper in ("TOKEN", "SECRET", "PASSWORD",
+                     "PASSWD", "PASSPHRASE", "PASSCODE",
+                     "CREDENTIAL", "CREDENTIALS", "AUTH",
+                     "BEARER", "SESSION", "COOKIE",
+                     "APIKEY", "PRIVATE", "DSN", "JWT",
+                     "OTP", "PIN", "SSN", "IBAN", "HMAC",
+                     "NONCE", "LICENSE", "SERIAL",
+                     "TERMINAL", "CONTEXT", "DOCKER",
+                     "GIT", "ASKPASS", "DATABASE", "DB",
+                     "REDIS", "MONGO", "SMTP", "MAIL",
+                     "VPN", "WIFI", "SSID", "ENV",
+                     "ENVIRONMENT"):
+            return True
+    if upper == "VIRTUAL_ENV":
+        return False
     if upper in _CODE_LOADING_VARS:
         return True
     # Bare secret names (prod9-d): API_KEY/SECRET_KEY/
@@ -385,7 +414,30 @@ def _code_loading_var(upper: str) -> bool:
          "_REFERRAL", "_MAGIC", "_LINK", "_REDIRECT",
          "_RETURN", "_SSH", "_GPG", "_TLS", "_SSL",
          "_TRUST", "_SKIP", "_BYPASS", "_OVERRIDE",
-         "_PRELOAD", "_INJECT", "_PATCH", "_SHIM"))
+         "_PRELOAD", "_INJECT", "_PATCH", "_SHIM",
+         # Credential/PII/connection/code families
+         # (prod14-d): *_PASSCODE/*_IBAN/*_SSN/*_HMAC/
+         # *_NONCE kin state the credential or identity,
+         # *_DATABASE/*_DB/*_REDIS/*_MONGO/*_SMTP/
+         # *_MAIL/*_VPN/*_WIFI/*_SSID kin name the
+         # connection it acts through, *_LICENSE/
+         # *_ACTIVATION/*_SERIAL/*_SUBSCRIPTION/
+         # *_ENTITLEMENT/*_BILLING/*_PAYMENT/*_CARD/
+         # *_BANK/*_ROUTING kin state the entitlement
+         # or payment identity, and *_TERMINAL/
+         # *_CONTEXT/*_DOCKER/*_GIT/*_ASKPASS/*_ENV/
+         # *_ENVIRONMENT name the execution context or
+         # credential helper -- exactly like the
+         # families above.  Toolchain homes stay.
+         "_PASSCODE", "_CERTIFICATE", "_IBAN", "_SSN",
+         "_HMAC", "_NONCE", "_LICENSE", "_LICENCE",
+         "_ACTIVATION", "_SERIAL", "_SUBSCRIPTION",
+         "_ENTITLEMENT", "_BILLING", "_PAYMENT",
+         "_CARD", "_BANK", "_ROUTING", "_TERMINAL",
+         "_CONTEXT", "_DOCKER", "_GIT", "_ASKPASS",
+         "_ENV", "_ENVIRONMENT", "_DATABASE", "_DB",
+         "_REDIS", "_MONGO", "_MONGODB", "_SMTP",
+         "_MAIL", "_VPN", "_WIFI", "_SSID"))
 
 
 # Only real executable extensions may ride PATHEXT into a
@@ -405,7 +457,10 @@ def _sanitised_path(value: str) -> str:
     seen = set()
     entries = []
     for entry in value.split(os.pathsep):
-        cleaned = entry.strip().strip('"')
+        if any(c != " " and (ord(c) < 32 or c.isspace())
+               for c in entry):
+            continue
+        cleaned = entry.strip(" ").strip('"').strip(" ")
         # UNC entries search a network share by bare name
         # (prod7-d): a planted binary there is the cwd
         # problem at network distance.
@@ -510,7 +565,11 @@ def scrubbed_env(source=None, extra_keep: Iterable[str] = (),
         upper = key.upper()
         if upper not in _LOCATOR_VARS:
             continue
-        value = env[key].strip().strip('"')
+        value = env[key].strip(" ").strip('"').strip(" ")
+        if any(c != " " and (ord(c) < 32 or c.isspace())
+               for c in value):
+            del env[key]
+            continue
         # A UNC SYSTEMROOT/WINDIR/COMSPEC/SHELL resolves
         # the system tool / shell off a network share
         # (prod7-d), the spoofed-locator problem at
@@ -519,6 +578,7 @@ def scrubbed_env(source=None, extra_keep: Iterable[str] = (),
         unc = value.startswith(("\\\\", "//"))
         if upper == "SYSTEMDRIVE":
             ok = bool(len(value) == 2 and value[1] == ":"
+                      and value[0].isascii()
                       and value[0].isalpha()) \
                 or (_is_absolute_path(value) and not unc)
         elif upper == "COMSPEC":
@@ -577,7 +637,12 @@ def _is_absolute_path(path: str) -> bool:
         return True
     # Windows drive/UNC spellings are absolute even when this
     # code is judged on POSIX (build-tool resolution tests).
+    # An ASCII drive letter only (prod14-d): a fullwidth
+    # letter before the colon is a filename character,
+    # not a drive, and canonicalising it trusted a
+    # different file than the one spelled.
     return bool(len(path) >= 3 and path[1] == ":"
+                and path[0].isascii() and path[0].isalpha()
                 and path[2] in "\\/") or path.startswith("\\\\")
 
 
@@ -599,12 +664,20 @@ def is_absolute_executable_path(path) -> bool:
     or relative argv[0] would resolve through cwd first on
     Windows, so callers refuse it instead of spawning it.
     """
-    return isinstance(path, str) and bool(path.strip()) \
-        and "\x00" not in path and _is_absolute_path(path.strip())
+    return isinstance(path, str) and bool(path.strip(" ")) \
+        and "\x00" not in path \
+        and not any(c != " " and (ord(c) < 32 or c.isspace())
+                    for c in path) \
+        and _is_absolute_path(path.strip(" "))
 
 
 def _is_windows_spelling(path: str) -> bool:
+    # An ASCII drive letter only (prod14-d): a fullwidth
+    # letter before the colon is a filename character,
+    # not a drive, and canonicalising it trusted a
+    # different file than the one spelled.
     return bool(len(path) >= 3 and path[1] == ":"
+                and path[0].isascii() and path[0].isalpha()
                 and path[2] in "\\/") or path.startswith("\\\\")
 
 
@@ -745,7 +818,7 @@ def _expanded_path(path: str) -> str:
         # on POSIX has no splitdrive drive there.
         def _split_drive(_p):
             if len(_p) >= 2 and _p[1] == ":" \
-                    and _p[0].isalpha():
+                    and _p[0].isascii() and _p[0].isalpha():
                 return _p[:2], _p[2:]
             return os.path.splitdrive(_p)
         _drive, _rest = _split_drive(path)
@@ -837,13 +910,14 @@ def _windows_canonical(path: str, *,
             and not allow_trailing_sep:
         return None
     rest = path[2:] if len(path) >= 2 \
-        and path[1] == ":" and path[0].isalpha() else path
+        and path[1] == ":" and path[0].isascii() \
+        and path[0].isalpha() else path
     if ":" in rest:
         return None  # ADS spelling, any component
     normed = _lexical_norm_path(path)
     drive, tail = "", normed
     if len(normed) >= 2 and normed[1] == ":" \
-            and normed[0].isalpha():
+            and normed[0].isascii() and normed[0].isalpha():
         drive, tail = normed[:2], normed[2:]
         if not tail.startswith(("\\", "/")):
             # Drive-relative (``C:Tools\npm.cmd``)
@@ -1011,6 +1085,18 @@ def _casefold_path(candidate: str, _cache=None) -> Optional[str]:
     return _casefold_join(base, parts, _cache)
 
 
+def _has_forbidden_space(text: str) -> bool:
+    """Control or non-ASCII-space whitespace in a path
+    spelling (prod14-d): strip() canonicalised a
+    trailing NBSP/tab/newline away and trusted the
+    plain file, but that spelling names a different
+    file (or no file) on either host.  A regular space
+    stays: Windows strips it per component and POSIX
+    names may carry it inside a component."""
+    return any(c != " " and (ord(c) < 32 or c.isspace())
+               for c in text)
+
+
 def _file_realpath_in_cwd(candidate, cwd_key) -> bool:
     """True when ``candidate`` is a reparse/symlink whose
     real file lives in cwd (prod12-d): a PATH/which hit
@@ -1024,7 +1110,20 @@ def _file_realpath_in_cwd(candidate, cwd_key) -> bool:
             os.path.realpath(candidate))
     except OSError:
         return False
-    return bool(real_dir) and _path_key(real_dir) == cwd_key
+    if bool(real_dir) and _path_key(real_dir) == cwd_key:
+        return True
+    # A hardlink in a trusted directory to the planted
+    # cwd binary (prod14-d): realpath spells the trusted
+    # directory, but the file identity is the cwd
+    # shadow's, exactly like the symlink spelling.
+    base = re.split(r"[\\/]+", str(candidate))[-1]
+    if base:
+        try:
+            return os.path.samefile(
+                candidate, os.path.join(cwd_key, base))
+        except OSError:
+            return False
+    return False
 
 
 def resolve_executable(name, env=None) -> Optional[str]:
@@ -1049,10 +1148,13 @@ def resolve_executable(name, env=None) -> Optional[str]:
     under Windows semantics, in PATHEXT order, so a bare name
     still prefers ``npm.cmd`` over an extensionless ``npm``.
     """
-    if not isinstance(name, str) or not name.strip() \
-            or "\x00" in name:
+    if not isinstance(name, str) or not name.strip(" ") \
+            or "\x00" in name or _has_forbidden_space(name):
         return None
-    name = name.strip()
+    # Only a regular-space pad is the same name; a
+    # trailing NBSP/tab/newline names a different file
+    # (prod14-d) and is refused above, never stripped.
+    name = name.strip(" ")
     if os.name == "nt":
         # Windows strips trailing dots/spaces from the
         # bare name too: "npm.cmd." is npm.cmd, judged
@@ -1104,9 +1206,12 @@ def resolve_executable(name, env=None) -> Optional[str]:
         for key, value in dict(src).items():
             if isinstance(key, str) and key.upper() in (
                     "SYSTEMROOT", "WINDIR") \
-                    and isinstance(value, str) and value.strip():
-                roots.setdefault(key.upper(),
-                                 value.strip().strip('"'))
+                    and isinstance(value, str) \
+                    and value.strip(" ") \
+                    and not _has_forbidden_space(value):
+                roots.setdefault(
+                    key.upper(),
+                    value.strip(" ").strip('"').strip(" "))
         # A bare ``powershell``/``tasklist`` means the same
         # system tool as the ``.exe`` spelling; an explicit
         # other extension (``taskkill.cmd``) does not.
@@ -1171,7 +1276,9 @@ def resolve_executable(name, env=None) -> Optional[str]:
     except OSError:
         cwd = ""
     for entry in path_value.split(os.pathsep):
-        entry = entry.strip().strip('"')
+        if _has_forbidden_space(entry):
+            continue
+        entry = entry.strip(" ").strip('"').strip(" ")
         if not entry or not _is_absolute_path(entry) \
                 or entry.startswith(("\\\\", "//")):
             continue
@@ -1267,11 +1374,13 @@ def acceptable_which_hit(found, wanted) -> Optional[str]:
     """
     if isinstance(found, os.PathLike):
         found = os.fspath(found)
-    if not isinstance(found, str) or not found.strip() \
+    if not isinstance(found, str) or not found.strip(" ") \
             or "\x00" in found or not isinstance(wanted, str) \
-            or not wanted.strip():
+            or not wanted.strip(" ") \
+            or _has_forbidden_space(found) \
+            or _has_forbidden_space(wanted):
         return None
-    found = _strip_device_prefix(found.strip())
+    found = _strip_device_prefix(found.strip(" "))
     if _is_windows_spelling(found) or os.name == "nt":
         # Windows strips trailing dots/spaces from
         # every component and resolves ./../duplicate
@@ -1296,7 +1405,7 @@ def acceptable_which_hit(found, wanted) -> Optional[str]:
         # no plain identity to judge, so it refuses too.
         return None
     wanted_base = re.split(
-        r"[\\/]+", wanted.strip())[-1].rstrip(". ")
+        r"[\\/]+", wanted.strip(" "))[-1].rstrip(". ")
     found_base = re.split(r"[\\/]+", found)[-1]
     if not wanted_base or not found_base:
         return None
@@ -1552,7 +1661,8 @@ def _spawn_argv(program: str, rest: Sequence[str], *,
         for key, value in dict(env or os.environ).items():
             if isinstance(key, str) and key.upper() == "COMSPEC" \
                     and isinstance(value, str):
-                comspec = value.strip().strip('"')
+                comspec = value.strip(" ").strip('"') \
+                    .strip(" ")
                 break
         if not (_is_absolute_path(comspec) and comspec.replace(
                 "\\", "/").rsplit("/", 1)[-1].lower()
@@ -1562,7 +1672,7 @@ def _spawn_argv(program: str, rest: Sequence[str], *,
                 if isinstance(key, str) and key.upper() in (
                         "SYSTEMROOT", "WINDIR") \
                         and isinstance(value, str) and value:
-                    system_root = value.strip()
+                    system_root = value.strip(" ")
                     break
             candidate = os.path.join(
                 system_root, "System32", "cmd.exe") \

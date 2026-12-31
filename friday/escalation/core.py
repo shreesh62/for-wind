@@ -1456,11 +1456,37 @@ def verify_result(req: EscalationRequest,
             # still applies to every match.
             _frac = re.fullmatch(r"(\d+)\s*/\s*(\d+)", _t)
             if _frac:
+                _num_words = {
+                    1: "one", 2: "two", 3: "three", 4: "four",
+                    5: "five", 6: "six", 7: "seven", 8: "eight",
+                    9: "nine", 10: "ten", 11: "eleven",
+                    12: "twelve", 13: "thirteen",
+                    14: "fourteen", 15: "fifteen",
+                    16: "sixteen", 17: "seventeen",
+                    18: "eighteen", 19: "nineteen",
+                    20: "twenty"}
+                _den_words = {
+                    2: "half|halves", 3: "thirds?",
+                    4: "quarters?|fourths?", 5: "fifths?",
+                    6: "sixths?", 7: "sevenths?",
+                    8: "eighths?", 9: "ninths?",
+                    10: "tenths?", 11: "elevenths?",
+                    12: "twelfths?", 13: "thirteenths?",
+                    14: "fourteenths?", 15: "fifteenths?",
+                    16: "sixteenths?", 17: "seventeenths?",
+                    18: "eighteenths?", 19: "nineteenths?",
+                    20: "twentieths?"}
+                _n, _d = int(_frac.group(1)), int(_frac.group(2))
+                _word = ""
+                if _n in _num_words and _d in _den_words:
+                    _word = (r"|" + _num_words[_n]
+                             + r"[\s-]+(?:"
+                             + _den_words[_d] + r")\b")
                 _pat = (r"(?:\\d?frac\{" + _frac.group(1)
                         + r"\}\{" + _frac.group(2)
                         + r"\}|(?<!\d)" + _frac.group(1)
-                        + r"\s*/\s*" + _frac.group(2)
-                        + r"(?!\d))")
+                        + r"\s*[/\u2044]\s*" + _frac.group(2)
+                        + r"(?!\d)" + _word + r")")
                 for match in re.finditer(_pat, lowered):
                     _before = lowered[max(
                         0, match.start() - 40):match.start()]

@@ -202,13 +202,18 @@ def test_warmup_lane_accounting():
     # this exact pin to match, it was not relaxed.
     assert len(warmup._PARSE_SHAPES) == 31
     assert len(warmup._ROUTE_SHAPES) == 4
-    assert len(warmup._PLANNER_SHAPES) == 11
+    # Prod13-c (1cc570bd) added two research-and-save
+    # planner shapes (English + romanised Marathi,
+    # 11 -> 13) pre-paying the model-bound fall-through
+    # compile; suite50 lane A updated this pin, not relaxed.
+    assert len(warmup._PLANNER_SHAPES) == 13
     # parse + fastpath(route) + planner + desktop(route)
     # + executor-gate 3 + memory-keys 3 + secret-scan 3.
     # (Suite16: +2 long-paste parse shapes, 55 -> 57;
     # prod2-d money paste: 57 -> 58; prod8-d dates paste:
-    # 58 -> 59.  OperatorPlanner lane is counted in the
+    # 58 -> 59; prod13-c research-save shapes: 59 -> 61.
+    # OperatorPlanner lane is counted in the
     # speed-lightweight total, not here.)
     assert (len(warmup._PARSE_SHAPES)
             + 2 * len(warmup._ROUTE_SHAPES)
-            + len(warmup._PLANNER_SHAPES) + 9) == 59
+            + len(warmup._PLANNER_SHAPES) + 9) == 61

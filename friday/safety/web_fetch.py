@@ -216,7 +216,21 @@ _SENSITIVE_HEADER_TOKENS = frozenset({
     "gateway", "router", "broker", "cluster", "node",
     "namespace", "region", "zone", "domain",
     "subdomain", "issuer", "audience", "mongo",
-    "amqp", "kafka"})
+    "amqp", "kafka",
+    # prod14-d: originating-ip/impersonate/act-as/
+    # delegate/admin/staff identity, dob/idfa/gaid/
+    # medical/benefit/pension/grade/parent/family PII,
+    # and keyring/nonce/smtp/proxy/vpn/wifi/ssid/
+    # routing/terminal/context/docker/git/askpass/amz
+    # connection/context header names ride cross-origin
+    # exactly like the identity ring above.
+    "originating", "impersonate", "impersonation",
+    "act", "delegate", "admin", "staff", "dob",
+    "idfa", "gaid", "medical", "benefit", "benefits",
+    "pension", "grade", "parent", "family", "keyring",
+    "nonce", "smtp", "proxy", "vpn", "wifi", "ssid",
+    "routing", "terminal", "context", "docker", "git",
+    "askpass", "amz", "ip"})
 
 
 def _is_sensitive_header(name: str) -> bool:
@@ -230,7 +244,11 @@ def _is_sensitive_header(name: str) -> bool:
         # token alone would also strip User-Agent /
         # X-Client-Version, which stay.
         return True
-    tokens = {t for t in re.split(r"[^a-z0-9]+", low) if t}
+    # Trailing digits name the same header family
+    # (prod14-d): X-Token2/X-Session2 are the token/
+    # session header however numbered.
+    tokens = {t.rstrip("0123456789")
+              for t in re.split(r"[^a-z0-9]+", low) if t}
     compact = re.sub(r"[^a-z0-9]", "", low)
     return bool(tokens & _SENSITIVE_HEADER_TOKENS) or any(
         t.startswith(("cookie", "auth")) for t in tokens) or any(
@@ -259,7 +277,15 @@ def _is_sensitive_header(name: str) -> bool:
             "googleid", "facebookid", "microsoftid",
             "linkedinid", "twitterid", "instagramid",
             "youtubeid", "appleid", "githubid",
-            "gitlabid", "slackid", "discordid"))
+            "gitlabid", "slackid", "discordid",
+            # Compact credential spellings (prod14-d):
+            # XPassword/XToken/XSecret/XSession/XCookie
+            # tokenise to one innocuous word exactly
+            # like XApiKey above.
+            "password", "passwd", "passphrase",
+            "passcode", "token", "secret", "session",
+            "cookie", "credential", "bearer",
+            "originatingip", "impersonate", "actas"))
 
 
 class FetchError(RuntimeError):

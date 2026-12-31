@@ -680,7 +680,16 @@ class ToastLane:
                 "disabled",
                 "OS toast toggle off or unreadable; "
                 "notice kept in panel inbox"))
-        return self._send_now(clean_title, clean_body)
+        result = self._send_now(
+            clean_title, clean_body,
+            urgent=urgent is True)
+        if result.status == "deferred":
+            # Pause/kill/quiet re-tripped while _send_now
+            # read its presence/app-id governors: queue
+            # for resume instead of surfacing behind it.
+            return self._defer(
+                clean_title, clean_body, result.detail)
+        return result
 
     def flush_deferred(self) -> list:
         """Surface held toasts exactly once, if now clear.
@@ -833,7 +842,17 @@ class ToastLane:
                     f"{reason}; remaining held toast(s) "
                     "re-queued for resume")))
                 return results
-            results.append(self._send_now(title, body))
+            result = self._send_now(title, body)
+            if result.status in ("disabled", "deferred"):
+                # Toggle/pause re-tripped while _send_now
+                # read its governors: this entry was never
+                # attempted, so it requeues with the rest
+                # exactly once instead of surfacing.
+                self._requeue_claimed(
+                    entries[index:], overflow)
+                results.append(result)
+                return results
+            results.append(result)
         if overflow:
             # The coalesced summary is a toast like any
             # other: a pause/toggle landing during the
@@ -856,10 +875,13 @@ class ToastLane:
                     f"{reason}; held-toast summary "
                     "re-queued for resume")))
                 return results
-            results.append(self._send_now(
+            result = self._send_now(
                 "More JARVIS notices",
                 f"{overflow} more notice(s) were held while "
-                "paused/quiet; see the panel inbox"))
+                "paused/quiet; see the panel inbox")
+            if result.status in ("disabled", "deferred"):
+                self._requeue_claimed([], overflow)
+            results.append(result)
         return results
 
     def _requeue_claimed(self, remaining, overflow) -> None:
@@ -893,7 +915,8 @@ class ToastLane:
                 self._note_queue_lock_failure(exc)
 
     def _send_now(self, clean_title: str,
-                  clean_body: str) -> ToastResult:
+                  clean_body: str, *,
+                  urgent: bool = False) -> ToastResult:
         quiet_note = "presence unknown; OS Focus Assist " \
             "is the backstop" if self._quiet_unknown() else ""
         app_id = _DEFAULT_APP_ID
@@ -914,6 +937,22 @@ class ToastLane:
                 from friday.secrets_text import contains_secret
                 if not contains_secret(candidate.strip()):
                     app_id = candidate.strip()
+        # Final governor verdict at send time (prod14-a):
+        # the presence/app-id governor reads above are a
+        # window where the user can toggle toasts off or
+        # pause; checking only before them surfaced the
+        # toast behind that refusal. Callers queue/requeue
+        # on these statuses -- nothing was attempted yet.
+        if not self._enabled():
+            return self._finish(ToastResult(
+                "disabled",
+                "OS toast toggle off or unreadable; "
+                "notice kept in panel inbox"))
+        if not urgent:
+            reason = self._hold_reason()
+            if reason is not None:
+                return self._finish(ToastResult(
+                    "deferred", reason))
         if self.backend is None and self.platform != "win32":
             return self._finish(ToastResult(
                 "unavailable",

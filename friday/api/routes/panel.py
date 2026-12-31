@@ -1958,6 +1958,17 @@ class PanelState:
             existing = self.store.list_profiles()
             chosen = active or (existing[0] if existing else None)
             self._profile_slug = chosen
+            # Exact folder this boot is bound to, when the
+            # reference names one (prod14-a): recovery and
+            # profile_dir must stay in that folder, never
+            # resolve its name as the slug twin's identity.
+            self._boot_folder = None
+            if chosen:
+                try:
+                    self.store._exact_folder(chosen)
+                    self._boot_folder = chosen
+                except Exception:  # noqa: BLE001 - legacy ref
+                    self._boot_folder = None
             self.degraded_notices = []
             if chosen:
                 try:
@@ -1972,6 +1983,15 @@ class PanelState:
                         settings={"onboarded": False})
                     try:
                         quarantined = self.store.quarantine_folder(chosen)
+                        if quarantined is None and \
+                                self._boot_folder is None:
+                            # Legacy reference: the corrupt
+                            # file load actually read lives in
+                            # the identity (hashed) folder;
+                            # quarantine that, never overwrite
+                            # it unpreserved on the fresh save.
+                            quarantined = self.store.quarantine(
+                                chosen)
                     except Exception as q_exc:
                         quarantined = None
                         notice = (
@@ -1992,10 +2012,25 @@ class PanelState:
                             "same folder; finish setup again; "
                             "memory/jobs untouched")
                         try:
-                            self.store.save(
-                                self.profile, set_active=False)
+                            if self._boot_folder is not None:
+                                # Fresh identity lands back in
+                                # the corrupt folder itself:
+                                # saving by display name
+                                # overwrote the slug twin's
+                                # healthy profile (prod14-a).
+                                self.store.save_folder(
+                                    self._boot_folder,
+                                    self.profile)
+                            else:
+                                self.store.save(
+                                    self.profile,
+                                    set_active=False)
                             if active in (None, chosen):
-                                self.store.set_active_folder(chosen)
+                                if self._boot_folder is not None:
+                                    self.store.set_active_folder(
+                                        chosen)
+                                else:
+                                    self.store.set_active(chosen)
                         except Exception as save_exc:
                             # The fresh identity is memory-only:
                             # the next boot re-quarantines.  Say
@@ -2103,8 +2138,23 @@ class PanelState:
         # Slice 3: human operator. Surface is injected by the runtime
         # on the user's PC (real Chrome/desktop); without one, operator
         # tasks queue honestly instead of pretending to act.
-        profile_dir = self.store.profile_dir(
-            self._profile_slug or self.profile.user_name or "default")
+        # The booted home is the exact folder when the
+        # reference named one, else the folder that holds
+        # this identity (prod14-a): slugifying a legacy
+        # bare-slug reference pointed memory/jobs/kill at
+        # a nonexistent (or the slug twin's) folder while
+        # the profile itself loaded from its hashed home.
+        _boot_folder = getattr(self, "_boot_folder", None)
+        if _boot_folder:
+            profile_dir = self.store.root / _boot_folder
+        else:
+            try:
+                profile_dir = self.store.identity_folder(
+                    self.profile.user_name or "default")
+            except Exception:  # noqa: BLE001 - degraded boot
+                profile_dir = self.store.profile_dir(
+                    self._profile_slug
+                    or self.profile.user_name or "default")
         self.profile_dir = profile_dir
         # Durable kill: a restart must not silently un-kill;
         # only the explicit kill/reset route clears it.
@@ -5477,30 +5527,49 @@ class PanelState:
         self._save_locked_inner()
 
     def _save_locked_inner(self) -> None:
-        # Stable home: first save fixes profile_dir; a rename writes
-        # profile.toml into the SAME folder (pointer updated), so
-        # memory/jobs/DBs never split from the profile.
+        # Stable home: first save fixes profile_dir; every
+        # save writes profile.toml into that SAME folder
+        # (pointer updated), so memory/jobs/DBs never split
+        # from the profile. Exact-folder always: identity-
+        # resolving the current user_name can land in a
+        # slug-collision twin's folder -- a degraded boot's
+        # fresh identity is named for its folder, which may
+        # be the twin's display name (suite50).
         target_dir = getattr(self, "profile_dir", None)
-        if target_dir is not None and \
-                self.store.profile_dir(
-                    self.profile.user_name or "default") != target_dir:
-            from friday.atomic_io import write_text_atomic
-            from friday.profile.store import dumps_toml
-            problems = self.profile.validate()
-            if problems:
-                raise ValueError("invalid profile: "
-                                 + "; ".join(problems))
-            target_dir.mkdir(parents=True, exist_ok=True)
-            write_text_atomic(target_dir / "profile.toml",
-                              dumps_toml(self.profile.to_dict()))
+        if target_dir is not None:
+            target_dir = Path(target_dir)
+            if target_dir.parent == self.store.root \
+                    and target_dir.name:
+                self.store.save_folder(
+                    target_dir.name, self.profile)
+            else:
+                from friday.atomic_io import write_text_atomic
+                from friday.profile.store import dumps_toml
+                problems = self.profile.validate()
+                if problems:
+                    raise ValueError(
+                        "invalid profile: "
+                        + "; ".join(problems))
+                target_dir.mkdir(
+                    parents=True, exist_ok=True)
+                # Same invariant as ProfileStore.save: a
+                # save must not overwrite an unloadable
+                # profile.toml whose quarantine already
+                # failed at boot; the corrupt original
+                # stays untouched for recovery and this
+                # save refuses instead (suite50).
+                self.store.quarantine_unloadable_profile(
+                    target_dir)
+                write_text_atomic(
+                    target_dir / "profile.toml",
+                    dumps_toml(self.profile.to_dict()))
             # Atomic claim: only when unset or already here,
             # never undoing a switch from another instance.
             self.store.claim_active(target_dir.name)
             self._refresh_profile_baselines()
             return
-        folder = (target_dir.name if target_dir is not None
-                  else self.store.profile_dir(
-                      self.profile.user_name or "default").name)
+        folder = self.store.profile_dir(
+            self.profile.user_name or "default").name
         self.store.save(self.profile, set_active=False)
         self.store.claim_active(folder)
         self._refresh_profile_baselines()
@@ -10046,7 +10115,17 @@ def build_router(ctx, auth) -> APIRouter:
             # pointer: after a switch (restart pending) the
             # pointer names a different person than the
             # panel the user is looking at.
-            panel.store.export_profile(_booted_profile(), dest)
+            _folder = getattr(panel, "profile_dir", None)
+            if _folder is not None and \
+                    getattr(_folder, "name", ""):
+                # Folder-exact: resolving the booted folder
+                # name as a display name exported the slug
+                # twin (prod14-a residual).
+                panel.store.export_profile_folder(
+                    _folder.name, dest)
+            else:
+                panel.store.export_profile(
+                    _booted_profile(), dest)
             return {"content": dest.read_text(
                         encoding="utf-8"),
                     "note": "secrets are stripped from exports"}
@@ -10094,8 +10173,16 @@ def build_router(ctx, auth) -> APIRouter:
             # (same rule as export above).
             folder = getattr(panel, "profile_dir", None)
             if folder is None:
-                folder = panel.store._folder_for_identity(
-                    _booted_profile())
+                # _booted_profile names a folder; resolving
+                # it as a display name backed up the slug
+                # twin (prod14-a). Identity resolution is
+                # only for a bare display-name fallback.
+                try:
+                    folder = panel.store._exact_folder(
+                        _booted_profile())
+                except Exception:  # noqa: BLE001
+                    folder = panel.store._folder_for_identity(
+                        panel.profile.user_name or "default")
             try:
                 result = backup_profile(folder, dest)
             except Exception as exc:

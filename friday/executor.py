@@ -1788,21 +1788,33 @@ class GoalExecutor:
                     _cands.append(_os2.path.expanduser(_name))
                 else:
                     _tool = self._file_tool_for()
+                    # Output-dir spelling first (run57):
+                    # allowed_roots are resolved, which on
+                    # Windows expands 8.3/case spellings
+                    # (RUNNER~1 -> runneradmin) and through
+                    # symlinks elsewhere, so created_files
+                    # named a different spelling than the
+                    # landing the caller configured. The
+                    # resolved root stays as fallback; size
+                    # proof below decides either way.
+                    _spellings = []
+                    for _attr in ("_output_dir",
+                                  "output_dir"):
+                        _v = getattr(_tool, _attr, None)
+                        if _v is not None and str(_v).strip():
+                            _spellings.append(str(_v))
                     _roots = getattr(
                         _tool, "allowed_roots", None)
-                    _root = None
-                    if isinstance(_roots, (list, tuple)) \
-                            and _roots:
-                        _root = _roots[0]
-                    if _root is None:
-                        _root = getattr(
-                            _tool, "_output_dir", None) \
-                            or getattr(
-                                _tool, "output_dir", None)
-                    if _root is not None \
-                            and str(_root).strip():
-                        _cands.append(_os2.path.join(
-                            str(_root), _name))
+                    if isinstance(_roots, (list, tuple)):
+                        _spellings += [str(r) for r in _roots
+                                       if str(r).strip()]
+                    for _root in _spellings:
+                        _root = _os2.path.expanduser(_root)
+                        if not _os2.path.isabs(_root):
+                            continue
+                        _cand = _os2.path.join(_root, _name)
+                        if _cand not in _cands:
+                            _cands.append(_cand)
                 _want_size = _evidence.get("size") \
                     if isinstance(_evidence, dict) else None
                 for _cand in _cands:

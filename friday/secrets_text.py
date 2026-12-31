@@ -2165,7 +2165,7 @@ _CLI_COMMAND = re.compile(
     r"certreq|pvk2pfx|osslsigncode|xcrun|sqsh|tsql|"
     r"cypher-shell|dotnet|ipmitool|mosquitto_pub|"
     r"mosquitto_sub|snmpwalk|snmpget|snmpset|ncftp|"
-    r"lftp|gem)"
+    r"lftp|gem|snowsql)"
     r"(?:\.exe)?(?![\w.-])")
 _CLI_TOKEN = re.compile(r"'[^'\n]*'|\"[^\"\n]*\"|[^\s;|&<>]+")
 _CLI_GATE = ("mysql", "mariadb", "htpasswd", "useradd",
@@ -2238,7 +2238,29 @@ _CLI_GATE = ("mysql", "mariadb", "htpasswd", "useradd",
              "--connection-string", "--database-url",
              "--salt", "--seed", "--recovery-code",
              "--license-key", "--activation-key",
-             "http -a", "https -a")
+             "http -a", "https -a",
+             # prod14-d flag families / stdin consumers /
+             # CI frames below: the gate must open for
+             # the shapes the patterns judge, or the
+             # whole lane is skipped (redis/mongo/amqp
+             # were in the flag regex but not the gate).
+             "--storepass", "--keypass", "-storepass",
+             "-keypass", "--database", "--srcstorepass",
+             "--deststorepass", "--srckeypass",
+             "--destkeypass", "--card",
+             "--iban", "--ssn", "--hmac", "--nonce",
+             "--license", "--licence", "--activation",
+             "--serial", "--entitlement", "--connection",
+             "--webhook", "--session-key",
+             "--recovery-key", "--backup", "--redis",
+             "--mongo", "--amqp", "--passcode",
+             "--certificate", "--subscription",
+             "--billing", "--payment", "--routing",
+             "--smtp", "--wifi", "--vpn", "doas",
+             "kinit", "pkexec", "htdigest", "yppasswd",
+             "kpasswd", "gcloud", "snowsql", "add-mask",
+             "##vso", "user-secrets", "put-parameter",
+             "read -", "| su")
 
 
 
@@ -2263,7 +2285,7 @@ _CLI_QUICK_GATE = {
     "rar": ("-p",), "unrar": ("-p",),
     "keytool": ("-storepass", "-keypass",
                 "-srcstorepass", "-deststorepass"),
-    "smbclient": ("%",), "aws": ("configure",),
+    "smbclient": ("%",), "aws": ("configure", "ssm"),
     "gh": ("secret",), "vercel": ("env",),
     "netlify": ("env",),
     "plink": ("-pw",), "putty": ("-pw",),
@@ -2291,12 +2313,13 @@ _CLI_QUICK_GATE = {
     "osslsigncode": ("-pass",), "xcrun": ("-p",),
     "sqsh": ("-p",), "tsql": ("-p",),
     "cypher-shell": ("-p", "--password"),
-    "dotnet": ("nuget",),
+    "dotnet": ("nuget", "user-secrets"),
     "ipmitool": ("-p",), "mosquitto_pub": ("-p",),
     "mosquitto_sub": ("-p",),
     "snmpwalk": ("-a", "-x"), "snmpget": ("-a", "-x"),
     "snmpset": ("-a", "-x"), "ncftp": ("-p",),
     "lftp": ("-u",), "gem": ("--key",),
+    "snowsql": ("-p",),
 }
 
 
@@ -2420,7 +2443,11 @@ _CLI_TEXT_PATTERNS = (
     # bare (%s) or itself carry the value.
     (("password-stdin", "with-token", "token-stdin",
       "sudo", "gpg", "openssl", "vault login", "passwd",
-      "htpasswd", "mkpasswd", "chpasswd", "cryptsetup"),
+      "htpasswd", "mkpasswd", "chpasswd", "cryptsetup",
+      # prod14-d stdin consumers below.
+      "doas", "kinit", "pkexec", "htdigest",
+      "yppasswd", "kpasswd", "gcloud", "read -",
+      "| su"),
      r"(?i)\becho\s++(?:-[a-z]+\s++)?"
      r"(?P<val>'[^'\n]{3,}'|\"[^\"\n]{3,}\"|[^\s|]{3,})"
      r"\s*+\|[^\n]{0,160}?(?:--password-stdin|"
@@ -2433,10 +2460,19 @@ _CLI_TEXT_PATTERNS = (
      r"\bmkpasswd\b[^\n|]{0,80}?(?:\s-s\b|--stdin\b)|"
      r"\bchpasswd\b|"
      r"\bcryptsetup\b[^\n|]{0,80}?--key-file(?:=|\s++)-|"
+     r"\bdoas\b[^\n|]{0,80}?\s-S\b|"
+     r"\bsu\b|"
+     r"\b(?:kinit|pkexec|htdigest|yppasswd|kpasswd)\b|"
+     r"\bread\b[^\n|]{0,40}?\s-[A-Za-z]*s[A-Za-z]*\b|"
+     r"\bgcloud\b[^\n|]{0,80}?--data-file(?:=|\s++)-|"
      r"\bvault\s++login\s++-(?:\s|$))"),
     (("password-stdin", "with-token", "token-stdin",
       "sudo", "gpg", "openssl", "vault login", "passwd",
-      "htpasswd", "mkpasswd", "chpasswd", "cryptsetup"),
+      "htpasswd", "mkpasswd", "chpasswd", "cryptsetup",
+      # prod14-d stdin consumers below.
+      "doas", "kinit", "pkexec", "htdigest",
+      "yppasswd", "kpasswd", "gcloud", "read -",
+      "| su"),
      r"(?i)\bprintf\s++(?:'[^'\n]*'|\"[^\"\n]*\"|"
      r"%[a-z%](?:\\n)?)\s++"
      r"(?P<val>'[^'\n]{3,}'|\"[^\"\n]{3,}\"|[^\s|]{3,})"
@@ -2450,10 +2486,19 @@ _CLI_TEXT_PATTERNS = (
      r"\bmkpasswd\b[^\n|]{0,80}?(?:\s-s\b|--stdin\b)|"
      r"\bchpasswd\b|"
      r"\bcryptsetup\b[^\n|]{0,80}?--key-file(?:=|\s++)-|"
+     r"\bdoas\b[^\n|]{0,80}?\s-S\b|"
+     r"\bsu\b|"
+     r"\b(?:kinit|pkexec|htdigest|yppasswd|kpasswd)\b|"
+     r"\bread\b[^\n|]{0,40}?\s-[A-Za-z]*s[A-Za-z]*\b|"
+     r"\bgcloud\b[^\n|]{0,80}?--data-file(?:=|\s++)-|"
      r"\bvault\s++login\s++-(?:\s|$))"),
     (("password-stdin", "with-token", "token-stdin",
       "sudo", "gpg", "openssl", "vault login", "passwd",
-      "htpasswd", "mkpasswd", "chpasswd", "cryptsetup"),
+      "htpasswd", "mkpasswd", "chpasswd", "cryptsetup",
+      # prod14-d stdin consumers below.
+      "doas", "kinit", "pkexec", "htdigest",
+      "yppasswd", "kpasswd", "gcloud", "read -",
+      "| su"),
      r"(?i)\bprintf\s++"
      r"(?P<val>'[^'\n]{3,}'|\"[^\"\n]{3,}\"|[^\s|]{3,})"
      r"\s*+\|[^\n]{0,160}?(?:--password-stdin|"
@@ -2466,6 +2511,11 @@ _CLI_TEXT_PATTERNS = (
      r"\bmkpasswd\b[^\n|]{0,80}?(?:\s-s\b|--stdin\b)|"
      r"\bchpasswd\b|"
      r"\bcryptsetup\b[^\n|]{0,80}?--key-file(?:=|\s++)-|"
+     r"\bdoas\b[^\n|]{0,80}?\s-S\b|"
+     r"\bsu\b|"
+     r"\b(?:kinit|pkexec|htdigest|yppasswd|kpasswd)\b|"
+     r"\bread\b[^\n|]{0,40}?\s-[A-Za-z]*s[A-Za-z]*\b|"
+     r"\bgcloud\b[^\n|]{0,80}?--data-file(?:=|\s++)-|"
      r"\bvault\s++login\s++-(?:\s|$))"),
     # Here-string / heredoc to a stdin credential
     # consumer (prod12-d): the echoed-pipe shapes above
@@ -2483,57 +2533,69 @@ _CLI_TEXT_PATTERNS = (
     # heredoc pattern re-scanned the whole one-line
     # paste from every consumer start.
     (("<<<",),
-     r"(?i)(?:\bsudo\b[^;\n|]{0,80}?(?:\s-S\b|--stdin\b)"
-     r"[^;\n|]{0,80}?"
-     r"|\bgpg\b[^;\n|]{0,80}?--passphrase-fd\b"
-     r"[^;\n|]{0,80}?"
-     r"|\bopenssl\b[^;\n|]{0,80}?-pass(?:in)?\s++stdin\b"
-     r"[^;\n|]{0,80}?"
-     r"|\bvault\s++login\s++-[^;\n|]{0,80}?"
-     r"|\bdocker\s++(?:login\b[^;\n|]{0,80}?"
+     r"(?i)(?:\bsudo\b[^;\n|<]{0,80}?(?:\s-S\b|--stdin\b)"
+     r"[^;\n|<]{0,80}?"
+     r"|\bgpg\b[^;\n|<]{0,80}?--passphrase-fd\b"
+     r"[^;\n|<]{0,80}?"
+     r"|\bopenssl\b[^;\n|<]{0,80}?-pass(?:in)?\s++stdin\b"
+     r"[^;\n|<]{0,80}?"
+     r"|\bvault\s++login\s++-[^;\n|<]{0,80}?"
+     r"|\bdocker\s++(?:login\b[^;\n|<]{0,80}?"
      r"--password-stdin|secret\s++create\b"
-     r"[^;\n|]{0,80}?\s-)[^;\n|]{0,80}?"
-     r"|\bgh\s++auth\s++login\b[^;\n|]{0,80}?"
-     r"--with-token[^;\n|]{0,80}?"
-     r"|\baz\s++devops\s++login\b[^;\n|]{0,80}?"
+     r"[^;\n|<]{0,80}?\s-)[^;\n|<]{0,80}?"
+     r"|\bgh\s++auth\s++login\b[^;\n|<]{0,80}?"
+     r"--with-token[^;\n|<]{0,80}?"
+     r"|\baz\s++devops\s++login\b[^;\n|<]{0,80}?"
      r"|\b(?:passwd|smbpasswd|chpasswd)\b"
-     r"[^;\n|]{0,80}?"
-     r"|\bhtpasswd\b[^;\n|]{0,80}?\s-i\b[^;\n|]{0,80}?"
-     r"|\bmkpasswd\b[^;\n|]{0,80}?(?:\s-s\b|--stdin\b)"
-     r"[^;\n|]{0,80}?"
-     r"|\bcryptsetup\b[^;\n|]{0,80}?"
-     r"--key-file(?:=|\s++)-[^;\n|]{0,80}?"
-     r"|\b(?:pass|gopass)\s++insert\b[^;\n|]{0,80}?"
-     r"|\bage\s++-p\b[^;\n|]{0,80}?"
-     r"|\bminisign\b[^;\n|]{0,80}?\s-W\b[^;\n|]{0,80}?"
-     r"|\bread\s++-s\b[^;\n|]{0,80}?)"
+     r"[^;\n|<]{0,80}?"
+     r"|\bhtpasswd\b[^;\n|<]{0,80}?\s-i\b[^;\n|<]{0,80}?"
+     r"|\bmkpasswd\b[^;\n|<]{0,80}?(?:\s-s\b|--stdin\b)"
+     r"[^;\n|<]{0,80}?"
+     r"|\bcryptsetup\b[^;\n|<]{0,80}?"
+     r"--key-file(?:=|\s++)-[^;\n|<]{0,80}?"
+     r"|\b(?:pass|gopass)\s++insert\b[^;\n|<]{0,80}?"
+     r"|\bage\s++-p\b[^;\n|<]{0,80}?"
+     r"|\bminisign\b[^;\n|<]{0,80}?\s-W\b[^;\n|<]{0,80}?"
+     r"|\bdoas\b[^;\n|<]{0,80}?\s-S\b[^;\n|<]{0,80}?"
+     r"|\b(?:su|kinit|pkexec|htdigest|yppasswd|"
+     r"kpasswd)\b[^;\n|<]{0,80}?"
+     r"|\bgcloud\b[^;\n|<]{0,80}?"
+     r"--data-file(?:=|\s++)-[^;\n|<]{0,80}?"
+     r"|\bread\b[^;\n|<]{0,40}?\s-[A-Za-z]*s[A-Za-z]*\b"
+     r"[^;\n|<]{0,80}?)"
      r"\s*+<<<\s*+"
      r"(?P<val>'[^'\n]{3,}'|\"[^\"\n]{3,}\"|[^\s;|&]{3,})"),
     (("<<",),
-     r"(?i)(?:\bsudo\b[^;\n|]{0,80}?(?:\s-S\b|--stdin\b)"
-     r"[^;\n|]{0,80}?"
-     r"|\bgpg\b[^;\n|]{0,80}?--passphrase-fd\b"
-     r"[^;\n|]{0,80}?"
-     r"|\bopenssl\b[^;\n|]{0,80}?-pass(?:in)?\s++stdin\b"
-     r"[^;\n|]{0,80}?"
-     r"|\bvault\s++login\s++-[^;\n|]{0,80}?"
-     r"|\bdocker\s++(?:login\b[^;\n|]{0,80}?"
+     r"(?i)(?:\bsudo\b[^;\n|<]{0,80}?(?:\s-S\b|--stdin\b)"
+     r"[^;\n|<]{0,80}?"
+     r"|\bgpg\b[^;\n|<]{0,80}?--passphrase-fd\b"
+     r"[^;\n|<]{0,80}?"
+     r"|\bopenssl\b[^;\n|<]{0,80}?-pass(?:in)?\s++stdin\b"
+     r"[^;\n|<]{0,80}?"
+     r"|\bvault\s++login\s++-[^;\n|<]{0,80}?"
+     r"|\bdocker\s++(?:login\b[^;\n|<]{0,80}?"
      r"--password-stdin|secret\s++create\b"
-     r"[^;\n|]{0,80}?\s-)[^;\n|]{0,80}?"
-     r"|\bgh\s++auth\s++login\b[^;\n|]{0,80}?"
-     r"--with-token[^;\n|]{0,80}?"
-     r"|\baz\s++devops\s++login\b[^;\n|]{0,80}?"
+     r"[^;\n|<]{0,80}?\s-)[^;\n|<]{0,80}?"
+     r"|\bgh\s++auth\s++login\b[^;\n|<]{0,80}?"
+     r"--with-token[^;\n|<]{0,80}?"
+     r"|\baz\s++devops\s++login\b[^;\n|<]{0,80}?"
      r"|\b(?:passwd|smbpasswd|chpasswd)\b"
-     r"[^;\n|]{0,80}?"
-     r"|\bhtpasswd\b[^;\n|]{0,80}?\s-i\b[^;\n|]{0,80}?"
-     r"|\bmkpasswd\b[^;\n|]{0,80}?(?:\s-s\b|--stdin\b)"
-     r"[^;\n|]{0,80}?"
-     r"|\bcryptsetup\b[^;\n|]{0,80}?"
-     r"--key-file(?:=|\s++)-[^;\n|]{0,80}?"
-     r"|\b(?:pass|gopass)\s++insert\b[^;\n|]{0,80}?"
-     r"|\bage\s++-p\b[^;\n|]{0,80}?"
-     r"|\bminisign\b[^;\n|]{0,80}?\s-W\b[^;\n|]{0,80}?"
-     r"|\bread\s++-s\b[^;\n|]{0,80}?)"
+     r"[^;\n|<]{0,80}?"
+     r"|\bhtpasswd\b[^;\n|<]{0,80}?\s-i\b[^;\n|<]{0,80}?"
+     r"|\bmkpasswd\b[^;\n|<]{0,80}?(?:\s-s\b|--stdin\b)"
+     r"[^;\n|<]{0,80}?"
+     r"|\bcryptsetup\b[^;\n|<]{0,80}?"
+     r"--key-file(?:=|\s++)-[^;\n|<]{0,80}?"
+     r"|\b(?:pass|gopass)\s++insert\b[^;\n|<]{0,80}?"
+     r"|\bage\s++-p\b[^;\n|<]{0,80}?"
+     r"|\bminisign\b[^;\n|<]{0,80}?\s-W\b[^;\n|<]{0,80}?"
+     r"|\bdoas\b[^;\n|<]{0,80}?\s-S\b[^;\n|<]{0,80}?"
+     r"|\b(?:su|kinit|pkexec|htdigest|yppasswd|"
+     r"kpasswd)\b[^;\n|<]{0,80}?"
+     r"|\bgcloud\b[^;\n|<]{0,80}?"
+     r"--data-file(?:=|\s++)-[^;\n|<]{0,80}?"
+     r"|\bread\b[^;\n|<]{0,40}?\s-[A-Za-z]*s[A-Za-z]*\b"
+     r"[^;\n|<]{0,80}?)"
      r"\s*+<<-?(?![<])\s*+['\"]?"
      r"(?P<tag>[A-Za-z_][\w-]*)['\"]?"
      r"[^\n]{0,160}\n(?P<val>[^\n]{3,})"
@@ -2546,6 +2608,11 @@ _CLI_TEXT_PATTERNS = (
      r"\bsudo\b[^\n|]{0,80}?\s-S\b|"
      r"\bpasswd\b[^\n|]{0,80}?--stdin\b|"
      r"\bchpasswd\b|"
+     r"\bdoas\b[^\n|]{0,80}?\s-S\b|"
+     r"\b(?:su|kinit|pkexec|htdigest|yppasswd|"
+     r"kpasswd)\b|"
+     r"\bread\b[^\n|]{0,40}?\s-[A-Za-z]*s[A-Za-z]*\b|"
+     r"\bgcloud\b[^\n|]{0,80}?--data-file(?:=|\s++)-|"
      r"\bvault\s++login\s++-)[^\n]{0,160}\n"
      r"(?P<val>[^\n]{3,})\n[ \t]*(?P=tag)\b"),
     # Env-assignment frames (prod12-d, widened
@@ -2605,6 +2672,14 @@ _CLI_TEXT_PATTERNS = (
      r"[^\s:'\"]{1,64}:"
      r"(?P<val>'[^'\n]{3,}'|\"[^\"\n]{3,}\"|"
      r"[^\s;|&'\"]{3,})"),
+    # CI secret frames (prod14-d): ::add-mask::<value>
+    # and ##vso[task.setvariable ...]<value> state the
+    # value whole; a logissue frame states none.
+    (("add-mask", "##vso"),
+     r"(?i)(?:::add-mask::|"
+     r"##vso\[task\.setvariable[^\]\n]{0,160}\])"
+     r"\s*+(?P<val>'[^'\n]{3,}'|\"[^\"\n]{3,}\"|"
+     r"[^\s;|&]{3,})"),
     # user:pass flag values (prod12-d): -u/--user/
     # --login/--proxy-user bob:<value> states it after
     # the colon; a bare username states none.
@@ -2712,7 +2787,19 @@ _CLI_TEXT_PATTERNS = (
       "-auth", "-key", "--jwt", "--dsn",
       "--connection-string", "--database-url",
       "--salt", "--seed", "--recovery-code",
-      "--license-key", "--activation-key"),
+      "--license-key", "--activation-key",
+      "--storepass", "--keypass", "-storepass",
+      "-keypass", "--database", "--srcstorepass",
+      "--deststorepass", "--srckeypass",
+      "--destkeypass", "--card", "--iban",
+      "--ssn", "--hmac", "--nonce", "--license",
+      "--licence", "--activation", "--serial",
+      "--entitlement", "--connection", "--webhook",
+      "--session-key", "--recovery-key", "--backup",
+      "--redis", "--mongo", "--amqp", "--passcode",
+      "--certificate", "--subscription", "--billing",
+      "--payment", "--routing", "--smtp", "--wifi",
+      "--vpn"),
      # Single-dash long flags (-pass/-password/-token,
      # the Java/Windows spelling) and the access-key /
      # secret-key / private-token / subscription-key
@@ -2746,6 +2833,33 @@ _CLI_TEXT_PATTERNS = (
      r"licen[cs]e[-_]?key|activation[-_]?key|"
      r"product[-_]?key|serial[-_]?key|"
      r"consumer[-_]?key|client[-_]?key|"
+     # prod14-d flag families: keystore passwords,
+     # card/iban/ssn identity, hmac/nonce, license/
+     # activation/serial/entitlement, bare connection,
+     # webhook-url, session/recovery keys, and the
+     # compound stem+value/code/phrase/key/url forms
+     # (backup-code/seed-phrase/salt-value/dsn-value).
+     # Metadata tails (token-count/salt-length/
+     # license-file/serial-port/connection-timeout/
+     # card-type) are not value suffixes and stay.
+     r"storepass|keypass|srcstorepass|deststorepass|"
+     r"srckeypass|destkeypass|truststorepass|"
+     r"card[-_]?number|iban|ssn|hmac|nonce|passcode|"
+     r"licen[cs]e|activation|serial(?:[-_]?number)?|"
+     r"entitlement|connection|webhook(?:[-_]?url)?|"
+     r"session[-_]?key|recovery[-_]?key|certificate|"
+     r"subscription|billing|payment|"
+     r"routing(?:[-_]?number)?|"
+     r"(?:password|passwd|passphrase|passcode|token|"
+     r"secret|credential|auth|psk|jwt|dsn|salt|seed|"
+     r"hmac|nonce|webhook|session|recovery|backup|"
+     r"license|licence|activation|serial|entitlement|"
+     r"connection|database|redis|mongo|amqp|smtp|"
+     r"wifi|vpn|card|bank|routing|billing|payment|"
+     r"subscription|certificate|keyring|vault|cookie|"
+     r"bearer|iban|ssn)[-_]"
+     r"(?:value|code|phrase|key|token|secret|url|uri|"
+     r"string|number|password)|"
      r"(?:[a-z][a-z0-9]*[-_])+(?:auth|psk)|"
      r"auth)(?:=|\s++)"
      r"(?P<val>'[^'\n]{3,}'|\"[^\"\n]{3,}\"|"
@@ -2833,7 +2947,6 @@ def _cli_match_tokens(text: str, matches):
     merge and tokenise once; each match then slices its
     own segment (same 64-token / 8192-char / separator
     bounds applied per match before)."""
-    import bisect
     result = [None] * len(matches)
     windows = []
     for i, m in enumerate(matches):
@@ -2850,28 +2963,42 @@ def _cli_match_tokens(text: str, matches):
         prev_end = None
         for tm in _CLI_TOKEN.finditer(text, wstart, wend):
             if prev_end is not None:
-                gap = text[prev_end:tm.start()]
-                if gap not in (" ", "\t") and any(
-                        c in gap for c in "\n;|&"):
-                    breaks.append(len(tokens))
+                if tm.start() - prev_end == 1 and text[
+                        prev_end] in " \t":
+                    pass
+                else:
+                    gap = text[prev_end:tm.start()]
+                    if gap not in (" ", "\t") and any(
+                            c in gap for c in "\n;|&"):
+                        breaks.append(len(tokens))
             tokens.append((tm.group(0), tm.start(),
                            tm.end()))
             prev_end = tm.end()
         starts = [t[1] for t in tokens]
+        # Match starts increase monotonically inside a
+        # window, so the token/break/8192 pointers walk
+        # forward once instead of bisecting per match
+        # (2000 repeats paid three bisects each).
+        j = -1
+        k = 0
+        far = 0
         for i in idxs:
             m = matches[i]
-            j = bisect.bisect_right(starts, m.start()) - 1
-            if j < 0 or tokens[j][2] <= m.start():
+            while j + 1 < len(starts) \
+                    and starts[j + 1] <= m.start():
                 j += 1
+            if j < 0 or tokens[j][2] <= m.start():
                 head = (m.group(0), m.start(), m.end())
-                first = j
+                first = j + 1
             else:
                 head = tokens[j]
                 first = j + 1
-            limit = min(first + 64, len(tokens),
-                        bisect.bisect_left(
-                            starts, m.start() + 8192))
-            k = bisect.bisect_left(breaks, first)
+            while far < len(starts) \
+                    and starts[far] < m.start() + 8192:
+                far += 1
+            limit = min(first + 64, len(tokens), far)
+            while k < len(breaks) and breaks[k] < first:
+                k += 1
             if k < len(breaks):
                 limit = min(limit, breaks[k])
             result[i] = [head] + tokens[first:limit]
@@ -2916,7 +3043,11 @@ def _cli_credential_spans(text: str, _limit=None):
                 return True
         return False
 
+    _heredoc_possible = "\n" in text and bool(
+        re.search(r"<<(?![<])", text))
     for gate, pat in _CLI_TEXT_PATTERNS:
+        if gate == ("<<",) and not _heredoc_possible:
+            continue
         if not _gate_open(gate):
             continue
         for m in re.finditer(pat, text):
@@ -3045,13 +3176,19 @@ def _cli_credential_spans(text: str, _limit=None):
                 if span:
                     spans.append(span)
         elif cmd == "htpasswd":
-            flags = "".join(
-                t[0][1:] for t in args
-                if re.fullmatch(r"-[A-Za-z]+", t[0]))
+            flags = ""
+            positionals = []
+            for t in args:
+                raw = t[0]
+                if len(raw) > 1 and raw[0] == "-" \
+                        and raw[1:].isalpha():
+                    flags += raw[1:]
+                elif not raw.startswith("-"):
+                    positionals.append(t)
+                if "b" in flags and len(positionals) >= 3:
+                    break
             if "b" not in flags:
                 continue  # interactive: no password stated
-            positionals = [t for t in args
-                           if not t[0].startswith("-")]
             need = 2 if "n" in flags else 3
             if len(positionals) >= need:
                 span = _cli_value_span(positionals[need - 1])
@@ -3203,6 +3340,16 @@ def _cli_credential_spans(text: str, _limit=None):
             # is a positional assignment; region/output
             # settings state no credential.
             words = [t[0].lower() for t in args[:8]]
+            if words[:2] == ["ssm", "put-parameter"]:
+                # aws ssm put-parameter --value <value>
+                # (prod14-d): the parameter value stated
+                # on the command line, SecureString or
+                # not, exactly like a secret-set value.
+                spans.extend(_cli_flag_spans(
+                    args, sep_flags=("--value",),
+                    equals_flags=("--value",),
+                    _seen=_flag_seen,
+                    _value_cache=_value_cache))
             if words[:2] == ["configure", "set"] \
                     and len(args) >= 4:
                 key = words[2].rsplit(".", 1)[-1]
@@ -3523,6 +3670,14 @@ def _cli_credential_spans(text: str, _limit=None):
             # push --api-key (the generic long-flag lane
             # covers the -- forms; -p needs the grammar).
             words = [t[0].lower() for t in args[:8]]
+            if words[:2] == ["user-secrets", "set"] \
+                    and len(args) >= 4:
+                # dotnet user-secrets set <key> <value>
+                # (prod14-d): the value positional, quoted
+                # or not, whatever the key is called.
+                span = _cli_value_span(args[3])
+                if span:
+                    spans.append(span)
             if "nuget" in words:
                 spans.extend(_cli_flag_spans(
                     args, sep_flags=("-p", "--password"),
@@ -3562,6 +3717,13 @@ def _cli_credential_spans(text: str, _limit=None):
                          value[2]))
                     if span:
                         spans.append(span)
+        elif cmd == "snowsql":
+            # snowsql -P <value> is the password flag
+            # (prod14-d), glued or separate, like sqlcmd.
+            spans.extend(_cli_flag_spans(
+                args, sep_flags=("-P",), glued_letters="P",
+                _seen=_flag_seen,
+                _value_cache=_value_cache))
         elif cmd == "gem":
             # gem push/signin --key <value> is the
             # RubyGems API key stated as a flag.
@@ -3794,11 +3956,15 @@ def _spaced_and_underscore_value_spans(text: str):
         return []
     spans = [(m.start("val"), m.end("val"))
              for m in _LETTER_SPACED_VALUE.finditer(text)]
-    for pat in (_QUALIFIED_SPACED_VALUE,
-                _QUALIFIED_MORSE_VALUE,
-                *_QUALIFIED_ENCODED_VALUES):
-        spans += [(m.start("val"), m.end("val"))
-                  for m in pat.finditer(text)]
+    if _any_literal(low, ("spaced", "morse", "binary",
+                          "letters", "digits", "shabdon",
+                          "words", "aksharon", "ankon",
+                          "dot", "dash")):
+        for pat in (_QUALIFIED_SPACED_VALUE,
+                    _QUALIFIED_MORSE_VALUE,
+                    *_QUALIFIED_ENCODED_VALUES):
+            spans += [(m.start("val"), m.end("val"))
+                      for m in pat.finditer(text)]
     for m in _SPLIT_FRAGMENT_VALUE.finditer(text):
         if m.group("first").lower() in _BENIGN_VALUES:
             continue

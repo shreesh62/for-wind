@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 """Prod13 lane B holdouts (base 353aa780).
 
 Unseen variations beyond prod12-b lex13, through the real

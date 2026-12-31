@@ -3825,6 +3825,12 @@ class AuditTrail:
             pass
         self._lock = _audit_lock_for(self.path)
         self.last_anchor_error = ""
+        # Signature-validated chain-hash cache (prod14-a,
+        # same class as TaskLedger): record() re-parsed
+        # the whole trail on every append to prove the
+        # anchor count. Only an unchanged signature is
+        # trusted; peer appends force a rescan.
+        self._chain_cache = None
 
     def _last_hash(self) -> str:
         if not self.path.exists():
@@ -3893,22 +3899,49 @@ class AuditTrail:
             return ""
 
     def _chain_hashes(self) -> list:
+        from friday.atomic_io import file_signature
+        sig = file_signature(self.path)
+        cache = self._chain_cache
+        if cache is not None and sig is not None \
+                and cache[0] == sig:
+            return list(cache[1])
         from friday.bounded_io import iter_lines_capped
         hashes = []
-        if not self.path.is_file():
-            return hashes
-        for line in iter_lines_capped(self.path):
-            if not line.strip():
-                continue
-            try:
-                parsed = _strict_json_loads(line)
-                digest = parsed.get("hash") \
-                    if isinstance(parsed, dict) else None
-            except ValueError:
-                digest = None
-            hashes.append(
-                digest if isinstance(digest, str) else "")
+        if self.path.is_file():
+            for line in iter_lines_capped(self.path):
+                if not line.strip():
+                    continue
+                try:
+                    parsed = _strict_json_loads(line)
+                    digest = parsed.get("hash") \
+                        if isinstance(parsed, dict) else None
+                except ValueError:
+                    digest = None
+                hashes.append(
+                    digest if isinstance(digest, str) else "")
+        if sig is not None and file_signature(self.path) == sig:
+            self._chain_cache = (sig, tuple(hashes))
+        else:
+            self._chain_cache = None
         return hashes
+
+    def _note_chain_appended(self, base_count: int,
+                             digest: str) -> None:
+        """Extend the signature cache after own append
+        (see TaskLedger); a cache not naming exactly the
+        pre-append chain is dropped."""
+        from friday.atomic_io import file_signature
+        cache = self._chain_cache
+        if cache is not None and len(cache[1]) == base_count:
+            hashes = cache[1] + (digest,)
+        elif base_count == 0:
+            hashes = (digest,)
+        else:
+            self._chain_cache = None
+            return
+        sig = file_signature(self.path)
+        self._chain_cache = (sig, hashes) \
+            if sig is not None else None
 
     def record(self, event: str, **fields: Any) -> dict:
         if self.path.exists() and not self.path.is_file():
@@ -4038,6 +4071,7 @@ class AuditTrail:
                 fh.write(prefix + json.dumps(entry) + "\n")
                 fh.flush()
                 os.fsync(fh.fileno())
+            self._note_chain_appended(base_count, entry["hash"])
             try:
                 from friday.atomic_io import write_chain_anchor
                 write_chain_anchor(

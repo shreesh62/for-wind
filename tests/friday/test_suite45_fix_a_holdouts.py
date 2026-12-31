@@ -8,6 +8,13 @@ of inside the first pasted-dates command.  The exact count
 pins in the speed-lightweight and suite7 holdouts were not
 updated with it (31 parse shapes, 73 warmed, not 30/72);
 suite45 lane A updated those pins, it did not relax them.
+Prod13-c (1cc570bd) then added two research-and-save
+planner shapes (English + romanised Marathi) so the first
+model-bound goal does not pay heuristic/desktop fall-through
+compilation inline; the operator tuple inherits both, so
+warmed rose 73 -> 77 (planner 11 -> 13, operator 14 -> 16).
+Suite50 lane A updated this exact pin to match, it was not
+relaxed.
 
 These unseen probes guard the semantics behind the pins so a
 future shape change has to stay honest: the dates-paste
@@ -83,8 +90,9 @@ def test_warmup_summary_accounting_matches_lane_counts():
     # silently dropped or double-run lane breaks this even
     # if an exact pin elsewhere is edited to match.
     assert summary["warmed"] == _derived_total(warmup)
-    # And the derived total is the exact suite45 pin.
-    assert summary["warmed"] == 73
+    # And the derived total is the exact pin (suite45: 73;
+    # prod13-c research-save shapes: 77, see module docstring).
+    assert summary["warmed"] == 77
     # Purity: warming leaves the shape tuples untouched.
     assert (warmup._PARSE_SHAPES, warmup._ROUTE_SHAPES,
             warmup._PLANNER_SHAPES,

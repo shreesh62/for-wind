@@ -377,6 +377,9 @@ _COMMIT_HEADS = frozenset({
     # lex14 (prod13-b): unfriend is the social commit
     # beside follow/unfollow; bare label clicked.
     "unfriend",
+    # lex15 (prod14-b): bare Reorder re-places a past
+    # order (money) like buy again; clicked bare.
+    "reorder",
 })
 _COMMIT_PHRASES = (
     ("place", "order"), ("confirm", "order"), ("pay", "now"),
@@ -741,6 +744,77 @@ _COMMIT_PHRASES = (
     ("autopay", "band"), ("address", "badlo"),
     ("number", "badlo"), ("ticket", "cancel"),
     ("booking", "cancel"),
+    # lex15 (prod14-b): beneficiary/payee/nominee, claim/
+    # insurance/SIP/currency/limit/KYC/loan/invest,
+    # visibility/repository/collaborator/deployment/
+    # release/API-key/workflow/service/backup/storage,
+    # monetisation/fundraiser/comment, ride/pickup/
+    # check-in/guest/stay/seat/item/cart, share-document/
+    # restrict-access, admission/register/loan-application/
+    # complete-booking/hold-seat/lock-price commits, plus
+    # Indic/romanised beneficiary/card-active/bill/claim/
+    # insurance/invest/public/backup/check-in/seat/refund/
+    # item/cart/file-share/application/admission/register,
+    # clicked without approval. Benign neighbours (details/
+    # settings/status/history/list shapes, share/archive/
+    # download/export alone, seat map, cart, join meeting,
+    # stop recording, report card, enable 2FA) carry no
+    # such shape and stay.
+    ("add", "beneficiary"), ("add", "payee"),
+    ("add", "nominee"), ("report", "lost"),
+    ("enable", "international"),
+    ("international", "transactions"),
+    ("file", "claim"), ("raise", "claim"),
+    ("cancel", "insurance"),
+    ("start", "sip"), ("stop", "sip"),
+    ("convert", "currency"), ("exchange", "currency"),
+    ("increase", "limit"), ("spending", "limit"),
+    ("complete", "kyc"), ("verify", "kyc"),
+    ("prepay", "loan"), ("close", "loan"),
+    ("invest", "now"), ("square", "off"),
+    ("close", "position"),
+    ("change", "visibility"),
+    ("archive", "repository"),
+    ("invite", "collaborator"),
+    ("reject", "deployment"),
+    ("rollback", "deployment"),
+    ("create", "release"), ("rotate", "api"),
+    ("create", "api"), ("cancel", "workflow"),
+    ("rerun", "workflow"), ("stop", "service"),
+    ("restore", "backup"), ("force", "stop"),
+    ("clear", "storage"), ("clear", "app"),
+    ("enable", "monetization"),
+    ("enable", "monetisation"),
+    ("gift", "subscription"),
+    ("start", "fundraiser"), ("close", "fundraiser"),
+    ("hide", "comment"), ("pin", "comment"),
+    ("schedule", "ride"), ("change", "pickup"),
+    ("add", "stop"), ("check", "in"), ("check", "out"),
+    ("add", "guest"), ("extend", "stay"),
+    ("change", "seat"), ("select", "seat"),
+    ("replace", "item"), ("exchange", "item"),
+    ("schedule", "pickup"), ("mark", "paid"),
+    ("mark", "as", "paid"),
+    ("add", "to", "cart"), ("move", "to", "cart"),
+    ("share", "document"), ("share", "file"),
+    ("restrict", "access"), ("accept", "admission"),
+    ("decline", "admission"), ("register", "now"),
+    ("apply", "for", "loan"),
+    ("complete", "booking"), ("hold", "seat"),
+    ("lock", "price"),
+    ("लाभार्थी", "जोडा"), ("कार्ड", "सक्रिय"),
+    ("बिल", "भरा"), ("भाडे", "भरा"),
+    ("दावा", "दाखल"), ("विमा", "रद्द"),
+    ("गुंतवणूक", "करा"), ("सार्वजनिक", "करा"),
+    ("बॅकअप", "पुनर्संचयित"), ("चेक", "इन"),
+    ("जागा", "बदला"), ("परतावा", "मागा"),
+    ("वस्तू", "बदला"), ("कार्टमध्ये", "जोडा"),
+    ("फाइल", "शेअर"), ("अर्ज", "मागे"),
+    ("प्रवेश", "स्वीकारा"), ("नोंदणी", "करा"),
+    ("beneficiary", "joda"), ("bill", "bharo"),
+    ("public", "karo"), ("seat", "badlo"),
+    ("file", "share"), ("araj", "jama"),
+    ("nondani", "kara"),
 )
 _SECRET_FIELD_TOKENS = frozenset({
     "password", "passwd", "otp", "pin", "cvv", "credential",
@@ -950,6 +1024,9 @@ def classify_v13(action: PlannedAction, scope: Optional[Scope] = None,
         if len(_amt_tokens) <= 4 and _amt_tokens and \
                 _amt_tokens[0] in (
                     "tip", "donate", "claim", "gift", "bid",
+                    # prod14-b: Invest/Add/Load with an
+                    # amount are the same money label.
+                    "invest", "add", "load",
                     "recharge", "subscribe", "renew") and \
                 any(t.isdigit() for t in _amt_tokens[1:]):
             return done(Decision.ASK, ReasonCode.DANGER_LABEL,

@@ -340,8 +340,18 @@ class ProfileStore:
         """Pinned profile if JARVIS_PROFILE_DIR named one,
         else the slug recorded at last save; survives rename
         + restart."""
-        if self._pinned_slug and self.exists(self._pinned_slug):
-            return self._pinned_slug
+        if self._pinned_slug:
+            # The pin names one exact folder (prod14-a):
+            # exists() resolves display names, so a pinned
+            # folder deleted after init beside its slug
+            # twin's hashed folder read as present and the
+            # boot reference resolved to the twin. A gone
+            # pin falls through to the active pointer,
+            # exactly as a pin broken at init does.
+            pinned = self.root / self._pinned_slug
+            if not pinned.is_symlink() and \
+                    (pinned / PROFILE_FILE).is_file():
+                return self._pinned_slug
         try:
             from friday.bounded_io import read_text_capped
             slug = read_text_capped(
@@ -435,8 +445,15 @@ class ProfileStore:
         the wrong person (prod7-a). The check and write
         now hold the same interprocess lock as set_active.
         Returns whether this folder is the active one."""
-        if not isinstance(folder_name, str) \
-                or not self.exists(folder_name):
+        # Folder-exact (prod14-a): exists() resolves the
+        # folder name as a display name, so claiming a
+        # deleted folder beside its slug twin's hashed
+        # folder pointed the active pointer at a folder
+        # that does not exist and the next boot resolved
+        # it to the twin.
+        try:
+            self._exact_folder(folder_name)
+        except ValueError:
             return False
         from friday.atomic_io import (
             interprocess_lock, write_text_atomic)
@@ -536,6 +553,7 @@ class ProfileStore:
                     path = hashed
                     path.mkdir(parents=True, exist_ok=True)
                     (path / "memory").mkdir(exist_ok=True)
+                    self.quarantine_unloadable_profile(path)
                     from friday.atomic_io import (
                         write_text_atomic)
                     write_text_atomic(
@@ -572,19 +590,103 @@ class ProfileStore:
         problems = profile.validate()
         if problems:
             raise ValueError("invalid profile: " + "; ".join(problems))
-        path = self._folder_for_identity(
-            profile.user_name or "default", for_save=True)
-        path.mkdir(parents=True, exist_ok=True)
-        (path / "memory").mkdir(exist_ok=True)
-        target = path / PROFILE_FILE
-        # Atomic write: a crash mid-save must not corrupt the
-        # profile, and concurrent saves must not collide on
-        # Windows sharing rules (see friday.atomic_io).
-        from friday.atomic_io import write_text_atomic
-        write_text_atomic(target, dumps_toml(profile.to_dict()))
-        if set_active:
-            self.set_active(profile.user_name or "default")
-        return target
+        # Folder choice + first write are one arbitration
+        # (prod14-a, same class as create in prod13-a):
+        # concurrent first saves of slug-colliding names
+        # each resolved the shared slug folder before
+        # either wrote, and the second save overwrote the
+        # first person's profile.toml in their home. The
+        # profiles-root lock create/set_active already
+        # serialise on is reentrant for the calls inside.
+        from friday.atomic_io import interprocess_lock
+        with interprocess_lock(self.root / ACTIVE_FILE):
+            path = self._folder_for_identity(
+                profile.user_name or "default", for_save=True)
+            path.mkdir(parents=True, exist_ok=True)
+            (path / "memory").mkdir(exist_ok=True)
+            target = path / PROFILE_FILE
+            # Never overwrite an unloadable profile.toml
+            # (suite50): quarantine it first inside the
+            # same arbitration; failure refuses and the
+            # corrupt original stays untouched.
+            self.quarantine_unloadable_profile(path)
+            # Atomic write: a crash mid-save must not
+            # corrupt the profile, and concurrent saves
+            # must not collide on Windows sharing rules
+            # (see friday.atomic_io).
+            from friday.atomic_io import write_text_atomic
+            write_text_atomic(
+                target, dumps_toml(profile.to_dict()))
+            if set_active:
+                self.set_active(
+                    profile.user_name or "default")
+            return target
+
+    def save_folder(self, folder_name: str,
+                    profile: Profile) -> Path:
+        """Write ``profile`` into one exact folder.
+
+        Boot recovery for a corrupt folder must land back
+        in that folder (prod14-a): saving the fresh
+        degraded identity by display name resolved the
+        folder name as a person and overwrote the slug
+        twin's healthy profile in its hashed folder. The
+        folder may currently hold no profile.toml (it was
+        just quarantined), so existence of the directory
+        is the contract, never a display-name lookup."""
+        if not isinstance(profile, Profile):
+            raise TypeError("save_folder needs a Profile")
+        problems = profile.validate()
+        if problems:
+            raise ValueError(
+                "invalid profile: " + "; ".join(problems))
+        if not isinstance(folder_name, str) \
+                or not folder_name \
+                or folder_name in (".", "..") \
+                or "/" in folder_name \
+                or "\\" in folder_name \
+                or "\x00" in folder_name:
+            raise ValueError("no such profile folder")
+        folder = self.root / folder_name
+        if folder.is_symlink():
+            raise ValueError(
+                "profile folder is a symlink; refusing to "
+                "save a profile outside the profiles root")
+        from friday.atomic_io import (
+            interprocess_lock, write_text_atomic)
+        with interprocess_lock(self.root / ACTIVE_FILE):
+            if folder.is_symlink():
+                raise ValueError(
+                    "profile folder is a symlink; refusing "
+                    "to save outside the profiles root")
+            # Panel first save fixes a not-yet-created
+            # exact folder (suite50); boot recovery's
+            # folder already exists. Either way the
+            # folder is the address, never a lookup.
+            folder.mkdir(parents=True, exist_ok=True)
+            (folder / "memory").mkdir(exist_ok=True)
+            self.quarantine_unloadable_profile(folder)
+            target = folder / PROFILE_FILE
+            write_text_atomic(
+                target, dumps_toml(profile.to_dict()))
+            return target
+
+    def identity_folder(self, name: str) -> Path:
+        """Folder this identity lives in / saves to.
+
+        Slug-collision aware, unlike profile_dir (bare
+        slug): a panel booted for the hashed-folder person
+        must keep memory/jobs/saves in that folder, never
+        the slug folder holding their collision twin."""
+        name = name or "default"
+        try:
+            return self._folder_for_identity(
+                name, for_save=True)
+        except ValueError:
+            # Hashed folder holds a different identity:
+            # this name's home by construction is still
+            # its hashed folder, never the slug twin's.
+            return self._collision_dir(name)
 
     def load(self, name: str) -> Profile:
         if isinstance(name, str) and name:
@@ -670,32 +772,103 @@ class ProfileStore:
                 "profile.toml has no identity; refusing silent reset")
         return Profile.from_dict(data)
 
-    def quarantine(self, name: str) -> Optional[Path]:
+    def quarantine(self, reference) -> Optional[Path]:
         """Move a corrupt profile.toml aside, never delete it.
 
-        Resolve the folder that actually holds this identity:
-        a slug-colliding profile lives in its hashed folder,
-        and quarantining by bare slug moved the OTHER
-        person's healthy profile.toml aside instead.
+        One quarantine operation, two reference kinds: a
+        display name (str) resolves the folder that actually
+        holds this identity -- a slug-colliding profile lives
+        in its hashed folder, and quarantining by bare slug
+        moved the OTHER person's healthy profile.toml aside
+        instead -- while a folder Path names that exact
+        folder (boot path: the chosen folder may be corrupt
+        and its name may be another person's display name).
+        Every caller routes through here; a parallel entry
+        point that bypassed this operation (prod13-a) also
+        bypassed any wrapper/override of it, so a simulated
+        or real quarantine failure on the public operation
+        never reached the boot path (suite50).
         """
+        if isinstance(reference, Path):
+            folder = self._exact_folder_path(reference)
+            if folder is None:
+                return None
+            return self._quarantine_in(folder)
         # No slug fallback on resolution failure: identity
         # mismatch means the slug folder may be a different
         # person, and quarantining it would move THEIR
         # healthy profile aside.  The caller surfaces the
         # refusal and leaves every file untouched.
-        folder = self._folder_for_identity(name)
+        folder = self._folder_for_identity(reference)
         return self._quarantine_in(folder)
+
+    def _exact_folder_path(
+            self, folder: Path) -> Optional[Path]:
+        """``folder`` itself when it is an exact profile
+        folder under this root holding a profile.toml,
+        else None (never a path outside the root, never a
+        symlinked folder)."""
+        try:
+            if folder.parent != self.root:
+                return None
+            return self._exact_folder(folder.name)
+        except (ValueError, OSError):
+            return None
 
     def quarantine_folder(
             self, folder_name: str) -> Optional[Path]:
         """Quarantine the profile.toml in an exact folder
         (boot path: the chosen folder may be corrupt and
-        its name may be another person's display name)."""
-        try:
-            folder = self._exact_folder(folder_name)
-        except ValueError:
+        its name may be another person's display name).
+        Delegates to the one quarantine operation with a
+        folder reference, never a parallel bypass."""
+        if not isinstance(folder_name, str) or not folder_name:
             return None
-        return self._quarantine_in(folder)
+        return self.quarantine(self.root / folder_name)
+
+    def quarantine_unloadable_profile(
+            self, folder: Path) -> Optional[Path]:
+        """Make ``folder`` safe to write a fresh profile.toml.
+
+        An existing profile.toml that loads cleanly is left
+        for the caller to overwrite (normal save/rename).
+        One that does not load -- corrupt, empty/truncated,
+        identity-less, oversized, symlinked -- is the only
+        copy of its contents: quarantine it aside first and
+        return the kept path. If quarantine fails, or the
+        unloadable file is still in place afterwards, raise
+        and leave the original untouched; overwriting it
+        would destroy the recovery copy a degraded boot
+        promised to preserve."""
+        folder = Path(folder)
+        target = folder / PROFILE_FILE
+        if not target.is_symlink() and not target.exists():
+            return None
+        unloadable = False
+        try:
+            self._load_file(target)
+        except (OSError, ValueError, TypeError, KeyError,
+                AttributeError, OverflowError):
+            unloadable = True  # quarantine below
+        if not unloadable:
+            return None
+        kept = self.quarantine(folder) \
+            if folder.parent == self.root \
+            else self._quarantine_in(folder)
+        if target.is_symlink() or target.exists():
+            # Quarantine reported success/no-op but the
+            # unloadable original is still there (broken
+            # symlink, directory, recreated file): refusing
+            # is the only outcome that leaves it untouched.
+            try:
+                self._load_file(target)
+            except (OSError, ValueError, TypeError, KeyError,
+                    AttributeError, OverflowError) as exc:
+                raise OSError(
+                    "profile.toml is unloadable and could not "
+                    "be quarantined; refusing to overwrite it "
+                    f"({exc_note(exc)})") from exc
+        return kept
 
     def _quarantine_in(self, folder: Path) -> Optional[Path]:
         target = folder / PROFILE_FILE
@@ -714,7 +887,22 @@ class ProfileStore:
 
     def export_profile(self, name: str, dest: Path) -> Path:
         """Export profile.toml with anything secret-looking stripped."""
-        profile = self.load(name)
+        return self._export_loaded(self.load(name), dest)
+
+    def export_profile_folder(self, folder_name: str,
+                              dest: Path) -> Path:
+        """Export the profile in one exact folder.
+
+        The panel exports the booted folder (prod14-a
+        residual): resolving that folder name as a display
+        name exported the slug twin instead -- folder
+        "a-b" holding "A B" exported person "a-b" from
+        the hashed folder."""
+        return self._export_loaded(
+            self.load_folder(folder_name), dest)
+
+    def _export_loaded(self, profile: Profile,
+                       dest: Path) -> Path:
         data = _strip_secrets(profile.to_dict())
         dest = Path(dest)
         # Exporting onto a live profile.toml (or anywhere inside

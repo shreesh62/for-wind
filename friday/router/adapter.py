@@ -1491,6 +1491,7 @@ class OpenAIAdapter:
             "POST", self._url("/chat/completions"),
             self._headers(require_auth=True), payload, deadline)
         stripped: List[str] = []
+        _retry_sent = False
         _detail = _error_detail(resp).lower() if resp.status == 400 \
             else ""
         if resp.status == 400 and "degraded" not in _detail \
@@ -1532,11 +1533,12 @@ class OpenAIAdapter:
                         and len(self.learned_quirks) < 64:
                     self.learned_quirks.append(learned)
                 _remaining = deadline - (time.monotonic() - _started)
-                if _remaining > 0:
+                if _remaining > 0.25:
                     resp = self._transport(
                         "POST", self._url("/chat/completions"),
                         self._headers(require_auth=True), payload,
-                        _clean_timeout(_remaining, deadline))
+                        _remaining)
+                    _retry_sent = True
         result = _parse_chat(
             resp, stripped, requested_model=model_id,
             detect_reroute=(
@@ -1546,9 +1548,11 @@ class OpenAIAdapter:
             structured=parse_bool(structured, default=False,
                                   field_name="structured"),
             tools=tools, tool_choice=tool_choice)
-        # A stripped-param retry is a second provider request:
-        # quota accounting counts both (see ChatResult).
-        result.requests_made = 1 + len(stripped)
+        # A stripped-param retry actually sent is a second
+        # provider request: quota accounting counts both
+        # (see ChatResult). A retry the deadline suppressed
+        # never left the machine and must not be counted.
+        result.requests_made = 1 + (1 if _retry_sent else 0)
         if result.ok:
             # Missing/zero usage is not free usage: TPM and
             # neuron budgets would read a large call as 0.

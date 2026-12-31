@@ -650,6 +650,18 @@ _FORBIDDEN_SHIPPED_SUFFIXES = (
     # material under any stem.
     ".keychain-db", ".kdb", ".agilekeychain",
     ".opvault", ".provisionprofile",
+    # prod14-d store/image/archive families: terraform
+    # variables, truststores, password-manager exports,
+    # mail stores, dumps/cores/backups/caches/history,
+    # disk/package images and single-file compression
+    # are runtime state or unprovable payload, never
+    # shipped payload however they are named.
+    ".tfvars", ".truststore", ".1pif", ".pst", ".ost",
+    ".mbox", ".eml", ".msg", ".dump", ".core",
+    ".backup", ".cache", ".history", ".img", ".vhd",
+    ".vhdx", ".vdi", ".ova", ".wim", ".esd", ".pkg",
+    ".appimage", ".flatpak", ".snap", ".squashfs",
+    ".cpio", ".br", ".lzma",
 )
 _FORBIDDEN_SHIPPED_TOP_DIRS = {"memory", "kernel-memory",
                                "profiles", "daemon",
@@ -670,7 +682,27 @@ _FORBIDDEN_SHIPPED_TOP_DIRS = {"memory", "kernel-memory",
                                "tokens", "sessions",
                                "cookies", "auth", "vault",
                                "wallets", "private", "keys",
-                               ".svn", ".hg", ".direnv"}
+                               ".svn", ".hg", ".direnv",
+                               # prod14-d credential/tool
+                               # state dirs ship their
+                               # contents whatever each
+                               # file is named.
+                               ".gcloud", ".terraform",
+                               ".cargo", ".mozilla",
+                               ".config", ".local",
+                               ".cache", ".npm", ".yarn",
+                               ".pnpm-store", ".nuget",
+                               ".gradle", ".m2", ".ivy2",
+                               ".sbt", ".cabal", ".stack",
+                               ".opam", ".rustup", ".pyenv",
+                               ".rbenv", ".nvm", ".volta",
+                               ".asdf", ".sdkman", ".jabba",
+                               ".chromium", ".thunderbird",
+                               ".mozilla-firefox",
+                               ".vscode", ".idea",
+                               ".eclipse", ".android",
+                               ".ios", ".keychain",
+                               "firefox", "thunderbird"}
 # Text payloads whose CONTENTS are secret-scanned (below).
 # Code payloads get only the bare high-confidence key-shape
 # scan: panel.html / pattern tables legitimately contain
@@ -773,6 +805,38 @@ def _forbidden_shipped(rel_parts) -> bool:
         # tokenizer stems stay payload.
         stem = candidate.rsplit(".", 1)[0] \
             if "." in candidate[1:] else candidate
+        # Credential/PII stem names (prod14-d): a bare
+        # value in passcode.txt / iban.txt / webhook.txt
+        # ships under the prose scan exactly like
+        # token.txt.  Code suffixes stay payload
+        # (vault.py/recovery.py/core.py are modules),
+        # and the canonical LICENSE spelling is the
+        # copyright text, not a license-key value.
+        _suffix = candidate.rsplit(".", 1)[-1] \
+            if "." in candidate[1:] else ""
+        if stem in (
+                "passcode", "iban", "ssn", "hmac",
+                "nonce", "activation", "serial",
+                "entitlement", "connection", "webhook",
+                "backup-code", "seed-phrase", "salt",
+                "dsn", "card", "bank", "certificate",
+                "database", "redis", "mongo", "smtp",
+                "vpn", "wifi", "ssid", "subscription",
+                "billing", "payment", "routing",
+                "passwd", "passphrase", "pin", "mfa",
+                "vault", "keyring", "recovery", "auth",
+                "login", "username", "account", "dob",
+                "medical", "benefit", "pension",
+                "askpass", "license", "licence") \
+                and _suffix not in (
+                    "py", "js", "ts", "html", "htm",
+                    "c", "h", "cpp", "java", "rs", "go") \
+                and rel_parts[-1] not in (
+                    "LICENSE", "LICENSE.txt",
+                    "LICENSE.md", "LICENCE",
+                    "LICENCE.txt", "LICENCE.md",
+                    "COPYING", "NOTICE"):
+            return True
         if stem in ("token", "password", "passwords",
                     "credential", "auth-token",
                     "session-token", "bearer", "jwt",
@@ -1205,9 +1269,12 @@ def _media_metadata_has_secret(raw: bytes) -> bool:
     for text in _compressed_metadata_texts(raw):
         if _prose_has_secret(text):
             return True
-    chunks = [raw[:262144]]
-    if len(raw) > 262144:
-        chunks.append(raw[-262144:])
+    # Every window, not head+tail (prod14-d): metadata
+    # in the middle of a large media payload shipped
+    # under the head/tail scan.  Windows overlap so a
+    # run straddling a boundary is judged whole.
+    chunks = [raw[i:i + 262144 + 8192]
+              for i in range(0, max(len(raw), 1), 262144)]
     runs = []
     for chunk in chunks:
         runs.extend(
@@ -1234,6 +1301,76 @@ def _media_metadata_has_secret(raw: bytes) -> bool:
         return False
     return _prose_has_secret(
         "\n".join(runs).encode("utf-8", errors="ignore"))
+
+
+def _renamed_magic_kind(head: bytes, suffix: str):
+    """Container family by magic, whatever the name.
+
+    Data stores and executables renamed to an innocent
+    suffix (prod14-d: pst/regf/evtx/bplist/parquet/
+    hdf5/npy/vhdx/lnk/dex/unity/blender/psd and
+    ELF/Mach-O/MZ/wasm/class) have no reader or no
+    legitimate renamed payload in the bundle, so they
+    fail closed like the unscannable archives.  Media
+    renamed the same way (gif/bmp/heic/mp4/wav/flac/
+    ogg/woff2/ico and kin) is judged by its metadata
+    runs, so a clean renamed media payload still
+    ships.  An executable under its own family suffix
+    is the payload the binary exemption exists for.
+    Archive/zip detection runs first, so an SFX zip
+    still scans as a zip, never as a renamed MZ."""
+    if head.startswith((
+            b"!BDN", b"regf", b"ElfFile\x00", b"bplist",
+            b"PAR1", b"\x89HDF\r\n\x1a\n", b"\x93NUMPY",
+            b"vhdxfile", b"dex\n", b"UnityFS", b"BLENDER",
+            b"8BPS",
+            b"\x4c\x00\x00\x00\x01\x14\x02\x00")):
+        return "closed"
+    if head.startswith(b"\x7fELF") and suffix not in (
+            ".so", ".o", ".node", ".elf"):
+        return "closed"
+    if head.startswith((
+            b"\xfe\xed\xfa", b"\xcf\xfa\xed\xfe",
+            b"\xca\xfe\xba\xbe")) and suffix not in (
+            ".dylib", ".so", ".node", ".o", ".class"):
+        return "closed"
+    if head.startswith(b"MZ") and suffix not in (
+            ".exe", ".dll", ".pyd", ".node", ".so",
+            ".com", ".scr", ".sys", ".ocx", ".cpl") \
+            and len(head) > 2 and not head[2:3].isalpha() \
+            and head[2:3] not in (b" ", b"\n", b"\r", b"\t"):
+        return "closed"
+    if head.startswith(b"\x00asm") and suffix != ".wasm":
+        return "closed"
+    if head.startswith((
+            b"GIF8", b"BM", b"\x89PNG\r\n\x1a\n",
+            b"\xff\xd8", b"%PDF", b"fLaC", b"OggS",
+            b"wOF2", b"wOFF", b"\x00\x00\x01\x00",
+            b"ID3", b"\xff\xfb", b"MThd", b"OTTO",
+            b"II*\x00", b"MM\x00*")) \
+            or (len(head) > 12 and head[:4] == b"RIFF"
+                and head[8:12] in (b"WAVE", b"WEBP", b"AVI ")) \
+            or (len(head) > 8 and head[4:8] == b"ftyp"):
+        return "media"
+    return None
+
+
+def _media_file_has_secret(path: Path) -> bool:
+    """Streamed whole-file media metadata scan: every
+    window judged, bounded memory (prod14-d)."""
+    try:
+        with path.open("rb") as fh:
+            overlap = b""
+            while True:
+                chunk = fh.read(1048576)
+                if not chunk:
+                    return False
+                window = overlap + chunk
+                if _media_metadata_has_secret(window):
+                    return True
+                overlap = window[-65536:]
+    except OSError:
+        return True
 
 
 def _dmg_trailer(raw: bytes) -> bool:
@@ -1272,6 +1409,11 @@ def _entry_has_secret(name: str, raw: bytes,
             return True  # nested past proof: fail closed
         return _archive_bytes_has_secret(raw, name, depth + 1)
     suffix = Path(name.strip().rstrip(".")).suffix.lower()
+    _kind = _renamed_magic_kind(raw[:64], suffix)
+    if _kind == "closed":
+        return True
+    if _kind == "media":
+        return _media_metadata_has_secret(raw)
     if suffix in _CONTENT_SCAN_SUFFIXES:
         if len(raw) > _CONTENT_SCAN_MAX_BYTES:
             return True
@@ -1539,6 +1681,17 @@ def _content_has_secret(path: Path) -> bool:
             or _is_zip_payload(path):
         return _archive_has_secret(path) \
             or _bare_key_in_bytes(path)
+    try:
+        with path.open("rb") as _fh:
+            _head = _fh.read(64)
+    except OSError:
+        return True
+    _kind = _renamed_magic_kind(_head, suffix)
+    if _kind == "closed":
+        return True
+    if _kind == "media":
+        return _bare_key_in_bytes(path) \
+            or _media_file_has_secret(path)
     if suffix not in _CONTENT_SCAN_SUFFIXES:
         if _bare_key_in_bytes(path):
             return True

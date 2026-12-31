@@ -1098,6 +1098,16 @@ _UNEXPECTED_PHRASES = (
         "system upgrade in progress", "under repair",
         "सेवा बंद", "सर्व्हर डाऊन", "देखभाल चालू",
         "मेंटेनन्स चालू", "server down", "seva band",
+        # prod14-b: back-soon/paused/offline/outage
+        # wall shapes typed behind.
+        "we will be back soon", "back soon",
+        "temporarily closed", "service paused",
+        "app is paused", "system is offline",
+        "currently offline", "network outage",
+        "power outage", "देखभाल आज रात्री",
+        "सेवा थांबवली", "सिस्टम ऑफलाइन",
+        "maintenance aaj ratri",
+        "seva thambavli",
         "site is down", "temporarily unavailable",
         "payment failed", "transaction failed",
         "payment declined", "card declined",
@@ -1457,7 +1467,11 @@ def unexpected_screen(text, *, title="", goal="",
             "tip", "donate", "claim", "request", "clear",
             # prod13-b: freeze/redeem/deploy question
             # modals typed behind them.
-            "freeze", "redeem", "deploy"}
+            "freeze", "redeem", "deploy",
+            # prod14-b: activate/invest/rollback/
+            # register question modals typed behind.
+            "activate", "invest", "rollback",
+            "register"}
         _interrogative = {
             "how", "what", "why", "when", "where", "who",
             "can", "could", "should", "do", "does", "is",
@@ -1487,7 +1501,11 @@ def unexpected_screen(text, *, title="", goal="",
             if "add" in _words and set(_words) & {
                     "money", "funds", "member", "friend",
                     # prod12-b: "Add card?" typed behind.
-                    "card", "bank", "tip"}:
+                    "card", "bank", "tip",
+                    # prod14-b: "Add beneficiary/guest/
+                    # stop?" typed behind.
+                    "beneficiary", "payee", "nominee",
+                    "guest", "stop"}:
                 return "confirmation_dialog"
             if "continue" in _words and set(_words) & {
                     "payment", "checkout", "subscription",
@@ -1507,6 +1525,14 @@ def unexpected_screen(text, *, title="", goal="",
                 return "confirmation_dialog"
             if "disable" in _words and set(_words) & {
                     "2fa", "two-factor", "autopay"}:
+                return "confirmation_dialog"
+            # "Check in/out?" / "Lock price?" (prod14-b):
+            # check/lock alone are benign; their booking/
+            # money object is the modal.
+            if "check" in _words and set(_words) & {
+                    "in", "out"}:
+                return "confirmation_dialog"
+            if "lock" in _words and "price" in _words:
                 return "confirmation_dialog"
         # Amount-bearing commit label beside a dismiss
         # (prod10-b): a "Welcome back" banner carrying
@@ -1533,6 +1559,16 @@ def unexpected_screen(text, *, title="", goal="",
                     r"\bfreeze card\b|\bcancel order\b|"
                     r"\bredeem points\b|"
                     r"\bapply coupon\b|"
+                    # prod14-b: beneficiary/SIP/public/
+                    # repository/document/invest/
+                    # check-in/booking prompts beside
+                    # a dismiss.
+                    r"\badd beneficiary\b|"
+                    r"\bstart sip\b|\bmake public\b|"
+                    r"\barchive repository\b|"
+                    r"\bshare document\b|"
+                    r"\binvest now\b|\bcheck in\b|"
+                    r"\bcomplete booking\b|"
                     r"\badd money\b", hay)) \
                 and _re_core.search(
                     r"\b(?:dismiss|not now|no thanks)\b",
@@ -1604,6 +1640,19 @@ def unexpected_screen(text, *, title="", goal="",
             "personalized ads", "share data with partners",
             "data sharing", "third-party sharing",
             "marketing emails",
+            # prod14-b: personalised-recommendation/
+            # ad-choice/cross-site/sell-my-data
+            # consent walls typed behind.
+            "personalised recommendations",
+            "personalized recommendations",
+            "ad choices", "interest-based ads",
+            "cross-site tracking",
+            "share with advertisers",
+            "sell my data", "do not sell my info",
+            "location tracking",
+            "share location with partners",
+            "वैयक्तिकृत जाहिराती", "डेटा शेअरिंग",
+            "personalised jahirati",
             "cookies vaparto", "cookies vaprat")) \
             and any(w in hay for w in (
                 "accept", "reject", "decline", "allow",

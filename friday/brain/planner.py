@@ -287,6 +287,10 @@ _PRONOUN_TARGETS = frozenset((
     "isko wala", "usko wala", "ikde wala", "tikde wala",
     "yahan wala", "wahan wala", "ithech wala",
     "tithech wala",
+    # prod14-b: dusrya/varcha/khalcha/samorcha/bajucha/
+    # javalcha demonstrative wala forms opened as apps.
+    "dusrya wala", "varcha wala", "khalcha wala",
+    "samorcha wala", "bajucha wala", "javalcha wala",
     "हा", "हे", "ती", "तो", "ते", "यह", "वह"))
 # Instruction words that must never be typed/searched as
 # content: a correction ("no wait"), a trailing "instead",
@@ -412,7 +416,20 @@ _POLLUTED_TEXT_RE = re.compile(
     r"bas\s+(?:zala|zale)|are\s+nahi|visarun\s+ja|"
     r"थांब\s+थांब|एक\s+क्षण|नको\s+ते|मागे\s+घे|"
     r"राहू\s+दे|बस\s+(?:झाले|झाला)|रुको\s+रुको|"
-    r"गलत\s+बोल\s+दिया|वापस\s+ले\s+लो|माझी\s+चूक)\s+"
+    r"गलत\s+बोल\s+दिया|वापस\s+ले\s+लो|माझी\s+चूक|"
+    # prod14-b: hold-that-thought/wait-a-second/
+    # toss-that/forget-what-i-said/start-again, ek-pal/
+    # thamb-zara/parat-suru/sodun-tak and Devanagari kin
+    # typed the superseded reading beside the marker.
+    r"hold\s+that\s+thought|wait\s+a\s+second|"
+    r"just\s+a\s+second|give\s+me\s+a\s+second|"
+    r"scrap\s+that\s+thought|toss\s+that|"
+    r"drop\s+that|forget\s+what\s+i\s+said|"
+    r"let\s+me\s+restart|(?:start|begin)\s+again|"
+    r"ek\s+pal|thamb\s+zara|parat\s+suru(?:\s+kar)?|"
+    r"punha\s+suru|sodun\s+tak|visarun\s+tak|"
+    r"एक\s+पल|ज़रा\s+रुको|थोड़ा\s+रुको|रुक\s+जाओ|"
+    r"पुन्हा\s+सुरू|सोडून\s+टाक|विसरून\s+टाक)\s+"
     r"(?:type|open|click|search|write|kholo|ughad)\b|"
     # Alternative imperatives (prod9-b): "open chrome or
     # search cats" decomposed into both branches and acted
@@ -781,9 +798,14 @@ _IDENTITY_CONTENT_RE = re.compile(
     r"आमचा|आमची|आमचे|त्यांचा|त्यांचे|आपका|आपकी|आपके|"
     r"तिची|तिचे|माझे|माझ्या|सबका|सबकी|सबके|"
     r"सगळ्यांचा|सगळ्यांचे|कुणाचा|कुणाची|"
-    r"किसी\s+(?:का|की|के)|the)"
+    r"किसी\s+(?:का|की|के)|"
+    # prod14-b: logon-ki/dusron-ki/pratyekachi/
+    # lokanchi/dusryanchi referent content typed literally.
+    r"logon\s+(?:ka|ki|ke)|dusron\s+(?:ka|ki|ke)|"
+    r"pratyekachi|pratyekacha|lokanchi|lokancha|"
+    r"dusryanchi|dusryancha|the)"
     r"\s+(?:name|naam|nav|address|"
-    r"pata|email|phone(?:\s+number)?|number|password|"
+    r"pata|patta|पत्ता|email|phone(?:\s+number)?|number|password|"
     r"जवाब|संदेश|मैसेज|ईमेल|नंबर|पता|नाम|नाव|उत्तर|"
     # Identity nouns (prod7-b): "type my username" /
     # "mera username type karo" / "type the code" typed
@@ -803,6 +825,9 @@ _IDENTITY_CONTENT_RE = re.compile(
     # memory/screen. Longer dictation carrying a value
     # ("my location is thane") stays.
     r"signature|location|birthday|age|salary|"
+    # prod14-b: date-of-birth/bank-account referents
+    # typed literally; longer dictation stays.
+    r"date\s+of\s+birth|bank\s+account|"
     r"account(?:\s+number)?|details)$", re.IGNORECASE)
 # "write hello in notepad" / "notepad mein hello likho":
 # the locative names the surface. A plan that only types
@@ -952,6 +977,43 @@ def _research_performed(steps_before) -> bool:
         for s in list(steps_before or ())[query_at + 1:])
 
 
+def _effective_prohibited(goal: str) -> set:
+    """Prohibited categories, minus a purpose-clause artefact.
+
+    Live prod14-c: a Marathi-Devanagari goal "so mould
+    should not form, search three remedies and save the
+    summary to lonche-burshi.md" was rejected whole as
+    violating a "file" prohibition: the purpose negation
+    made the constraint parser read the rest of the goal,
+    including the ordered save, as prohibited. A file the
+    goal explicitly orders written (a named destination
+    frame) is not prohibited by that same goal unless an
+    explicit save/file prohibition sits beside the save
+    verb in its clause (explicit Devanagari/roman/English
+    do-not-save frames all keep the gate).
+    """
+    from friday.planner._constraints import (
+        prohibited_categories)
+    prohibited = set(prohibited_categories(goal))
+    if "file" not in prohibited:
+        return prohibited
+    goal_text = " ".join(
+        str(goal or "").strip().lower().split())
+    if not _goal_write_destinations(goal_text):
+        return prohibited
+    _save = (r"(?:save|write|jatan|liha|likho|file|"
+             r"फाइल|फ़ाइल|जतन|सहेजो|सहेजें|लिहा|लिखो|सेव)")
+    _neg = (r"(?:do\s+not|don't|dont|never|mat|nako|naka|"
+            r"नका|नको|मत)")
+    if re.search(_neg + r"[^.!?,;]{0,30}?" + _save,
+                 goal_text) \
+            or re.search(_save + r"[^.!?,;]{0,30}?" + _neg,
+                         goal_text):
+        return prohibited
+    prohibited.discard("file")
+    return prohibited
+
+
 def _goal_write_destinations(goal_text: str) -> set:
     """Filenames the goal orders written, by frame.
 
@@ -990,6 +1052,35 @@ def _goal_write_destinations(goal_text: str) -> set:
             r"([\w./-]+\.[a-z0-9]{1,8})\b",
             goal_text)}
     return destinations
+
+
+def _write_target_is_label(target: str) -> bool:
+    """True when a write_file target names no destination.
+
+    A descriptive phrase ("summary tips.md"), a bare label
+    ("summary"), a template ("{file}.md") or an empty
+    target is the model describing the output, not
+    choosing where it goes: retargeting it to the one
+    file the goal named repairs the form. A clean single
+    filename token ("notes.md", "docs/notes.md",
+    "docs\\notes.md") is a chosen destination; when it
+    differs from the goal-named file the plan picked the
+    wrong file and must decline whole (prod6-c), never
+    be silently retargeted into looking correct
+    (suite50: the prod13-c retarget swallowed exactly
+    that wrong-destination decline)."""
+    text = str(target or "").strip().strip("\"'")
+    if not text:
+        return True
+    if "/" in text or "\\" in text:
+        return False  # a path is a chosen destination
+    if any(ch.isspace() for ch in text):
+        return True
+    if "." not in text:
+        return True
+    if any(ch in text for ch in "{}[]<>"):
+        return True
+    return False
 
 
 def _polluted_step_reason(goal: str, steps,
@@ -1261,7 +1352,12 @@ def _polluted_step_reason(goal: str, steps,
                 r"sabka|sabki|sabke|kisi\s+(?:ka|ki|ke)|"
                 r"konacha|konachi|konache|kunacha|"
                 r"kunachi|sarvancha|sarvanche|"
-                r"saglyanche|saglyanchya|aplya)\s+"
+                r"saglyanche|saglyanchya|aplya|"
+                # prod14-b possessive-generic ring.
+                r"logon\s+(?:ka|ki|ke)|"
+                r"dusron\s+(?:ka|ki|ke)|pratyekachi|"
+                r"pratyekacha|lokanchi|lokancha|"
+                r"dusryanchi|dusryancha)\s+"
                 + re.escape(target) + r"\b",
                 goal_text):
             # Possessive generic surface (prod8-b): "open
@@ -1307,7 +1403,12 @@ def _polluted_step_reason(goal: str, steps,
                     r"sabke|kisi\s+(?:ka|ki|ke)|konacha|"
                     r"konachi|konache|kunacha|kunachi|"
                     r"sarvancha|sarvanche|saglyanche|"
-                    r"saglyanchya|aplya)\s+"
+                    r"saglyanchya|aplya|"
+                    # prod14-b possessive-generic ring.
+                    r"logon\s+(?:ka|ki|ke)|"
+                    r"dusron\s+(?:ka|ki|ke)|pratyekachi|"
+                    r"pratyekacha|lokanchi|lokancha|"
+                    r"dusryanchi|dusryancha)\s+"
                     r"(?:file|folder|document|page|app|"
                     r"application|website|photo|video|"
                     r"account)",
@@ -1349,7 +1450,12 @@ def _polluted_step_reason(goal: str, steps,
                     "konacha", "konachi", "konache",
                     "kunacha", "kunachi", "sarvancha",
                     "sarvanche", "saglyanche",
-                    "saglyanchya", "aplya")
+                    "saglyanchya", "aplya",
+                    # prod14-b bare possessives.
+                    "logon", "dusron", "pratyekachi",
+                    "pratyekacha", "lokanchi",
+                    "lokancha", "dusryanchi",
+                    "dusryancha")
                 # Demonstrative wala/generic target
                 # (prod12-b): "open yehi wala file" /
                 # "open idhar wala" names no identity; a
@@ -1360,7 +1466,11 @@ def _polluted_step_reason(goal: str, steps,
                     # prod13-b demonstrative wala ring.
                     r"hach|hech|yach|tyach|tich|isko|"
                     r"usko|ikde|tikde|yahan|wahan|"
-                    r"ithech|tithech|ye|wo)\s+"
+                    r"ithech|tithech|ye|wo|"
+                    # prod14-b demonstrative wala ring.
+                    r"dusrya|varcha|varchi|khalcha|"
+                    r"khalchi|samorcha|samorchi|"
+                    r"bajucha|bajuchi|javalcha|javalchi)\s+"
                     r"(?:wala|wali|wale|ko|file|folder|"
                     r"document|page|app|application|"
                     r"website|photo|video|account)",
@@ -1563,7 +1673,7 @@ def _polluted_step_reason(goal: str, steps,
         if action == "write_file" and target:
             _destinations = _goal_write_destinations(
                 goal_text)
-            _base = target.rsplit("/", 1)[-1]
+            _base = re.split(r"[/\\]", target)[-1]
             if _destinations and "." in _base \
                     and _base not in _destinations:
                 return (f"plan writes {_base} but the goal "
@@ -1753,6 +1863,14 @@ class GoalPlanner:
     async def plan(self, goal: str, *,
                    observation_summary: str = "",
                    memory_context: str = "") -> Plan:
+        # A real goal preempts background warmup compiles
+        # for its cold-compile burst (prod14-c); warmup's
+        # own shapes are marked and never self-note.
+        try:
+            from friday.warmup import note_foreground_activity
+            note_foreground_activity()
+        except Exception:  # noqa: BLE001 - pacing only
+            pass
         from friday.planner._constraints import bounded_goal
         goal = bounded_goal(goal, 4000)
         observation_summary = bounded_goal(observation_summary, 4000)
@@ -1878,7 +1996,7 @@ class GoalPlanner:
         # reject it whole and say so.
         from friday.planner._constraints import (
             categories_in, prohibited_categories)
-        prohibited = prohibited_categories(goal)
+        prohibited = _effective_prohibited(goal)
         if prohibited:
             for step in steps:
                 hit = prohibited & categories_in(
@@ -2101,7 +2219,7 @@ class GoalPlanner:
             goal, steps, context=summary)
         if not steps or len(steps) > 30:
             return []
-        prohibited = prohibited_categories(goal)
+        prohibited = _effective_prohibited(goal)
         if prohibited and any(
                 prohibited & categories_in(
                     f"{s.action} {s.target} {s.text}")
@@ -2971,10 +3089,15 @@ class GoalPlanner:
         # "summary tips.md" -- the file would exist under a
         # name the user never asked for). When the goal
         # names exactly one output file (creation verb near
-        # it, so an input file never qualifies) and no write
-        # step targets it, the first write step retargets to
-        # the named file. Two named files stay ambiguous and
-        # untouched.
+        # it, so an input file never qualifies), no write
+        # step targets it, and the first write target is a
+        # descriptive label rather than a chosen filename,
+        # that step retargets to the named file. A clean
+        # filename differing from the goal-named file is a
+        # wrong destination the model chose: it stays put
+        # for the wrong-file gate to decline whole
+        # (prod6-c/suite50), never laundered by retarget.
+        # Two named files stay ambiguous and untouched.
         if steps:
             _destinations = _goal_write_destinations(
                 goal_text)
@@ -2983,15 +3106,18 @@ class GoalPlanner:
                 if not any(
                         getattr(s, "action", "")
                         == "write_file"
-                        and str(getattr(
-                            s, "target", "") or "")
-                        .strip().lower()
-                        .rsplit("/", 1)[-1] == _only
+                        and re.split(
+                            r"[/\\]",
+                            str(getattr(
+                                s, "target", "") or "")
+                            .strip().lower())[-1] == _only
                         for s in steps):
                     for s in steps:
                         if getattr(s, "action", "") \
                                 == "write_file":
-                            s.target = _only
+                            if _write_target_is_label(
+                                    getattr(s, "target", "")):
+                                s.target = _only
                             break
         if not _RESEARCH_GOAL_RE.search(goal_text):
             return
@@ -3068,7 +3194,15 @@ class GoalPlanner:
                 "options", "option", "madhe", "mein", "ani",
                 "aur", "and", "the", "with", "for", "file",
                 "likho", "liha", "bhejo", "message", "mat",
-                "kisi", "ko", "me", "par", "var", "tips"}
+                "kisi", "ko", "me", "par", "var", "tips",
+                # Purpose/grammar words are never topic
+                # (prod14-c: "vaas yeu naye mhanun" polluted
+                # the replacement query with naye/mhanun).
+                "naye", "mhanun", "mhanje", "yeu", "lagu",
+                "nako", "nahi", "nahin", "hote", "hoto",
+                "asel", "kasa", "kase", "kiti", "kevha",
+                "kuthe", "mag", "tar", "pan", "sathi",
+                "isliye", "liye", "chahiye", "wala", "wali"}
             _goal_words = [
                 w for w in re.findall(r"[a-z]{4,}", goal_text)
                 if w not in _grammar
@@ -3077,8 +3211,13 @@ class GoalPlanner:
             for s in steps:
                 if getattr(s, "action", "") != "type":
                     continue
+                # 3+ letters: a short generic query ("new
+                # milk storage options", prod14-c) counted
+                # only 3 words at 4+ and slipped the gate
+                # while dropping the goal's distinctive
+                # topic words entirely.
                 _query_words = set(re.findall(
-                    r"[a-z]{4,}",
+                    r"[a-z]{3,}",
                     str(getattr(s, "text", "") or "").lower()))
                 if _goal_word_set and len(_query_words) >= 4 \
                         and len(_query_words
@@ -3089,6 +3228,51 @@ class GoalPlanner:
                     s.text = " ".join(list(dict.fromkeys(
                         _goal_words))[:8])
                     _mistranslated_goal_words = _goal_word_set
+        # Cross-script mistranslation (live prod14-c
+        # recheck: Marathi-Devanagari pickle-mould goal
+        # planned a search for "anti dust ceiling fan
+        # workshop"). A translated query legitimately
+        # shares no script with the goal, but the goal's
+        # named file stem is the user's own roman topic
+        # label: when neither the query nor the write
+        # label touches that stem or any goal-script word,
+        # the topic was invented, and the goal's own
+        # content words are the honest query.
+        if steps and not goal_text.isascii():
+            _stem_words = {
+                w for f in re.findall(
+                    r"[\w-]+\.(?:txt|md|docx?|pdf|csv|"
+                    r"xlsx?|pptx?|json|html?)\b", goal_text)
+                for w in re.findall(r"[a-z]{4,}", f)
+                if w not in ("summary", "notes", "tips",
+                             "report", "file")}
+            _dev_grammar = {
+                "उघडा", "खोलो", "शोधा", "खोजो", "जतन", "करा",
+                "करो", "मध्ये", "में", "आणि", "और", "सारांश",
+                "तीन", "म्हणून", "नये", "लागू", "ब्रेव्ह",
+                "ब्राउज़र", "क्रोम", "फायरफॉक्स", "के", "का",
+                "की", "को", "से", "पर", "है", "हैं", "नहीं",
+                "लिए", "चाहिए", "तरीके", "उपाय"}
+            # Devanagari block tokens: a letter class
+            # splits combining marks off their base letter.
+            _goal_dev_words = [
+                w for w in re.findall(
+                    r"[\u0900-\u097f]{3,}", goal_text)
+                if w not in _dev_grammar]
+            _labels = " ".join(
+                str(getattr(s, "text", "") or "").lower()
+                for s in steps
+                if getattr(s, "action", "") in (
+                    "type", "write_file"))
+            if _stem_words and _goal_dev_words and not any(
+                    w in _labels for w in _stem_words) \
+                    and not any(
+                        w in _labels
+                        for w in _goal_dev_words):
+                for s in steps:
+                    if getattr(s, "action", "") == "type":
+                        s.text = " ".join(list(dict.fromkeys(
+                            _goal_dev_words))[:8])
         quoted = {
             a or b for a, b in re.findall(
                 r'"([^"\n]{1,500})"|\'([^\'\n]{1,500})\'',

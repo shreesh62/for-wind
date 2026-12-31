@@ -136,12 +136,25 @@ _result: Dict[str, object] = {"state": "not_started"}
 # built, and any foreground command notes activity here so
 # warmup yields between shapes while real work is recent.
 _foreground_at = 0.0
-_FOREGROUND_QUIET_S = 0.25
-_FOREGROUND_MAX_YIELD_S = 2.0
+# Quiet window is a lease covering a foreground command's
+# cold-compile burst, not a momentary pause (prod14-c: a
+# first novel goal racing warmup took 5.3s vs 1.2s cold
+# alone because the 0.25s window expired mid-compile and
+# warmup resumed competing for the GIL). The per-shape cap
+# stays bounded so warmup still finishes under soak: after
+# the cap it runs one shape, then yields again.
+_FOREGROUND_QUIET_S = 1.5
+_FOREGROUND_MAX_YIELD_S = 4.0
+# The warmup shapes themselves run the planner, which notes
+# foreground activity; that self-note must not make warmup
+# yield to itself. Marked per thread executing warmup.
+_in_warmup = threading.local()
 
 
 def note_foreground_activity() -> None:
     """Mark real foreground work; warmup yields around it."""
+    if getattr(_in_warmup, "active", False):
+        return
     global _foreground_at
     _foreground_at = time.monotonic()
 
@@ -173,7 +186,11 @@ def warm_deterministic_lanes(
     GC state restored; the warmup thread sleeps there and
     allocates nothing that could trigger a collection.
     """
-    return _warm_deterministic_lanes(sleep)
+    _in_warmup.active = True
+    try:
+        return _warm_deterministic_lanes(sleep)
+    finally:
+        _in_warmup.active = False
 
 
 def _warm_deterministic_lanes(

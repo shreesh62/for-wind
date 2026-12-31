@@ -136,8 +136,10 @@ def file_signature(path):
     (prod10-a). ctime moves on any write or utime on POSIX;
     on Windows st_ctime is creation time and does not move
     for an in-place rewrite, so the NT ChangeTime stands
-    in for it, with a bounded content digest as fallback
-    when that query is unavailable (run54). dev separates
+    in for it, plus a bounded content digest: ChangeTime
+    ticks at coarse system-clock granularity, so a rewrite
+    inside one tick still compared equal (run57 routines).
+    dev separates
     same-inode files on different volumes."""
     if path is None:
         return None
@@ -149,7 +151,7 @@ def file_signature(path):
     digest = None
     if _WINDOWS:
         change_ns = _windows_change_time_ns(path)
-        if change_ns is None and st.st_size <= 8388608:
+        if st.st_size <= 8388608:
             try:
                 import hashlib
                 digest = hashlib.blake2b(

@@ -226,7 +226,7 @@ _LEGIT_REMAINDER = {
     ('friday/actions/url_resolve.py', 'ValueError', False, True): 2,
     ('friday/api/app.py', 'Exception', True, False): 1,
     ('friday/api/dependencies.py', 'Exception', True, False): 2,
-    ('friday/api/routes/panel.py', 'Exception', True, False): 17,  # prod7-a atomic profile claim retired one
+    ('friday/api/routes/panel.py', 'Exception', True, False): 20,  # prod14-a folder-exact boot/export degraded fallbacks
     ('friday/api/routes/panel.py', 'AttributeError', False, True): 1,  # run50-b2 unset slot probe
     ('friday/api/routes/panel.py', 'TypeError', False, True): 1,  # run50-b2 slots-only vars probe
     ('friday/sqlite_guard.py', 'TypeError', False, True): 1,  # run50-b2 slots-only vars probe
@@ -253,6 +253,7 @@ _LEGIT_REMAINDER = {
     ('friday/brain/memory.py', 'OSError', False, True): 1,
     ('friday/brain/memory.py', 'sqlite3.IntegrityError', False, True): 1,
     ('friday/brain/planner.py', 'Exception', True, False): 1,
+    ('friday/brain/planner.py', 'Exception', True, True): 1,  # prod14-c warmup pacing note only
     ('friday/brain/providers.py', 'Exception', True, False): 2,  # suite48 whole-goal scan retired tail handler
     ('friday/brain/providers.py', 'TypeError', False, True): 1,
     ('friday/brain/scheduler.py', 'Exception', True, False): 5,  # prod6 superseded lease release, logged

@@ -325,11 +325,15 @@ class SingleInstanceLock:
         # Context-manager nesting (prod13-a): `with lock:`
         # inside `with lock:` on the same object released
         # on the inner exit, letting a second instance in
-        # while the outer context still held it. Depth
-        # counts contexts; only the outermost exit
-        # releases, and only when that context acquired.
-        self._ctx_depth = 0
-        self._ctx_owned = False
+        # while the outer context still held it. A stack
+        # of per-context ownership (prod14-a): a direct
+        # release() inside a context marks every open
+        # context unowned instead of erasing them, so the
+        # context exit cannot release a successor hold
+        # acquired manually in between -- and re-entering
+        # after that release acquires afresh instead of
+        # counting as a nested hold on nothing.
+        self._ctx_stack: list = []
 
     def _forget_inherited(self) -> bool:
         """True when this object was acquired by another
@@ -344,8 +348,7 @@ class SingleInstanceLock:
         self._guard_fh = None
         self.holder = None
         self.lost = False
-        self._ctx_depth = 0
-        self._ctx_owned = False
+        self._ctx_stack = []
         self.token = uuid.uuid4().hex
         # The inherited mutex may have been locked at fork
         # time by a thread that does not exist here.
@@ -901,11 +904,12 @@ class SingleInstanceLock:
             # Parent's lock: clearing/unlocking here would
             # steal it. Not a clean release of ours either.
             return False
-        # A direct release ends any context hold too: a
-        # later context exit must not release a successor
-        # hold acquired in between.
-        self._ctx_depth = 0
-        self._ctx_owned = False
+        # A direct release ends every open context's
+        # ownership: a later context exit must not release
+        # a successor hold acquired in between (prod14-a:
+        # erasing the depth made that exit read as a bare
+        # legacy exit and release the successor).
+        self._ctx_stack = [False] * len(self._ctx_stack)
         with self._mutex:
             if self._fh is None and self._guard_fh is None:
                 # Not held because the lock was LOST is not a
@@ -1020,23 +1024,19 @@ class SingleInstanceLock:
 
     def __enter__(self):
         self._forget_inherited()
-        if self._ctx_depth > 0:
-            self._ctx_depth += 1
+        if self.held:
+            # Nested context, or a context over a manual
+            # hold: this context did not acquire, so its
+            # exit must not release.
+            self._ctx_stack.append(False)
             return self
-        was_held = self.held
         self.acquire()
-        self._ctx_depth = 1
-        self._ctx_owned = not was_held
+        self._ctx_stack.append(True)
         return self
 
     def __exit__(self, *exc):
-        if self._ctx_depth > 1:
-            self._ctx_depth -= 1
-            return False
-        if self._ctx_depth == 1:
-            owned = self._ctx_owned
-            self._ctx_depth = 0
-            self._ctx_owned = False
+        if self._ctx_stack:
+            owned = self._ctx_stack.pop()
             if owned:
                 self.release()
             return False
