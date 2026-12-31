@@ -230,7 +230,59 @@ _SENSITIVE_HEADER_TOKENS = frozenset({
     "pension", "grade", "parent", "family", "keyring",
     "nonce", "smtp", "proxy", "vpn", "wifi", "ssid",
     "routing", "terminal", "context", "docker", "git",
-    "askpass", "amz", "ip"})
+    "askpass", "amz", "ip",
+    # prod15-d: mobile/imsi/vehicle/registration/plate/
+    # tan/cin/debit identity, ssh/gpg/oauth/saml/sso/
+    # ldap/kerberos/radius/snmp/community/vnc/rdp/ftp/
+    # modem/dns/wireguard/openvpn/ipsec auth-context,
+    # refresh/access/answer/hint/security/master/
+    # signing/encryption/decryption/wpa/psk credential,
+    # and registry/kubernetes/kube/helm/terraform/
+    # ansible/jenkins/gitlab/github/slack/discord/
+    # telegram/whatsapp/twilio/stripe/paypal/aws/azure/
+    # gcp/google/firebase/supabase/mongodb/postgres/
+    # mysql/rabbitmq/elastic/cassandra/dynamodb/
+    # memcached/nginx/apache/tomcat/sap/salesforce/
+    # hubspot/zendesk/chat/bot service-principal header
+    # names ride cross-origin exactly like the identity
+    # ring above; request/correlation/trace, client
+    # version/platform and cache/version/build names
+    # stay (they name the request or the software, not
+    # the principal).  "security" alone would also
+    # strip Strict-Transport-Security/Content-Security-
+    # Policy response names, so it is judged only in
+    # the compact/credential forms below, not as a
+    # bare token; likewise "access"/"client"/"user"
+    # stay out of the token set (Access-Control-*,
+    # X-Client-Version, User-Agent stay).
+    "mobile", "imsi", "vehicle", "registration",
+    "plate", "tan", "cin", "debit", "ssh", "gpg",
+    "oauth", "saml", "sso", "ldap", "kerberos",
+    "radius", "snmp", "community", "vnc", "rdp",
+    "ftp", "sftp", "modem", "dns", "wireguard",
+    "openvpn", "ipsec", "refresh", "answer", "hint",
+    "master", "signing", "encryption", "decryption",
+    "wpa", "psk", "registry", "kubernetes", "kube",
+    "helm", "terraform", "ansible", "jenkins",
+    "gitlab", "github", "slack", "discord",
+    "telegram", "whatsapp", "twilio", "stripe",
+    "paypal", "aws", "azure", "gcp", "google",
+    "firebase", "supabase", "mongodb", "postgres",
+    "mysql", "rabbitmq", "elastic", "cassandra",
+    "dynamodb", "memcached", "nginx", "apache",
+    "tomcat", "sap", "salesforce", "hubspot",
+    "zendesk", "chat", "bot"})
+
+# Sensitive tokens whose digits are part of the name
+# (spo2/form16/2fa): glued spellings (XSpo2, X-Form-16)
+# tokenise away from the set exactly like XApiKey, so
+# they double as compact markers.  Derived from the set
+# so a future digit-bearing family is covered the same
+# way; the digits keep the marker distinctive (a plain
+# form/format/platform header contains none of them).
+_DIGIT_SENSITIVE_TOKENS = tuple(sorted(
+    t for t in _SENSITIVE_HEADER_TOKENS
+    if any(c in "0123456789" for c in t)))
 
 
 def _is_sensitive_header(name: str) -> bool:
@@ -238,6 +290,13 @@ def _is_sensitive_header(name: str) -> bool:
     session-id...) must not ride a cross-host redirect just
     because they are not literally Authorization/Cookie."""
     low = name.lower()
+    if low in ("strict-transport-security",
+               "content-security-policy",
+               "content-security-policy-report-only"):
+        # Response policy names (prod15-d): the compact
+        # "security" marker below judges X-Security, not
+        # the transport/content policy a hop declares.
+        return False
     if low in ("x-user", "user", "x-client", "client",
                "x-login", "x-account", "x-customer"):
         # Bare principal spellings (prod13-d); the
@@ -246,9 +305,20 @@ def _is_sensitive_header(name: str) -> bool:
         return True
     # Trailing digits name the same header family
     # (prod14-d): X-Token2/X-Session2 are the token/
-    # session header however numbered.
-    tokens = {t.rstrip("0123456789")
-              for t in re.split(r"[^a-z0-9]+", low) if t}
+    # session header however numbered.  Keep every
+    # digit-stripped prefix, not just the fully stripped
+    # form: stripping spo2/form16 whole (spo/form) lost
+    # the family whose digits are part of its name, and
+    # a numbered spo22/form162 only reaches it one digit
+    # at a time.  A plain form/spo prefix is not in the
+    # set, so benign form headers still stay.
+    tokens = set()
+    for token in re.split(r"[^a-z0-9]+", low):
+        while token:
+            tokens.add(token)
+            if token[-1] not in "0123456789":
+                break
+            token = token[:-1]
     compact = re.sub(r"[^a-z0-9]", "", low)
     return bool(tokens & _SENSITIVE_HEADER_TOKENS) or any(
         t.startswith(("cookie", "auth")) for t in tokens) or any(
@@ -285,7 +355,45 @@ def _is_sensitive_header(name: str) -> bool:
             "password", "passwd", "passphrase",
             "passcode", "token", "secret", "session",
             "cookie", "credential", "bearer",
-            "originatingip", "impersonate", "actas"))
+            "originatingip", "impersonate", "actas",
+            # prod15-d compact identity/auth/service
+            # spellings: XPassport/XMobile/XEmail/
+            # XAccount/XFingerprint/XOauth/XCsrf/
+            # XSecurity/XMaster/XPsk/XDocker/XGithub/
+            # XStripe and kin tokenise to one innocuous
+            # word exactly like XPassword above.  The
+            # markers are whole credential/identity
+            # nouns, so request/trace/version/platform/
+            # cache names carry none of them.
+            "passport", "aadhaar", "voter", "phone",
+            "mobile", "email", "address", "salary",
+            "bank", "account", "ifsc", "wallet",
+            "imei", "imsi", "esim", "chassis",
+            "engine", "vehicle", "registration",
+            "gstin", "demat", "folio", "cheque",
+            "fingerprint", "biometric", "blood",
+            "medical", "patient", "insurance",
+            "policy", "claim", "loan", "credit",
+            "debit", "customer", "employee",
+            "student", "tenant", "subscription",
+            "cert", "vault", "oauth", "saml",
+            "kerberos", "snmp", "community", "csrf",
+            "xsrf", "verification", "challenge",
+            "security", "recovery", "backup",
+            "master", "private", "signing",
+            "encryption", "decryption", "psk",
+            "truststore", "keystore", "registry",
+            "docker", "kubernetes", "terraform",
+            "ansible", "jenkins", "gitlab", "github",
+            "slack", "discord", "telegram",
+            "whatsapp", "twilio", "stripe", "paypal",
+            "firebase", "supabase", "mongodb",
+            "postgres", "mysql", "kafka", "rabbitmq",
+            "elastic", "cassandra", "dynamodb",
+            "memcached", "salesforce", "hubspot",
+            "zendesk", "webhook", "hmac", "jwt",
+            "keyid", "clientid", "tenantid")
+            + _DIGIT_SENSITIVE_TOKENS)
 
 
 class FetchError(RuntimeError):

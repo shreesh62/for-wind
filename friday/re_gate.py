@@ -328,9 +328,20 @@ def _span_chain(low, *patterns, dot_free=True):
     with dot_free=False the gaps are ".*" instead.  Every
     pattern except the last must be end-determined."""
     import bisect
-    occ_lists = [_occurrences(p, low) for p in patterns]
-    if any(not starts for starts, _ in occ_lists):
-        return False
+    # Sequential, bailing on the first absent fragment:
+    # the verdict is already False then, and a later
+    # fragment can be the expensive one -- the compound
+    # lane's digit-amount alternative rescans a long
+    # digit/comma paste quadratically (``\d[\d,]*`` then
+    # backtracks for a currency word at every position),
+    # which a plain paste with no conjunction paid whole
+    # even though the chain could never close.
+    occ_lists = []
+    for pattern in patterns:
+        occ = _occurrences(pattern, low)
+        if not occ[0]:
+            return False
+        occ_lists.append(occ)
     dots = [m.start() for m in _re.finditer(r"\.", low)] \
         if dot_free else []
     for first_end in occ_lists[0][1]:

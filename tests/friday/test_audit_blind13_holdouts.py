@@ -226,7 +226,7 @@ _LEGIT_REMAINDER = {
     ('friday/actions/url_resolve.py', 'ValueError', False, True): 2,
     ('friday/api/app.py', 'Exception', True, False): 1,
     ('friday/api/dependencies.py', 'Exception', True, False): 2,
-    ('friday/api/routes/panel.py', 'Exception', True, False): 20,  # prod14-a folder-exact boot/export degraded fallbacks
+    ('friday/api/routes/panel.py', 'Exception', True, False): 21,  # prod15-a peer-recovery reload degraded fallback
     ('friday/api/routes/panel.py', 'AttributeError', False, True): 1,  # run50-b2 unset slot probe
     ('friday/api/routes/panel.py', 'TypeError', False, True): 1,  # run50-b2 slots-only vars probe
     ('friday/sqlite_guard.py', 'TypeError', False, True): 1,  # run50-b2 slots-only vars probe
@@ -388,7 +388,7 @@ _LEGIT_REMAINDER = {
     ('friday/presence.py', 'OSError', False, True): 2,
     ('friday/profile/autonomy.py', 'Exception', True, False): 1,
     ('friday/profile/fastpath.py', 'Exception', True, False): 2,
-    ('friday/profile/store.py', 'Exception', True, False): 4,
+    ('friday/profile/store.py', 'Exception', True, False): 5,  # prod15-a symlinked-folder identity probe
     ('friday/recovery/engine.py', 'Exception', True, False): 4,
     ('friday/repair/core.py', '(OSError, ValueError)', False, True): 1,
     ('friday/repair/core.py', 'Exception', True, False): 12,
@@ -480,7 +480,7 @@ _LEGIT_REMAINDER = {
     # exactly as before -- conservative fallback to plain
     # scanning, never a fabricated no-match.
     ('friday/actions/browser_controller.py', 'ValueError', False, True): 1,
-    ('friday/api/routes/panel.py', 'Exception', True, True): 7,
+    ('friday/api/routes/panel.py', 'Exception', True, True): 8,  # prod15-a boot lock/create/pointer degraded fallbacks
     ('friday/human/fast_dm.py', 'Exception', True, False): 1,
     ('friday/human/forms.py', 're.error', False, True): 2,
     ('friday/human/os_actions.py', 'Exception', True, False): 1,

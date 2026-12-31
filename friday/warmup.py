@@ -145,25 +145,103 @@ _foreground_at = 0.0
 # the cap it runs one shape, then yields again.
 _FOREGROUND_QUIET_S = 1.5
 _FOREGROUND_MAX_YIELD_S = 4.0
+# Explicit foreground lease deadline (prod15-c): a single
+# note at plan start plus the 1.5s quiet window still let
+# warmup resume mid-burst -- measured first novel goal
+# racing warmup 16.6s vs 4.0s cold alone on the shared VM,
+# warmup compiling ~4,300 extra regexes during the goal.
+# A heartbeat lease (below) renews while the foreground
+# command is actually running; the lease itself is
+# time-bounded, so warmup still finishes under soak.
+_foreground_lease_until = 0.0
+_FOREGROUND_LEASE_MAX_S = 20.0
 # The warmup shapes themselves run the planner, which notes
 # foreground activity; that self-note must not make warmup
 # yield to itself. Marked per thread executing warmup.
 _in_warmup = threading.local()
 
 
-def note_foreground_activity() -> None:
-    """Mark real foreground work; warmup yields around it."""
+def note_foreground_activity(lease_s: float = 0.0) -> None:
+    """Mark real foreground work; warmup yields around it.
+
+    ``lease_s`` extends an explicit lease deadline (bounded
+    by _FOREGROUND_LEASE_MAX_S from now) that warmup honours
+    past the per-shape quiet cap; plain notes keep the
+    bounded quiet-window behaviour."""
     if getattr(_in_warmup, "active", False):
         return
-    global _foreground_at
-    _foreground_at = time.monotonic()
+    global _foreground_at, _foreground_lease_until
+    now = time.monotonic()
+    _foreground_at = now
+    if isinstance(lease_s, (int, float)) \
+            and not isinstance(lease_s, bool) and lease_s > 0:
+        _foreground_lease_until = max(
+            _foreground_lease_until,
+            now + min(float(lease_s),
+                      _FOREGROUND_LEASE_MAX_S))
+
+
+class foreground_lease:
+    """Renew the foreground lease while a command runs.
+
+    A daemon heartbeat re-notes every interval until exit
+    or the bounded max duration, whichever first; a leaked
+    or hung foreground command therefore cannot starve
+    warmup forever. Warmup's own shapes never lease (the
+    calling thread is marked), so warmup cannot yield to
+    itself through the planner shapes it runs."""
+
+    def __init__(self, max_s: float = 15.0,
+                 interval_s: float = 0.4) -> None:
+        self._max_s = max(0.1, min(float(max_s),
+                                   _FOREGROUND_LEASE_MAX_S))
+        self._interval_s = max(0.05, min(float(interval_s),
+                                         2.0))
+        self._stop = threading.Event()
+        self._thread = None
+
+    def _note(self) -> None:
+        # Pacing only: a stubbed/older note callable that
+        # rejects lease_s still gets the plain note.
+        try:
+            note_foreground_activity(
+                lease_s=self._interval_s * 3)
+        except TypeError:
+            note_foreground_activity()
+
+    def __enter__(self):
+        if getattr(_in_warmup, "active", False):
+            return self
+        self._note()
+
+        def _beat() -> None:
+            deadline = time.monotonic() + self._max_s
+            while not self._stop.wait(self._interval_s):
+                if time.monotonic() >= deadline:
+                    return
+                self._note()
+
+        self._thread = threading.Thread(
+            target=_beat, name="jarvis-foreground-lease",
+            daemon=True)
+        self._thread.start()
+        return self
+
+    def __exit__(self, *exc) -> bool:
+        self._stop.set()
+        return False
 
 
 def _yield_to_foreground(
         sleep: Callable[[float], None]) -> None:
     deadline = time.monotonic() + _FOREGROUND_MAX_YIELD_S
-    while time.monotonic() - _foreground_at < _FOREGROUND_QUIET_S:
-        if time.monotonic() >= deadline:
+    while True:
+        now = time.monotonic()
+        leased = now < _foreground_lease_until
+        quiet = now - _foreground_at < _FOREGROUND_QUIET_S
+        if not leased and not quiet:
+            return
+        if now >= deadline and not leased:
             return  # bounded: warmup still finishes under soak
         sleep(0.01)
 

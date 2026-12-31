@@ -240,6 +240,13 @@ class ProfileStore:
         # honours it: an explicitly injected root (tests,
         # dry-run temp store) stays isolated from the env.
         self.pin_error = ""
+        # Why the active pointer could not be honoured
+        # (corrupt/non-UTF8/oversized/linked, or naming a
+        # missing/symlinked folder), for the panel's
+        # degraded notices: silently booting the first
+        # profile and overwriting the pointer erased the
+        # only evidence of who was active (prod15-a).
+        self.active_pointer_error = ""
         self._pinned_slug: Optional[str] = None
         pin = os.environ.get("JARVIS_PROFILE_DIR", "").strip()
         if root is None and pin:
@@ -284,6 +291,46 @@ class ProfileStore:
         or overwrite the first person's profile.toml."""
         slug_dir = self.profile_dir(name)
         hashed = self._collision_dir(name)
+        if hashed != slug_dir and hashed.is_symlink():
+            # A symlinked hashed folder points outside the
+            # profiles root: loading/quarantining/saving
+            # through it reads, moves or overwrites a
+            # profile that is not ours to touch (prod15-a;
+            # the slug-folder form below resolves to the
+            # hashed home instead, this form has no safe
+            # home left to resolve to).
+            raise ValueError(
+                "profile folder is a symlink; refusing to "
+                "load or overwrite a profile outside the "
+                "profiles root")
+        if slug_dir.is_symlink():
+            # Same refusal for the slug folder, with a
+            # safe home available: this identity lives in
+            # its hashed folder inside the root, exactly
+            # as a slug-colliding twin does. Resolving to
+            # the symlink quarantined/overwrote the
+            # outside profile at boot and then crashed
+            # create() on the already-existing identity.
+            if hashed == slug_dir:
+                raise ValueError(
+                    "profile folder is a symlink; refusing "
+                    "to load or overwrite a profile outside "
+                    "the profiles root")
+            if (hashed / PROFILE_FILE).is_file():
+                try:
+                    identity = self._identity_in(hashed)
+                except Exception:
+                    return hashed  # corrupt: caller surfaces
+                if identity == name or (
+                        not for_save
+                        and slugify(identity or "")
+                        == slugify(name)):
+                    return hashed
+                raise ValueError(
+                    "profile folder identity mismatch; "
+                    "refusing to load or overwrite another "
+                    "profile")
+            return hashed
         if hashed != slug_dir and \
                 (hashed / PROFILE_FILE).is_file():
             try:
@@ -329,12 +376,87 @@ class ProfileStore:
         return slug_dir
 
     def exists(self, name: str) -> bool:
-        if (self.profile_dir(name) / PROFILE_FILE).is_file():
+        # A symlinked profile folder is outside the root
+        # and never counts as this profile existing here:
+        # counting it made the active pointer boot (and
+        # boot recovery quarantine/overwrite) the outside
+        # profile (prod15-a).
+        slug_dir = self.profile_dir(name)
+        if not slug_dir.is_symlink() and \
+                (slug_dir / PROFILE_FILE).is_file():
             return True
         if isinstance(name, str) and name:
-            return (self._collision_dir(name)
-                    / PROFILE_FILE).is_file()
+            hashed = self._collision_dir(name)
+            return not hashed.is_symlink() and \
+                (hashed / PROFILE_FILE).is_file()
         return False
+
+    def _read_active_pointer(self):
+        """(slug, error): the recorded active reference.
+
+        Corrupt shapes (non-UTF8, oversized, symlinked,
+        hardlinked) return an error instead of reading
+        as "no pointer": boot then knows it is falling
+        back, and the next pointer write quarantines the
+        corrupt bytes instead of erasing them."""
+        pointer = self.root / ACTIVE_FILE
+        try:
+            if pointer.is_symlink():
+                return None, (
+                    "active profile pointer is a symlink; "
+                    "refusing to follow it")
+            if not pointer.is_file():
+                return None, ""
+            if pointer.stat().st_nlink > 1:
+                return None, (
+                    "active profile pointer is hardlinked; "
+                    "refusing to trust one alias of it")
+        except OSError as exc:
+            return None, (
+                "active profile pointer unreadable "
+                f"({type(exc).__name__})")
+        try:
+            from friday.bounded_io import read_text_capped
+            slug = read_text_capped(
+                pointer, 4096, encoding="utf-8").strip()
+        except (OSError, ValueError) as exc:
+            return None, (
+                "active profile pointer was corrupt "
+                f"({type(exc).__name__})")
+        return (slug or None), ""
+
+    def _prepare_pointer_write_locked(self) -> None:
+        """Make the pointer safe to overwrite; caller
+        holds the profiles-root lock. A corrupt pointer
+        is quarantined aside (exact bytes preserved)
+        before the write, never silently erased; a
+        linked pointer refuses, as the atomic writer
+        already does, without touching its target."""
+        pointer = self.root / ACTIVE_FILE
+        if pointer.is_symlink():
+            raise OSError(
+                "active profile pointer is a symlink; "
+                "refusing to replace the link instead of "
+                "its target")
+        if not pointer.is_file():
+            return
+        if pointer.stat().st_nlink > 1:
+            raise OSError(
+                "active profile pointer is hardlinked; "
+                "refusing to diverge its other names")
+        try:
+            from friday.bounded_io import read_text_capped
+            read_text_capped(pointer, 4096,
+                             encoding="utf-8")
+        except ValueError:
+            from friday.atomic_io import quarantine_move
+            if quarantine_move(pointer) is None:
+                raise OSError(
+                    "corrupt active profile pointer could "
+                    "not be quarantined; refusing to "
+                    "overwrite it")
+        except OSError:
+            return  # write below surfaces the real error
 
     def active_profile(self) -> Optional[str]:
         """Pinned profile if JARVIS_PROFILE_DIR named one,
@@ -352,14 +474,25 @@ class ProfileStore:
             if not pinned.is_symlink() and \
                     (pinned / PROFILE_FILE).is_file():
                 return self._pinned_slug
-        try:
-            from friday.bounded_io import read_text_capped
-            slug = read_text_capped(
-                self.root / ACTIVE_FILE, 4096,
-                encoding="utf-8").strip()
-        except (OSError, ValueError):
+        slug, error = self._read_active_pointer()
+        if error:
+            self.active_pointer_error = error
             return None
-        return slugify(slug) if slug and self.exists(slug) else None
+        if not slug:
+            self.active_pointer_error = ""
+            return None
+        if self.exists(slug):
+            self.active_pointer_error = ""
+            return slugify(slug)
+        # Readable pointer, unusable folder (deleted, or
+        # a symlink out of the root): boot falls back,
+        # but visibly -- the recorded choice is named in
+        # the degraded notice instead of vanishing.
+        self.active_pointer_error = (
+            f"active profile pointer names '{slug}', "
+            "whose profile folder is missing or a "
+            "symlink; refusing to boot it")
+        return None
 
     def set_active(self, name: str) -> None:
         if not isinstance(name, str) or not self.exists(name):
@@ -374,8 +507,10 @@ class ProfileStore:
         # and a stale save's claim must not interleave.
         folder = self._folder_for_identity(name)
         with interprocess_lock(self.root / ACTIVE_FILE):
+            self._prepare_pointer_write_locked()
             write_text_atomic(
                 self.root / ACTIVE_FILE, folder.name)
+            self.active_pointer_error = ""
 
     def _exact_folder(self, folder_name: str) -> Path:
         """Folder named exactly ``folder_name``, or raise.
@@ -409,8 +544,10 @@ class ProfileStore:
         from friday.atomic_io import (
             interprocess_lock, write_text_atomic)
         with interprocess_lock(self.root / ACTIVE_FILE):
+            self._prepare_pointer_write_locked()
             write_text_atomic(
                 self.root / ACTIVE_FILE, folder.name)
+            self.active_pointer_error = ""
 
     def load_folder(self, folder_name: str) -> Profile:
         """Load the profile in an exact folder (active
@@ -461,8 +598,10 @@ class ProfileStore:
             active = self.active_profile()
             if active is not None and active != folder_name:
                 return False
+            self._prepare_pointer_write_locked()
             write_text_atomic(
                 self.root / ACTIVE_FILE, folder_name)
+            self.active_pointer_error = ""
             return True
 
     def list_profiles(self) -> List[str]:
@@ -534,10 +673,41 @@ class ProfileStore:
             # "A B" read as already existing (prod13-a).
             # Judge the folders' identities directly.
             hashed = self._collision_dir(name)
+            if hashed != path and hashed.is_symlink():
+                raise ValueError(
+                    "profile folder is a symlink; refusing "
+                    "to create a profile outside the "
+                    "profiles root")
             if hashed != path and \
-                    (hashed / PROFILE_FILE).is_file():
+                    (hashed / PROFILE_FILE).is_file() and \
+                    not path.is_symlink():
                 raise FileExistsError(
                     f"profile already exists: {name}")
+            if path.is_symlink():
+                # Slug folder is a symlink out of the
+                # root (prod15-a): this identity's home
+                # is its hashed folder inside the root,
+                # as with a slug-colliding twin. Judging
+                # the outside profile.toml here read as
+                # "already exists" and crashed boot, or
+                # worse, quarantined/overwrote it.
+                if (hashed / PROFILE_FILE).is_file():
+                    raise FileExistsError(
+                        f"profile already exists: {name}")
+                path = hashed
+                path.mkdir(parents=True, exist_ok=True)
+                (path / "memory").mkdir(exist_ok=True)
+                self.quarantine_unloadable_profile(path)
+                from friday.atomic_io import (
+                    write_text_atomic)
+                write_text_atomic(
+                    path / PROFILE_FILE,
+                    dumps_toml(profile.to_dict()))
+                if make_active is True:
+                    self.set_active_folder(path.name)
+                elif make_active is None:
+                    self.claim_active(path.name)
+                return path
             if (path / PROFILE_FILE).is_file():
                 try:
                     identity = self._identity_in(path)
@@ -686,7 +856,14 @@ class ProfileStore:
             # Hashed folder holds a different identity:
             # this name's home by construction is still
             # its hashed folder, never the slug twin's.
-            return self._collision_dir(name)
+            # Unless that folder is a symlink out of the
+            # root: then there is no safe home and the
+            # caller must degrade visibly, not point
+            # memory/jobs at the outside folder.
+            hashed = self._collision_dir(name)
+            if hashed.is_symlink():
+                raise
+            return hashed
 
     def load(self, name: str) -> Profile:
         if isinstance(name, str) and name:
@@ -789,18 +966,30 @@ class ProfileStore:
         or real quarantine failure on the public operation
         never reached the boot path (suite50).
         """
-        if isinstance(reference, Path):
-            folder = self._exact_folder_path(reference)
-            if folder is None:
-                return None
+        # Serialised on the profiles-root lock (prod15-a):
+        # two instances booting on one corrupt profile
+        # both quarantined -- the loser moved the
+        # winner's fresh healthy profile aside (or crashed
+        # on the vanished source) and saved its own fresh
+        # identity over the winner's. Save/create already
+        # hold this lock; quarantine was the unlocked leg
+        # of boot recovery. Reentrant for callers already
+        # inside a save.
+        from friday.atomic_io import interprocess_lock
+        with interprocess_lock(self.root / ACTIVE_FILE):
+            if isinstance(reference, Path):
+                folder = self._exact_folder_path(reference)
+                if folder is None:
+                    return None
+                return self._quarantine_in(folder)
+            # No slug fallback on resolution failure:
+            # identity mismatch means the slug folder may
+            # be a different person, and quarantining it
+            # would move THEIR healthy profile aside. The
+            # caller surfaces the refusal and leaves
+            # every file untouched.
+            folder = self._folder_for_identity(reference)
             return self._quarantine_in(folder)
-        # No slug fallback on resolution failure: identity
-        # mismatch means the slug folder may be a different
-        # person, and quarantining it would move THEIR
-        # healthy profile aside.  The caller surfaces the
-        # refusal and leaves every file untouched.
-        folder = self._folder_for_identity(reference)
-        return self._quarantine_in(folder)
 
     def _exact_folder_path(
             self, folder: Path) -> Optional[Path]:

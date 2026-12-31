@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import re
+import re as _plain_re
 
 from friday.re_gate import GatedRe as _GatedRe
 
@@ -354,7 +355,9 @@ _BENIGN_VALUES = {
     "ala", "aala", "aaya", "aya", "है", "हैं", "आहे", "आला",
     "आया", "correct",
     "barobar", "बरोबर",
-    "wrong", "empty", "saved", "set", "configured", "status",
+    "wrong", "empty", "saved", "set", "put", "get",
+    "unset", "configured",
+    "status",
     # "secret plan/mission/recipe" names a thing, not a value.
     "plan", "plans", "mission", "project", "recipe", "sauce",
     "ingredient", "ingredients", "weapon", "level", "room",
@@ -939,7 +942,29 @@ _BARE_SPAN_FNS = {
 # the unchanged lane.
 
 
+_ANY_LITERAL_CHARSET = [None, None]
+
+
 def _any_literal(low: str, literals) -> bool:
+    # Charset prefilter (prod15-d): hundreds of gate
+    # literals each substring-scanning a long paste was
+    # the dominant redaction cost on long-token text
+    # (461 scans of a 2MB paste, ~0.5s, before any lane
+    # ran).  A literal carrying a character the text
+    # never contains cannot occur in it, exactly; the
+    # charset is one C pass, cached for the repeated
+    # gate calls over the same lowered copy.
+    if len(low) > 4096:
+        cached_low, charset = _ANY_LITERAL_CHARSET
+        if cached_low is not low and cached_low != low:
+            charset = set(low)
+            _ANY_LITERAL_CHARSET[0] = low \
+                if len(low) <= 4_000_000 else None
+            _ANY_LITERAL_CHARSET[1] = charset
+        literals = [lit for lit in literals
+                    if set(lit) <= charset]
+        if not literals:
+            return False
     return any(lit in low for lit in literals)
 
 
@@ -1005,7 +1030,7 @@ def _bare_gate_open(gate, low) -> bool:
             lit for lit in gate if lit != "<digits13>")
         if not gate:
             return False
-    return any(lit in low for lit in gate)
+    return _any_literal(low, gate)
 
 
 _DIGIT_RE = re.compile(r"[0-9]")
@@ -1280,9 +1305,18 @@ def _reverse_spans(text: str):
     return spans
 
 
+_KEY_STANDALONE_RE = _plain_re.compile(
+    r"(?<![A-Za-z0-9_-])key(?=[\s'\":=~|/;<>-]|$)",
+    re.IGNORECASE)
+
+
 def _key_label_spans(text: str):
     spans = []
-    if "key" in text.lower():
+    if _KEY_STANDALONE_RE.search(text):
+        # A standalone key word (prod15-d): "--api-key"
+        # and "api_key" are other lanes' shapes, and
+        # opening both key patterns on every hyphenated
+        # flag repeat paid the context scan per repeat.
         # Identical (ctx, filler, val, tail) judgements
         # repeat per assignment in a long config paste
         # ("key=value" x8000 paid the full word-list scan
@@ -2054,7 +2088,13 @@ _FORWARD_STATE = {
 
 def _forward_frame_spans(text: str):
     if not _any_literal(text.lower(), (
-            "pass", "secret", "security")):
+            "password", "passwd", "passphrase",
+            "pass phrase", "pass-phrase", "pass_phrase",
+            "secret answer", "secret-answer",
+            "secret_answer", "security answer",
+            "security-answer", "security_answer")):
+        # The frame labels themselves (prod15-d);
+        # "passport" opened both scans before.
         return []
     spans = []
     for m in _STATE_PHRASE.finditer(text):
@@ -2154,6 +2194,7 @@ _CLI_COMMAND = re.compile(
     r"mariadb-dump|mysqladmin|mysqlcheck|mysqlimport|"
     r"mysqlshow|mysqlslap|htpasswd|useradd|usermod|"
     r"mkpasswd|net|openssl|docker|podman|nerdctl|buildah|"
+    r"groupadd|groupmod|"
     r"helm|redis-cli|sqlcmd|mongosh|mongo|ldapsearch|"
     r"ldapadd|ldapmodify|ldapdelete|ldappasswd|zip|unzip|"
     r"7z|7za|7zr|rar|unrar|keytool|smbclient|aws|gh|"
@@ -2165,7 +2206,8 @@ _CLI_COMMAND = re.compile(
     r"certreq|pvk2pfx|osslsigncode|xcrun|sqsh|tsql|"
     r"cypher-shell|dotnet|ipmitool|mosquitto_pub|"
     r"mosquitto_sub|snmpwalk|snmpget|snmpset|ncftp|"
-    r"lftp|gem|snowsql)"
+    r"lftp|gem|snowsql|heroku|flyctl|fly|railway|"
+    r"render|supabase|doppler|infisical)"
     r"(?:\.exe)?(?![\w.-])")
 _CLI_TOKEN = re.compile(r"'[^'\n]*'|\"[^\"\n]*\"|[^\s;|&<>]+")
 _CLI_GATE = ("mysql", "mariadb", "htpasswd", "useradd",
@@ -2260,7 +2302,72 @@ _CLI_GATE = ("mysql", "mariadb", "htpasswd", "useradd",
              "kinit", "pkexec", "htdigest", "yppasswd",
              "kpasswd", "gcloud", "snowsql", "add-mask",
              "##vso", "user-secrets", "put-parameter",
-             "read -", "| su")
+             "read -", "| su",
+             # prod15-d: identity/PII and restricted flag
+             # families, any-prefix credential-suffix
+             # compounds (the -<suffix> spelling), stdin
+             # consumers, config/secrets-set positionals
+             # and the groupadd/xh/chef-vault/encoder
+             # shapes below.
+             "--email", "--phone", "--mobile",
+             "--aadhaar", "--aadhar", "--pan",
+             "--passport", "--voter", "--dob",
+             "--address", "--salary", "--ifsc", "--upi",
+             "--wallet", "--imei", "--username",
+             "--full-name", "--first-name",
+             "--last-name", "--client-id",
+             "--tenant-id", "--account-id", "--user-id",
+             "--customer-id", "--merchant-id",
+             "--employee-id", "--student-id",
+             "--patient-id", "--device-id",
+             "--member-id", "--order-id",
+             "--subscription-id", "--restricted",
+             "-restricted", "-hmac", "-nonce", "-salt",
+             "-seed", "-jwt", "-dsn", "-iban", "-ssn",
+             "-license", "-licence", "-serial",
+             "-webhook", "-storepass", "-keypass",
+             "-authorization", "-credential",
+             "-passcode", "-api-key", "-secret",
+             "-token", "-password", "-passwd",
+             "-passphrase", "-auth", "-psk", "-cookie",
+             "-session", "-bearer", "-otp", "-pin",
+             "-cvv", "-connection-string",
+             "-database-url", "-recovery-code",
+             "-backup-code", "-card-number",
+             "-access-key", "-shared-key",
+             "-private-key", "-client-secret",
+             "-secret-key", "-secret-string",
+             "-email", "-phone", "-mobile", "-aadhaar",
+             "-passport", "-username", "-full-name",
+             "-client-id", "-tenant-id", "-account-id",
+             "-user-id", "-customer-id",
+             "-merchant-id", "smbpasswd", "vncpasswd",
+             "pass insert", "gopass", "age -",
+             "minisign", "op signin", "cosign",
+             "keybase", "newusers", "gpasswd", "runas",
+             "sshpass", "wrangler", "firebase",
+             "heroku config", "fly secrets",
+             "flyctl secrets", "railway variables",
+             "render env", "supabase secrets",
+             "doppler secrets", "infisical secrets",
+             "heroku", "flyctl", "railway", "supabase",
+             "doppler", "infisical", "secrets set",
+             "config:set", "env:set", "variables set",
+             "groupadd", "groupmod", "xh -a", "xhs -a",
+             "chef-vault", "base64", "base32", "xxd",
+             "sha256sum", "sha1sum", "sha512sum",
+             "md5sum", "openssl passwd",
+             "openssl dgst", "openssl enc",
+             # Restricted-compound flag tails: any
+             # *-name/*-id/*-number/*-address/*-date
+             # flag must reach the pattern judge (the
+             # enumerated --full-name/--client-id forms
+             # alone left --account-number/
+             # --home-address/--birth-date outside);
+             # benign stems (request-id, version-number,
+             # release-date) are judged clean there.
+             "-name", "-id", "-number", "-address",
+             "-date")
 
 
 
@@ -2320,6 +2427,13 @@ _CLI_QUICK_GATE = {
     "snmpset": ("-a", "-x"), "ncftp": ("-p",),
     "lftp": ("-u",), "gem": ("--key",),
     "snowsql": ("-p",),
+    "groupadd": ("-p", "--password"),
+    "groupmod": ("-p", "--password"),
+    "heroku": ("config",), "fly": ("secrets",),
+    "flyctl": ("secrets",), "railway": ("variables",),
+    "render": ("env",), "supabase": ("secrets",),
+    "doppler": ("secrets",),
+    "infisical": ("secrets",),
 }
 
 
@@ -2332,6 +2446,32 @@ def _cli_value_span(token):
             or _is_redacted_placeholder(raw):
         return None
     return (start, end)
+
+
+def _cli_config_value_span(args, i, raw, start, end):
+    """(span, tokens consumed) for a config-set value.
+
+    A quoted value with spaces tokenises into fragments
+    (``K='a b c'``); masking only the first fragment
+    leaked the tail, so scan a bounded run for the
+    closing quote and mask through it (prod15-d)."""
+    if raw[:1] in ("'", '"') and not (
+            len(raw) >= 2 and raw[-1] == raw[0]):
+        quote = raw[0]
+        for j in range(i + 1, min(len(args), i + 9)):
+            tail, _tstart, tend = args[j]
+            if tail.endswith(quote) and len(tail) >= 1:
+                joined = " ".join(
+                    [raw[1:]] + [t[0] for t in
+                                  args[i + 1:j]]
+                    + [tail[:-1]])
+                if len(joined) < 3 or joined.lower() \
+                        in _BENIGN_VALUES \
+                        or _is_redacted_placeholder(joined):
+                    return None, j - i + 1
+                return (start + 1, tend - 1), j - i + 1
+        return _cli_value_span((raw, start, end)), 1
+    return _cli_value_span((raw, start, end)), 1
 
 
 def _cli_flag_spans(args, sep_flags=(), glued_letters="",
@@ -2447,7 +2587,17 @@ _CLI_TEXT_PATTERNS = (
       # prod14-d stdin consumers below.
       "doas", "kinit", "pkexec", "htdigest",
       "yppasswd", "kpasswd", "gcloud", "read -",
-      "| su"),
+      "| su",
+      # prod15-d stdin consumers / encoder-hasher pipe.
+      "smbpasswd", "vncpasswd", "pass insert",
+      "gopass", "age -", "minisign", "bw unlock",
+      "bw login", "op signin", "cosign", "keybase",
+      "newusers", "gpasswd", "runas", "sshpass",
+      "chef-vault",
+      "wrangler", "firebase", "base64", "base32",
+      "xxd", "sha256sum", "sha1sum", "sha512sum",
+      "md5sum", "openssl passwd", "openssl dgst",
+      "openssl enc"),
      r"(?i)\becho\s++(?:-[a-z]+\s++)?"
      r"(?P<val>'[^'\n]{3,}'|\"[^\"\n]{3,}\"|[^\s|]{3,})"
      r"\s*+\|[^\n]{0,160}?(?:--password-stdin|"
@@ -2456,7 +2606,7 @@ _CLI_TEXT_PATTERNS = (
      r"\bgpg\b[^\n|]{0,80}?--passphrase-fd\b|"
      r"\bopenssl\b[^\n|]{0,80}?-pass(?:in)?\s++stdin\b|"
      r"\bpasswd\b[^\n|]{0,80}?--stdin\b|"
-     r"\bhtpasswd\b[^\n|]{0,80}?\s-i\b|"
+     r"\bhtpasswd\b[^\n|]{0,80}?\s-[A-Za-z]*i[A-Za-z]*\b|"
      r"\bmkpasswd\b[^\n|]{0,80}?(?:\s-s\b|--stdin\b)|"
      r"\bchpasswd\b|"
      r"\bcryptsetup\b[^\n|]{0,80}?--key-file(?:=|\s++)-|"
@@ -2465,6 +2615,23 @@ _CLI_TEXT_PATTERNS = (
      r"\b(?:kinit|pkexec|htdigest|yppasswd|kpasswd)\b|"
      r"\bread\b[^\n|]{0,40}?\s-[A-Za-z]*s[A-Za-z]*\b|"
      r"\bgcloud\b[^\n|]{0,80}?--data-file(?:=|\s++)-|"
+     r"\b(?:smbpasswd|vncpasswd|newusers|gpasswd|chef-vault|"
+     r"passwd|runas|sshpass)\b|"
+     r"\b(?:pass|gopass)\s++(?:insert|add)\b|"
+     r"\bage\b[^\n|]{0,80}?\s-[A-Za-z]*[pd][A-Za-z]*\b|"
+     r"\bminisign\b[^\n|]{0,80}?\s-[A-Za-z]*[WS][A-Za-z]*\b|"
+     r"\bbw\s++(?:unlock|login)\b|"
+     r"\bop\s++(?:signin|account\s++add)\b|"
+     r"\bcosign\s++(?:sign|sign-blob|login|"
+     r"generate-key-pair)\b|"
+     r"\bkeybase\s++(?:login|pgp\s++decrypt)\b|"
+     r"\bwrangler\s++secret\s++put\b|"
+     r"\bfirebase\b[^\n|]{0,80}?secrets:set\b|"
+     r"\b(?:base64|base32|base58|xxd|sha1sum|"
+     r"sha224sum|sha256sum|sha384sum|sha512sum|"
+     r"md5sum|cksum)\b|"
+     r"\bopenssl\b[^\n|]{0,80}?\s(?:passwd|dgst|enc|"
+     r"base64)\b|"
      r"\bvault\s++login\s++-(?:\s|$))"),
     (("password-stdin", "with-token", "token-stdin",
       "sudo", "gpg", "openssl", "vault login", "passwd",
@@ -2472,7 +2639,17 @@ _CLI_TEXT_PATTERNS = (
       # prod14-d stdin consumers below.
       "doas", "kinit", "pkexec", "htdigest",
       "yppasswd", "kpasswd", "gcloud", "read -",
-      "| su"),
+      "| su",
+      # prod15-d stdin consumers / encoder-hasher pipe.
+      "smbpasswd", "vncpasswd", "pass insert",
+      "gopass", "age -", "minisign", "bw unlock",
+      "bw login", "op signin", "cosign", "keybase",
+      "newusers", "gpasswd", "runas", "sshpass",
+      "chef-vault",
+      "wrangler", "firebase", "base64", "base32",
+      "xxd", "sha256sum", "sha1sum", "sha512sum",
+      "md5sum", "openssl passwd", "openssl dgst",
+      "openssl enc"),
      r"(?i)\bprintf\s++(?:'[^'\n]*'|\"[^\"\n]*\"|"
      r"%[a-z%](?:\\n)?)\s++"
      r"(?P<val>'[^'\n]{3,}'|\"[^\"\n]{3,}\"|[^\s|]{3,})"
@@ -2482,7 +2659,7 @@ _CLI_TEXT_PATTERNS = (
      r"\bgpg\b[^\n|]{0,80}?--passphrase-fd\b|"
      r"\bopenssl\b[^\n|]{0,80}?-pass(?:in)?\s++stdin\b|"
      r"\bpasswd\b[^\n|]{0,80}?--stdin\b|"
-     r"\bhtpasswd\b[^\n|]{0,80}?\s-i\b|"
+     r"\bhtpasswd\b[^\n|]{0,80}?\s-[A-Za-z]*i[A-Za-z]*\b|"
      r"\bmkpasswd\b[^\n|]{0,80}?(?:\s-s\b|--stdin\b)|"
      r"\bchpasswd\b|"
      r"\bcryptsetup\b[^\n|]{0,80}?--key-file(?:=|\s++)-|"
@@ -2491,6 +2668,23 @@ _CLI_TEXT_PATTERNS = (
      r"\b(?:kinit|pkexec|htdigest|yppasswd|kpasswd)\b|"
      r"\bread\b[^\n|]{0,40}?\s-[A-Za-z]*s[A-Za-z]*\b|"
      r"\bgcloud\b[^\n|]{0,80}?--data-file(?:=|\s++)-|"
+     r"\b(?:smbpasswd|vncpasswd|newusers|gpasswd|chef-vault|"
+     r"passwd|runas|sshpass)\b|"
+     r"\b(?:pass|gopass)\s++(?:insert|add)\b|"
+     r"\bage\b[^\n|]{0,80}?\s-[A-Za-z]*[pd][A-Za-z]*\b|"
+     r"\bminisign\b[^\n|]{0,80}?\s-[A-Za-z]*[WS][A-Za-z]*\b|"
+     r"\bbw\s++(?:unlock|login)\b|"
+     r"\bop\s++(?:signin|account\s++add)\b|"
+     r"\bcosign\s++(?:sign|sign-blob|login|"
+     r"generate-key-pair)\b|"
+     r"\bkeybase\s++(?:login|pgp\s++decrypt)\b|"
+     r"\bwrangler\s++secret\s++put\b|"
+     r"\bfirebase\b[^\n|]{0,80}?secrets:set\b|"
+     r"\b(?:base64|base32|base58|xxd|sha1sum|"
+     r"sha224sum|sha256sum|sha384sum|sha512sum|"
+     r"md5sum|cksum)\b|"
+     r"\bopenssl\b[^\n|]{0,80}?\s(?:passwd|dgst|enc|"
+     r"base64)\b|"
      r"\bvault\s++login\s++-(?:\s|$))"),
     (("password-stdin", "with-token", "token-stdin",
       "sudo", "gpg", "openssl", "vault login", "passwd",
@@ -2498,7 +2692,17 @@ _CLI_TEXT_PATTERNS = (
       # prod14-d stdin consumers below.
       "doas", "kinit", "pkexec", "htdigest",
       "yppasswd", "kpasswd", "gcloud", "read -",
-      "| su"),
+      "| su",
+      # prod15-d stdin consumers / encoder-hasher pipe.
+      "smbpasswd", "vncpasswd", "pass insert",
+      "gopass", "age -", "minisign", "bw unlock",
+      "bw login", "op signin", "cosign", "keybase",
+      "newusers", "gpasswd", "runas", "sshpass",
+      "chef-vault",
+      "wrangler", "firebase", "base64", "base32",
+      "xxd", "sha256sum", "sha1sum", "sha512sum",
+      "md5sum", "openssl passwd", "openssl dgst",
+      "openssl enc"),
      r"(?i)\bprintf\s++"
      r"(?P<val>'[^'\n]{3,}'|\"[^\"\n]{3,}\"|[^\s|]{3,})"
      r"\s*+\|[^\n]{0,160}?(?:--password-stdin|"
@@ -2507,7 +2711,7 @@ _CLI_TEXT_PATTERNS = (
      r"\bgpg\b[^\n|]{0,80}?--passphrase-fd\b|"
      r"\bopenssl\b[^\n|]{0,80}?-pass(?:in)?\s++stdin\b|"
      r"\bpasswd\b[^\n|]{0,80}?--stdin\b|"
-     r"\bhtpasswd\b[^\n|]{0,80}?\s-i\b|"
+     r"\bhtpasswd\b[^\n|]{0,80}?\s-[A-Za-z]*i[A-Za-z]*\b|"
      r"\bmkpasswd\b[^\n|]{0,80}?(?:\s-s\b|--stdin\b)|"
      r"\bchpasswd\b|"
      r"\bcryptsetup\b[^\n|]{0,80}?--key-file(?:=|\s++)-|"
@@ -2516,6 +2720,23 @@ _CLI_TEXT_PATTERNS = (
      r"\b(?:kinit|pkexec|htdigest|yppasswd|kpasswd)\b|"
      r"\bread\b[^\n|]{0,40}?\s-[A-Za-z]*s[A-Za-z]*\b|"
      r"\bgcloud\b[^\n|]{0,80}?--data-file(?:=|\s++)-|"
+     r"\b(?:smbpasswd|vncpasswd|newusers|gpasswd|chef-vault|"
+     r"passwd|runas|sshpass)\b|"
+     r"\b(?:pass|gopass)\s++(?:insert|add)\b|"
+     r"\bage\b[^\n|]{0,80}?\s-[A-Za-z]*[pd][A-Za-z]*\b|"
+     r"\bminisign\b[^\n|]{0,80}?\s-[A-Za-z]*[WS][A-Za-z]*\b|"
+     r"\bbw\s++(?:unlock|login)\b|"
+     r"\bop\s++(?:signin|account\s++add)\b|"
+     r"\bcosign\s++(?:sign|sign-blob|login|"
+     r"generate-key-pair)\b|"
+     r"\bkeybase\s++(?:login|pgp\s++decrypt)\b|"
+     r"\bwrangler\s++secret\s++put\b|"
+     r"\bfirebase\b[^\n|]{0,80}?secrets:set\b|"
+     r"\b(?:base64|base32|base58|xxd|sha1sum|"
+     r"sha224sum|sha256sum|sha384sum|sha512sum|"
+     r"md5sum|cksum)\b|"
+     r"\bopenssl\b[^\n|]{0,80}?\s(?:passwd|dgst|enc|"
+     r"base64)\b|"
      r"\bvault\s++login\s++-(?:\s|$))"),
     # Here-string / heredoc to a stdin credential
     # consumer (prod12-d): the echoed-pipe shapes above
@@ -2548,7 +2769,8 @@ _CLI_TEXT_PATTERNS = (
      r"|\baz\s++devops\s++login\b[^;\n|<]{0,80}?"
      r"|\b(?:passwd|smbpasswd|chpasswd)\b"
      r"[^;\n|<]{0,80}?"
-     r"|\bhtpasswd\b[^;\n|<]{0,80}?\s-i\b[^;\n|<]{0,80}?"
+     r"|\bhtpasswd\b[^;\n|<]{0,80}?"
+     r"\s-[A-Za-z]*i[A-Za-z]*\b[^;\n|<]{0,80}?"
      r"|\bmkpasswd\b[^;\n|<]{0,80}?(?:\s-s\b|--stdin\b)"
      r"[^;\n|<]{0,80}?"
      r"|\bcryptsetup\b[^;\n|<]{0,80}?"
@@ -2562,7 +2784,31 @@ _CLI_TEXT_PATTERNS = (
      r"|\bgcloud\b[^;\n|<]{0,80}?"
      r"--data-file(?:=|\s++)-[^;\n|<]{0,80}?"
      r"|\bread\b[^;\n|<]{0,40}?\s-[A-Za-z]*s[A-Za-z]*\b"
-     r"[^;\n|<]{0,80}?)"
+     r"[^;\n|<]{0,80}?"
+     # prod15-d stdin consumers / encoder-hasher.
+     r"|\b(?:smbpasswd|vncpasswd|newusers|gpasswd|chef-vault|"
+     r"passwd|runas|sshpass|base64|base32|base58|xxd|"
+     r"sha1sum|sha224sum|sha256sum|sha384sum|"
+     r"sha512sum|md5sum|cksum)\b[^;\n|<]{0,80}?"
+     r"|\b(?:pass|gopass)\s++(?:insert|add)\b"
+     r"[^;\n|<]{0,80}?"
+     r"|\bage\b[^;\n|<]{0,80}?"
+     r"\s-[A-Za-z]*[pd][A-Za-z]*\b[^;\n|<]{0,80}?"
+     r"|\bminisign\b[^;\n|<]{0,80}?"
+     r"\s-[A-Za-z]*[WS][A-Za-z]*\b[^;\n|<]{0,80}?"
+     r"|\bbw\s++(?:unlock|login)\b[^;\n|<]{0,80}?"
+     r"|\bop\s++(?:signin|account\s++add)\b"
+     r"[^;\n|<]{0,80}?"
+     r"|\bcosign\s++(?:sign|sign-blob|login|"
+     r"generate-key-pair)\b[^;\n|<]{0,80}?"
+     r"|\bkeybase\s++(?:login|pgp\s++decrypt)\b"
+     r"[^;\n|<]{0,80}?"
+     r"|\bwrangler\s++secret\s++put\b[^;\n|<]{0,80}?"
+     r"|\bfirebase\b[^;\n|<]{0,80}?secrets:set\b"
+     r"[^;\n|<]{0,80}?"
+     r"|\bopenssl\b[^;\n|<]{0,80}?"
+     r"\s(?:passwd|dgst|enc|base64)\b[^;\n|<]{0,80}?)"
+
      r"\s*+<<<\s*+"
      r"(?P<val>'[^'\n]{3,}'|\"[^\"\n]{3,}\"|[^\s;|&]{3,})"),
     (("<<",),
@@ -2581,7 +2827,8 @@ _CLI_TEXT_PATTERNS = (
      r"|\baz\s++devops\s++login\b[^;\n|<]{0,80}?"
      r"|\b(?:passwd|smbpasswd|chpasswd)\b"
      r"[^;\n|<]{0,80}?"
-     r"|\bhtpasswd\b[^;\n|<]{0,80}?\s-i\b[^;\n|<]{0,80}?"
+     r"|\bhtpasswd\b[^;\n|<]{0,80}?"
+     r"\s-[A-Za-z]*i[A-Za-z]*\b[^;\n|<]{0,80}?"
      r"|\bmkpasswd\b[^;\n|<]{0,80}?(?:\s-s\b|--stdin\b)"
      r"[^;\n|<]{0,80}?"
      r"|\bcryptsetup\b[^;\n|<]{0,80}?"
@@ -2595,7 +2842,31 @@ _CLI_TEXT_PATTERNS = (
      r"|\bgcloud\b[^;\n|<]{0,80}?"
      r"--data-file(?:=|\s++)-[^;\n|<]{0,80}?"
      r"|\bread\b[^;\n|<]{0,40}?\s-[A-Za-z]*s[A-Za-z]*\b"
-     r"[^;\n|<]{0,80}?)"
+     r"[^;\n|<]{0,80}?"
+     # prod15-d stdin consumers / encoder-hasher.
+     r"|\b(?:smbpasswd|vncpasswd|newusers|gpasswd|chef-vault|"
+     r"passwd|runas|sshpass|base64|base32|base58|xxd|"
+     r"sha1sum|sha224sum|sha256sum|sha384sum|"
+     r"sha512sum|md5sum|cksum)\b[^;\n|<]{0,80}?"
+     r"|\b(?:pass|gopass)\s++(?:insert|add)\b"
+     r"[^;\n|<]{0,80}?"
+     r"|\bage\b[^;\n|<]{0,80}?"
+     r"\s-[A-Za-z]*[pd][A-Za-z]*\b[^;\n|<]{0,80}?"
+     r"|\bminisign\b[^;\n|<]{0,80}?"
+     r"\s-[A-Za-z]*[WS][A-Za-z]*\b[^;\n|<]{0,80}?"
+     r"|\bbw\s++(?:unlock|login)\b[^;\n|<]{0,80}?"
+     r"|\bop\s++(?:signin|account\s++add)\b"
+     r"[^;\n|<]{0,80}?"
+     r"|\bcosign\s++(?:sign|sign-blob|login|"
+     r"generate-key-pair)\b[^;\n|<]{0,80}?"
+     r"|\bkeybase\s++(?:login|pgp\s++decrypt)\b"
+     r"[^;\n|<]{0,80}?"
+     r"|\bwrangler\s++secret\s++put\b[^;\n|<]{0,80}?"
+     r"|\bfirebase\b[^;\n|<]{0,80}?secrets:set\b"
+     r"[^;\n|<]{0,80}?"
+     r"|\bopenssl\b[^;\n|<]{0,80}?"
+     r"\s(?:passwd|dgst|enc|base64)\b[^;\n|<]{0,80}?)"
+
      r"\s*+<<-?(?![<])\s*+['\"]?"
      r"(?P<tag>[A-Za-z_][\w-]*)['\"]?"
      r"[^\n]{0,160}\n(?P<val>[^\n]{3,})"
@@ -2613,6 +2884,12 @@ _CLI_TEXT_PATTERNS = (
      r"kpasswd)\b|"
      r"\bread\b[^\n|]{0,40}?\s-[A-Za-z]*s[A-Za-z]*\b|"
      r"\bgcloud\b[^\n|]{0,80}?--data-file(?:=|\s++)-|"
+     r"\b(?:smbpasswd|vncpasswd|newusers|gpasswd|chef-vault|"
+     r"passwd|runas|sshpass|base64|base32|xxd|"
+     r"sha256sum|sha1sum|sha512sum|md5sum)\b|"
+     r"\b(?:pass|gopass)\s++(?:insert|add)\b|"
+     r"\bwrangler\s++secret\s++put\b|"
+     r"\bfirebase\b[^\n|]{0,80}?secrets:set\b|"
      r"\bvault\s++login\s++-)[^\n]{0,160}\n"
      r"(?P<val>[^\n]{3,})\n[ \t]*(?P=tag)\b"),
     # Env-assignment frames (prod12-d, widened
@@ -2667,8 +2944,10 @@ _CLI_TEXT_PATTERNS = (
      r"(?=[^\s;|&]*\d)(?=[^\s;|&]*[!@#$%^&*])"
      r"[^\s;|&]{6,})"),
     # httpie -a user:<value> (prod13-d), like curl -u.
-    (("http -a", "https -a", "httpie"),
-     r"(?i)\bhttps?\b[^;\n|]{0,80}?\s-a\s*+"
+    (("http -a", "https -a", "httpie", "xh -a",
+      "xhs -a"),
+     r"(?i)\b(?:https?|xhs?|httpie)\b[^;\n|]{0,80}?"
+     r"\s-a\s*+"
      r"[^\s:'\"]{1,64}:"
      r"(?P<val>'[^'\n]{3,}'|\"[^\"\n]{3,}\"|"
      r"[^\s;|&'\"]{3,})"),
@@ -2799,7 +3078,25 @@ _CLI_TEXT_PATTERNS = (
       "--redis", "--mongo", "--amqp", "--passcode",
       "--certificate", "--subscription", "--billing",
       "--payment", "--routing", "--smtp", "--wifi",
-      "--vpn"),
+      "--vpn",
+      "--email", "--phone", "--mobile", "--aadhaar",
+      "--passport", "--voter", "--dob", "--address",
+      "--salary", "--ifsc", "--upi", "--wallet",
+      "--imei", "--username", "--full-name",
+      "--first-name", "--last-name", "--client-id",
+      "--tenant-id", "--account-id", "--user-id",
+      "--customer-id", "--merchant-id",
+      "--employee-id", "--student-id", "--patient-id",
+      "--device-id", "--member-id", "--order-id",
+      "--subscription-id", "--restricted", "-email",
+      "-phone", "-client-id", "-tenant-id",
+      "-full-name", "-restricted",
+      # Restricted-compound tails (see _CLI_GATE):
+      # the pattern below judges the stem, the gate
+      # only has to let *-name/-id/-number/-address/
+      # -date flags reach it.
+      "-name", "-id", "-number", "-address",
+      "-date"),
      # Single-dash long flags (-pass/-password/-token,
      # the Java/Windows spelling) and the access-key /
      # secret-key / private-token / subscription-key
@@ -2861,6 +3158,56 @@ _CLI_TEXT_PATTERNS = (
      r"(?:value|code|phrase|key|token|secret|url|uri|"
      r"string|number|password)|"
      r"(?:[a-z][a-z0-9]*[-_])+(?:auth|psk)|"
+     # Identity/PII and restricted-compound flags
+     # (prod15-d): --email/--phone/--client-id/
+     # --full-name/--restricted state the principal
+     # exactly like the assignment lane; request/trace
+     # ids and service/display names are not in the
+     # stem lists and stay usable, as do metadata
+     # tails (the name must end at = or whitespace).
+     # A bare --username flag likewise stays usable:
+     # pinned benign since prod12-d ("a bare username
+     # states none", like --user/--author); only the
+     # user:pass form above states a credential.
+     r"email|phone|mobile|aadhaar|aadhar|pan|"
+     r"passport|voter|dob|address|salary|ifsc|upi|"
+     r"wallet|imei|imsi|restricted|"
+     r"(?:[a-z][a-z0-9]*[-_])*(?:full|first|last|middle|maiden|father|"
+     r"mother|parent|guardian|spouse|emergency|"
+     r"contact|customer|employee|student|patient|"
+     r"doctor|teacher|manager|account|bank|branch|"
+     r"user|host|device|tenant|client|merchant|"
+     r"vendor|seller|buyer|owner|author|editor|"
+     r"creator|assignee|reporter|approver|reviewer|"
+     r"machine|school|college|company|organization|"
+     r"organisation)[-_]name|"
+     r"(?:[a-z][a-z0-9]*[-_])*(?:client|tenant|subscription|account|user|"
+     r"customer|device|employee|student|patient|"
+     r"merchant|vendor|seller|buyer|order|invoice|"
+     r"transaction|ticket|reservation|flight|hotel|"
+     r"booking|visitor|member|team|workspace|org|"
+     r"group|project|company|shop|store|actor|"
+     r"principal|subject|identity|application|app|"
+     r"voter|national|tax)[-_]id|"
+     r"(?:[a-z][a-z0-9]*[-_])*(?:account|card|phone|mobile|passport|"
+     r"licen[cs]e|serial|registration|roll|policy|"
+     r"claim|loan|customer|employee|student|"
+     r"patient|aadhaar|pan|voter|gstin|imei|imsi|"
+     r"sim|chassis|engine|vehicle|plate|invoice|"
+     r"order|ticket|booking|reservation|flight|"
+     r"hotel|transaction|reference|tracking|bill|"
+     r"receipt)[-_]number|"
+     r"(?:[a-z][a-z0-9]*[-_])*(?:email|home|ip|mac|wallet|billing|shipping|"
+     r"postal|permanent|current|residential|office|"
+     r"work|personal|contact|customer|employee|"
+     r"student|patient|bank|branch)[-_]address|"
+     r"(?:[a-z][a-z0-9]*[-_])*(?:birth|expiry|joining|leaving|retirement|"
+     r"admission|graduation|wedding|anniversary|"
+     r"death|issue|validity|registration|"
+     r"expiration)[-_]date|"
+     r"(?:[a-z][a-z0-9]*[-_])+(?:email|phone|mobile|"
+     r"aadhaar|aadhar|passport|salary|"
+     r"ifsc|imei|imsi|dob)|"
      r"auth)(?:=|\s++)"
      r"(?P<val>'[^'\n]{3,}'|\"[^\"\n]{3,}\"|"
      r"(?![-])[^\s;|&]{3,})"),
@@ -3031,17 +3378,17 @@ def _cli_credential_spans(text: str, _limit=None):
     # Gate literals repeat across patterns; presence in
     # this text is one fact per distinct literal, not a
     # fresh whole-text scan per pattern (suite49-b).
-    _lit_present = {}
+    _gate_present = {}
 
     def _gate_open(gate):
-        for lit in gate:
-            present = _lit_present.get(lit)
-            if present is None:
-                present = lit in low
-                _lit_present[lit] = present
-            if present:
-                return True
-        return False
+        # One charset-prefiltered gate judgement per
+        # pattern (prod15-d), not a whole-text substring
+        # scan per distinct gate literal.
+        present = _gate_present.get(gate)
+        if present is None:
+            present = _any_literal(low, gate)
+            _gate_present[gate] = present
+        return present
 
     _heredoc_possible = "\n" in text and bool(
         re.search(r"<<(?![<])", text))
@@ -3194,7 +3541,8 @@ def _cli_credential_spans(text: str, _limit=None):
                 span = _cli_value_span(positionals[need - 1])
                 if span:
                     spans.append(span)
-        elif cmd in ("useradd", "usermod"):
+        elif cmd in ("useradd", "usermod", "groupadd",
+                     "groupmod"):
             for i, (raw, start, end) in enumerate(args):
                 if raw in ("-p", "--password") \
                         and i + 1 < len(args):
@@ -3724,6 +4072,114 @@ def _cli_credential_spans(text: str, _limit=None):
                 args, sep_flags=("-P",), glued_letters="P",
                 _seen=_flag_seen,
                 _value_cache=_value_cache))
+        elif cmd in ("heroku", "fly", "flyctl",
+                     "railway", "render", "supabase",
+                     "doppler", "infisical"):
+            # Config/secrets-set positionals (prod15-d):
+            # the value is stated whatever innocuous key
+            # names it (FEATURE_FLAG=..., LOG_LEVEL ...),
+            # exactly like dotnet user-secrets set.  Only
+            # the set grammar masks; get/list/unset state
+            # no value and stay clean.  Selector flag
+            # values (--app/--project-ref/--env/...) name
+            # the target, not the value, and are skipped.
+            # The scan is bounded to the assignment run.
+            words = [t[0].lower() for t in args[:4]]
+            rest = None
+            if cmd == "heroku":
+                if words[:1] == ["config:set"]:
+                    rest = 1
+                elif words[:2] == ["config", "set"]:
+                    rest = 2
+            elif cmd == "railway":
+                if words[:2] == ["variables", "set"]:
+                    rest = 2
+                elif words[:1] == ["variables"] and (
+                        len(words) > 1 and (
+                            words[1] == "--set" or words[1]
+                            .startswith("--set="))):
+                    rest = 1
+            elif cmd == "render":
+                if words[:1] == ["env:set"]:
+                    rest = 1
+                elif words[:2] == ["env", "set"]:
+                    rest = 2
+            else:
+                if words[:1] == ["secrets:set"]:
+                    rest = 1
+                elif words[:2] == ["secrets", "set"]:
+                    rest = 2
+            if rest is not None:
+                _selectors = (
+                    "--app", "-a", "--project-ref",
+                    "--project", "--env", "--environment",
+                    "--config", "--service", "--workspace",
+                    "--team", "--org", "--organization",
+                    "--path", "--scope", "--stage",
+                    "--profile", "--account", "--region",
+                    "--env-file", "--file")
+                _bound = min(len(args), rest + 40)
+                _positionals = 0
+                i = rest
+                while i < _bound:
+                    raw, start, end = args[i]
+                    if raw == "--set" and i + 1 < _bound:
+                        i += 1
+                        continue
+                    if raw.startswith("--set="):
+                        raw, start = raw[6:], start + 6
+                    elif raw.startswith("-") and raw != "-":
+                        flag = raw.split("=", 1)[0].lower()
+                        if "=" not in raw \
+                                and flag in _selectors:
+                            i += 2
+                        else:
+                            i += 1
+                        continue
+                    if "=" in raw:
+                        key, _, value = raw.partition("=")
+                        if value and re.fullmatch(
+                                r"[A-Za-z_][\w.-]{0,63}",
+                                key.strip("'\"")):
+                            span, used = \
+                                _cli_config_value_span(
+                                    args, i, value,
+                                    start + len(key) + 1,
+                                    end)
+                            if span:
+                                spans.append(span)
+                            _positionals += 1
+                            i += used
+                            continue
+                        i += 1
+                        continue
+                    # Space form KEY VALUE: the first
+                    # pair is an assignment whatever the
+                    # key spelling; later pairs need an
+                    # env-shaped key so prose trailing the
+                    # command is not masked pair by pair.
+                    key = raw.strip("'\"")
+                    strong = "_" in key or "-" in key \
+                        or key.upper() == key or bool(
+                            re.search(
+                                r"[a-z][A-Z]|[A-Z][a-z].*[A-Z]",
+                                key))
+                    if re.fullmatch(
+                            r"[A-Za-z_][\w.-]{0,63}", key) \
+                            and (_positionals == 0
+                                 or strong) \
+                            and i + 1 < _bound \
+                            and not args[i + 1][0] \
+                            .startswith("-"):
+                        vraw, vstart, vend = args[i + 1]
+                        span, used = _cli_config_value_span(
+                            args, i + 1, vraw, vstart, vend)
+                        if span:
+                            spans.append(span)
+                        _positionals += 1
+                        i += 1 + used
+                        continue
+                    i += 1
         elif cmd == "gem":
             # gem push/signin --key <value> is the
             # RubyGems API key stated as a flag.
@@ -4239,6 +4695,120 @@ def _markup_spans(text: str):
     return spans
 
 
+# Assignment identity segments (prod15-d identity/PII bare):
+# EMAIL=/CLIENT_ID= and the restricted compounds state the
+# principal exactly like the env lane's restricted identity
+# names, but only in the assignment lane -- broadening the
+# shared secret-key judgement would redact object fields a
+# lane names deliberately.  Metadata/request/trace ids and
+# service/display names name the run or the public label,
+# not the person, and stay keepable; a metadata tail
+# (email_count, client_id_type) likewise stays usable.
+_IDENTITY_BARE = frozenset((
+    "email", "phone", "mobile", "username", "address",
+    "dob", "aadhaar", "aadhar", "ifsc", "imei", "imsi",
+    "emailaddress", "phonenumber", "mobilenumber",
+    "clientid", "userid", "customerid", "tenantid",
+    "accountid", "fullname", "firstname", "lastname"))
+_IDENTITY_NOUNS = frozenset((
+    "email", "phone", "mobile", "username", "aadhaar",
+    "aadhar", "passport", "dob", "ifsc", "imei", "imsi"))
+_IDENTITY_ID_STEMS = frozenset((
+    "client", "tenant", "subscription", "account", "user",
+    "customer", "device", "employee", "student", "patient",
+    "merchant", "vendor", "seller", "buyer", "order",
+    "invoice", "transaction", "ticket", "reservation",
+    "flight", "hotel", "booking", "visitor", "anonymous",
+    "distinct", "google", "facebook", "microsoft",
+    "linkedin", "twitter", "instagram", "youtube", "apple",
+    "github", "gitlab", "slack", "discord", "telegram",
+    "whatsapp", "stripe", "paypal", "amazon", "netflix",
+    "spotify", "uber", "ola", "zomato", "swiggy",
+    "flipkart", "myntra", "paytm", "phonepe", "gpay",
+    "installation", "instance", "member", "team",
+    "workspace", "org", "group", "project", "company",
+    "shop", "store", "actor", "principal", "subject",
+    "identity", "application", "app", "voter", "national",
+    "tax", "key"))
+_IDENTITY_NAME_STEMS = frozenset((
+    "full", "first", "last", "middle", "maiden", "father",
+    "mother", "parent", "guardian", "spouse", "wife",
+    "husband", "child", "emergency", "contact", "customer",
+    "employee", "student", "patient", "doctor", "teacher",
+    "manager", "account", "bank", "branch", "user", "host",
+    "device", "tenant", "client", "merchant", "vendor",
+    "seller", "buyer", "owner", "author", "editor",
+    "creator", "assignee", "reporter", "approver",
+    "reviewer", "machine", "school", "college", "company",
+    "organization", "organisation"))
+_IDENTITY_NUMBER_STEMS = frozenset((
+    "account", "card", "phone", "mobile", "passport",
+    "license", "licence", "serial", "registration", "roll",
+    "policy", "claim", "loan", "customer", "employee",
+    "student", "patient", "aadhaar", "pan", "voter",
+    "gstin", "tan", "cin", "uan", "demat", "folio",
+    "cheque", "imei", "imsi", "sim", "chassis", "engine",
+    "vehicle", "plate", "invoice", "order", "ticket",
+    "booking", "reservation", "flight", "hotel",
+    "transaction", "reference", "tracking", "awb", "lr",
+    "bill", "receipt"))
+_IDENTITY_ADDRESS_STEMS = frozenset((
+    "email", "home", "ip", "mac", "wallet", "billing",
+    "shipping", "postal", "permanent", "current",
+    "residential", "office", "work", "personal", "contact",
+    "customer", "employee", "student", "patient", "bank",
+    "branch"))
+_IDENTITY_DATE_STEMS = frozenset((
+    "birth", "expiry", "joining", "leaving", "retirement",
+    "admission", "graduation", "wedding", "anniversary",
+    "death", "issue", "validity", "registration",
+    "expiration"))
+_IDENTITY_TAIL_STEMS = {
+    "id": _IDENTITY_ID_STEMS,
+    "name": _IDENTITY_NAME_STEMS,
+    "number": _IDENTITY_NUMBER_STEMS,
+    "address": _IDENTITY_ADDRESS_STEMS,
+    "date": _IDENTITY_DATE_STEMS,
+}
+
+
+def _identity_assignment_key_raw(key) -> bool:
+    if not isinstance(key, str):
+        return False
+    folded = fold_key_name(key)
+    spaced = _CAMEL_LOWER_RE.sub("_", folded)
+    spaced = _CAMEL_UPPER_RE.sub("_", spaced)
+    segments = [re.sub(r"\d+$", "", seg)
+                for seg in _SEGMENT_SPLIT_RE.split(
+                    spaced.lower()) if seg]
+    segments = [seg for seg in segments if seg]
+    if not segments:
+        return False
+    if "".join(segments) in _IDENTITY_BARE:
+        return True
+    if len(segments) == 1:
+        return segments[0] in _IDENTITY_BARE
+    if segments[-1] in _IDENTITY_NOUNS:
+        return True
+    if segments[-2] in _IDENTITY_NOUNS and segments[-1] in (
+            "address", "number", "id", "name", "date"):
+        return True
+    stems = _IDENTITY_TAIL_STEMS.get(segments[-1])
+    if stems is not None and segments[-2] in stems:
+        return True
+    # A metadata tail names a fact about the identity
+    # field, not the field itself (email_count); "name"
+    # is in that vocabulary too, so it is judged by the
+    # stem rule above before this one.
+    return False
+
+
+def _identity_assignment_key(key) -> bool:
+    return _key_memo(
+        "identity-assign", key,
+        _identity_assignment_key_raw)
+
+
 def _assignment_spans(text: str):
     if ":" not in text and "=" not in text:
         return []
@@ -4254,7 +4824,8 @@ def _assignment_spans(text: str):
             # visible and broke those lanes' patterns.
             continue
         if not (_is_secret_key(key)
-                or _compound_secret_key(key)):
+                or _compound_secret_key(key)
+                or _identity_assignment_key(key)):
             continue
         val = m.group("val")
         start, end = m.start("val"), m.end("val")
@@ -4426,6 +4997,7 @@ _SPACED_LABEL_REAL = re.compile(
     r"(?i)(?<![A-Za-z])(?:p a s s w o r d|o t p|p i n|"
     r"t o k e n|a p i k e y|s e c r e t)"
     r"\s*+(?:is|hai|:|=|-)\s*+(?P<val>[^\s'\"]{3,})")
+_PASS_ASSIGN_GATE_RE = _plain_re.compile(r"pass\s*[:=]")
 _PASS_ASSIGN = re.compile(
     r"(?i)(?<![A-Za-z0-9])pass\s*+[:=]\s*+"
     r"(?P<val>(?=[A-Za-z0-9]*\d)(?=[A-Za-z0-9]*[A-Za-z])"
@@ -4629,10 +5201,21 @@ def _exfil_spans(text: str, depth: int = 0):
                 continue
             if any(c.isdigit() for c in val) or len(val) >= 10:
                 spans.append((m.start("val"), m.end("val")))
-    if "pass" in low:
+    if _PASS_ASSIGN_GATE_RE.search(low):
+        # Gate is the assign shape itself (prod15-d):
+        # "passport" opened the scan over a long paste
+        # although no pass-assign could match in it.
         spans += [(m.start("val"), m.end("val"))
                   for m in _PASS_ASSIGN.finditer(text)]
-    if "-" in text or "_" in text:
+    if ("-" in text or "_" in text) and (
+            not _ascii or _any_literal(low, (
+                "-password", "_password", "-passwd",
+                "_passwd", "-passcode", "_passcode",
+                "-otp", "_otp", "-pin", "_pin", "-cvv",
+                "_cvv", "-cvc", "_cvc", "-secret",
+                "_secret", "-token", "_token"))):
+        # The label must follow the separator (prod15-d);
+        # any hyphen/underscore opened the scan before.
         for m in _VALUE_BEFORE_LABEL.finditer(text):
             val = m.group("val")
             # "reset-password.txt" names a page; a digit-bearing
@@ -4663,8 +5246,11 @@ def _exfil_spans(text: str, depth: int = 0):
     if "api" in low or "token" in low or "secret" in low:
         spans += [(m.start("val"), m.end("val"))
                   for m in _SPLIT_KEY_PREFIX.finditer(text)]
-    if "pass" in low or "@ss" in low or "api" in low \
-            or "secret" in low:
+    if not _ascii or _any_literal(low, (
+            "passw0rd", "p@ssword", "pass word",
+            "api key", "secret key", "password")):
+        # The leet/split label spellings themselves
+        # (prod15-d); "passport" opened the scan before.
         for m in _LEET_LABEL.finditer(text):
             # "pass word game" names a game, not a value:
             # a leet/split label needs a value-shaped tail.

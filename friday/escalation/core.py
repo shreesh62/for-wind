@@ -1438,6 +1438,66 @@ def verify_result(req: EscalationRequest,
         if t.strip().lower() not in [x.lower() for x in terms]:
             terms.append(t.strip())
     if terms:
+        # LaTeX spellings are the same answer (live
+        # prod15-c: correct pipe answer wrote every value
+        # as $\\frac{1}{24}$ and $24 \\text{ hours}$; only a
+        # plain restatement saved coverage). Normalise
+        # frac/text/mathrm wrappers and math spacing in
+        # the match text only; negation windows below read
+        # the same normalised words.
+        _match_text = re.sub(
+            r"\\d?frac\{(\d+)\}\{(\d+)\}", r"\1/\2",
+            lowered)
+        _match_text = re.sub(
+            r"\\(?:text|mathrm|operatorname)\{([^{}]*)\}",
+            r" \1 ", _match_text)
+        _match_text = re.sub(
+            r"\\[,;:! ]|\$", " ", _match_text)
+        _match_text = " ".join(_match_text.split())
+
+        def _num_word(n: int) -> str:
+            ones = ["zero", "one", "two", "three", "four",
+                    "five", "six", "seven", "eight", "nine",
+                    "ten", "eleven", "twelve", "thirteen",
+                    "fourteen", "fifteen", "sixteen",
+                    "seventeen", "eighteen", "nineteen"]
+            tens = ["", "", "twenty", "thirty", "forty",
+                    "fifty", "sixty", "seventy", "eighty",
+                    "ninety"]
+            if 0 <= n < 20:
+                return ones[n]
+            if 20 <= n < 100:
+                return tens[n // 10] + (
+                    "-" + ones[n % 10] if n % 10 else "")
+            return ""
+
+        def _den_word(d: int) -> str:
+            base = {
+                2: "half|halves", 3: "thirds?",
+                4: "quarters?|fourths?", 5: "fifths?",
+                6: "sixths?", 7: "sevenths?",
+                8: "eighths?", 9: "ninths?",
+                10: "tenths?", 11: "elevenths?",
+                12: "twelfths?", 13: "thirteenths?",
+                14: "fourteenths?", 15: "fifteenths?",
+                16: "sixteenths?", 17: "seventeenths?",
+                18: "eighteenths?", 19: "nineteenths?",
+                20: "twentieths?"}
+            if d in base:
+                return base[d]
+            if 20 < d < 100:
+                ord_ones = ["", "first", "second", "third",
+                            "fourth", "fifth", "sixth",
+                            "seventh", "eighth", "ninth"]
+                tens = ["", "", "twenty", "thirty",
+                        "forty", "fifty", "sixty",
+                        "seventy", "eighty", "ninety"]
+                if d % 10:
+                    return (tens[d // 10] + "-"
+                            + ord_ones[d % 10] + "s?")
+                return (tens[d // 10][:-1] + "ieths?")
+            return ""
+
         def _covered(term: str) -> bool:
             # A negated mention ("not alpha") is not coverage;
             # "not only alpha" is. Inflected forms count
@@ -1456,39 +1516,22 @@ def verify_result(req: EscalationRequest,
             # still applies to every match.
             _frac = re.fullmatch(r"(\d+)\s*/\s*(\d+)", _t)
             if _frac:
-                _num_words = {
-                    1: "one", 2: "two", 3: "three", 4: "four",
-                    5: "five", 6: "six", 7: "seven", 8: "eight",
-                    9: "nine", 10: "ten", 11: "eleven",
-                    12: "twelve", 13: "thirteen",
-                    14: "fourteen", 15: "fifteen",
-                    16: "sixteen", 17: "seventeen",
-                    18: "eighteen", 19: "nineteen",
-                    20: "twenty"}
-                _den_words = {
-                    2: "half|halves", 3: "thirds?",
-                    4: "quarters?|fourths?", 5: "fifths?",
-                    6: "sixths?", 7: "sevenths?",
-                    8: "eighths?", 9: "ninths?",
-                    10: "tenths?", 11: "elevenths?",
-                    12: "twelfths?", 13: "thirteenths?",
-                    14: "fourteenths?", 15: "fifteenths?",
-                    16: "sixteenths?", 17: "seventeenths?",
-                    18: "eighteenths?", 19: "nineteenths?",
-                    20: "twentieths?"}
                 _n, _d = int(_frac.group(1)), int(_frac.group(2))
                 _word = ""
-                if _n in _num_words and _d in _den_words:
-                    _word = (r"|" + _num_words[_n]
+                if _num_word(_n) and _den_word(_d):
+                    # Compound spellings too (prod15-c:
+                    # "one twenty-fourth" for 1/24 scored
+                    # uncovered; maps stopped at twenty).
+                    _word = (r"|" + _num_word(_n)
                              + r"[\s-]+(?:"
-                             + _den_words[_d] + r")\b")
+                             + _den_word(_d) + r")\b")
                 _pat = (r"(?:\\d?frac\{" + _frac.group(1)
                         + r"\}\{" + _frac.group(2)
                         + r"\}|(?<!\d)" + _frac.group(1)
                         + r"\s*[/\u2044]\s*" + _frac.group(2)
                         + r"(?!\d)" + _word + r")")
-                for match in re.finditer(_pat, lowered):
-                    _before = lowered[max(
+                for match in re.finditer(_pat, _match_text):
+                    _before = _match_text[max(
                         0, match.start() - 40):match.start()]
                     _words = re.findall(
                         r"[a-z']+", _before)[-3:]
@@ -1507,8 +1550,17 @@ def verify_result(req: EscalationRequest,
                 _stem, _sfx = _t, r"(?:es|s|ed|d|ing)?"
             _pat = (re.escape(_t) if len(_stem) < 4 else
                     re.escape(_stem) + _sfx + r"\b")
-            for match in re.finditer(_pat, lowered):
-                _before = lowered[max(0, match.start() - 40):
+            _lead = re.match(r"(\d{1,2})\s+(.+)$", _t)
+            if _lead and _num_word(int(_lead.group(1))):
+                # "twenty-four hours" covers "24 hours"
+                # (prod15-c); exact number word only, the
+                # rest of the term still matches literally.
+                _pat = ("(?:" + _pat + r"|\b"
+                        + _num_word(int(_lead.group(1)))
+                        + r"\s+" + re.escape(_lead.group(2))
+                        + r"(?:es|s)?\b)")
+            for match in re.finditer(_pat, _match_text):
+                _before = _match_text[max(0, match.start() - 40):
                                   match.start()]
                 _words = re.findall(r"[a-z']+", _before)[-3:]
                 if not any(w in ("not", "no", "never", "without",

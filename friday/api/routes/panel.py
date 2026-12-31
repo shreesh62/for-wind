@@ -1955,6 +1955,8 @@ class PanelState:
             # Active-profile pointer survives rename + restart;
             # fall back to first profile only for legacy roots.
             active = self.store.active_profile()
+            _pointer_error = getattr(
+                self.store, "active_pointer_error", "")
             existing = self.store.list_profiles()
             chosen = active or (existing[0] if existing else None)
             self._profile_slug = chosen
@@ -1970,6 +1972,19 @@ class PanelState:
                 except Exception:  # noqa: BLE001 - legacy ref
                     self._boot_folder = None
             self.degraded_notices = []
+            if _pointer_error:
+                # Corrupt/missing/symlinked active pointer
+                # (prod15-a): falling back to another
+                # profile is degraded truth, never a
+                # silent boot of whoever sorts first. The
+                # corrupt bytes are quarantined by the
+                # pointer write below, not erased.
+                self.degraded_notices.append(
+                    _pointer_error + "; booted "
+                    + (f"'{chosen}' instead"
+                       if chosen else "a fresh profile")
+                    + " -- switch in the Profiles section "
+                    "and restart if that is not you")
             if chosen:
                 try:
                     self.profile = self.store.load_boot_reference(chosen)
@@ -2011,25 +2026,91 @@ class PanelState:
                             "degraded with a fresh identity in the "
                             "same folder; finish setup again; "
                             "memory/jobs untouched")
+                        # Reload-and-adopt under the
+                        # profiles-root lock (prod15-a): a
+                        # peer instance (or an external
+                        # restore) may already have recovered
+                        # this folder between our failed load
+                        # and quarantine -- quarantine then
+                        # returns None, or lands after the
+                        # peer's save -- and saving our fresh
+                        # identity over their healthy profile
+                        # erased their recovery. The lock
+                        # makes check+save one outcome for
+                        # cooperating instances; the reload
+                        # covers the rest.
+                        from contextlib import ExitStack
+                        _boot_lock = ExitStack()
                         try:
-                            if self._boot_folder is not None:
-                                # Fresh identity lands back in
-                                # the corrupt folder itself:
-                                # saving by display name
-                                # overwrote the slug twin's
-                                # healthy profile (prod14-a).
+                            from friday.atomic_io import (
+                                interprocess_lock)
+                            _boot_lock.enter_context(
+                                interprocess_lock(
+                                    self.store.root
+                                    / "active-profile.txt"))
+                        except Exception:  # noqa: BLE001
+                            pass  # reload check still guards
+                        try:
+                            try:
+                                # Folder-exact when the boot
+                                # reference named a folder:
+                                # load_boot_reference falls
+                                # back to display-name
+                                # resolution once quarantine
+                                # empties the folder, which
+                                # adopted the slug twin's
+                                # healthy profile as the
+                                # "recovery" (prod14-a twin
+                                # shape, caught by its
+                                # holdout).
+                                if self._boot_folder is not None:
+                                    _recovered = self.store \
+                                        .load_folder(
+                                            self._boot_folder)
+                                else:
+                                    _recovered = self.store \
+                                        .load(chosen)
+                            except Exception:  # noqa: BLE001
+                                _recovered = None
+                            if _recovered is not None:
+                                self.profile = _recovered
+                                notice = (
+                                    "profile.toml was "
+                                    "corrupt/empty "
+                                    f"({_typed_error(exc)}), "
+                                    "but a healthy profile "
+                                    "was already restored in "
+                                    "its folder; booted that "
+                                    "profile instead of "
+                                    "overwriting it; "
+                                    "memory/jobs untouched")
+                                if active in (None, chosen):
+                                    if self._boot_folder \
+                                            is not None:
+                                        self.store \
+                                            .set_active_folder(
+                                                chosen)
+                                    else:
+                                        self.store.set_active(
+                                            chosen)
+                            elif self._boot_folder is not None:
+                                # Fresh identity lands back
+                                # in the corrupt folder
+                                # itself: saving by display
+                                # name overwrote the slug
+                                # twin's healthy profile
+                                # (prod14-a).
                                 self.store.save_folder(
                                     self._boot_folder,
                                     self.profile)
+                                if active in (None, chosen):
+                                    self.store \
+                                        .set_active_folder(chosen)
                             else:
                                 self.store.save(
                                     self.profile,
                                     set_active=False)
-                            if active in (None, chosen):
-                                if self._boot_folder is not None:
-                                    self.store.set_active_folder(
-                                        chosen)
-                                else:
+                                if active in (None, chosen):
                                     self.store.set_active(chosen)
                         except Exception as save_exc:
                             # The fresh identity is memory-only:
@@ -2039,15 +2120,37 @@ class PanelState:
                                 "; saving the fresh profile failed "
                                 f"({_log_swallowed('profile save', save_exc)}), "
                                 "so it is not persisted yet")
+                        finally:
+                            _boot_lock.close()
                         self.degraded_notices.append(notice)
             else:
                 self.profile = Profile(user_name="default")
-            if not existing:
-                self.store.create(self.profile)
+            if chosen is None:
+                # First boot only: recovery above may have
+                # saved the chosen profile into a folder
+                # the existing snapshot did not list (a
+                # symlinked slug folder's hashed home),
+                # and creating it again crashed boot on
+                # "already exists" (prod15-a). A create
+                # failure degrades visibly, never bricks.
+                try:
+                    self.store.create(self.profile)
+                except Exception as create_exc:
+                    self.degraded_notices.append(
+                        "could not create the first profile "
+                        f"({_log_swallowed('profile create', create_exc)}); "
+                        "booted degraded in memory only")
             elif active is None:
                 # Pointer names the folder, not the display
                 # name (hashed collision folders differ).
-                self.store.set_active_folder(chosen)
+                try:
+                    self.store.set_active_folder(chosen)
+                except Exception as pointer_exc:
+                    self.degraded_notices.append(
+                        "could not record the active "
+                        "profile pointer "
+                        f"({_log_swallowed('active pointer', pointer_exc)}); "
+                        "the next boot may choose again")
                 if len(existing) > 1:
                     self.degraded_notices.append(
                         "no active profile was recorded and "
@@ -2155,6 +2258,21 @@ class PanelState:
                 profile_dir = self.store.profile_dir(
                     self._profile_slug
                     or self.profile.user_name or "default")
+        if profile_dir.is_symlink():
+            # No safe home resolved (both slug and hashed
+            # folders are symlinks out of the root):
+            # memory/jobs/kill must not land in the
+            # outside folder. A deterministic recovered
+            # folder inside the root keeps state together
+            # across restarts of this degraded boot.
+            profile_dir = self.store.root / "recovered-profile"
+            if profile_dir.is_symlink():
+                profile_dir = self.store.root / (
+                    "recovered-profile-" + uuid.uuid4().hex[:8])
+            self.degraded_notices.append(
+                "profile folder is a symlink outside the "
+                "profiles root; booted degraded with state "
+                f"in {profile_dir.name} instead")
         self.profile_dir = profile_dir
         # Durable kill: a restart must not silently un-kill;
         # only the explicit kill/reset route clears it.

@@ -137,11 +137,17 @@ _ACTION_VERBS: Set[str] = {
     "liha", "likho", "banva", "banao", "chalao", "chalav",
     "chalu", "vadhav", "dakhva", "dikhao", "padho", "vacha",
     "tapas", "tapasa", "bagha", "paha",
+    # Adjustment imperatives (prod15-c: "volume kami kara"
+    # / "volume ghatao" classified JARVIS while the increase
+    # twin "volume vadhav" was FRIDAY; decrease/do are the
+    # same action class in both scripts).
+    "kami", "kara", "karo", "ghatao", "badhao", "vadha",
     # Devanagari imperatives (Hindi + Marathi)
     "खोलो", "खोलें", "उघडा", "उघड", "खोजो", "शोधा", "सहेजो",
     "जतन", "भेजो", "पाठवा", "लिहा", "लिखो", "बनाओ", "बनवा",
     "चलाओ", "चालू", "पढ़ो", "वाचा", "दिखाओ", "दाखवा",
-    "तपासा", "बघा", "पहा",
+    "तपासा", "बघा", "पहा", "कमी", "करा", "करो", "घटाओ",
+    "बढ़ाओ", "वाढवा",
 }
 
 # Indic conjunctions/sequencers: multi-step only beside an

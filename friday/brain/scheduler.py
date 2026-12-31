@@ -837,6 +837,49 @@ class Scheduler:
         with self._lock:
             close_store(self)
 
+    def _write_txn(self):
+        """Cross-process read-modify-write transaction.
+
+        The in-process lock cannot stop a second JARVIS
+        process interleaving between an edit's read and
+        its whole-row write (prod15-a): a claim landing
+        in that window had its lease cleared by the
+        edit's preserved-lease snapshot (taken before
+        the claim), so resume+tick fired a concurrent
+        duplicate of the in-flight run, and two edits to
+        different fields silently overwrote each other.
+        BEGIN IMMEDIATE takes the SQLite write lock
+        before the read, so read+write is one outcome
+        across processes, exactly as create already
+        arbitrates its dedupe check. The wrapped method
+        commits its own write; any transaction still
+        open on exit (early return, validation refusal)
+        rolls back, releasing the write lock."""
+        from contextlib import contextmanager
+
+        @contextmanager
+        def _held():
+            with self._lock:
+                began = False
+                try:
+                    self._conn.execute("BEGIN IMMEDIATE")
+                    began = True
+                except sqlite3.Error:
+                    if not self._conn.in_transaction:
+                        # Locked/closed/disk failure:
+                        # proceeding without the write
+                        # lock reopens the race above.
+                        raise
+                    # Already in a transaction (nested
+                    # caller): that transaction is the
+                    # arbitration; do not roll it back.
+                try:
+                    yield
+                finally:
+                    if began and self._conn.in_transaction:
+                        self._conn.rollback()
+        return _held()
+
     # -- CRUD ---------------------------------------------------------------
     def _lease(self) -> float:
         """Claim lease re-validated at use: a mutated inf/NaN
@@ -1119,7 +1162,7 @@ class Scheduler:
                 f"unknown job field(s): {sorted(unknown)}")
         if not isinstance(job_id, str) or len(job_id) > 128:
             return None
-        with self._lock:
+        with self._write_txn():
             job = self.get(job_id)
             if job is None or job.status not in (
                     "active", "paused"):
@@ -1245,7 +1288,7 @@ class Scheduler:
             raise ValueError("snooze delay out of range")
         if not isinstance(job_id, str) or len(job_id) > 128:
             return None
-        with self._lock:
+        with self._write_txn():
             job = self.get(job_id)
             if job is None or job.status not in (
                     "active", "paused") \
@@ -1305,7 +1348,7 @@ class Scheduler:
         have no live occurrence to skip."""
         if not isinstance(job_id, str) or len(job_id) > 128:
             return None
-        with self._lock:
+        with self._write_txn():
             job = self.get(job_id)
             if job is None or job.status != "active" \
                     or job.kind == "watch_file" \
@@ -1567,7 +1610,7 @@ class Scheduler:
         Watchers have no occurrence to freeze."""
         if not isinstance(job_id, str):
             return None
-        with self._lock:
+        with self._write_txn():
             job = self.get(job_id)
             if job is None or job.status != "active" \
                     or job.kind == "watch_file" \
@@ -1592,7 +1635,7 @@ class Scheduler:
         span, so remaining time is preserved."""
         if not isinstance(job_id, str):
             return None
-        with self._lock:
+        with self._write_txn():
             job = self.get(job_id)
             if job is None or job.status != "paused" \
                     or job.next_run is None:

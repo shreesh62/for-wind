@@ -323,8 +323,8 @@ def _apply_diff(contents: Dict[str, str], diff: str):
     ``--- a/path`` / ``+++ b/path`` pairs for shown files
     only, hunks with counts that must match their bodies,
     context/deleted lines that must match the current file
-    byte-for-byte at the stated position (no fuzz, no
-    offsets). No creation, deletion, rename, mode change or
+    byte-for-byte (no fuzz; a miscounted stated start is
+    relocated only to a unique exact old-side match). No creation, deletion, rename, mode change or
     binary marker exists in this grammar, so none can occur.
     """
     lines = diff.replace("\r\n", "\n").replace(
@@ -442,12 +442,94 @@ def _apply_diff(contents: Dict[str, str], diff: str):
             start = old_start - 1 if seen_old else old_start
             if start < pos or start > len(src):
                 return None, f"hunk position out of order/range in {rel}"
+            # Wrong stated start, exact unique old side
+            # (live prod15-c: correct clamp fix, hunk header
+            # -1,4 for lines 3-6 because the model skipped
+            # the untouched branch in its count; retry
+            # repeated it and the fix was refused). Header
+            # positions are redundant metadata like counts:
+            # when every body line is tagged and the old
+            # side (context+deleted, byte-exact) occurs
+            # exactly once at/after the consumed position,
+            # that occurrence is the hunk's place by proof.
+            # Zero or multiple occurrences stay refused at
+            # the stated position -- never a guessed offset.
+            _relocated = False
+            if seen_old and all(
+                    b == "" or b[0] in " -+" for b in body_lines):
+                _old_seq = [
+                    ("" if b == "" else b[1:])
+                    for b in body_lines
+                    if b == "" or b[0] in " -"]
+                if src[start:start + len(_old_seq)] != _old_seq:
+                    _hits = [
+                        _k for _k in range(
+                            pos, len(src) - len(_old_seq) + 1)
+                        if src[_k:_k + len(_old_seq)]
+                        == _old_seq]
+                    if len(_hits) == 1:
+                        start = _hits[0]
+                        _relocated = True
+            # Omitted untouched lines (live prod15-c shape
+            # above: first context line exact at the stated
+            # start, then the model jumped straight to the
+            # deleted block, skipping the untouched branch
+            # between). When the prefix context matches at
+            # the start and the old side from the first
+            # deleted line onward occurs exactly once
+            # contiguously after it, the skipped lines are
+            # untouched context by proof: reinsert them as
+            # context and apply exactly. Ambiguous or absent
+            # suffix stays refused; gaps are bounded.
+            if seen_old and not _relocated and all(
+                    b == "" or b[0] in " -+" for b in body_lines):
+                _first_del = next(
+                    (_k for _k, _b in enumerate(body_lines)
+                     if _b.startswith("-")), None)
+                if _first_del:
+                    _prefix = [
+                        ("" if _b == "" else _b[1:])
+                        for _b in body_lines[:_first_del]
+                        if _b == "" or _b[0] == " "]
+                    _suffix_old = [
+                        ("" if _b == "" else _b[1:])
+                        for _b in body_lines[_first_del:]
+                        if _b == "" or _b[0] in " -"]
+                    if _prefix and _suffix_old and src[
+                            start:start + len(_prefix)] \
+                            == _prefix and src[
+                            start + len(_prefix):
+                            start + len(_prefix)
+                            + len(_suffix_old)] != _suffix_old:
+                        _hits = [
+                            _k for _k in range(
+                                start + len(_prefix),
+                                len(src) - len(_suffix_old) + 1)
+                            if src[_k:_k + len(_suffix_old)]
+                            == _suffix_old]
+                        if len(_hits) == 1 and _hits[0] - (
+                                start + len(_prefix)) <= 100:
+                            _gap = src[
+                                start + len(_prefix):_hits[0]]
+                            body_lines = (
+                                body_lines[:_first_del]
+                                + [" " + _g for _g in _gap]
+                                + body_lines[_first_del:])
+                            seen_old += len(_gap)
+                            seen_new += len(_gap)
+                            _relocated = True
             # The +start must agree with where output actually
             # is; a lying header is a malformed diff, not fuzz.
+            # A relocated hunk's header pair was internally
+            # consistent with its wrong old start, so that
+            # pair (same delta from prior hunks) also proves
+            # the header was miscounted, not forged.
             expected_new = len(out) + (start - pos) + \
                 (1 if seen_new else 0)
             if new_start is not None \
-                    and new_start != expected_new:
+                    and new_start != expected_new and not (
+                        _relocated and new_start - old_start
+                        == len(out) - pos):
                 return None, f"hunk new-start mismatch in {rel}"
             out.extend(src[pos:start])
             pos = start

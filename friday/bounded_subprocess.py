@@ -232,6 +232,19 @@ _CODE_LOADING_VARS = frozenset({
     "LIB", "NPM_CONFIG_SCRIPT_SHELL", "PIP_CERT",
     "UV_PYTHON", "ANSIBLE_CONFIG",
     "ANSIBLE_HOST_KEY_CHECKING",
+    # Loader/debugger/shell-option spellings (prod15-d):
+    # a user site-packages base, pycache prefix, Node
+    # inspector/REPL history, Perl debugger/local-lib,
+    # shell options and PS4 (command substitution in a
+    # prompt) name code or state a child runs exactly
+    # like PYTHONPATH above; git discovery and the SSH
+    # agent pid repoint the repo/principal it acts on.
+    "PYTHONUSERBASE", "PYTHONPYCACHEPREFIX",
+    "NODE_DEBUG", "NODE_REPL_HISTORY", "NODE_ICU_DATA",
+    "PERL_LOCAL_LIB_ROOT", "PERL5DB", "SHELLOPTS",
+    "BASHOPTS", "PS4", "GLOBIGNORE", "FIGNORE",
+    "MAILPATH", "GIT_CEILING_DIRECTORIES",
+    "GIT_DISCOVERY_ACROSS_FILESYSTEM", "SSH_AGENT_PID",
 })
 
 
@@ -244,6 +257,18 @@ def _code_loading_var(upper: str) -> bool:
     # toolchain home a lane names deliberately and stays
     # keepable despite the _ENV family below.
     upper = re.sub(r"[^A-Z0-9]+", "_", upper).strip("_")
+    if upper in _CODE_LOADING_VARS:
+        # Exact names first (prod15-d): PS4 is the prompt
+        # variable itself, and the digit-strip below
+        # judged it as PS and let extra_keep resurrect it.
+        return True
+    if upper in ("SERVER_ADDRESS", "BIND_ADDRESS",
+                 "LISTEN_ADDRESS"):
+        # A listen/bind address names the socket a lane
+        # chose, not the principal (prod15-d); the
+        # *_ADDRESS identity family below must not claim
+        # it, exactly like VIRTUAL_ENV and the _ENV family.
+        return False
     upper = re.sub(r"(_[A-Z]+)\d+$", r"\1", upper)
     if "_" not in upper:
         upper = re.sub(r"([A-Z])\d+$", r"\1", upper)
@@ -258,7 +283,47 @@ def _code_loading_var(upper: str) -> bool:
                      "GIT", "ASKPASS", "DATABASE", "DB",
                      "REDIS", "MONGO", "SMTP", "MAIL",
                      "VPN", "WIFI", "SSID", "ENV",
-                     "ENVIRONMENT"):
+                     "ENVIRONMENT",
+                     # Bare identity/auth/service names
+                     # (prod15-d) state the principal or
+                     # context with no prefix for the
+                     # suffix families to catch.
+                     "PASSPORT", "AADHAAR", "PAN", "VOTER",
+                     "DOB", "PHONE", "MOBILE", "EMAIL",
+                     "ADDRESS", "SALARY", "IFSC", "UPI",
+                     "WALLET", "IMEI", "IMSI", "MAC",
+                     "SIM", "PUK", "ESIM", "CHASSIS",
+                     "ENGINE", "VEHICLE", "REGISTRATION",
+                     "GSTIN", "TAN", "CIN", "UAN", "DEMAT",
+                     "FOLIO", "CHEQUE", "FINGERPRINT",
+                     "BIOMETRIC", "BLOOD", "MEDICAL",
+                     "PATIENT", "INSURANCE", "POLICY",
+                     "CLAIM", "LOAN", "CREDIT", "DEBIT",
+                     "CUSTOMER", "EMPLOYEE", "STUDENT",
+                     "OAUTH", "SAML", "SSO", "LDAP",
+                     "KERBEROS", "RADIUS", "SNMP",
+                     "COMMUNITY", "VNC", "RDP", "FTP",
+                     "SFTP", "MODEM", "DNS", "WIREGUARD",
+                     "OPENVPN", "IPSEC", "CSRF", "XSRF",
+                     "REFRESH", "ACCESS", "HINT",
+                     "SECURITY", "MASTER", "DECRYPTION",
+                     "WPA", "PSK", "KUBERNETES", "KUBE",
+                     "HELM", "TERRAFORM", "ANSIBLE",
+                     "JENKINS", "GITLAB", "GITHUB",
+                     "SLACK", "DISCORD", "TELEGRAM",
+                     "WHATSAPP", "TWILIO", "STRIPE",
+                     "PAYPAL", "AWS", "AZURE", "GCP",
+                     "GOOGLE", "FIREBASE", "SUPABASE",
+                     "POSTGRES", "MYSQL", "KAFKA",
+                     "RABBITMQ", "ELASTIC", "CASSANDRA",
+                     "DYNAMODB", "MEMCACHED", "NGINX",
+                     "APACHE", "TOMCAT", "SAP",
+                     "SALESFORCE", "HUBSPOT", "ZENDESK",
+                     "CHAT", "BOT", "LOCATION", "GPS",
+                     "HEALTH", "DIAGNOSIS",
+                     "PRESCRIPTION", "DOCTOR", "TEACHER",
+                     "MANAGER", "DEPARTMENT", "BONUS",
+                     "TAX", "PAYROLL"):
             return True
     if upper == "VIRTUAL_ENV":
         return False
@@ -273,6 +338,86 @@ def _code_loading_var(upper: str) -> bool:
                  "MNEMONIC_PHRASE", "RECOVERY_PHRASE",
                  "SEED_PHRASE"):
         return True
+    # Restricted identity compounds (prod15-d): an
+    # identity *_ID/*_NAME/*_NUMBER/*_ADDRESS/*_DATE
+    # states the principal exactly like *_ACCOUNT, while
+    # request/trace/build ids, build/version/port
+    # numbers, server/bind addresses and build/release
+    # dates name the run, not the person, and stay
+    # keepable for a lane that names them deliberately.
+    _segments = upper.split("_")
+    if len(_segments) > 1:
+        _stem, _tail = _segments[-2], _segments[-1]
+        if _tail == "ID" and _stem in (
+                "CLIENT", "TENANT", "SUBSCRIPTION",
+                "ACCOUNT", "USER", "CUSTOMER", "DEVICE",
+                "EMPLOYEE", "STUDENT", "PATIENT",
+                "MERCHANT", "VENDOR", "SELLER", "BUYER",
+                "ORDER", "INVOICE", "TRANSACTION",
+                "TICKET", "RESERVATION", "FLIGHT",
+                "HOTEL", "BOOKING", "KEY", "VISITOR",
+                "ANONYMOUS", "DISTINCT", "GOOGLE",
+                "FACEBOOK", "MICROSOFT", "LINKEDIN",
+                "TWITTER", "INSTAGRAM", "YOUTUBE",
+                "APPLE", "GITHUB", "GITLAB", "SLACK",
+                "DISCORD", "TELEGRAM", "WHATSAPP",
+                "STRIPE", "PAYPAL", "AMAZON", "NETFLIX",
+                "SPOTIFY", "UBER", "OLA", "ZOMATO",
+                "SWIGGY", "FLIPKART", "MYNTRA", "PAYTM",
+                "PHONEPE", "GPAY",
+                "INSTALLATION", "INSTANCE", "MEMBER",
+                "TEAM", "WORKSPACE", "ORG", "GROUP",
+                "PROJECT", "COMPANY", "SHOP", "STORE",
+                "ACTOR", "PRINCIPAL", "SUBJECT",
+                "IDENTITY", "APPLICATION", "APP"):
+            return True
+        if _tail == "NAME" and _stem in (
+                "FULL", "FIRST", "LAST", "MIDDLE",
+                "DISPLAY", "MAIDEN", "FATHER", "MOTHER",
+                "PARENT", "GUARDIAN", "SPOUSE", "WIFE",
+                "HUSBAND", "CHILD", "EMERGENCY",
+                "CONTACT", "CUSTOMER", "EMPLOYEE",
+                "STUDENT", "PATIENT", "DOCTOR",
+                "TEACHER", "MANAGER", "ACCOUNT", "BANK",
+                "BRANCH", "USER", "HOST", "DEVICE",
+                "TENANT", "CLIENT", "MERCHANT",
+                "VENDOR", "SELLER", "BUYER", "OWNER",
+                "AUTHOR", "EDITOR", "CREATOR",
+                "ASSIGNEE", "REPORTER", "APPROVER",
+                "REVIEWER", "MACHINE", "SCHOOL",
+                "COLLEGE", "COMPANY", "ORGANIZATION",
+                "ORGANISATION"):
+            return True
+        if _tail == "NUMBER" and _stem in (
+                "ACCOUNT", "CARD", "PHONE", "MOBILE",
+                "PASSPORT", "LICENSE", "LICENCE",
+                "SERIAL", "REGISTRATION", "ROLL",
+                "POLICY", "CLAIM", "LOAN", "CUSTOMER",
+                "EMPLOYEE", "STUDENT", "PATIENT",
+                "AADHAAR", "PAN", "VOTER", "GSTIN",
+                "TAN", "CIN", "UAN", "DEMAT", "FOLIO",
+                "CHEQUE", "IMEI", "IMSI", "SIM",
+                "CHASSIS", "ENGINE", "VEHICLE", "PLATE",
+                "INVOICE", "ORDER", "TICKET", "BOOKING",
+                "RESERVATION", "FLIGHT", "HOTEL",
+                "TRANSACTION", "REFERENCE", "TRACKING",
+                "AWB", "LR", "BILL", "RECEIPT"):
+            return True
+        if _tail == "ADDRESS" and _stem in (
+                "EMAIL", "HOME", "IP", "MAC", "WALLET",
+                "BILLING", "SHIPPING", "POSTAL",
+                "PERMANENT", "CURRENT", "RESIDENTIAL",
+                "OFFICE", "WORK", "PERSONAL", "CONTACT",
+                "CUSTOMER", "EMPLOYEE", "STUDENT",
+                "PATIENT", "BANK", "BRANCH"):
+            return True
+        if _tail == "DATE" and _stem in (
+                "BIRTH", "EXPIRY", "JOINING", "LEAVING",
+                "RETIREMENT", "ADMISSION", "GRADUATION",
+                "WEDDING", "ANNIVERSARY", "DEATH",
+                "ISSUE", "VALIDITY", "REGISTRATION",
+                "EXPIRATION"):
+            return True
     return upper.startswith(
         ("LD_", "DYLD_", "_RLD", "LDR_",
          # GIT_CONFIG_KEY_n/VALUE_n inject arbitrary git
@@ -437,7 +582,63 @@ def _code_loading_var(upper: str) -> bool:
          "_CONTEXT", "_DOCKER", "_GIT", "_ASKPASS",
          "_ENV", "_ENVIRONMENT", "_DATABASE", "_DB",
          "_REDIS", "_MONGO", "_MONGODB", "_SMTP",
-         "_MAIL", "_VPN", "_WIFI", "_SSID"))
+         "_MAIL", "_VPN", "_WIFI", "_SSID",
+         # Identity/PII, auth-protocol, service-context
+         # and location/health/work families (prod15-d):
+         # *_PASSPORT/*_EMAIL/*_PHONE kin state the
+         # person, *_OAUTH/*_LDAP/*_SNMP kin name the
+         # auth context it acts through, *_GITHUB/
+         # *_STRIPE/*_KUBERNETES kin name the service
+         # principal exactly like *_DOCKER/*_GIT above,
+         # and *_LOCATION/*_GPS/*_PAYROLL kin state
+         # where/who -- extra_keep cannot resurrect any
+         # of them.  Toolchain homes, request/trace ids
+         # and build/version/port numbers stay.
+         "_PASSPORT", "_AADHAAR", "_PAN", "_VOTER",
+         "_DOB", "_PHONE", "_MOBILE", "_EMAIL",
+         "_ADDRESS", "_SALARY", "_IFSC", "_UPI",
+         "_WALLET", "_IMEI", "_IMSI", "_MAC", "_SIM",
+         "_PUK", "_ESIM", "_CHASSIS", "_ENGINE",
+         "_VEHICLE", "_REGISTRATION", "_PLATE",
+         "_GSTIN", "_TAN", "_CIN", "_UAN", "_DEMAT",
+         "_FOLIO", "_CHEQUE", "_FINGERPRINT",
+         "_BIOMETRIC", "_BLOOD", "_MEDICAL",
+         "_PATIENT", "_INSURANCE", "_POLICY",
+         "_CLAIM", "_LOAN", "_CREDIT", "_DEBIT",
+         "_CUSTOMER", "_EMPLOYEE", "_STUDENT",
+         "_OAUTH", "_SAML", "_SSO", "_LDAP",
+         "_KERBEROS", "_RADIUS", "_SNMP",
+         "_COMMUNITY", "_VNC", "_RDP", "_FTP",
+         "_SFTP", "_MODEM", "_DNS", "_WIREGUARD",
+         "_OPENVPN", "_IPSEC", "_CSRF", "_XSRF",
+         "_REFRESH", "_ACCESS", "_HINT", "_SECURITY",
+         "_MASTER", "_DECRYPTION", "_WPA", "_PSK",
+         "_KUBERNETES", "_KUBE", "_HELM",
+         "_TERRAFORM", "_ANSIBLE", "_JENKINS",
+         "_GITLAB", "_GITHUB", "_SLACK", "_DISCORD",
+         "_TELEGRAM", "_WHATSAPP", "_TWILIO",
+         "_STRIPE", "_PAYPAL", "_AWS", "_AZURE",
+         "_GCP", "_GOOGLE", "_FIREBASE", "_SUPABASE",
+         "_POSTGRES", "_MYSQL", "_KAFKA", "_RABBITMQ",
+         "_ELASTIC", "_CASSANDRA", "_DYNAMODB",
+         "_MEMCACHED", "_NGINX", "_APACHE",
+         "_TOMCAT", "_SAP", "_SALESFORCE",
+         "_HUBSPOT", "_ZENDESK", "_CHAT", "_BOT",
+         "_LOCATION", "_CITY", "_STATE", "_COUNTRY",
+         "_PINCODE", "_ZIPCODE", "_POSTCODE",
+         "_LATITUDE", "_LONGITUDE", "_GPS",
+         "_COORDINATES", "_ALTITUDE", "_SPEED",
+         "_DIRECTION", "_HEADING", "_AGE", "_GENDER",
+         "_NATIONALITY", "_RELIGION", "_CASTE",
+         "_DISABILITY", "_HEALTH", "_DIAGNOSIS",
+         "_PRESCRIPTION", "_DOCTOR", "_TEACHER",
+         "_MANAGER", "_DEPARTMENT", "_BONUS", "_TAX",
+         "_OFFER", "_LETTER", "_RESIGNATION",
+         "_PAYROLL", "_GRATUITY", "_LEAVE",
+         "_TIMESHEET", "_ATTENDANCE", "_PERFORMANCE",
+         "_RATING", "_FEEDBACK", "_REVIEW",
+         "_APPRAISAL", "_PROMOTION", "_TRANSFER",
+         "_POSTING", "_BIRTH", "_EXPIRY", "_REPO"))
 
 
 # Only real executable extensions may ride PATHEXT into a
@@ -884,9 +1085,17 @@ def _strip_device_prefix(path: str) -> str:
 
 
 _RESERVED_DEVICE_COMPONENTS = frozenset(
-    {"CON", "PRN", "AUX", "NUL", "CLOCK$"}
-    | {f"COM{i}" for i in range(1, 10)}
-    | {f"LPT{i}" for i in range(1, 10)})
+    # CONIN$/CONOUT$/COM0/LPT0 are reserved exactly
+    # like CON/NUL/COM1 (prod15-d; the file tool already
+    # refused them), and the superscript spellings
+    # COM\u00b9/COM\u00b2/COM\u00b3/LPT\u00b9/LPT\u00b2/
+    # LPT\u00b3 name the same devices on Windows.
+    {"CON", "PRN", "AUX", "NUL", "CLOCK$",
+     "CONIN$", "CONOUT$"}
+    | {f"COM{i}" for i in range(0, 10)}
+    | {f"LPT{i}" for i in range(0, 10)}
+    | {"COM\u00b9", "COM\u00b2", "COM\u00b3",
+       "LPT\u00b9", "LPT\u00b2", "LPT\u00b3"})
 
 
 def _windows_canonical(path: str, *,
@@ -1086,14 +1295,21 @@ def _casefold_path(candidate: str, _cache=None) -> Optional[str]:
 
 
 def _has_forbidden_space(text: str) -> bool:
-    """Control or non-ASCII-space whitespace in a path
-    spelling (prod14-d): strip() canonicalised a
-    trailing NBSP/tab/newline away and trusted the
-    plain file, but that spelling names a different
-    file (or no file) on either host.  A regular space
-    stays: Windows strips it per component and POSIX
-    names may carry it inside a component."""
-    return any(c != " " and (ord(c) < 32 or c.isspace())
+    """Control, format or non-ASCII-space whitespace in
+    a path spelling (prod14-d, widened prod15-d):
+    strip() canonicalised a trailing NBSP/tab/newline
+    away and trusted the plain file, but that spelling
+    names a different file (or no file) on either host,
+    and an invisible format/control character (BOM,
+    zero-width, bidi override, DEL/C1) inside a
+    component spoofs the plain spelling the same way.
+    A regular space stays: Windows strips it per
+    component and POSIX names may carry it inside a
+    component."""
+    import unicodedata
+    return any(c != " " and (ord(c) < 32 or c.isspace()
+                             or unicodedata.category(c) in (
+                                 "Cc", "Cf", "Zl", "Zp"))
                for c in text)
 
 
@@ -1115,15 +1331,66 @@ def _file_realpath_in_cwd(candidate, cwd_key) -> bool:
     # A hardlink in a trusted directory to the planted
     # cwd binary (prod14-d): realpath spells the trusted
     # directory, but the file identity is the cwd
-    # shadow's, exactly like the symlink spelling.
+    # shadow's, exactly like the symlink spelling.  The
+    # cwd name need not match (prod15-d): a trusted
+    # ``real`` hardlinked to a planted ``planted`` in
+    # cwd is the same shadow under another name, so a
+    # multiply-linked candidate is judged by inode
+    # against every regular file in cwd, not only its
+    # same-named twin.  The cwd inode set is cached on
+    # the directory mtime (entry create/delete/rename
+    # moves it), so repeated resolution does not
+    # re-list cwd per candidate.
     base = re.split(r"[\\/]+", str(candidate))[-1]
+    same_name = False
     if base:
         try:
-            return os.path.samefile(
+            same_name = os.path.samefile(
                 candidate, os.path.join(cwd_key, base))
         except OSError:
-            return False
-    return False
+            # No same-named cwd twin (or it vanished):
+            # the inode judgement below still applies.
+            same_name = False
+    if same_name:
+        return True
+    try:
+        stat = os.stat(candidate)
+    except OSError:
+        return False
+    if getattr(stat, "st_nlink", 1) <= 1:
+        return False
+    return (stat.st_dev, stat.st_ino) in _cwd_inodes(cwd_key)
+
+
+_CWD_INODE_CACHE: Dict[str, tuple] = {}
+
+
+def _cwd_inodes(cwd_key: str):
+    try:
+        mtime = os.stat(cwd_key).st_mtime_ns
+    except OSError:
+        return frozenset()
+    cached = _CWD_INODE_CACHE.get(cwd_key)
+    if cached is not None and cached[0] == mtime:
+        return cached[1]
+    inodes = set()
+    try:
+        with os.scandir(cwd_key) as entries:
+            for entry in entries:
+                try:
+                    if entry.is_file(follow_symlinks=False):
+                        stat = entry.stat(
+                            follow_symlinks=False)
+                        inodes.add((stat.st_dev, stat.st_ino))
+                except OSError:
+                    continue
+    except OSError:
+        return frozenset()
+    result = frozenset(inodes)
+    if len(_CWD_INODE_CACHE) > 64:
+        _CWD_INODE_CACHE.clear()
+    _CWD_INODE_CACHE[cwd_key] = (mtime, result)
+    return result
 
 
 def resolve_executable(name, env=None) -> Optional[str]:

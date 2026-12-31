@@ -291,6 +291,10 @@ _PRONOUN_TARGETS = frozenset((
     # javalcha demonstrative wala forms opened as apps.
     "dusrya wala", "varcha wala", "khalcha wala",
     "samorcha wala", "bajucha wala", "javalcha wala",
+    # prod15-b: dusre-wale/saamne/bagal/paas-wala and
+    # varche/khalche-wale demonstratives opened as apps.
+    "dusre wale", "saamne wala", "bagal wala",
+    "paas wala", "varche wale", "khalche wale",
     "हा", "हे", "ती", "तो", "ते", "यह", "वह"))
 # Instruction words that must never be typed/searched as
 # content: a correction ("no wait"), a trailing "instead",
@@ -429,7 +433,20 @@ _POLLUTED_TEXT_RE = re.compile(
     r"ek\s+pal|thamb\s+zara|parat\s+suru(?:\s+kar)?|"
     r"punha\s+suru|sodun\s+tak|visarun\s+tak|"
     r"एक\s+पल|ज़रा\s+रुको|थोड़ा\s+रुको|रुक\s+जाओ|"
-    r"पुन्हा\s+सुरू|सोडून\s+टाक|विसरून\s+टाक)\s+"
+    r"पुन्हा\s+सुरू|सोडून\s+टाक|विसरून\s+टाक|"
+    # prod15-b: pause-a-moment/cross-that-out/undo-that-
+    # thought/fresh-start/from-the-top, zara-thahro/
+    # rukna-zara/chhodo-use/dobara-shuru, visra-te/
+    # navin-suru/parat-ghe and Devanagari kin typed the
+    # superseded reading beside the marker.
+    r"pause\s+a\s+moment|cross\s+that\s+out|"
+    r"undo\s+that\s+thought|fresh\s+start|"
+    r"from\s+the\s+top|zara\s+thahro|rukna\s+zara|"
+    r"chhodo\s+use|dobara\s+shuru(?:\s+karo)?|"
+    r"visra\s+te|navin\s+suru|parat\s+ghe|"
+    r"एक\s+मिनट|ज़रा\s+ठहरो|भूल\s+जाओ|"
+    r"फिर\s+से\s+शुरू|दोबारा\s+शुरू|थांबा\s+जरा|"
+    r"विसरा\s+ते|नव्याने\s+सुरू)\s+"
     r"(?:type|open|click|search|write|kholo|ughad)\b|"
     # Alternative imperatives (prod9-b): "open chrome or
     # search cats" decomposed into both branches and acted
@@ -803,7 +820,13 @@ _IDENTITY_CONTENT_RE = re.compile(
     # lokanchi/dusryanchi referent content typed literally.
     r"logon\s+(?:ka|ki|ke)|dusron\s+(?:ka|ki|ke)|"
     r"pratyekachi|pratyekacha|lokanchi|lokancha|"
-    r"dusryanchi|dusryancha|the)"
+    r"dusryanchi|dusryancha|"
+    # prod15-b: everyone/har-kisi/kisi-aur/dusryacha/
+    # itarancha referent content typed literally.
+    r"everyone'?s|har\s+kisi\s+(?:ka|ki|ke)|"
+    r"kisi\s+aur\s+(?:ka|ki|ke)|dusryacha|dusryachi|"
+    r"itarancha|itaranchi|इतरांचा|इतरांची|"
+    r"हर\s+किसी\s+(?:का|की|के)|the)"
     r"\s+(?:name|naam|nav|address|"
     r"pata|patta|पत्ता|email|phone(?:\s+number)?|number|password|"
     r"जवाब|संदेश|मैसेज|ईमेल|नंबर|पता|नाम|नाव|उत्तर|"
@@ -828,6 +851,13 @@ _IDENTITY_CONTENT_RE = re.compile(
     # prod14-b: date-of-birth/bank-account referents
     # typed literally; longer dictation stays.
     r"date\s+of\s+birth|bank\s+account|"
+    # prod15-b: voter-id/driving-licence/home-and-email-
+    # address/medical-history and Devanagari pan/aadhaar
+    # referents typed literally; longer dictation stays.
+    r"voter\s+id|driving\s+licen[cs]e|"
+    r"home\s+address|email\s+address|"
+    r"medical\s+history|पैन(?:\s+नंबर)?|"
+    r"आधार(?:\s+नंबर)?|"
     r"account(?:\s+number)?|details)$", re.IGNORECASE)
 # "write hello in notepad" / "notepad mein hello likho":
 # the locative names the surface. A plan that only types
@@ -1357,7 +1387,11 @@ def _polluted_step_reason(goal: str, steps,
                 r"logon\s+(?:ka|ki|ke)|"
                 r"dusron\s+(?:ka|ki|ke)|pratyekachi|"
                 r"pratyekacha|lokanchi|lokancha|"
-                r"dusryanchi|dusryancha)\s+"
+                r"dusryanchi|dusryancha|"
+                # prod15-b possessive-generic ring.
+                r"pratyekachya|lokanchya|dusryanchya|"
+                r"dusre\s+(?:ka|ki|ke)|dusryachi|"
+                r"itaranchi|dusrya\s+(?:cha|chi|che))\s+"
                 + re.escape(target) + r"\b",
                 goal_text):
             # Possessive generic surface (prod8-b): "open
@@ -1408,7 +1442,11 @@ def _polluted_step_reason(goal: str, steps,
                     r"logon\s+(?:ka|ki|ke)|"
                     r"dusron\s+(?:ka|ki|ke)|pratyekachi|"
                     r"pratyekacha|lokanchi|lokancha|"
-                    r"dusryanchi|dusryancha)\s+"
+                    r"dusryanchi|dusryancha|"
+                    # prod15-b possessive-generic ring.
+                    r"pratyekachya|lokanchya|dusryanchya|"
+                    r"dusre\s+(?:ka|ki|ke)|dusryachi|"
+                    r"itaranchi|dusrya\s+(?:cha|chi|che))\s+"
                     r"(?:file|folder|document|page|app|"
                     r"application|website|photo|video|"
                     r"account)",
@@ -1455,7 +1493,11 @@ def _polluted_step_reason(goal: str, steps,
                     "logon", "dusron", "pratyekachi",
                     "pratyekacha", "lokanchi",
                     "lokancha", "dusryanchi",
-                    "dusryancha")
+                    "dusryancha",
+                    # prod15-b bare possessives.
+                    "pratyekachya", "lokanchya",
+                    "dusryanchya", "dusryachi",
+                    "itaranchi")
                 # Demonstrative wala/generic target
                 # (prod12-b): "open yehi wala file" /
                 # "open idhar wala" names no identity; a
@@ -1470,10 +1512,18 @@ def _polluted_step_reason(goal: str, steps,
                     # prod14-b demonstrative wala ring.
                     r"dusrya|varcha|varchi|khalcha|"
                     r"khalchi|samorcha|samorchi|"
-                    r"bajucha|bajuchi|javalcha|javalchi)\s+"
-                    r"(?:wala|wali|wale|ko|file|folder|"
-                    r"document|page|app|application|"
-                    r"website|photo|video|account)",
+                    r"bajucha|bajuchi|javalcha|javalchi|"
+                    # prod15-b demonstrative wala ring.
+                    r"dusre|saamne|bagal|paas|varche|"
+                    r"khalche|varchya|khalchya)\s+"
+                    # prod15-b: wala/wali before the generic
+                    # noun ("saamne wali file") is the same
+                    # demonstrative shape.
+                    r"(?:wala|wali|wale|ko|"
+                    r"(?:(?:wala|wali|wale)\s+)?"
+                    r"(?:file|folder|document|page|app|"
+                    r"application|website|photo|video|"
+                    r"account))",
                     target)
                 # Alternative open target (prod9-b): "open
                 # chrome or/ya/kinva firefox" opened an app
@@ -1844,6 +1894,20 @@ def _polluted_step_reason(goal: str, steps,
     return ""
 
 
+def _foreground_lease_ctx():
+    """Warmup pacing lease, or a no-op context.
+
+    Pacing only: a warmup import failure must never fail
+    planning (the single pinned blind handler here)."""
+    try:
+        from friday.warmup import foreground_lease
+        return foreground_lease()
+    except Exception:  # noqa: BLE001 - pacing only
+        pass
+    from contextlib import nullcontext
+    return nullcontext()
+
+
 class GoalPlanner:
     def __init__(self, *, fastpath: Optional[FastPathRouter] = None,
                  routines: Optional[RoutineStore] = None,
@@ -1864,13 +1928,19 @@ class GoalPlanner:
                    observation_summary: str = "",
                    memory_context: str = "") -> Plan:
         # A real goal preempts background warmup compiles
-        # for its cold-compile burst (prod14-c); warmup's
-        # own shapes are marked and never self-note.
-        try:
-            from friday.warmup import note_foreground_activity
-            note_foreground_activity()
-        except Exception:  # noqa: BLE001 - pacing only
-            pass
+        # for its whole cold-compile burst (prod15-c: one
+        # note at entry let warmup resume after the quiet
+        # window mid-compile; the bounded heartbeat lease
+        # renews while planning runs, warmup's own shapes
+        # never lease). Pacing only: never fail planning.
+        with _foreground_lease_ctx():
+            return await self._plan_impl(
+                goal, observation_summary=observation_summary,
+                memory_context=memory_context)
+
+    async def _plan_impl(self, goal: str, *,
+                         observation_summary: str = "",
+                         memory_context: str = "") -> Plan:
         from friday.planner._constraints import bounded_goal
         goal = bounded_goal(goal, 4000)
         observation_summary = bounded_goal(observation_summary, 4000)
@@ -2149,6 +2219,15 @@ class GoalPlanner:
     async def _replan(self, goal: str, observation, *,
                       toggle: str = "",
                       original_steps=None) -> List[RoutineStep]:
+        with _foreground_lease_ctx():
+            return await self._replan_impl(
+                goal, observation, toggle=toggle,
+                original_steps=original_steps)
+
+    async def _replan_impl(self, goal: str, observation, *,
+                           toggle: str = "",
+                           original_steps=None
+                           ) -> List[RoutineStep]:
         """Corrected tail for a step that failed verification.
 
         Model-only by design: plan()'s deterministic layers
@@ -2988,7 +3067,11 @@ class GoalPlanner:
             "Goals may be English, Hinglish, Hindi or Marathi: "
             "grammar words (par/pe/mein/var, karo/kholo/ughad/"
             "bhejo, aur/ani/phir/mag, mat/nako) are instructions, "
-            "never search-query or typed content. Plan every "
+            "never search-query or typed content. Purpose and "
+            "count words (summary/saraansh, teen/three ways, "
+            "naye/mhanun purpose clauses) are likewise never "
+            "search-query content: the query is the topic "
+            "words only. Plan every "
             "positive clause of a compound goal, a correction "
             "('no wait', 'instead', 'nahi ... kholo') replaces "
             "the corrected clause, and a prohibition clause is "
@@ -3273,6 +3356,50 @@ class GoalPlanner:
                     if getattr(s, "action", "") == "type":
                         s.text = " ".join(list(dict.fromkeys(
                             _goal_dev_words))[:8])
+        # Purpose/count filler at query edges (live
+        # prod15-c Marathi: query "kairi pikatana kharab
+        # upay summary" and Devanagari "तीन तरीके आंबे
+        # पिकताना खराब होऊ नये" -- topic present but the
+        # save-purpose/count/negation words rode into the
+        # search). Edge tokens only, at least two topic
+        # tokens must remain, and a trailing summary word
+        # strips only when the goal itself uses it beside
+        # the save/file instruction (a summary-writing
+        # topic keeps its word).
+        if steps:
+            _edge_lead = {
+                "teen", "three", "तीन", "तरीके", "उपाय"}
+            _edge_tail = {
+                "naye", "नये", "नयेत", "म्हणून",
+                "mhanun"}
+            _summary_words = {"summary", "saraansh",
+                              "सारांश"}
+            _summary_purpose = bool(re.search(
+                r"(?:summary|saraansh|सारांश)[^.]{0,40}"
+                r"(?:\.[a-z]{2,4}\b|save|jatan|जतन|सहेज)"
+                r"|(?:save|jatan|जतन|सहेज)[^.]{0,40}"
+                r"(?:summary|saraansh|सारांश)",
+                goal_text))
+            for s in steps:
+                if getattr(s, "action", "") != "type":
+                    continue
+                _tokens = str(
+                    getattr(s, "text", "") or "").split()
+                if len(_tokens) < 4:
+                    continue
+                _orig = list(_tokens)
+                while len(_tokens) > 3 and _tokens[0].lower(
+                        ).strip(".,") in _edge_lead:
+                    _tokens.pop(0)
+                while len(_tokens) > 2 and (
+                        _tokens[-1].lower().strip(".,")
+                        in _edge_tail or (
+                            _summary_purpose
+                            and _tokens[-1].lower().strip(".,")
+                            in _summary_words)):
+                    _tokens.pop()
+                if _tokens != _orig and len(_tokens) >= 2:
+                    s.text = " ".join(_tokens)
         quoted = {
             a or b for a, b in re.findall(
                 r'"([^"\n]{1,500})"|\'([^\'\n]{1,500})\'',

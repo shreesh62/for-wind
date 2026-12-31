@@ -596,6 +596,7 @@ class TaskLedger:
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.Lock()
+        self._lock_pid = os.getpid()
         self.last_anchor_error = ""
         # Signature-validated chain-hash cache (prod14-a):
         # record() re-scanned every entry on every append
@@ -605,6 +606,21 @@ class TaskLedger:
         # scanned (peer appends/replacements move it and
         # force a rescan), and own appends extend it.
         self._chain_cache = None
+
+    def _ensure_own_lock(self) -> None:
+        """Forget a fork-inherited lock (prod15-a): a
+        child forked while another thread held the
+        ledger lock inherited it locked by a thread
+        that does not exist in the child, and record()
+        hung forever instead of arbitrating through
+        the interprocess lock like a second instance.
+        The chain cache is dropped with it; signature
+        validation would catch staleness, but the
+        parent may append after the fork."""
+        if getattr(self, "_lock_pid", None) != os.getpid():
+            self._lock = threading.Lock()
+            self._lock_pid = os.getpid()
+            self._chain_cache = None
 
     def _recover_torn_tail(self) -> str:
         """Recover a crash-torn final line; return append prefix.
@@ -655,6 +671,7 @@ class TaskLedger:
 
     def record(self, task_id: str, status: str,
                detail: str = "") -> dict:
+        self._ensure_own_lock()
         if self.path.is_symlink() or (
                 self.path.exists() and self.path.is_file()
                 and self.path.stat().st_nlink > 1):
@@ -826,6 +843,7 @@ class TaskLedger:
             if sig is not None else None
 
     def entries(self, limit: int = 50) -> List[dict]:
+        self._ensure_own_lock()
         if not self.path.is_file():
             return []
         from friday.atomic_io import interprocess_lock
@@ -858,6 +876,7 @@ class TaskLedger:
         return entries
 
     def verify(self) -> bool:
+        self._ensure_own_lock()
         if self.path.is_file() and not self.path.is_symlink():
             from friday.atomic_io import interprocess_lock
             with interprocess_lock(self.path):

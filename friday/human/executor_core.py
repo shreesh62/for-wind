@@ -1108,6 +1108,10 @@ _UNEXPECTED_PHRASES = (
         "सेवा थांबवली", "सिस्टम ऑफलाइन",
         "maintenance aaj ratri",
         "seva thambavli",
+        # prod15-b: try-again-later/server-band wall
+        # shapes typed behind.
+        "try again later", "सर्व्हर बंद",
+        "server band",
         "site is down", "temporarily unavailable",
         "payment failed", "transaction failed",
         "payment declined", "card declined",
@@ -1470,6 +1474,9 @@ def unexpected_screen(text, *, title="", goal="",
             "freeze", "redeem", "deploy",
             # prod14-b: activate/invest/rollback/
             # register question modals typed behind.
+            # prod15-b lex16 heads are object-qualified
+            # below; their bare heads (merge cells, drop
+            # files) are benign navigation.
             "activate", "invest", "rollback",
             "register"}
         _interrogative = {
@@ -1505,7 +1512,11 @@ def unexpected_screen(text, *, title="", goal="",
                     # prod14-b: "Add beneficiary/guest/
                     # stop?" typed behind.
                     "beneficiary", "payee", "nominee",
-                    "guest", "stop"}:
+                    "guest", "stop",
+                    # prod15-b: "Add webhook/SSH/recovery/
+                    # joint holder?" typed behind.
+                    "webhook", "ssh", "recovery",
+                    "joint"}:
                 return "confirmation_dialog"
             if "continue" in _words and set(_words) & {
                     "payment", "checkout", "subscription",
@@ -1521,7 +1532,11 @@ def unexpected_screen(text, *, title="", goal="",
             # are benign navigation/settings; their money/
             # security object is the modal.
             if "apply" in _words and set(_words) & {
-                    "coupon", "promo", "offer"}:
+                    "coupon", "promo", "offer",
+                    # prod15-b: "Apply for passport/
+                    # licence/visa?" typed behind.
+                    "passport", "licence", "license",
+                    "visa"}:
                 return "confirmation_dialog"
             if "disable" in _words and set(_words) & {
                     "2fa", "two-factor", "autopay"}:
@@ -1534,6 +1549,31 @@ def unexpected_screen(text, *, title="", goal="",
                 return "confirmation_dialog"
             if "lock" in _words and "price" in _words:
                 return "confirmation_dialog"
+            # Lex16 object-qualified modals (prod15-b):
+            # create/file/schedule/turn-off alone are
+            # benign; their mandate/token/tax/return/
+            # two-factor object is the modal.
+            if "create" in _words and set(_words) & {
+                    "mandate", "token", "fd"}:
+                return "confirmation_dialog"
+            if "file" in _words and set(_words) & {
+                    "tax", "dispute", "rti"}:
+                return "confirmation_dialog"
+            if "schedule" in _words and set(_words) & {
+                    "return", "vaccination", "ride",
+                    "pickup"}:
+                return "confirmation_dialog"
+            if "turn" in _words and "off" in _words \
+                    and set(_words) & {
+                        "two-factor", "comments"}:
+                return "confirmation_dialog"
+            if set(_words) & {
+                    "raise", "exit", "pledge", "rotate",
+                    "merge", "drop"} and set(_words) & {
+                        "dispute", "grievance", "position",
+                        "shares", "secret", "branch",
+                        "course"}:
+                return "confirmation_dialog"
         # Amount-bearing commit label beside a dismiss
         # (prod10-b): a "Welcome back" banner carrying
         # "Pay ₹500"/"Dismiss" is a payment prompt, not a
@@ -1542,7 +1582,8 @@ def unexpected_screen(text, *, title="", goal="",
         # furniture) and the benign Open/Dismiss toast stay.
         if (_re_core.search(
                 r"\b(?:pay|subscribe|buy|checkout|renew|"
-                r"recharge|tip|donate|confirm payment)\b"
+                r"recharge|tip|donate|pledge|contribute|"
+                r"offer|confirm payment)\b"
                 r"[^?\n]{0,24}[\u20b9$\u20ac\u00a3]\s*\d", hay)
                 or _re_core.search(
                     r"\b(?:delete|close) account\b|"
@@ -1569,6 +1610,17 @@ def unexpected_screen(text, *, title="", goal="",
                     r"\bshare document\b|"
                     r"\binvest now\b|\bcheck in\b|"
                     r"\bcomplete booking\b|"
+                    # prod15-b: freeze/dispute/token/
+                    # production/merge/records/tax/course
+                    # prompts beside a dismiss.
+                    r"\bfreeze account\b|"
+                    r"\braise dispute\b|"
+                    r"\bcreate token\b|"
+                    r"\bdeploy to production\b|"
+                    r"\bmerge branch\b|"
+                    r"\bshare medical records\b|"
+                    r"\bfile tax return\b|"
+                    r"\bdrop course\b|"
                     r"\badd money\b", hay)) \
                 and _re_core.search(
                     r"\b(?:dismiss|not now|no thanks)\b",
@@ -1653,6 +1705,17 @@ def unexpected_screen(text, *, title="", goal="",
             "share location with partners",
             "वैयक्तिकृत जाहिराती", "डेटा शेअरिंग",
             "personalised jahirati",
+            # prod15-b: third-party/personalised-offer/
+            # activity/usage/marketing consent walls
+            # typed behind.
+            "share data with third parties",
+            "personalised offers", "personalized offers",
+            "track my activity", "share usage data",
+            "marketing notifications",
+            "जाहिरातींसाठी डेटा", "डेटा साझा",
+            "स्थान ट्रैकिंग",
+            "data share karo partners",
+            "jahirati sathi data",
             "cookies vaparto", "cookies vaprat")) \
             and any(w in hay for w in (
                 "accept", "reject", "decline", "allow",

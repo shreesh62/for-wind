@@ -332,8 +332,15 @@ class SingleInstanceLock:
         # context exit cannot release a successor hold
         # acquired manually in between -- and re-entering
         # after that release acquires afresh instead of
-        # counting as a nested hold on nothing.
-        self._ctx_stack: list = []
+        # counting as a nested hold on nothing. Entries
+        # carry the entering thread (prod15-a): contexts
+        # on one lock object from two threads exit in
+        # whatever order the threads finish, and a bare
+        # LIFO pop let the owner's exit consume the other
+        # thread's unowned entry -- the hold leaked past
+        # the owner context and the other thread's exit
+        # then released a successor manual hold.
+        self._ctx_stack: list = []  # [(thread_ident, owned)]
 
     def _forget_inherited(self) -> bool:
         """True when this object was acquired by another
@@ -904,13 +911,20 @@ class SingleInstanceLock:
             # Parent's lock: clearing/unlocking here would
             # steal it. Not a clean release of ours either.
             return False
-        # A direct release ends every open context's
-        # ownership: a later context exit must not release
-        # a successor hold acquired in between (prod14-a:
-        # erasing the depth made that exit read as a bare
-        # legacy exit and release the successor).
-        self._ctx_stack = [False] * len(self._ctx_stack)
         with self._mutex:
+            # A direct release ends every open context's
+            # ownership: a later context exit must not
+            # release a successor hold acquired in
+            # between (prod14-a: erasing the depth made
+            # that exit read as a bare legacy exit and
+            # release the successor). Inside the mutex
+            # (prod15-a): converting the stack before
+            # taking it raced a concurrent __enter__
+            # appending an owned entry the release then
+            # left standing over a hold it had ended.
+            self._ctx_stack = [
+                (ident, False)
+                for ident, _owned in self._ctx_stack]
             if self._fh is None and self._guard_fh is None:
                 # Not held because the lock was LOST is not a
                 # clean release.
@@ -1024,22 +1038,42 @@ class SingleInstanceLock:
 
     def __enter__(self):
         self._forget_inherited()
-        if self.held:
-            # Nested context, or a context over a manual
-            # hold: this context did not acquire, so its
-            # exit must not release.
-            self._ctx_stack.append(False)
+        # Serialised with release/__exit__ (prod15-a):
+        # checking held and appending ownership outside
+        # the mutex let a concurrent release land between
+        # them, leaving this context believing it was
+        # protected by a hold that had already ended.
+        with self._mutex:
+            ident = threading.get_ident()
+            if self.held:
+                # Nested context, or a context over a
+                # manual hold: this context did not
+                # acquire, so its exit must not release.
+                self._ctx_stack.append((ident, False))
+                return self
+            self.acquire()
+            self._ctx_stack.append((ident, True))
             return self
-        self.acquire()
-        self._ctx_stack.append(True)
-        return self
 
     def __exit__(self, *exc):
-        if self._ctx_stack:
-            owned = self._ctx_stack.pop()
-            if owned:
-                self.release()
-            return False
+        self._forget_inherited()
+        with self._mutex:
+            ident = threading.get_ident()
+            # This thread's most recent context, wherever
+            # it sits in the stack: contexts from other
+            # threads are theirs to exit, in their order.
+            for index in range(
+                    len(self._ctx_stack) - 1, -1, -1):
+                if self._ctx_stack[index][0] == ident:
+                    _ident, owned = self._ctx_stack.pop(index)
+                    if owned:
+                        self.release()
+                    return False
+            if self._ctx_stack:
+                # Other threads' contexts are open; this
+                # thread never entered, so its exit
+                # releases nothing.
+                return False
         # Bare exit without a context (legacy manual
         # pairing): release as before.
         self.release()

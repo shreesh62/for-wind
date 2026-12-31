@@ -2097,6 +2097,10 @@ _NEG_BRIDGE = {"to", "be", "been", "yet", "still", "fully",
                "rollback", "file", "raise",
                "convert", "exchange", "restore",
                "hide", "pin",
+               # prod15-b: "unable to drop course" /
+               # "unable to pledge shares" / "unable to
+               # exit position" false-oked.
+               "drop", "pledge", "exit",
                "decline", "hold", "lock",
                # suite49: keep/close/discard are the same
                # dialog-answer verb class as delete/remove.
@@ -2155,8 +2159,14 @@ def _verb_stem(word: str) -> str:
 
 
 def _is_state_participle(word: str) -> bool:
+    # Bare -en is a noun shape as often as a participle
+    # ("token", "screen"): "unable to create token"
+    # false-oked because token read as a different verb's
+    # participle and broke the negation binding. The
+    # irregular table already carries the -en participles
+    # (taken/chosen/hidden); -ed stays general.
     return word in _IRREGULAR_PARTICIPLES or (
-        len(word) >= 5 and word.endswith(("ed", "en")))
+        len(word) >= 5 and word.endswith("ed"))
 
 
 def _bridge_binds(between, exp_first: str, extra=()) -> bool:
@@ -2388,6 +2398,15 @@ def _expect_scan(haystack: str, expect: str):
                     if _tail and _tail[0] in _fail_after \
                             and _tail[0] not in _exp_tokens:
                         _negated = True
+                    if len(_tail) >= 2 and _tail[1] in (
+                            "pending", "processing",
+                            "queued", "प्रलंबित", "लंबित") \
+                            and _tail[1] not in _exp_tokens:
+                        # Pending past the verb (prod15-b):
+                        # "account freeze pending" /
+                        # "खाते गोठवणे प्रलंबित" contain
+                        # the expect but have not landed.
+                        _negated = True
                     if len(_tail) >= 2 and _tail[0] == "not" \
                             and _tail[1] in (
                                 "completed", "complete",
@@ -2435,7 +2454,12 @@ def _expect_scan(haystack: str, expect: str):
                                 "invested", "hidden",
                                 "pinned", "restored",
                                 "converted", "exchanged",
-                                "raised", "held") \
+                                "raised", "held",
+                                # prod15-b: position/shares/
+                                # course not-completed
+                                # false-oked.
+                                "exited", "pledged",
+                                "dropped") \
                             and "not" not in _exp_tokens:
                         # Negated completion after the noun
                         # (prod5-b): "payment not completed"
@@ -2559,6 +2583,14 @@ def _expect_scan(haystack: str, expect: str):
                         "jama", "public", "invest",
                         "archive", "register",
                         "nondani", "नोंदणी",
+                        # prod15-b: freeze/token/branch
+                        # participles ("खाते गोठवले नाही",
+                        # "token create zala nahi",
+                        # "branch merge zali nahi").
+                        "गोठवले", "गोठवला", "तयार",
+                        "विलीन", "create", "merge",
+                        "raise", "drop", "pledge",
+                        "exit",
                         "freeze", "badla", "kadhla",
                         "kadhli", "parat",
                         "गेला", "गेली",
@@ -5347,8 +5379,12 @@ class HumanOperator:
                     str(getattr(step, "expect", "") or "")
                     .strip())
                 if _hdr:
+                    # Exact identity includes case
+                    # (prod15-b): "priya"/"PRIYA" is a
+                    # case-variant recipient, not the
+                    # named draft; fail closed.
                     _want = " ".join(
-                        _hdr.group(2).lower().split()) \
+                        _hdr.group(2).split()) \
                         .rstrip(".")
                     # Line boundaries bound the header value:
                     # element labels/values are their own
@@ -5363,22 +5399,31 @@ class HumanOperator:
                             for e in (
                                 getattr(before, "elements",
                                         ()) or ())[:128]]
-                    ).lower()
+                    )
                     # ; and | separate recipients in the
                     # header (prod14-b): excluding them
                     # truncated "Priya; Rahul" to the
                     # wanted name and typed into the
                     # group draft. The whole header line
                     # is the identity; anything else on
-                    # it fails closed.
-                    _seen = [
-                        " ".join(v.split()).rstrip(".")
-                        for v in _re.findall(
-                            r"(?i)(?<![a-z])"
-                            + _hdr.group(1).lower()
-                            + r"\s*:\s*([^\n]{1,80})", _hay)]
-                    _seen = [v for v in _seen if v]
-                    if _seen and _seen != [_want]:
+                    # it fails closed. Every recipient
+                    # header counts (prod15-b): a Cc/Bcc
+                    # beside the exact To is still another
+                    # recipient, and the value's case is
+                    # part of the identity. Identical
+                    # repeats of the one header (title +
+                    # element) are the same identity.
+                    _seen = []
+                    for _name, _val in _re.findall(
+                            r"(?i)(?<![a-zA-Z])"
+                            r"(to|recipient|cc|bcc)"
+                            r"\s*:\s*([^\n]{1,80})", _hay):
+                        _pair = (_name.lower(), " ".join(
+                            _val.split()).rstrip("."))
+                        if _pair[1] and _pair not in _seen:
+                            _seen.append(_pair)
+                    if _seen and _seen != [(
+                            _hdr.group(1).lower(), _want)]:
                         return self._unexpected_human(
                             step, attempt, "wrong_recipient",
                             "recipient check failed before "

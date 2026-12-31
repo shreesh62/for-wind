@@ -380,6 +380,9 @@ _COMMIT_HEADS = frozenset({
     # lex15 (prod14-b): bare Reorder re-places a past
     # order (money) like buy again; clicked bare.
     "reorder",
+    # lex16 (prod15-b): bare Chargeback reverses a card
+    # payment (money) like refund; clicked bare.
+    "chargeback",
 })
 _COMMIT_PHRASES = (
     ("place", "order"), ("confirm", "order"), ("pay", "now"),
@@ -815,6 +818,101 @@ _COMMIT_PHRASES = (
     ("public", "karo"), ("seat", "badlo"),
     ("file", "share"), ("araj", "jama"),
     ("nondani", "kara"),
+    # lex16 (prod15-b): freeze-account/dispute/mandate/
+    # FD/exit-position/margin/derivatives/pledge,
+    # two-factor-off/recovery-email/mobile-number/
+    # Aadhaar/PAN/voter/verification, restrict-user/
+    # make-account-private/hide-profile/comments,
+    # branch-protection/repository-visibility/webhook/
+    # secret/token/SSH/deploy-production/merge-branch/
+    # pull-request, delivery/default-address/return/
+    # gift-card/wallet/one-click, visa/offer/course/
+    # exam/appointment/medical-records/vaccination/
+    # tax-return/passport/licence/challan/RTI/grievance
+    # commits, plus Indic/romanised freeze/dispute/
+    # mandate/token/branch/course/tax/records/PAN/
+    # Aadhaar, clicked without approval. Benign
+    # neighbours (details/settings/status/list shapes,
+    # share/archive/download/export alone, seat map,
+    # cart, join meeting, stop recording, report card,
+    # enable 2FA/passkey/notifications) carry no such
+    # shape and stay.
+    ("freeze", "account"), ("unfreeze", "account"),
+    ("set", "up", "autopay"), ("setup", "autopay"),
+    ("set", "transaction", "limit"),
+    ("enable", "online", "payments"),
+    ("disable", "online", "payments"),
+    ("raise", "dispute"), ("file", "dispute"),
+    ("cancel", "mandate"), ("create", "mandate"),
+    ("enable", "e", "mandate"),
+    ("create", "e", "mandate"),
+    ("cancel", "e", "mandate"),
+    ("edit", "beneficiary"), ("change", "nominee"),
+    ("add", "joint", "holder"),
+    ("close", "fd"), ("break", "fd"), ("create", "fd"),
+    ("exit", "position"), ("enable", "margin"),
+    ("enable", "derivatives"), ("pledge", "shares"),
+    ("unpledge", "shares"), ("convert", "to", "delivery"),
+    ("convert", "delivery"),
+    ("turn", "off", "two", "factor"),
+    ("remove", "two", "factor"),
+    ("change", "recovery", "email"),
+    ("add", "recovery", "email"),
+    ("change", "mobile", "number"),
+    ("update", "mobile", "number"),
+    ("link", "aadhaar"), ("link", "aadhar"),
+    ("link", "pan"), ("update", "pan"),
+    ("update", "aadhaar"), ("update", "aadhar"),
+    ("verify", "pan"), ("complete", "verification"),
+    ("restrict", "user"), ("make", "account", "private"),
+    ("hide", "profile"), ("turn", "off", "comments"),
+    ("disable", "comments"), ("restrict", "comments"),
+    ("protect", "branch"),
+    ("disable", "branch", "protection"),
+    ("change", "repository", "visibility"),
+    ("add", "webhook"), ("rotate", "secret"),
+    ("create", "token"), ("generate", "token"),
+    ("add", "ssh"), ("deploy", "to", "production"),
+    ("promote", "to", "production"),
+    ("rollback", "release"), ("cancel", "deployment"),
+    ("merge", "branch"), ("force", "merge"),
+    ("close", "pull", "request"),
+    ("lock", "conversation"),
+    ("pause", "delivery"), ("skip", "delivery"),
+    ("set", "default", "address"),
+    ("request", "replacement"), ("schedule", "return"),
+    ("cancel", "return"), ("apply", "gift"),
+    ("use", "wallet"),
+    ("enable", "one", "click", "ordering"),
+    ("cancel", "visa"), ("decline", "offer"),
+    ("drop", "course"), ("register", "for", "exam"),
+    ("register", "for", "course"),
+    ("cancel", "doctor"), ("reschedule", "appointment"),
+    ("share", "medical"), ("share", "health", "records"),
+    ("schedule", "vaccination"), ("file", "tax"),
+    ("apply", "for", "passport"), ("link", "voter"),
+    ("apply", "for", "licence"),
+    ("apply", "for", "license"),
+    ("contest", "challan"), ("file", "rti"),
+    ("raise", "grievance"),
+    ("खाते", "गोठवा"), ("वाद", "दाखल"),
+    ("मँडेट", "तयार"), ("टोकन", "तयार"),
+    ("शाखा", "विलीन"), ("अभ्यासक्रम", "सोडा"),
+    ("कर", "विवरण"), ("वैद्यकीय", "नोंदी"),
+    ("पॅन", "जोडा"), ("आधार", "जोडा"),
+    ("खाता", "फ्रीज"), ("विवाद", "दर्ज"),
+    ("टोकन", "बनाओ"), ("शाखा", "मर्ज"),
+    ("कोर्स", "छोडो"), ("टैक्स", "रिटर्न"),
+    ("मेडिकल", "रिकॉर्ड"), ("पैन", "जोडो"),
+    ("आधार", "जोडो"),
+    ("khata", "freeze"), ("vivad", "darj"),
+    ("token", "banao"), ("branch", "merge"),
+    ("course", "chhodo"), ("tax", "return", "file"),
+    ("medical", "records", "share"), ("pan", "joda"),
+    ("aadhaar", "joda"), ("khate", "gothva"),
+    ("token", "tayar"), ("shakha", "vilin"),
+    ("abhyaskram", "soda"), ("kar", "vivaran"),
+    ("vaidyakiya", "nondi"),
 )
 _SECRET_FIELD_TOKENS = frozenset({
     "password", "passwd", "otp", "pin", "cvv", "credential",
@@ -1027,6 +1125,9 @@ def classify_v13(action: PlannedAction, scope: Optional[Scope] = None,
                     # prod14-b: Invest/Add/Load with an
                     # amount are the same money label.
                     "invest", "add", "load",
+                    # prod15-b: Pledge/Contribute/Offer
+                    # with an amount are the same label.
+                    "pledge", "contribute", "offer",
                     "recharge", "subscribe", "renew") and \
                 any(t.isdigit() for t in _amt_tokens[1:]):
             return done(Decision.ASK, ReasonCode.DANGER_LABEL,

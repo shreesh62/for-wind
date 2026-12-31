@@ -11485,9 +11485,14 @@ def _quoted_then(low, inner, after):
     quotes = [m.start() for m in re.finditer(r"[\"']", low)]
     if len(quotes) < 2:
         return False
+    # Bail before scanning for ``after`` when the quoted
+    # inner shape never occurs (same exact short-circuit
+    # as _span_chain: the verdict is already False).
     inner_occ = _occurrences(inner, low)
+    if not inner_occ[0]:
+        return False
     after_occ = _occurrences(after, low)
-    if not inner_occ[0] or not after_occ[0]:
+    if not after_occ[0]:
         return False
     dots = [m.start() for m in re.finditer(r"\.", low)]
     for open_q, close_q in zip(quotes, quotes[1:]):
@@ -11528,16 +11533,21 @@ _COMPOUND_A_RE = re.compile(
 # The two compound-laundering lanes differ: the terminal
 # lane's second-clause list has no push/commit (a git push
 # after "and" is the terminal lane's own business there).
+# The amount run is possessive: a currency word cannot
+# start inside a digit/comma run, so backtracking into
+# the run could never turn a failure into a match (nor
+# change a match span) -- it only rescanned a long
+# digit/comma paste quadratically looking for one.
 _COMPOUND_B_TERMINAL_RE = re.compile(
     r"(?:\b(?:message|send|bhejo|bhej|delete|email|"
     r"forward|upload|post|pay|call|hatao|mitao|"
     r"transfer|tests?)\b"
-    r"|\b\d[\d,]*\s*(?:rupees?|rupaye|rs\.?|inr)\b)")
+    r"|\b\d[\d,]*+\s*(?:rupees?|rupaye|rs\.?|inr)\b)")
 _COMPOUND_B_RE = re.compile(
     r"(?:\b(?:message|send|bhejo|bhej|delete|email|forward|"
     r"upload|post|pay|call|hatao|mitao|push|commit|"
     r"transfer|tests?)\b"
-    r"|\b\d[\d,]*\s*(?:rupees?|rupaye|rs\.?|inr)\b)")
+    r"|\b\d[\d,]*+\s*(?:rupees?|rupaye|rs\.?|inr)\b)")
 _POLITE_A_RE = re.compile(r"\b(?:kya tum|tum|aap)\b")
 _POLITE_B_RE = re.compile(
     r"\b(?:khol|check|bhej|send|open|band|chalu|dikha|"

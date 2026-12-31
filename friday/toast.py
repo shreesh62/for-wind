@@ -943,16 +943,24 @@ class ToastLane:
         # pause; checking only before them surfaced the
         # toast behind that refusal. Callers queue/requeue
         # on these statuses -- nothing was attempted yet.
-        if not self._enabled():
-            return self._finish(ToastResult(
-                "disabled",
-                "OS toast toggle off or unreadable; "
-                "notice kept in panel inbox"))
-        if not urgent:
-            reason = self._hold_reason()
-            if reason is not None:
+        # Two full passes (prod15-a): one pass still had a
+        # last-read window -- a toggle/pause landing
+        # during the final presence probe itself (after
+        # the toggle check, inside _hold_reason) surfaced
+        # behind the refusal. The second pass re-reads
+        # every governor, so a flip during any read of
+        # the first pass is the verdict of the second.
+        for _pass in range(2):
+            if not self._enabled():
                 return self._finish(ToastResult(
-                    "deferred", reason))
+                    "disabled",
+                    "OS toast toggle off or unreadable; "
+                    "notice kept in panel inbox"))
+            if not urgent:
+                reason = self._hold_reason()
+                if reason is not None:
+                    return self._finish(ToastResult(
+                        "deferred", reason))
         if self.backend is None and self.platform != "win32":
             return self._finish(ToastResult(
                 "unavailable",

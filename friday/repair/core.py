@@ -3774,6 +3774,7 @@ def _strict_json_loads(text: str):
 
 _AUDIT_LOCKS: Dict[str, threading.RLock] = {}
 _AUDIT_LOCKS_GUARD = threading.Lock()
+_AUDIT_LOCKS_PID = os.getpid()
 # In-process work-lock registry by resolved work root: the
 # lock FILE alone let a callback delete repair.lock mid-
 # repair and admit a second pipeline into the same tree.
@@ -3803,6 +3804,18 @@ def _audit_lock_for(path: Path) -> threading.RLock:
         key = str(Path(path).resolve())
     except (OSError, RuntimeError):
         key = str(Path(path).absolute())
+    global _AUDIT_LOCKS_GUARD, _AUDIT_LOCKS_PID
+    if _AUDIT_LOCKS_PID != os.getpid():
+        # Forked child (prod15-a): inherited registry
+        # locks may be held by threads that do not exist
+        # here, and the guard itself may be locked.
+        # Forget them without unlocking -- they are the
+        # parent's -- and arbitrate afresh; the
+        # interprocess lock still serialises against
+        # the parent.
+        _AUDIT_LOCKS.clear()
+        _AUDIT_LOCKS_GUARD = threading.Lock()
+        _AUDIT_LOCKS_PID = os.getpid()
     with _AUDIT_LOCKS_GUARD:
         lock = _AUDIT_LOCKS.get(key)
         if lock is None:
@@ -3831,6 +3844,18 @@ class AuditTrail:
         # anchor count. Only an unchanged signature is
         # trusted; peer appends force a rescan.
         self._chain_cache = None
+        self._lock_pid = os.getpid()
+
+    def _ensure_own_lock(self) -> None:
+        # Fork-inherited trail (prod15-a): the lock
+        # reference still names the parent's registry
+        # lock, possibly held by a thread that does not
+        # exist in the child. Re-resolve through the
+        # pid-aware registry and drop the chain cache.
+        if getattr(self, "_lock_pid", None) != os.getpid():
+            self._lock = _audit_lock_for(self.path)
+            self._lock_pid = os.getpid()
+            self._chain_cache = None
 
     def _last_hash(self) -> str:
         if not self.path.exists():
@@ -3944,6 +3969,7 @@ class AuditTrail:
             if sig is not None else None
 
     def record(self, event: str, **fields: Any) -> dict:
+        self._ensure_own_lock()
         if self.path.exists() and not self.path.is_file():
             raise ValueError(
                 "audit trail path is not a file; refusing "
@@ -4083,6 +4109,7 @@ class AuditTrail:
             return entry
 
     def entries(self, limit: int = 5000) -> List[dict]:
+        self._ensure_own_lock()
         with self._lock:
             if self.path.is_file() \
                     and not self.path.is_symlink():
@@ -4134,6 +4161,7 @@ class AuditTrail:
         return out
 
     def verify(self) -> bool:
+        self._ensure_own_lock()
         with self._lock:
             if self.path.is_file() \
                     and not self.path.is_symlink():

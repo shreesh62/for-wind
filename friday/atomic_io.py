@@ -124,22 +124,106 @@ def _windows_change_time_ns(path):
         return None  # digest fallback in the caller
 
 
+class _FileSignature(tuple):
+    """Signature tuple; equality is content identity.
+
+    Index 4 (POSIX ctime / NT ChangeTime) moves on
+    metadata-only events -- a relatime atime update from
+    an ordinary read, a chmod -- while content is
+    unchanged, so including it made unchanged files
+    compare different and every sig-gated store reload
+    spuriously (suite51). When both signatures carry a
+    content digest, the digest decides and index 4 is
+    ignored for equality/hash; it stays in the tuple so
+    quarantine ``since`` derivation keeps a plausible
+    timestamp. Without a digest (over the bound or
+    unreadable) the full tuple compares, change field
+    included, so a mtime-restored rewrite still moves
+    the signature there."""
+    __slots__ = ()
+
+    def __eq__(self, other):
+        if not isinstance(other, tuple) or len(other) != 6:
+            return NotImplemented
+        if self[5] is not None and other[5] is not None:
+            return (self[:4] == other[:4]
+                    and self[5] == other[5])
+        return tuple(self) == tuple(other)
+
+    def __hash__(self):
+        if self[5] is not None:
+            return hash((self[:4], self[5]))
+        return tuple.__hash__(self)
+
+
+def _bounded_digest(path, st):
+    """blake2b-16 of a regular file up to 8 MiB, or None.
+
+    O_NOATIME where available so our own read cannot move
+    atime/ctime and manufacture the change we are
+    measuring; EPERM (not owner) falls back to a plain
+    open. Identity is re-checked after opening so a file
+    swapped mid-read yields no digest rather than a
+    digest of a different file under this stat."""
+    import hashlib
+    import stat as _stat
+    if not _stat.S_ISREG(st.st_mode) or st.st_size > 8388608:
+        return None
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
+    fd = None
+    for extra in (getattr(os, "O_NOATIME", 0), 0):
+        try:
+            fd = os.open(path, flags | extra)
+            break
+        except PermissionError:
+            continue
+        except (OSError, ValueError):
+            return None
+    if fd is None:
+        return None
+    try:
+        fst = os.fstat(fd)
+        if (fst.st_dev, fst.st_ino, fst.st_size,
+                fst.st_mtime_ns) != (st.st_dev, st.st_ino,
+                                     st.st_size,
+                                     st.st_mtime_ns):
+            return None
+        h = hashlib.blake2b(digest_size=16)
+        remaining = st.st_size
+        while remaining > 0:
+            chunk = os.read(fd, min(262144, remaining))
+            if not chunk:
+                return None
+            h.update(chunk)
+            remaining -= len(chunk)
+        if os.read(fd, 1):
+            return None  # grew during read
+        return h.digest()
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+
+
 def file_signature(path):
     """Change signature for one state file, or None absent.
 
     (ino, mtime_ns, size) alone missed a same-size in-place
     rewrite with the mtime restored (backup restore /
-    utime): every sig-gated store (routines, memory, toast,
-    quota, vault, credentials, cleanup ledger, unknown-ui)
-    kept its stale snapshot and the next whole-file save
-    erased the rewrite / resurrected what it removed
-    (prod10-a). ctime moves on any write or utime on POSIX;
-    on Windows st_ctime is creation time and does not move
-    for an in-place rewrite, so the NT ChangeTime stands
-    in for it, plus a bounded content digest: ChangeTime
-    ticks at coarse system-clock granularity, so a rewrite
-    inside one tick still compared equal (run57 routines).
-    dev separates
+    utime): every sig-gated store kept its stale snapshot
+    and the next whole-file save erased the rewrite
+    (prod10-a). A bounded content digest (<=8 MiB, every
+    platform) sees that rewrite directly: on Windows the
+    NT ChangeTime ticks at coarse granularity so a
+    rewrite inside one tick compared equal (run57), and
+    on POSIX ctime also moves for metadata-only events
+    (relatime reads) so it cannot be the equality field
+    either (suite51). Index 4 keeps ctime / NT ChangeTime
+    for quarantine timing; equality ignores it when a
+    digest is present (see _FileSignature). Over the
+    bound or unreadable, digest is None and the change
+    field carries equality -- a relatime false refresh
+    there is harmless, stale data is not. dev separates
     same-inode files on different volumes."""
     if path is None:
         return None
@@ -148,20 +232,11 @@ def file_signature(path):
     except (OSError, ValueError):
         return None
     change_ns = st.st_ctime_ns
-    digest = None
     if _WINDOWS:
         change_ns = _windows_change_time_ns(path)
-        if st.st_size <= 8388608:
-            try:
-                import hashlib
-                digest = hashlib.blake2b(
-                    Path(path).read_bytes(),
-                    digest_size=16).digest()
-            except OSError:
-                digest = None
-    return (st.st_dev, st.st_ino, st.st_size,
-            st.st_mtime_ns, change_ns, digest)
-
+    digest = _bounded_digest(path, st)
+    return _FileSignature((st.st_dev, st.st_ino, st.st_size,
+                           st.st_mtime_ns, change_ns, digest))
 
 def quarantine_copy(path, max_bytes: int = 16777216):
     """Preserve a corrupt state file beside itself before
