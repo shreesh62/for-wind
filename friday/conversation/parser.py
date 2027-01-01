@@ -24656,16 +24656,32 @@ def _arithmetic_impl(clean: str, today=None):
                      r"(?:janam|born|paida)\b", low)
     if m and re.search(r"\b(umar|age)\b", low):
         import datetime as _dt
+        _born = int(m.group(1))
         _year = _dt.datetime.now(
             _dt.timezone(_dt.timedelta(hours=5, minutes=30))
         ).year
-        return {"expression": f"umar approx ({_year} - "
-                              f"{m.group(1)})",
-                "result": float(_year - int(m.group(1))),
-                "answer_text": f"Umar approx "
-                               f"{_year - int(m.group(1))} saal "
-                               "hai (janamdin ke hisaab se ek "
-                               "saal idhar-udhar ho sakta hai)."}
+        # Explicit target year governs (suite53): another
+        # year beside the birth year ("janam 2009, 2030
+        # me umar kitni") is the year asked about, never
+        # the current year substituted here, which
+        # shadowed the explicit-target handler below.
+        # Drop one birth-year occurrence so a repeated
+        # birth year can itself be the target (age 0);
+        # a target before birth claims nothing here.
+        _others = [int(_y) for _y in re.findall(
+            r"\b(?:19|20)[0-9]{2}\b", low)]
+        if _born in _others:
+            _others.remove(_born)
+        if _others:
+            _year = _others[-1]
+        if _year >= _born:
+            return {"expression": f"umar approx ({_year} - "
+                                  f"{_born})",
+                    "result": float(_year - _born),
+                    "answer_text": f"Umar approx "
+                                   f"{_year - _born} saal "
+                                   "hai (janamdin ke hisaab se ek "
+                                   "saal idhar-udhar ho sakta hai)."}
     # --- round46-48 unseen: wrong-answer guards first ---
     # Pipe/tank together was compound-duration sum (2+3 ghante
     # = 300 minute, correct 72 minute).  Together time is
@@ -25723,13 +25739,22 @@ def _arithmetic_impl(clean: str, today=None):
                               f"{_p2:g}% discount",
                 "result": _base_v * (1 - _p1 / 100.0) *
                 (1 - _p2 / 100.0)}
-    # Age from labelled birth year (approx, current year IST).
+    # Age from labelled birth year (approx, current year
+    # IST unless an explicit target year governs, as in
+    # the janam handler above: "birth year 2009, 2030 me
+    # age kitni" asks about 2030, not this year).
     m = re.search(r"\bbirth\s+year\s+(19[0-9]{2}|20[0-9]{2})\b",
                   low)
     if m and re.search(r"\b(umar|age|kitni|kitna)\b", low):
         _born = int(m.group(1))
         _year = datetime.now(
             _dt_timezone(timedelta(hours=5, minutes=30))).year
+        _others = [int(_y) for _y in re.findall(
+            r"\b(?:19|20)[0-9]{2}\b", low)]
+        if _born in _others:
+            _others.remove(_born)
+        if _others:
+            _year = _others[-1]
         if 1900 <= _born <= _year:
             return {"expression": f"umar approx ({_year} - "
                                   f"{_born})",

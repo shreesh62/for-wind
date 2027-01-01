@@ -50,6 +50,12 @@ class JSONFileStore(MemoryStore):
         self._token_cache: dict = {}
         self._lock = threading.RLock()
         self.quarantined = None
+        # Corrupt original could not be preserved (run60-b):
+        # saves refuse rather than overwrite the only copy,
+        # the same contract the inbox/toast lanes keep. A
+        # later mutation retries the load first, so fixing
+        # storage (or a peer quarantining it) unwedges us.
+        self._quarantine_failed = False
         self._load()
 
     def _prepare(self, entry: MemoryEntry) -> MemoryEntry:
@@ -239,12 +245,32 @@ class JSONFileStore(MemoryStore):
                     yield
         return _held()
 
+    def _refuse_unquarantined_locked(self) -> None:
+        """Refuse a save over an unpreserved corrupt file.
+
+        Re-judge what stands now first: a transient
+        Windows EINVAL/sharing failure at load, or
+        storage fixed since, must not wedge the store
+        forever -- but while the corrupt original still
+        cannot be preserved, a whole-file save would
+        destroy it. Caller holds the mutation lock and
+        has refreshed.
+        """
+        if getattr(self, "_quarantine_failed", False):
+            self._load()
+            if self._quarantine_failed:
+                raise OSError(
+                    "corrupt memory store could not be "
+                    "quarantined; refusing to overwrite "
+                    "the only copy")
+
     def _mutate(self, apply) -> None:
         """Apply a mutation + save, or roll memory back to disk
         truth. A failed save must not leave memory claiming a
         delete/store that a restart would resurrect/erase."""
         with self._mutation_lock():
             self._refresh_locked()
+            self._refuse_unquarantined_locked()
             snapshot = self._entries
             self._entries = list(snapshot)
             try:
@@ -266,6 +292,7 @@ class JSONFileStore(MemoryStore):
             return ""  # cap 0 stores nothing; never claim an id
         with self._mutation_lock():
             self._refresh_locked()
+            self._refuse_unquarantined_locked()
             if not prepared.entry_id:
                 existing = {e.entry_id for e in self._entries}
                 prepared.entry_id = str(uuid.uuid4())[:8]
@@ -310,6 +337,7 @@ class JSONFileStore(MemoryStore):
             return []
         with self._mutation_lock():
             self._refresh_locked()
+            self._refuse_unquarantined_locked()
             existing = {e.entry_id for e in self._entries}
             now = time.time()
             for row in prepared:
@@ -382,6 +410,7 @@ class JSONFileStore(MemoryStore):
             return ""
         with self._mutation_lock():
             self._refresh_locked()
+            self._refuse_unquarantined_locked()
             if not prepared.entry_id:
                 existing = {e.entry_id for e in self._entries}
                 prepared.entry_id = str(uuid.uuid4())[:8]
@@ -573,6 +602,10 @@ class JSONFileStore(MemoryStore):
             if self._signature is not None:
                 self._entries = []
                 self._token_cache.clear()
+                # The corrupt original is gone by an
+                # external act; a fresh save overwrites
+                # nothing that still stands.
+                self._quarantine_failed = False
             self._signature = None
             return
         self._load()
@@ -584,8 +617,17 @@ class JSONFileStore(MemoryStore):
         original used to fail the surrogateescape round
         trip and report unmovable (prod11-a)."""
         from friday.atomic_io import quarantine_copy
-        kept = quarantine_copy(self._path, 67108864)
+        try:
+            kept = quarantine_copy(self._path, 67108864)
+        except (OSError, ValueError):
+            # Windows EINVAL/sharing at the copy seam is a
+            # preservation failure, not a load crash: the
+            # salvaged rows stand and saves refuse (below)
+            # instead of overwriting the dropped rows' only
+            # copy.
+            kept = None
         self.quarantined = str(kept) if kept else "unmovable"
+        self._quarantine_failed = not kept
 
     def _quarantine_move(self, expected_sig) -> bool:
         """Move the corrupt store aside; False when the
@@ -598,19 +640,34 @@ class JSONFileStore(MemoryStore):
             dest = quarantine_move(self._path, expected_sig)
         except OSError:
             self.quarantined = "unmovable"
+            self._quarantine_failed = True
             self._signature = self._file_signature()
             return True
         if dest is None:
             return False
         self.quarantined = str(dest)
+        self._quarantine_failed = False
         self._signature = self._file_signature()
         return True
 
     def _load(self, _attempt: int = 0) -> None:
         _sig = self._file_signature()
         self._signature = _sig
-        if not self._path.exists():
+        try:
+            _exists = self._path.exists()
+        except (OSError, ValueError):
+            # Windows can raise EINVAL (22) probing an
+            # invalid/unreadable path instead of returning
+            # False: presence is unknown, not absent, and
+            # boot must not crash on its own memory file.
+            # Fail closed like an unmovable quarantine.
             self._entries = []
+            self.quarantined = "unmovable"
+            self._quarantine_failed = True
+            return
+        if not _exists:
+            self._entries = []
+            self._quarantine_failed = False
             return
         try:
             from friday.bounded_io import read_text_capped
@@ -634,18 +691,28 @@ class JSONFileStore(MemoryStore):
             # Corrupt store is quarantined, never silently
             # overwritten by the next save.
             self._entries = []
-            if not self._quarantine_move(_sig) \
-                    and _attempt < 2:
-                self._load(_attempt + 1)
+            if not self._quarantine_move(_sig):
+                if _attempt < 2:
+                    self._load(_attempt + 1)
+                else:
+                    # The file kept changing under every
+                    # judgement: what stands was never
+                    # proven ours to overwrite.
+                    self._quarantine_failed = True
             return
         if not isinstance(data, list):
             # Unknown schema (dict/scalar): unknown is not empty.
             # Quarantine it instead of letting the next save
             # silently overwrite whatever it was.
             self._entries = []
-            if not self._quarantine_move(_sig) \
-                    and _attempt < 2:
-                self._load(_attempt + 1)
+            if not self._quarantine_move(_sig):
+                if _attempt < 2:
+                    self._load(_attempt + 1)
+                else:
+                    # The file kept changing under every
+                    # judgement: what stands was never
+                    # proven ours to overwrite.
+                    self._quarantine_failed = True
             return
         # Salvage row by row: one bad row (unknown tier, wrong
         # shapes) must not quarantine every good memory with
@@ -731,10 +798,17 @@ class JSONFileStore(MemoryStore):
             dropped = True
         if dropped:
             self._quarantine_copy()
+        else:
+            self._quarantine_failed = False
         self._entries = entries
         self._token_cache.clear()
 
     def _save(self) -> None:
+        if getattr(self, "_quarantine_failed", False):
+            raise OSError(
+                "corrupt memory store could not be "
+                "quarantined; refusing to overwrite "
+                "the only copy")
         from friday.atomic_io import write_text_atomic
         # Compact separators: the whole file is rewritten on
         # every store (atomicity), and indent=2 inflated both

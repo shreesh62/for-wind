@@ -3405,11 +3405,17 @@ class PanelState:
             for approval in decided[:-self._INBOX_KEEP_TERMINAL]:
                 self.approvals.pop(approval.id, None)
 
-    def _merge_disk_inbox_locked(self, data: dict) -> None:
-        """Fold on-disk inbox state into ``data`` in place.
+    def _read_disk_inbox(self):
+        """Parsed on-disk inbox, or None when absent.
 
-        Caller holds _inbox_lock and the per-path persist
-        lock. Raises on a corrupt/symlinked disk inbox so
+        Caller holds the per-path + interprocess persist
+        locks (so no cooperating peer can swap the file
+        between read and write) but NOT _inbox_lock:
+        that lock is also the task-transition lock, and
+        a slow-disk merge read under it stalled every
+        transition and orb/approvals snapshot for the
+        whole read (run60-b, seconds on a busy disk).
+        Raises on a corrupt/symlinked disk inbox so
         persist fails closed instead of overwriting the
         only copy.
         """
@@ -3418,7 +3424,7 @@ class PanelState:
             raise ValueError(
                 "inbox is a symlink; refusing to overwrite it")
         if not path.is_file():
-            return
+            return None
         from friday.bounded_io import read_text_capped
 
         def _no_dupes(pairs):
@@ -3438,6 +3444,23 @@ class PanelState:
         for key in ("approvals", "tasks"):
             if key in disk and not isinstance(disk[key], list):
                 raise ValueError(f"inbox {key} is not a list")
+        return disk
+
+    def _merge_disk_inbox_locked(self, data: dict) -> None:
+        """Fold on-disk inbox state into ``data`` in place.
+
+        Caller holds _inbox_lock and the persist locks.
+        Kept as read+merge for direct callers; persist
+        reads first (outside _inbox_lock) and merges the
+        parsed disk state under the lock.
+        """
+        self._merge_parsed_disk_inbox_locked(
+            data, self._read_disk_inbox())
+
+    def _merge_parsed_disk_inbox_locked(
+            self, data: dict, disk) -> None:
+        if disk is None:
+            return
 
         def _merge(key, decided_statuses, live_statuses,
                    objects):
@@ -3529,6 +3552,13 @@ class PanelState:
             from friday.atomic_io import interprocess_lock
             with _inbox_persist_lock(self._inbox_path()), \
                     interprocess_lock(self._inbox_path()):
+                # Disk read outside _inbox_lock (run60-b):
+                # the persist locks above already exclude
+                # peer writers, and in-process transitions
+                # landing during the read are captured by
+                # the snapshot taken after it, under the
+                # lock, exactly as before.
+                disk = self._read_disk_inbox()
                 with self._inbox_lock:
                     self._prune_inbox_locked()
                     data = {
@@ -3536,7 +3566,8 @@ class PanelState:
                                       self.approvals.values()],
                         "tasks": [t.to_dict() for t in
                                   self.tasks.values()]}
-                    self._merge_disk_inbox_locked(data)
+                    self._merge_parsed_disk_inbox_locked(
+                        data, disk)
                 from friday.atomic_io import write_text_atomic
                 from friday.secrets_text import redact_obj
                 write_text_atomic(
@@ -6233,7 +6264,13 @@ class PanelState:
                 if last is not None else {
                     "status": "none",
                     "detail": "no toast attempted yet"}
-        deferred = getattr(lane, "deferred_count", 0)
+        # Prompt snapshot (run60-b): the exact count can
+        # stall behind a slow-disk toast persist, and
+        # this view backs the orb poll.
+        _snapshot = getattr(
+            lane, "deferred_count_snapshot", None)
+        deferred = _snapshot() if callable(_snapshot) \
+            else getattr(lane, "deferred_count", 0)
         view["toast"]["deferred"] = deferred \
             if isinstance(deferred, int) \
             and not isinstance(deferred, bool) \

@@ -893,34 +893,46 @@ def sample_presence(backend: Optional[Callable[[], Any]] = None,
     cpu = None
     on_battery = plugged_in = battery_percent = None
     power_unavailable = False
-    try:
-        psutil = psutil_module
-        if psutil is None:
+    psutil = psutil_module
+    if psutil is None:
+        try:
             import psutil as psutil  # type: ignore
-        batt = psutil.sensors_battery()
-        if batt is None:
-            power_unavailable = True
-        else:
-            plugged = getattr(batt, "power_plugged", None)
-            if isinstance(plugged, bool):
-                plugged_in = plugged
-                on_battery = not plugged
-            percent = getattr(batt, "percent", None)
-            if isinstance(percent, (int, float)) \
-                    and not isinstance(percent, bool) \
-                    and math.isfinite(float(percent)):
-                battery_percent = max(
-                    0.0, min(100.0, float(percent)))
-        value = psutil.cpu_percent(interval=0.1)
-        if isinstance(value, (int, float)) \
-                and not isinstance(value, bool) \
-                and math.isfinite(float(value)) \
-                and float(value) >= 0:
-            cpu = float(value)
-    except Exception:
-        # Unknown CPU/power gate background work; the caller
-        # (daemon) logs. Nothing is invented here.
-        cpu = None
+        except Exception:
+            psutil = None
+    if psutil is not None:
+        # Battery and CPU fail independently (run60-a): one
+        # shared try meant a battery-probe failure also
+        # discarded the CPU sample, so background work
+        # deferred on a fabricated "user CPU unknown" even
+        # though the CPU read was fine (and vice versa the
+        # asymmetry hid which signal was actually lost).
+        # Unknown signals gate; nothing is invented here.
+        try:
+            batt = psutil.sensors_battery()
+            if batt is None:
+                power_unavailable = True
+            else:
+                plugged = getattr(batt, "power_plugged", None)
+                if isinstance(plugged, bool):
+                    plugged_in = plugged
+                    on_battery = not plugged
+                percent = getattr(batt, "percent", None)
+                if isinstance(percent, (int, float)) \
+                        and not isinstance(percent, bool) \
+                        and math.isfinite(float(percent)):
+                    battery_percent = max(
+                        0.0, min(100.0, float(percent)))
+        except Exception:
+            pass
+        try:
+            value = psutil.cpu_percent(interval=0.1)
+            if isinstance(value, (int, float)) \
+                    and not isinstance(value, bool) \
+                    and math.isfinite(float(value)) \
+                    and float(value) >= 0:
+                cpu = float(value)
+        except Exception:
+            cpu = None
     presence = snapshot.to_presence(
         user_cpu_percent=cpu, on_battery=on_battery,
         plugged_in=plugged_in, battery_percent=battery_percent,

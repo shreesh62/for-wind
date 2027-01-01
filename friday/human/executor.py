@@ -2108,6 +2108,10 @@ _NEG_BRIDGE = {"to", "be", "been", "yet", "still", "fully",
                # false-oked.
                "unblock", "pause", "rotate",
                "withdraw", "settle",
+               # prod17-b: "unable to surrender policy"
+               # / "unable to revoke token" / "unable
+               # to transfer repository" false-oked.
+               "surrender", "revoke", "transfer",
                "decline", "hold", "lock",
                # suite49: keep/close/discard are the same
                # dialog-answer verb class as delete/remove.
@@ -2481,6 +2485,11 @@ def _expect_scan(haystack: str, expect: str):
                                 "generated", "rotated",
                                 "settled", "withdrawn",
                                 "declined", "scheduled",
+                                # prod17-b: repository/policy/
+                                # account not-completed
+                                # false-oked.
+                                "transferred", "surrendered",
+                                "opened",
                                 "dropped") \
                             and "not" not in _exp_tokens:
                         # Negated completion after the noun
@@ -2620,6 +2629,14 @@ def _expect_scan(haystack: str, expect: str):
                         "अनब्लॉक", "pause", "rotate",
                         "reschedule", "mage", "ghetla",
                         "ghetli", "settle", "unblock",
+                        # prod17-b: account-open/policy-
+                        # band/token-revoke participles
+                        # ("खाते उघडले नाही", "policy band
+                        # zali nahi", "token revoke zala
+                        # nahi").
+                        "उघडले", "उघडला", "उघडली",
+                        "band", "revoke", "surrender",
+                        "transfer",
                         "exit",
                         "freeze", "badla", "kadhla",
                         "kadhli", "parat",
@@ -5472,12 +5489,32 @@ class HumanOperator:
                     for _name, _val in _re.findall(
                             r"(?im)^[ \t]*"
                             r"(to|recipient|cc|bcc|attn|"
-                            r"addressee|for)"
+                            r"addressee|for|"
+                            # prod17-b: send-to/message-to/
+                            # chat-with/conversation-with/
+                            # reply-to/to-dash headers typed
+                            # into beside an exact text
+                            # header; they name the same
+                            # recipient identity, so they
+                            # normalise to the To pair and
+                            # an exact repeat dedups.
+                            r"send\s+to|message\s+to|"
+                            r"chat\s+with|"
+                            r"conversation\s+with|"
+                            r"reply\s+to|to\s+-)"
                             r"(?:\s*:\s*|\s+)"
                             r"([A-Z][\w.'-]*"
                             r"(?:[ \t]+[A-Z][\w.'-]*){0,2})"
                             r"[ \t]*$", _hay):
-                        _pair = (_name.lower(), " ".join(
+                        _norm = " ".join(
+                            _name.lower().split())
+                        if _norm in (
+                                "send to", "message to",
+                                "chat with",
+                                "conversation with",
+                                "reply to", "to -"):
+                            _norm = "to"
+                        _pair = (_norm, " ".join(
                             _val.split()).rstrip("."))
                         if _pair[1] and _pair not in _seen:
                             _seen.append(_pair)

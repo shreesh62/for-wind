@@ -701,6 +701,16 @@ _FORBIDDEN_SHIPPED_SUFFIXES = (
     ".parquet", ".feather", ".arrow", ".avro",
     ".proto", ".pb", ".msgpack", ".cbor", ".bson",
     ".nes", ".smc", ".iso9660", ".snupkg", ".crate",
+    # prod17-d store/data/model families: seed/
+    # mnemonic/keypair stores, columnar/HDF5/MATLAB
+    # data and model weights (safetensors/GGUF/ONNX/
+    # PyTorch/TFLite/CoreML/dill) are runtime state
+    # or unprovable payload exactly like the families
+    # above, however they are named.
+    ".seed", ".mnemonic", ".keypair", ".orc",
+    ".hdf5", ".h5", ".mat", ".safetensors", ".gguf",
+    ".onnx", ".pt", ".pth", ".ckpt", ".tflite",
+    ".mlmodel", ".dill",
 )
 _FORBIDDEN_SHIPPED_TOP_DIRS = {"memory", "kernel-memory",
                                "profiles", "daemon",
@@ -796,7 +806,19 @@ _FORBIDDEN_SHIPPED_TOP_DIRS = {"memory", "kernel-memory",
                                ".forgejo", "keychains",
                                "user data", "google-chrome",
                                "bravesoftware",
-                               "microsoft-edge"}
+                               "microsoft-edge",
+                               # prod17-d credential/tool
+                               # state dirs ship their
+                               # contents whatever each
+                               # file is named.
+                               ".netlify", ".vercel",
+                               ".railway", ".fly",
+                               ".supabase", ".firebase",
+                               ".terraform.d", ".bitcoin",
+                               ".ethereum", ".solana",
+                               ".metamask", ".snowflake",
+                               ".dbt", ".airbyte",
+                               ".dagster", ".prefect"}
 # Text payloads whose CONTENTS are secret-scanned (below).
 # Code payloads get only the bare high-confidence key-shape
 # scan: panel.html / pattern tables legitimately contain
@@ -969,7 +991,20 @@ def _forbidden_shipped(rel_parts) -> bool:
                 "diagnosis", "prescription", "iccid",
                 "city", "state", "country", "pincode",
                 "age", "gender", "nationality",
-                "attendance", "rating") \
+                "attendance", "rating",
+                # prod17-d identity/health/financial
+                # stems state the person by stem
+                # exactly like salary/passport above.
+                "income", "religion", "caste",
+                "height", "weight", "allergy",
+                "medication", "beneficiary",
+                "mother-maiden", "maiden", "pet",
+                "employer", "supplier", "bic", "tin",
+                "ein", "blood-group", "marital",
+                "nominee", "whatsapp", "telegram",
+                "instagram", "linkedin", "facebook",
+                "branch", "micr", "credit-limit",
+                "debit-card", "security-question") \
                 and _suffix not in (
                     "py", "js", "ts", "html", "htm",
                     "c", "h", "cpp", "java", "rs", "go") \
@@ -1422,7 +1457,7 @@ _MEDIA_METADATA_SUFFIXES = (
 
 def _zlib_windows_has_secret(chunks, cap,
                              fail_closed_over_cap=False,
-                             _budget=None):
+                             _budget=None, _wbits=15):
     """Prose scan of a zlib stream fed in pieces.
 
     Decompressed output is judged in overlapping
@@ -1439,7 +1474,7 @@ def _zlib_windows_has_secret(chunks, cap,
     states none here; the container scans own
     unprovable payloads."""
     import zlib
-    decompressor = zlib.decompressobj()
+    decompressor = zlib.decompressobj(_wbits)
     window = b""
     total = 0
     if _budget is not None:
@@ -1482,7 +1517,12 @@ def _zlib_windows_has_secret(chunks, cap,
                 return _done(fail_closed_over_cap)
             window += tail
     except zlib.error:
-        return _done(False)
+        # A corrupt/truncated stream still states
+        # whatever its decompressed prefix stated
+        # (prod17-d): judge the partial window instead
+        # of discarding it with the error.
+        return _done(bool(window)
+                     and _prose_has_secret(window))
     return _done(bool(window)
                  and _prose_has_secret(window))
 
@@ -1504,6 +1544,92 @@ def _plain_windows_has_secret(chunks, cap):
                 return True
             window = window[262144:]
     return bool(window) and _prose_has_secret(window)
+
+
+def _embedded_zlib_has_secret(raw: bytes) -> bool:
+    """Zlib/gzip stream embedded in a media payload.
+
+    Compressed metadata next families (prod17-d): a
+    JPEG APP segment, GIF/WebP/MP4/FLAC/OGG block, ID3
+    compressed frame or WOFF table carrying a zlib
+    stream stating a password shipped under the
+    printable-run scan, which cannot read compressed
+    bytes.  Every plausible zlib header (CMF low
+    nibble 8, FCHECK divisible by 31) and gzip header
+    in the payload is decompressed in bounded windows
+    and prose-judged; false headers in entropy data
+    fail decompression fast and state none.  Attempts
+    are bounded per payload window so a large clean
+    media file cannot turn the scan quadratic, and
+    decompressed output is capped without failing
+    closed (a clean PNG IDAT stream decompresses to
+    pixel bytes past any metadata cap; the PNG/PDF
+    container lanes above own fail-closed metadata).
+    """
+    attempts = 0
+    view = memoryview(raw)
+    pos = 0
+    while attempts < 2048:
+        at = raw.find(b"\x78", pos)
+        if at < 0 or at + 1 >= len(raw):
+            break
+        pos = at + 1
+        header = raw[at] * 256 + raw[at + 1]
+        if header % 31 or raw[at] & 0x0F != 8:
+            continue
+        attempts += 1
+        if _zlib_windows_has_secret(
+                [view[at:]], 4_000_000):
+            return True
+    pos = 0
+    while attempts < 2048:
+        at = raw.find(b"\x1f\x8b\x08", pos)
+        if at < 0:
+            break
+        pos = at + 1
+        attempts += 1
+        if _zlib_windows_has_secret(
+                [view[at:]], 4_000_000, _wbits=31):
+            return True
+    return False
+
+
+def _pdf_body_has_secret(body: bytes, budget) -> bool:
+    """One PDF stream body, every filter spelling.
+
+    FlateDecode is judged by the zlib lane; an
+    ASCII85Decode body (prod17-d), alone or wrapping
+    a Flate stream, shipped its secret encoded under
+    that lane, which cannot read base85.  Decoded
+    output is prose-judged and re-judged as zlib,
+    under the same cumulative decompressed budget:
+    over budget is unprovable metadata, fail closed.
+    """
+    if _zlib_windows_has_secret(
+            [body], 4_000_000,
+            fail_closed_over_cap=True, _budget=budget):
+        return True
+    import base64
+    import binascii
+    text = body.translate(
+        None, b" \t\r\n\x0c\x00")
+    try:
+        if text.startswith(b"<~"):
+            decoded = base64.a85decode(
+                text, adobe=True)
+        else:
+            decoded = base64.a85decode(
+                text.rstrip(b"~>"))
+    except (binascii.Error, ValueError):
+        return False
+    if len(decoded) > budget[0]:
+        return True  # past proof budget: fail closed
+    budget[0] -= len(decoded)
+    if _prose_has_secret(decoded):
+        return True
+    return _zlib_windows_has_secret(
+        [decoded], 4_000_000,
+        fail_closed_over_cap=True, _budget=budget)
 
 
 def _png_text_payload(kind, data):
@@ -1539,9 +1665,14 @@ def _png_text_payload(kind, data):
 _PNG_KNOWN_CHUNKS = frozenset((
     b"IHDR", b"PLTE", b"IDAT", b"IEND", b"tRNS",
     b"cHRM", b"gAMA", b"sBIT", b"sRGB", b"bKGD",
-    b"hIST", b"pHYs", b"sPLT", b"tIME", b"sTER",
+    b"hIST", b"pHYs", b"tIME", b"sTER",
     b"dSIG", b"fRAc", b"gIFg", b"gIFt", b"gIFx",
-    b"oFFs", b"pCAL", b"sCAL", b"sPLT"))
+    b"oFFs", b"pCAL", b"sCAL"))
+# sPLT is deliberately absent (prod17-d): its palette
+# payload is zlib-compressed metadata, so the unknown-
+# ancillary lane judges it plain and decompressed
+# exactly like a text chunk; a clean palette carries
+# no label frame and still ships.
 
 
 def _compressed_metadata_has_secret(raw: bytes) -> bool:
@@ -1625,10 +1756,7 @@ def _compressed_metadata_has_secret(raw: bytes) -> bool:
             # tail is unprovable (prod16-d: a secret
             # past 4MB decompressed shipped unscanned);
             # fail closed exactly like PNG metadata.
-            if _zlib_windows_has_secret(
-                    [body], 4_000_000,
-                    fail_closed_over_cap=True,
-                    _budget=budget):
+            if _pdf_body_has_secret(body, budget):
                 return True
             pos = end + 9
         else:
@@ -1767,16 +1895,25 @@ def _pdf_file_metadata_has_secret(fh) -> bool:
                     return
                 buffer += piece
 
-        if _zlib_windows_has_secret(
-                body_pieces(), 4_000_000,
-                fail_closed_over_cap=True,
-                _budget=budget):
+        # Collect the body bounded (prod17-d): the
+        # ASCII85 filter spelling cannot be judged
+        # piece by piece like zlib, and a body past
+        # the bound is unprovable metadata under the
+        # same cumulative budget, fail closed.
+        body = bytearray()
+        for piece in body_pieces():
+            body += piece
+            if len(body) > 16_000_000:
+                return True
+        if _pdf_body_has_secret(bytes(body), budget):
             return True
     return True  # streams past proof bound
 
 
 def _media_metadata_has_secret(raw: bytes) -> bool:
     if _compressed_metadata_has_secret(raw):
+        return True
+    if _embedded_zlib_has_secret(raw):
         return True
     # Every window, not head+tail (prod14-d): metadata
     # in the middle of a large media payload shipped
@@ -1855,7 +1992,12 @@ def _renamed_magic_kind(head: bytes, suffix: str):
             # GIMP XCF and PostScript font payloads have
             # no reader or no legitimate renamed payload.
             b"ggml", b"AT&TFORM", b"gimp xcf",
-            b"%!PS-AdobeFont")) \
+            b"%!PS-AdobeFont",
+            # prod17-d closed magics: a Chrome
+            # extension package (zip payload behind a
+            # Cr24 header the archive scan cannot see)
+            # has no legitimate renamed payload.
+            b"Cr24")) \
             or head[4:8] == b"TFL3" \
             or head[4:19] == b"Standard Jet DB" \
             or head[60:68] == b"BOOKMOBI" \
@@ -1905,7 +2047,11 @@ def _renamed_magic_kind(head: bytes, suffix: str):
             # judged by metadata runs like gif/mp4 above.
             b"qoif", b"caff", b"DSD ", b"MAC ",
             b"TTA1", b"wvpk", b"FUJIFILMCCD-RAW",
-            b"FOVb", b"ttcf", b"FRM8")) \
+            b"FOVb", b"ttcf", b"FRM8",
+            # prod17-d media magic: PostScript/EPS is
+            # judged by its metadata runs like PDF
+            # above (the font spelling stays closed).
+            b"%!PS-Adobe")) \
             or (len(head) > 12 and head[:4] == b"RIFF"
                 and head[8:12] in (b"WAVE", b"WEBP", b"AVI ",
                                    b"ACON")) \

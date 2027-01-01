@@ -2087,7 +2087,16 @@ _FORWARD_STATE = {
 
 
 def _forward_frame_spans(text: str):
-    if not _any_literal(text.lower(), (
+    _low = text.lower()
+    if not _any_literal(_low, (
+            "is", "hai", "hain", "was", "were",
+            "are")):
+        # Both frames require a copula after the label
+        # (prod17-d): a paste repeating only the label
+        # ("password " x20000) paid the lazy mid-frame
+        # scan per occurrence with no copula to find.
+        return []
+    if not _any_literal(_low, (
             "password", "passwd", "passphrase",
             "pass phrase", "pass-phrase", "pass_phrase",
             "secret answer", "secret-answer",
@@ -2161,6 +2170,10 @@ _NEAR_CRED = re.compile(
 
 
 def _near_cred_spans(text: str):
+    if not any(c.isdigit() for c in text):
+        # The value must carry a digit (prod17-d): a
+        # digit-free label paste cannot match.
+        return []
     if not _any_literal(text.lower(), (
             "password", "passwd", "passcode", "otp", "pin",
             "token", "secret", "cvv", "cvc")):
@@ -2391,7 +2404,43 @@ _CLI_GATE = ("mysql", "mariadb", "htpasswd", "useradd",
              # benign stems (request-id, version-number,
              # release-date) are judged clean there.
              "-name", "-id", "-number", "-address",
-             "-date")
+             "-date",
+             # prod17-d flag families / compound tails /
+             # CLI frames / stdin consumers below.  The
+             # -<stem> spelling (not --<stem>) so a
+             # prefixed flag (--foo-income,
+             # --mother-maiden) reaches the pattern's
+             # any-prefix suffix judge exactly like the
+             # bare flag; metadata tails are judged
+             # clean there.  Same for the older suffix
+             # stems that lacked it (-salary/-dob/...).
+             "-income", "-religion", "-caste",
+             "-height", "-weight", "-allergy",
+             "-medication", "-beneficiary",
+             "-maiden", "-pet", "-employer",
+             "-supplier", "-bic", "-tin", "-ein",
+             "-gstin", "-diagnosis",
+             "-prescription", "-nominee",
+             "-aadhar", "-salary", "-ifsc", "-imei",
+             "-imsi", "-dob", "-city", "-state",
+             "-country", "-pincode", "-age", "-gender",
+             "-nationality", "-attendance", "-rating",
+             "-code", "-handle", "-url", "-profile",
+             "-account", "-card", "-record", "-group",
+             "-status", "-question", "-limit",
+             "-certificate", "-licence", "-license",
+             "gh variable", "chamber write",
+             "kubectl set env", "oc set env",
+             "set-env", "config:set", "appsettings",
+             "make ", "git config", "aws configure",
+             "gcloud config", "npm config",
+             "sftp", "rsync", "websocat", "s_client",
+             "curl --data", "curl -d", "curl --json",
+             "curl --form",
+             "hexdump", "basenc", "| tac", "| fold",
+             "| cut", "| sed", "| awk", "| jq",
+             "| yq", "| sort", "| uniq", "| head",
+             "| tail")
 
 
 
@@ -2628,7 +2677,13 @@ _CLI_TEXT_PATTERNS = (
       "telnet", "nc ", "ncat", "socat", "curl", "wget",
       "| od", "| rev", "| tr ", "| gzip", "| zstd",
       "| xz", "| uuencode", "age -r", "gpg -c",
-      "gpg --symmetric", "login"),
+      "gpg --symmetric", "login",
+      # prod17-d stdin consumers / transform pipes.
+      "sftp", "rsync", "websocat", "s_client",
+      "hexdump", "basenc", "| tac", "| fold",
+      "| cut", "| sed", "| awk", "| jq", "| yq",
+      "| sort", "| uniq", "| head", "| tail",
+      "curl"),
      r"(?i)\becho\s++(?:-[a-z]+\s++)?"
      r"(?P<val>'[^'\n]{3,}'|\"[^\"\n]{3,}\"|[^\s|]{3,})"
      r"\s*+\|[^\n]{0,160}?(?:--password-stdin|"
@@ -2682,6 +2737,19 @@ _CLI_TEXT_PATTERNS = (
      r"(?:=|\s++)-|"
      r"\b(?:od|rev|tr|gzip|zstd|xz|bzip2|lz4|brotli|"
      r"uuencode)\b|"
+     # prod17-d stdin consumers / transform pipes:
+     # sftp batch, rsync password-file, curl data and
+     # websocat/openssl s_client send the piped value
+     # to a peer, and hexdump/basenc/tac/fold/cut/sed/
+     # awk/jq/yq/sort/uniq/head/tail print it whole or
+     # transformed exactly like od/rev/tr above.
+     r"\bsftp\b[^\n|]{0,80}?\s-b\s*+-|"
+     r"\brsync\b[^\n|]{0,80}?--password-file(?:=|\s++)-|"
+     r"\bcurl\b[^\n|]{0,80}?(?:--data(?:-binary|-raw|-urlencode)?|"
+     r"-d|--json|--form|-F)(?:=|\s++)@-|"
+     r"\b(?:websocat|hexdump|basenc|tac|fold|cut|sed|"
+     r"awk|gawk|mawk|jq|yq|sort|uniq|head|tail)\b|"
+     r"\bopenssl\b[^\n|]{0,80}?\ss_client\b|"
      r"\bvault\s++login\s++-(?:\s|$))"),
     (("password-stdin", "with-token", "token-stdin",
       "sudo", "gpg", "openssl", "vault login", "passwd",
@@ -2706,7 +2774,13 @@ _CLI_TEXT_PATTERNS = (
       "telnet", "nc ", "ncat", "socat", "curl", "wget",
       "| od", "| rev", "| tr ", "| gzip", "| zstd",
       "| xz", "| uuencode", "age -r", "gpg -c",
-      "gpg --symmetric", "login"),
+      "gpg --symmetric", "login",
+      # prod17-d stdin consumers / transform pipes.
+      "sftp", "rsync", "websocat", "s_client",
+      "hexdump", "basenc", "| tac", "| fold",
+      "| cut", "| sed", "| awk", "| jq", "| yq",
+      "| sort", "| uniq", "| head", "| tail",
+      "curl"),
      r"(?i)\bprintf\s++(?:'[^'\n]*'|\"[^\"\n]*\"|"
      r"%[a-z%](?:\\n)?)\s++"
      r"(?P<val>'[^'\n]{3,}'|\"[^\"\n]{3,}\"|[^\s|]{3,})"
@@ -2761,6 +2835,19 @@ _CLI_TEXT_PATTERNS = (
      r"(?:=|\s++)-|"
      r"\b(?:od|rev|tr|gzip|zstd|xz|bzip2|lz4|brotli|"
      r"uuencode)\b|"
+     # prod17-d stdin consumers / transform pipes:
+     # sftp batch, rsync password-file, curl data and
+     # websocat/openssl s_client send the piped value
+     # to a peer, and hexdump/basenc/tac/fold/cut/sed/
+     # awk/jq/yq/sort/uniq/head/tail print it whole or
+     # transformed exactly like od/rev/tr above.
+     r"\bsftp\b[^\n|]{0,80}?\s-b\s*+-|"
+     r"\brsync\b[^\n|]{0,80}?--password-file(?:=|\s++)-|"
+     r"\bcurl\b[^\n|]{0,80}?(?:--data(?:-binary|-raw|-urlencode)?|"
+     r"-d|--json|--form|-F)(?:=|\s++)@-|"
+     r"\b(?:websocat|hexdump|basenc|tac|fold|cut|sed|"
+     r"awk|gawk|mawk|jq|yq|sort|uniq|head|tail)\b|"
+     r"\bopenssl\b[^\n|]{0,80}?\ss_client\b|"
      r"\bvault\s++login\s++-(?:\s|$))"),
     (("password-stdin", "with-token", "token-stdin",
       "sudo", "gpg", "openssl", "vault login", "passwd",
@@ -2785,7 +2872,13 @@ _CLI_TEXT_PATTERNS = (
       "telnet", "nc ", "ncat", "socat", "curl", "wget",
       "| od", "| rev", "| tr ", "| gzip", "| zstd",
       "| xz", "| uuencode", "age -r", "gpg -c",
-      "gpg --symmetric", "login"),
+      "gpg --symmetric", "login",
+      # prod17-d stdin consumers / transform pipes.
+      "sftp", "rsync", "websocat", "s_client",
+      "hexdump", "basenc", "| tac", "| fold",
+      "| cut", "| sed", "| awk", "| jq", "| yq",
+      "| sort", "| uniq", "| head", "| tail",
+      "curl"),
      r"(?i)\bprintf\s++"
      r"(?P<val>'[^'\n]{3,}'|\"[^\"\n]{3,}\"|[^\s|]{3,})"
      r"\s*+\|[^\n]{0,160}?(?:--password-stdin|"
@@ -2839,6 +2932,19 @@ _CLI_TEXT_PATTERNS = (
      r"(?:=|\s++)-|"
      r"\b(?:od|rev|tr|gzip|zstd|xz|bzip2|lz4|brotli|"
      r"uuencode)\b|"
+     # prod17-d stdin consumers / transform pipes:
+     # sftp batch, rsync password-file, curl data and
+     # websocat/openssl s_client send the piped value
+     # to a peer, and hexdump/basenc/tac/fold/cut/sed/
+     # awk/jq/yq/sort/uniq/head/tail print it whole or
+     # transformed exactly like od/rev/tr above.
+     r"\bsftp\b[^\n|]{0,80}?\s-b\s*+-|"
+     r"\brsync\b[^\n|]{0,80}?--password-file(?:=|\s++)-|"
+     r"\bcurl\b[^\n|]{0,80}?(?:--data(?:-binary|-raw|-urlencode)?|"
+     r"-d|--json|--form|-F)(?:=|\s++)@-|"
+     r"\b(?:websocat|hexdump|basenc|tac|fold|cut|sed|"
+     r"awk|gawk|mawk|jq|yq|sort|uniq|head|tail)\b|"
+     r"\bopenssl\b[^\n|]{0,80}?\ss_client\b|"
      r"\bvault\s++login\s++-(?:\s|$))"),
     # Here-string / heredoc to a stdin credential
     # consumer (prod12-d): the echoed-pipe shapes above
@@ -2924,7 +3030,18 @@ _CLI_TEXT_PATTERNS = (
      r"|\bcurl\b[^;\n|<]{0,80}?(?:-K\s*+-|--config\s++-)"
      r"[^;\n|<]{0,80}?"
      r"|\bwget\b[^;\n|<]{0,80}?--(?:input|post)-file"
-     r"(?:=|\s++)-[^;\n|<]{0,80}?)"
+     r"(?:=|\s++)-[^;\n|<]{0,80}?"
+     # prod17-d consumers, here-string/heredoc forms.
+     r"|\bsftp\b[^;\n|<]{0,80}?\s-b\s*+-[^;\n|<]{0,80}?"
+     r"|\brsync\b[^;\n|<]{0,80}?--password-file(?:=|\s++)-"
+     r"[^;\n|<]{0,80}?"
+     r"|\bcurl\b[^;\n|<]{0,80}?(?:--data(?:-binary|-raw|-urlencode)?|"
+     r"-d|--json|--form|-F)(?:=|\s++)@-[^;\n|<]{0,80}?"
+     r"|\b(?:websocat|hexdump|basenc|tac|fold|cut|sed|"
+     r"awk|gawk|mawk|jq|yq|sort|uniq|head|tail)\b"
+     r"[^;\n|<]{0,80}?"
+     r"|\bopenssl\b[^;\n|<]{0,80}?\ss_client\b"
+     r"[^;\n|<]{0,80}?)"
 
      r"\s*+<<<\s*+"
      r"(?P<val>'[^'\n]{3,}'|\"[^\"\n]{3,}\"|[^\s;|&]{3,})"),
@@ -2997,7 +3114,18 @@ _CLI_TEXT_PATTERNS = (
      r"|\bcurl\b[^;\n|<]{0,80}?(?:-K\s*+-|--config\s++-)"
      r"[^;\n|<]{0,80}?"
      r"|\bwget\b[^;\n|<]{0,80}?--(?:input|post)-file"
-     r"(?:=|\s++)-[^;\n|<]{0,80}?)"
+     r"(?:=|\s++)-[^;\n|<]{0,80}?"
+     # prod17-d consumers, here-string/heredoc forms.
+     r"|\bsftp\b[^;\n|<]{0,80}?\s-b\s*+-[^;\n|<]{0,80}?"
+     r"|\brsync\b[^;\n|<]{0,80}?--password-file(?:=|\s++)-"
+     r"[^;\n|<]{0,80}?"
+     r"|\bcurl\b[^;\n|<]{0,80}?(?:--data(?:-binary|-raw|-urlencode)?|"
+     r"-d|--json|--form|-F)(?:=|\s++)@-[^;\n|<]{0,80}?"
+     r"|\b(?:websocat|hexdump|basenc|tac|fold|cut|sed|"
+     r"awk|gawk|mawk|jq|yq|sort|uniq|head|tail)\b"
+     r"[^;\n|<]{0,80}?"
+     r"|\bopenssl\b[^;\n|<]{0,80}?\ss_client\b"
+     r"[^;\n|<]{0,80}?)"
 
      r"\s*+<<-?(?![<])\s*+['\"]?"
      r"(?P<tag>[A-Za-z_][\w-]*)['\"]?"
@@ -3032,6 +3160,14 @@ _CLI_TEXT_PATTERNS = (
      r"\bcurl\b[^\n|]{0,80}?(?:-K\s*+-|--config\s++-)|"
      r"\bwget\b[^\n|]{0,80}?--(?:input|post)-file"
      r"(?:=|\s++)-|"
+     # prod17-d consumers in the cat-heredoc form.
+     r"\bsftp\b[^\n|]{0,80}?\s-b\s*+-|"
+     r"\brsync\b[^\n|]{0,80}?--password-file(?:=|\s++)-|"
+     r"\bcurl\b[^\n|]{0,80}?(?:--data(?:-binary|-raw|-urlencode)?|"
+     r"-d|--json|--form|-F)(?:=|\s++)@-|"
+     r"\b(?:websocat|hexdump|basenc|tac|fold|cut|sed|"
+     r"awk|gawk|mawk|jq|yq|sort|uniq|head|tail)\b|"
+     r"\bopenssl\b[^\n|]{0,80}?\ss_client\b|"
      r"\bvault\s++login\s++-)[^\n]{0,160}\n"
      r"(?P<val>[^\n]{3,})\n[ \t]*(?P=tag)\b"),
     # Env-assignment frames (prod12-d, widened
@@ -3249,7 +3385,29 @@ _CLI_TEXT_PATTERNS = (
       "--payroll", "--kubernetes", "--iccid",
       "--city", "--pincode", "--pin", "--cvv",
       "--otp", "--totp", "--mfa", "--ssn",
-      "--iban"),
+      "--iban",
+      # prod17-d flag families / compound tails.
+      # -<stem> spelling so prefixed flags
+      # (--foo-income/--mother-maiden) reach the
+      # any-prefix suffix judge below, like the
+      # older -email/-phone entries; the missing
+      # older suffix stems join them.
+      "-income", "-religion", "-caste",
+      "-height", "-weight", "-allergy",
+      "-medication", "-beneficiary", "-maiden",
+      "-pet", "-employer", "-supplier", "-bic",
+      "-tin", "-ein", "-gstin", "-diagnosis",
+      "-prescription", "-nominee", "-mobile",
+      "-aadhaar", "-aadhar", "-passport",
+      "-salary", "-ifsc", "-imei", "-imsi",
+      "-dob", "-city", "-state", "-country",
+      "-pincode", "-age", "-gender",
+      "-nationality", "-attendance", "-rating",
+      "-code",
+      "-handle", "-url", "-profile", "-account",
+      "-card", "-record", "-group", "-status",
+      "-question", "-limit", "-certificate",
+      "-licence", "-license"),
      # Single-dash long flags (-pass/-password/-token,
      # the Java/Windows spelling) and the access-key /
      # secret-key / private-token / subscription-key
@@ -3339,6 +3497,30 @@ _CLI_TEXT_PATTERNS = (
      r"state|country|pincode|age|gender|nationality|"
      r"attendance|rating|otp|pin|cvv|cvc|totp|mfa|"
      r"ssn|iban|hmac|nonce|salt|seed|"
+     # prod17-d flag families: income/religion/caste/
+     # height/weight/allergy/medication/beneficiary/
+     # maiden/pet/employer/supplier/bic/tin/ein and the
+     # restricted compound tails below state the
+     # principal exactly like salary/passport above;
+     # metadata tails (income-range, height-unit,
+     # supplier-id-type) still do not match.
+     r"income|religion|caste|height|weight|allergy|"
+     r"medication|beneficiary|maiden|pet|employer|"
+     r"supplier|bic|tin|ein|gstin|diagnosis|"
+     r"prescription|nominee|"
+     r"(?:[a-z][a-z0-9]*[-_])*(?:driving|driver)[-_]licen[cs]e|"
+     r"(?:[a-z][a-z0-9]*[-_])*(?:ration|debit|credit|bank|gift)[-_]card|"
+     r"(?:[a-z][a-z0-9]*[-_])*(?:marriage|birth|death|medical|caste|income|domicile)[-_]certificate|"
+     r"(?:[a-z][a-z0-9]*[-_])*(?:bic|swift|sort|branch|ifsc|micr|bank|security)[-_]code|"
+     r"(?:[a-z][a-z0-9]*[-_])*(?:medical|health|patient|criminal)[-_]record|"
+     r"(?:[a-z][a-z0-9]*[-_])*blood[-_]group|"
+     r"(?:[a-z][a-z0-9]*[-_])*(?:marital|residential|citizenship)[-_]status|"
+     r"(?:[a-z][a-z0-9]*[-_])*(?:demat|trading|loan|bank|salary)[-_]account|"
+     r"(?:[a-z][a-z0-9]*[-_])*(?:credit|card|loan|overdraft)[-_]limit|"
+     r"(?:[a-z][a-z0-9]*[-_])*(?:security|recovery)[-_]question|"
+     r"(?:[a-z][a-z0-9]*[-_])*(?:facebook|linkedin|instagram|twitter|social)[-_]profile|"
+     r"(?:[a-z][a-z0-9]*[-_])*(?:telegram|instagram|twitter|whatsapp|upi|social)[-_]handle|"
+     r"(?:[a-z][a-z0-9]*[-_])*(?:linkedin|facebook|instagram|twitter)[-_]url|"
      r"(?:[a-z][a-z0-9]*[-_])*(?:full|first|last|middle|maiden|father|"
      r"mother|parent|guardian|spouse|emergency|"
      r"contact|customer|employee|student|patient|"
@@ -3347,7 +3529,8 @@ _CLI_TEXT_PATTERNS = (
      r"vendor|seller|buyer|owner|author|editor|"
      r"creator|assignee|reporter|approver|reviewer|"
      r"machine|school|college|company|organization|"
-     r"organisation)[-_]name|"
+     r"organisation|beneficiary|employer|pet|nominee|"
+     r"department|team)[-_]name|"
      r"(?:[a-z][a-z0-9]*[-_])*(?:client|tenant|subscription|account|user|"
      r"customer|device|employee|student|patient|"
      r"merchant|vendor|seller|buyer|order|invoice|"
@@ -3355,7 +3538,7 @@ _CLI_TEXT_PATTERNS = (
      r"booking|visitor|member|team|workspace|org|"
      r"group|project|company|shop|store|actor|"
      r"principal|subject|identity|application|app|"
-     r"voter|national|tax)[-_]id|"
+     r"voter|national|tax|supplier|beneficiary)[-_]id|"
      r"(?:[a-z][a-z0-9]*[-_])*(?:account|card|phone|mobile|passport|"
      r"licen[cs]e|serial|registration|roll|policy|"
      r"claim|loan|customer|employee|student|"
@@ -3363,7 +3546,7 @@ _CLI_TEXT_PATTERNS = (
      r"sim|chassis|engine|vehicle|plate|invoice|"
      r"order|ticket|booking|reservation|flight|"
      r"hotel|transaction|reference|tracking|bill|"
-     r"receipt)[-_]number|"
+     r"receipt|tin|ein|bic|whatsapp|telegram)[-_]number|"
      r"(?:[a-z][a-z0-9]*[-_])*(?:email|home|ip|mac|wallet|billing|shipping|"
      r"postal|permanent|current|residential|office|"
      r"work|personal|contact|customer|employee|"
@@ -3374,7 +3557,12 @@ _CLI_TEXT_PATTERNS = (
      r"expiration)[-_]date|"
      r"(?:[a-z][a-z0-9]*[-_])+(?:email|phone|mobile|"
      r"aadhaar|aadhar|passport|salary|"
-     r"ifsc|imei|imsi|dob)|"
+     r"ifsc|imei|imsi|dob|income|religion|caste|"
+     r"height|weight|allergy|medication|"
+     r"beneficiary|maiden|employer|supplier|"
+     r"bic|tin|ein|gstin|diagnosis|prescription|"
+     r"pet|nominee|city|state|country|pincode|age|"
+     r"gender|nationality|attendance|rating)|"
      # Digit-suffixed flag spellings (prod16-d):
      # --token2/--oauth2/--client-id2 are the same flag
      # however numbered; a metadata tail after the
@@ -3491,6 +3679,54 @@ _CLI_TEXT_PATTERNS = (
      r"(?i)(?:\bsetx\s++[^\s]+\s++"
      r"|\blaunchctl\s++setenv\s++[^\s]+\s++"
      r"|\$env:[A-Za-z_][\w]*\s*+=\s*+['\"]?)"
+     r"(?P<val>(?=[^\s;|&'\"]*[A-Za-z])"
+     r"(?=[^\s;|&'\"]*\d)"
+     r"(?=[^\s;|&'\"]*[!@#$%^&*])"
+     r"[^\s;|&'\"]{6,})"),
+    # Secret-store set positionals next families
+    # (prod17-d): gh variable set --body / chamber
+    # write state the value whatever innocuous key
+    # names it, exactly like glab variable set above.
+    # List/get forms state no value and stay clean.
+    (("gh variable", "chamber write"),
+     r"(?i)(?:\bgh\s++variable\s++set\s++"
+     r"[^\s]{1,64}\s++--body(?:=|\s++)"
+     r"|\bchamber\s++write\s++[^\s]{1,64}\s++"
+     r"[^\s]{1,64}\s++)"
+     r"(?P<val>'[^'\n]{3,}'|\"[^\"\n]{3,}\"|"
+     r"(?![-])[^\s;|&]{3,})"),
+    # Assignment frames next families (prod17-d):
+    # kubectl/oc set env, az appsettings --settings,
+    # dokku config:set and make state a credential-
+    # shaped value under an innocuous key exactly
+    # like terraform -var above; a plain log-level/
+    # region/compiler value states none.
+    (("kubectl set env", "oc set env", "appsettings",
+      "config:set", "make "),
+     r"(?i)(?:\b(?:kubectl|oc)\s++set\s++env\s++"
+     r"[^\s]+\s++"
+     r"|\baz\b[^;\n]{0,120}?--settings\s++"
+     r"|\bdokku\s++config:set\s++[^\s]+\s++"
+     r"|\bmake\s++(?:-[A-Za-z]+\s++)?)"
+     r"['\"]?[A-Za-z_][\w.-]{0,63}=['\"]?"
+     r"(?P<val>(?=[^\s;|&'\"]*[A-Za-z])"
+     r"(?=[^\s;|&'\"]*\d)"
+     r"(?=[^\s;|&'\"]*[!@#$%^&*])"
+     r"[^\s;|&'\"]{6,})"),
+    # Space-form assignment frames next families
+    # (prod17-d): cf set-env / git config / aws
+    # configure set / gcloud config set / npm config
+    # set state the same credential-shaped value
+    # after the key; user.name/region/project values
+    # state none and stay usable.
+    (("set-env", "git config", "aws configure",
+      "gcloud config", "npm config"),
+     r"(?i)(?:\bcf\s++set-env\s++[^\s]+\s++[^\s]+\s++"
+     r"|\bgit\s++config\s++"
+     r"(?:--(?:global|system|local)\s++)?[^\s]+\s++"
+     r"|\baws\s++configure\s++set\s++[^\s]+\s++"
+     r"|\bgcloud\s++config\s++set\s++[^\s]+\s++"
+     r"|\bnpm\s++config\s++set\s++[^\s]+\s++)"
      r"(?P<val>(?=[^\s;|&'\"]*[A-Za-z])"
      r"(?=[^\s;|&'\"]*\d)"
      r"(?=[^\s;|&'\"]*[!@#$%^&*])"
@@ -3613,6 +3849,9 @@ def _cli_match_tokens(text: str, matches):
     return result
 
 
+_CLI_PATTERN_CACHE: dict = {}
+
+
 def _cli_credential_spans(text: str, _limit=None):
     low = text.lower()
     if not _any_literal(low, _CLI_GATE):
@@ -3654,6 +3893,16 @@ def _cli_credential_spans(text: str, _limit=None):
     _heredoc_possible = "\n" in text and bool(
         re.search(r"<<(?![<])", text))
     for gate, pat in _CLI_TEXT_PATTERNS:
+        # Compiled-pattern cache (prod17-d): the huge
+        # consumer patterns were re-looked-up in the re
+        # cache per scan beside every other lane's
+        # patterns; compile each once, lazily, so cold
+        # boot pays nothing for lanes never reached.
+        _compiled = _CLI_PATTERN_CACHE.get(pat)
+        if _compiled is None:
+            _compiled = re.compile(pat)
+            if len(_CLI_PATTERN_CACHE) < 128:
+                _CLI_PATTERN_CACHE[pat] = _compiled
         if gate == ("<<",) and not _heredoc_possible:
             continue
         if not _gate_open(gate):
@@ -3670,7 +3919,7 @@ def _cli_credential_spans(text: str, _limit=None):
             continue
         if r"\bcat\s" in pat and "cat" not in low:
             continue
-        for m in re.finditer(pat, text):
+        for m in _compiled.finditer(text):
             span = _cli_value_span(
                 (m.group("val"), m.start("val"),
                  m.end("val")))
@@ -5024,7 +5273,12 @@ _IDENTITY_BARE = frozenset((
     "ssn", "passport", "salary", "wallet", "town",
     "district", "street", "village", "building",
     "house", "flat", "room", "seat", "train", "kin",
-    "handle", "coords", "dn", "idp", "dsn"))
+    "handle", "coords", "dn", "idp", "dsn",
+    # prod17-d bare identity/health/financial stems.
+    "income", "religion", "caste", "height", "weight",
+    "allergy", "medication", "beneficiary", "maiden",
+    "pet", "employer", "supplier", "bic", "tin", "ein",
+    "nominee"))
 _IDENTITY_NOUNS = frozenset((
     "email", "phone", "mobile", "username", "aadhaar",
     "aadhar", "passport", "dob", "ifsc", "imei", "imsi",
@@ -5044,7 +5298,13 @@ _IDENTITY_NOUNS = frozenset((
     "ssn", "salary", "wallet", "address", "town",
     "district", "street", "village", "building",
     "house", "flat", "room", "seat", "train", "kin",
-    "handle", "coords", "dn", "idp", "dsn"))
+    "handle", "coords", "dn", "idp", "dsn",
+    # prod17-d suffix families: FOO_INCOME/FOO_ALLERGY/
+    # FOO_BENEFICIARY state it exactly like FOO_SALARY.
+    "income", "religion", "caste", "height", "weight",
+    "allergy", "medication", "beneficiary", "maiden",
+    "pet", "employer", "supplier", "bic", "tin", "ein",
+    "nominee"))
 _IDENTITY_ID_STEMS = frozenset((
     "client", "tenant", "subscription", "account", "user",
     "customer", "device", "employee", "student", "patient",
@@ -5061,7 +5321,7 @@ _IDENTITY_ID_STEMS = frozenset((
     "workspace", "org", "group", "project", "company",
     "shop", "store", "actor", "principal", "subject",
     "identity", "application", "app", "voter", "national",
-    "tax", "key"))
+    "tax", "key", "supplier", "beneficiary"))
 _IDENTITY_NAME_STEMS = frozenset((
     "full", "first", "last", "middle", "maiden", "father",
     "mother", "parent", "guardian", "spouse", "wife",
@@ -5077,7 +5337,9 @@ _IDENTITY_NAME_STEMS = frozenset((
     "district", "street", "village", "town",
     "building", "team", "workspace",
     "department", "division", "unit",
-    "section"))
+    "section",
+    # prod17-d restricted name stems.
+    "beneficiary", "employer", "pet", "nominee"))
 _IDENTITY_NUMBER_STEMS = frozenset((
     "account", "card", "phone", "mobile", "passport",
     "license", "licence", "serial", "registration", "roll",
@@ -5097,7 +5359,9 @@ _IDENTITY_NUMBER_STEMS = frozenset((
     "organization", "organisation", "district",
     "street", "house", "flat", "room", "seat", "train",
     "bus", "coach", "berth", "cabin", "deck", "gate",
-    "platform", "counter", "queue"))
+    "platform", "counter", "queue",
+    # prod17-d restricted number stems.
+    "tin", "ein", "bic", "whatsapp", "telegram"))
 _IDENTITY_ADDRESS_STEMS = frozenset((
     "email", "home", "ip", "mac", "wallet", "billing",
     "shipping", "postal", "permanent", "current",
@@ -5127,7 +5391,9 @@ _IDENTITY_TAIL_STEMS = {
     # GPS_COORDS state it exactly like the restricted
     # compounds above.
     "handle": frozenset(("upi", "wallet", "payment",
-                         "social", "user", "customer")),
+                         "social", "user", "customer",
+                         "telegram", "instagram",
+                         "twitter", "whatsapp")),
     "method": frozenset(("payment", "billing", "auth",
                          "login", "verification")),
     "brand": frozenset(("card", "bank", "payment")),
@@ -5145,7 +5411,9 @@ _IDENTITY_TAIL_STEMS = {
                          "token", "jwt")),
     "endpoint": frozenset(("webhook", "callback", "auth",
                            "oauth", "api", "service")),
-    "url": frozenset(("callback", "redirect", "webhook",
+    "url": frozenset(("linkedin", "facebook",
+                      "instagram", "twitter",
+                      "callback", "redirect", "webhook",
                       "return", "notify", "ping", "health",
                       "metrics", "trace", "database",
                       "redis", "mongo", "amqp", "smtp")),
@@ -5173,6 +5441,41 @@ _IDENTITY_TAIL_STEMS = {
                        "payment", "entitlement")),
     "backup": frozenset(("seed", "recovery", "wallet",
                          "auth")),
+    # prod17-d compound tails: BIC_CODE/SWIFT_CODE/
+    # SORT_CODE/BRANCH_CODE/IFSC_CODE/MICR_CODE state
+    # the payment identity; source/status/project-code
+    # name the software and stay usable.
+    "code": frozenset(("bic", "swift", "sort", "branch",
+                       "ifsc", "micr", "bank", "card",
+                       "security", "verification",
+                       "recovery", "backup", "activation",
+                       "license", "licence")),
+    "account": frozenset(("demat", "trading", "loan",
+                          "bank", "savings", "current",
+                          "salary", "customer", "user")),
+    "card": frozenset(("debit", "credit", "ration",
+                       "aadhaar", "pan", "voter",
+                       "bank", "gift", "sim")),
+    "certificate": frozenset(("marriage", "birth",
+                              "death", "medical",
+                              "caste", "income",
+                              "domicile", "transfer")),
+    "licence": frozenset(("driving", "driver")),
+    "license": frozenset(("driving", "driver")),
+    "record": frozenset(("medical", "health",
+                         "patient", "criminal",
+                         "employment")),
+    "group": frozenset(("blood",)),
+    "status": frozenset(("marital", "residential",
+                         "citizenship", "employment",
+                         "health")),
+    "question": frozenset(("security", "recovery",
+                           "verification")),
+    "limit": frozenset(("credit", "card", "loan",
+                        "overdraft")),
+    "profile": frozenset(("facebook", "linkedin",
+                          "instagram", "twitter",
+                          "social", "user", "customer")),
 }
 
 
@@ -5280,6 +5583,64 @@ def _cli_username_selector(text, match) -> bool:
     return bool(_CLI_AUTH_WORD_RE.search(prefix))
 
 
+# Everyday nouns the identity lane also claims (prod16-d):
+# a geographic/status stem states the principal in a field
+# dump ("STATE: <value>", "city=Thane"), but the same noun
+# in running prose introduces a status or a clause, not a
+# stated identity ("OS notification state: busy", "started
+# in a degraded state: model provider discovery failed",
+# "current location: kitchen").  Masking the first prose
+# word ate the diagnostic itself (suite53: the doctor's
+# provider-failure notice and the quiet-state deferral
+# reason both lost their naming word).  The exemption is
+# narrow on purpose, mirroring the plain-provider rule
+# below: identity-only keys (never a secret/compound key),
+# an unquoted colon (the "=" and quoted/JSON spellings are
+# field dumps and still mask), and a plain word/enum value
+# with no digit or punctuation a token would carry (a
+# credential-shaped or numeric value still masks, as does
+# a capitalised proper-noun value standing as a field:
+# "state: Maharashtra").  A capitalised value only reads
+# as prose beside a qualifier word before the noun
+# ("notification state: Busy"), the noun-phrase shape.
+_PROSE_STATUS_STEMS = frozenset((
+    "state", "city", "country", "town", "district",
+    "village", "street", "building", "house", "flat",
+    "room", "seat", "train", "vehicle", "location",
+    "rating", "attendance"))
+_PLAIN_WORD_VALUE_RE = re.compile(
+    r"[A-Za-z][A-Za-z_-]*[.,;:!?)]?")
+
+
+def _prose_status_assignment(text, match) -> bool:
+    key = match.group("key")
+    folded = fold_key_name(key)
+    spaced = _CAMEL_LOWER_RE.sub("_", folded)
+    spaced = _CAMEL_UPPER_RE.sub("_", spaced)
+    segments = [re.sub(r"\d+$", "", seg)
+                for seg in _SEGMENT_SPLIT_RE.split(
+                    spaced.lower()) if seg]
+    if not segments or segments[-1] not in _PROSE_STATUS_STEMS:
+        return False
+    if match.group("quote"):
+        return False
+    between = text[match.end("key"):match.start("val")]
+    if ":" not in between or "=" in between:
+        return False
+    val = match.group("val")
+    if not _PLAIN_WORD_VALUE_RE.fullmatch(val):
+        return False
+    if val == val.lower():
+        return True
+    # Capitalised value: prose only as a qualified noun
+    # phrase ("degraded state: Model ..."), never as a
+    # bare field stating a proper noun.
+    prefix = text[max(0, match.start("key") - 64):
+                  match.start("key")]
+    return bool(re.search(r"[A-Za-z][A-Za-z_-]*[ \t]+$",
+                          prefix))
+
+
 def _assignment_spans(text: str):
     if ":" not in text and "=" not in text:
         return []
@@ -5315,6 +5676,9 @@ def _assignment_spans(text: str):
             continue
         if not secret_key and not compound_key \
                 and _cli_username_selector(text, m):
+            continue
+        if not secret_key and not compound_key \
+                and _prose_status_assignment(text, m):
             continue
         val = m.group("val")
         start, end = m.start("val"), m.end("val")
@@ -5668,9 +6032,6 @@ def _exfil_spans(text: str, depth: int = 0):
                 "pass")) or _SPLIT_LABEL_GATE_RE.search(low) \
             else ()
         for m in _split_matches:
-            if _is_hostname_label(text, m.start(),
-                                  m.group("val")):
-                continue
             val = m.group("val").strip(",.;:)]}>([{<")
             if val.lstrip("-").rstrip(":").lower().rstrip(
                     "0123456789") in (
@@ -5683,7 +6044,13 @@ def _exfil_spans(text: str, depth: int = 0):
                 # "--password " x12000 masked every flag
                 # name and paid per-match judgement for
                 # each); the real value, if any, follows
-                # its own label.
+                # its own label.  Judged before the
+                # hostname check (prod17-d): both refuse
+                # to mask, and the repeat paste paid the
+                # hostname scan per occurrence.
+                continue
+            if _is_hostname_label(text, m.start(),
+                                  m.group("val")):
                 continue
             if _is_redacted_placeholder(m.group("val")):
                 continue

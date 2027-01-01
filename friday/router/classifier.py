@@ -148,6 +148,11 @@ _ACTION_VERBS: Set[str] = {
     # FRIDAY; question forms still route JARVIS above).
     "baja", "bajao", "bajav", "vajav", "vajva", "lava",
     "lav", "hatao", "hata",
+    # Stop/show imperatives (prod17-c offline probe:
+    # "video thambav" / "video roko" / "screen var dakhav"
+    # classified JARVIS while "stop the video" was FRIDAY;
+    # dakhav is the bare stem of dakhva above).
+    "thambav", "thambva", "thamb", "roko", "rok", "dakhav",
     # Devanagari imperatives (Hindi + Marathi)
     "खोलो", "खोलें", "उघडा", "उघड", "खोजो", "शोधा", "सहेजो",
     "जतन", "भेजो", "पाठवा", "लिहा", "लिखो", "बनाओ", "बनवा",
@@ -155,6 +160,7 @@ _ACTION_VERBS: Set[str] = {
     "तपासा", "बघा", "पहा", "कमी", "करा", "करो", "घटाओ",
     "बढ़ाओ", "वाढवा", "बजा", "बजाओ", "वाजव", "वाजवा",
     "लाव", "लावा", "हटव", "हटवा", "काढा",
+    "थांबव", "थांबवा", "रोको", "दाखव",
 }
 
 # Indic conjunctions/sequencers: multi-step only beside an
@@ -272,10 +278,30 @@ class RequestClassifier:
         # action request with a question head, not a pure
         # question: the tail must not be dropped. An Indic
         # question word with no action verb is the same pure
-        # question without the "?".
+        # question without the "?". A how-to tail is a pure
+        # question even beside an action word (prod17-c:
+        # "awaz kami kasa karaycha" routed FRIDAY on kami,
+        # while its "?" twin was JARVIS): the speaker asks
+        # how, not for the action itself. Only a final
+        # how-to form counts, so an imperative after it
+        # still routes FRIDAY via the action tail.
+        _ordered = re.findall(
+            r"[a-z0-9]+|[\u0900-\u097f]+", text_lower)
+        _how_to = bool(words & _INDIC_QUESTION_WORDS) and not (
+            (words & _ACTION_VERBS) - {
+                "kami", "kara", "karo", "ghatao", "badhao",
+                "vadha", "vadhav", "कमी", "करा", "करो",
+                "घटाओ", "बढ़ाओ", "वाढवा", "वाढव"}) and (
+            (_ordered and _ordered[-1] in (
+                "karaycha", "karayche", "karaychi",
+                "करायचा", "करायचे", "करायची"))
+            or _ordered[-2:] in (
+                ["karna", "hai"], ["karaycha", "ahe"],
+                ["करना", "है"], ["करायचा", "आहे"]))
         if (self._is_question(text_lower)
                 or (words & _INDIC_QUESTION_WORDS
-                    and not has_action)) \
+                    and not has_action)
+                or _how_to) \
                 and not self._has_action_tail(text_lower):
             return ClassificationResult(
                 mode=RequestMode.JARVIS,

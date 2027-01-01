@@ -639,7 +639,9 @@ def _historical(low: str) -> bool:
     "match on 5 january 2020" must not trigger a live lookup
     (crazy100).  A current frame ("aaj ka rate, 2020 se
     compare") keeps it live; a bare current year stays live
-    (this year's price is a live figure)."""
+    (this year's price is a live figure), except weather,
+    where a bare year is a year outlook (see the weather
+    gate in classify_live_info)."""
     if re.search(r"\b(aaj|abhi|aata|today|tonight|right now|"
                  r"latest|live|current)\b", low):
         return False
@@ -1036,6 +1038,25 @@ def classify_live_info(text):
                 low):
             continue
         if not pat.search(low):
+            continue
+        # Bare-year weather (suite53): a year alone, even
+        # the current year, frames a year outlook, not a
+        # live figure ("2027 ka mausam kaisa hai" was
+        # today's weather).  A near marker (aaj/abhi/kal/
+        # today/tomorrow/latest, this week/month) or an
+        # explicit calendar date pins it near and stays
+        # live; other categories keep their bare
+        # current-year live frame (this year's price).
+        if category == "weather" and re.search(
+                r"\b(?:19|20)\d{2}\b", low) and \
+                _explicit_date_offset(low) is None and \
+                not re.search(
+                    r"\b(aaj|abhi|aata|today|tonight|"
+                    r"tomorrow|kal|udya|parso|parson|parva|"
+                    r"yesterday|latest|live|current|"
+                    r"right now|now|is hafte|this week|"
+                    r"is mahine|this month|weekend)\b"
+                    r"|आज|अभी|कल|उद्या|आजचा|आजची", low):
             continue
         # An explicit calendar date is itself the frame
         # ("weather in Pune on 26 december 2026").

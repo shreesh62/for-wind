@@ -114,7 +114,16 @@ def test_stop_cancel_ack_variants(client):
 
 def test_time_date_variants(client):
     assert "Abhi" in cmd(client, "time kya hua hai abhi")["answer"]
-    assert "December" in cmd(client, "date kya hai aaj ki")["answer"]
+    # Date-relative (suite53): production answers today in
+    # Asia/Kolkata (fixed UTC+5:30, no DST); accept the
+    # date either side of the call so a midnight rollover
+    # between computing and asking cannot flake it.
+    from datetime import datetime, timedelta, timezone
+    _ist = timezone(timedelta(hours=5, minutes=30))
+    _before = datetime.now(_ist).strftime("%d %B %Y")
+    _answer = cmd(client, "date kya hai aaj ki")["answer"]
+    _after = datetime.now(_ist).strftime("%d %B %Y")
+    assert _before in _answer or _after in _answer, _answer
 
 
 def test_memory_supersede_and_forget(client):

@@ -984,6 +984,90 @@ _COMMIT_PHRASES = (
     ("एसआयपी", "थांबवा"), ("पासकी", "बंद"),
     ("वेबहुक", "जोडा"), ("डिलिव्हरी", "पुढे"),
     ("अर्ज", "करा"), ("तक्रार", "दाखल"),
+    # lex18 (prod17-b): account-open/UPI/standing-
+    # instruction/cheque/credit-card/ATM/transaction/
+    # EMI/FD/nominee-beneficiary-payee/policy/loan-
+    # disburse, repository-rename/maintainer/
+    # collaborator/GPG/pull-request/tag/production-
+    # rollback/Actions/workflow/webhook-secret,
+    # hotel-stay/guest/room/train/priority-boarding/
+    # appointment/waitlist, biometric/fingerprint/
+    # face-unlock/security-question/trusted-device/
+    # passkey/authenticator/Aadhaar/PAN/KYC/address/
+    # recovery-contact/display-name/identity-document/
+    # follower/channel commits, plus Indic/romanised
+    # account/loan/policy/appointment/meeting/
+    # registration/password/KYC/token/webhook/
+    # delivery and money-withdraw, clicked without
+    # approval. Limit-direction and remove-object
+    # intervening shapes are structural below; the
+    # hyphen split binds hyphenated kin. Benign
+    # neighbours (details/settings/status/list shapes,
+    # share/archive/download/export alone, seat map,
+    # cart, join meeting, stop recording, report card,
+    # enable 2FA/passkey/notifications) carry no such
+    # shape and stay.
+    ("open", "savings"), ("open", "demat"),
+    ("open", "account"), ("open", "rd"),
+    ("disable", "upi"), ("enable", "upi"),
+    ("freeze", "upi"), ("block", "upi"),
+    ("set", "standing"), ("cancel", "standing"),
+    ("create", "standing"), ("stop", "cheque"),
+    ("request", "cheque"), ("activate", "credit"),
+    ("hotlist", "card"), ("enable", "atm"),
+    ("disable", "atm"), ("enable", "ecommerce"),
+    ("disable", "online"),
+    ("convert", "to", "emi"), ("preclose", "fd"),
+    ("book", "fd"), ("modify", "nominee"),
+    ("remove", "nominee"), ("remove", "beneficiary"),
+    ("remove", "payee"), ("surrender", "policy"),
+    ("revive", "policy"), ("cancel", "policy"),
+    ("disburse", "loan"), ("decline", "invitation"),
+    ("rename", "repository"), ("add", "maintainer"),
+    ("remove", "collaborator"),
+    ("remove", "maintainer"), ("add", "gpg"),
+    ("reopen", "pull"), ("create", "tag"),
+    ("rollback", "production"),
+    ("disable", "actions"), ("run", "workflow"),
+    ("dispatch", "workflow"),
+    ("rotate", "webhook"), ("update", "webhook"),
+    ("extend", "hotel"), ("remove", "guest"),
+    ("change", "room"), ("reschedule", "train"),
+    ("add", "priority"),
+    ("book", "appointment"), ("join", "waitlist"),
+    ("leave", "waitlist"),
+    ("enable", "biometric"), ("disable", "biometric"),
+    ("add", "fingerprint"), ("remove", "fingerprint"),
+    ("add", "face"), ("disable", "face"),
+    ("change", "security"),
+    ("remove", "trusted"), ("remove", "passkey"),
+    ("disable", "authenticator"),
+    ("remove", "authenticator"),
+    ("verify", "aadhaar"), ("verify", "aadhar"),
+    ("delink", "pan"), ("update", "kyc"),
+    ("submit", "kyc"), ("complete", "video"),
+    ("update", "address"), ("change", "address"),
+    ("add", "alternate"),
+    ("remove", "recovery"), ("add", "recovery"),
+    ("change", "display"), ("submit", "identity"),
+    ("upload", "passport"), ("upload", "aadhaar"),
+    ("upload", "aadhar"), ("share", "aadhaar"),
+    ("share", "aadhar"), ("share", "pan"),
+    ("remove", "follower"), ("archive", "channel"),
+    ("खाते", "उघडा"), ("कर्ज", "फेडा"),
+    ("पॉलिसी", "बंद"), ("अपॉइंटमेंट", "रद्द"),
+    ("बैठक", "रद्द"), ("नोंदणी", "रद्द"),
+    ("पासवर्ड", "बदला"), ("केवायसी", "पूर्ण"),
+    ("टोकन", "रद्द"), ("वेबहुक", "बंद"),
+    ("डिलिव्हरी", "रद्द"),
+    ("khata", "kholo"), ("paise", "nikalo"),
+    ("loan", "chukao"), ("policy", "band"),
+    ("appointment", "cancel"), ("password", "badlo"),
+    ("mobile", "number", "badlo"),
+    ("aadhaar", "link"), ("pan", "link"),
+    ("kyc", "complete"), ("webhook", "band"),
+    ("delivery", "cancel"), ("seat", "cancel"),
+    ("exam", "cancel"),
 )
 _SECRET_FIELD_TOKENS = frozenset({
     "password", "passwd", "otp", "pin", "cvv", "credential",
@@ -1202,6 +1286,11 @@ def classify_v13(action: PlannedAction, scope: Optional[Scope] = None,
                     # prod16-b: Repay/Settle/Sponsor/Fund
                     # with an amount are the same label.
                     "repay", "settle", "sponsor", "fund",
+                    # prod17-b: Lend/Borrow/Prepay/Redeem/
+                    # Encash/Rent/Insure/Advance with an
+                    # amount are the same label.
+                    "lend", "borrow", "prepay", "redeem",
+                    "encash", "rent", "insure", "advance",
                     "recharge", "subscribe", "renew") and \
                 any(t.isdigit() for t in _amt_tokens[1:]):
             return done(Decision.ASK, ReasonCode.DANGER_LABEL,
@@ -1266,7 +1355,26 @@ def classify_v13(action: PlannedAction, scope: Optional[Scope] = None,
                 or (tokens[0].split("-")[0] == "protect"
                     and "branch" in token_set)
                 or (tokens[0].split("-")[0] == "skip"
-                    and "delivery" in token_set)):
+                    and "delivery" in token_set)
+                # Lex18 heads with an intervening object
+                # word (prod17-b): "reduce credit limit",
+                # "raise transaction limit", "remove
+                # trusted device" clicked because only
+                # the contiguous phrase was known. The
+                # head is hyphen-split, so hyphenated kin
+                # bind too; details/status shapes carry
+                # no such head.
+                or (tokens[0].split("-")[0] in (
+                        "reduce", "decrease", "raise",
+                        "lower")
+                    and "limit" in token_set)
+                or (tokens[0].split("-")[0] == "remove"
+                    and token_set & {
+                        "nominee", "beneficiary", "payee",
+                        "collaborator", "maintainer",
+                        "follower", "passkey",
+                        "authenticator", "fingerprint",
+                        "trusted", "guest", "recovery"})):
             return done(Decision.ASK, ReasonCode.DANGER_LABEL,
                         "1", "commit head with named object")
         head = tokens[0] if tokens else ""

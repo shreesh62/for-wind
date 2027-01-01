@@ -41,8 +41,11 @@ def _store_refused(ref) -> bool:
     if ref is False:
         return True
     if isinstance(ref, str):
+        # "nan"/"inf" spellings are the stringified NaN
+        # reference below, not a stored id (run60-b).
         return ref.strip().lower() in (
-            "", "false", "error", "failed", "refused")
+            "", "false", "error", "failed", "refused") \
+            or explicit_failure_value(ref)
     if isinstance(ref, (int, float)) \
             and not isinstance(ref, bool):
         return ref == 0 or ref != ref  # NaN is not a reference

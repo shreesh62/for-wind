@@ -332,6 +332,16 @@ def explicit_failure_payload(payload: Any, _depth: int = 0) -> bool:
                     tok in _FAILURE_STATUSES
                     for tok in norm.split("_")):
                 return True
+            # A nonfinite number stringified into the
+            # status slot ("nan"/"NaN"/"-Infinity",
+            # run60-b) is a corrupt verdict, not a live
+            # state vocabulary word.
+            try:
+                if not math.isfinite(
+                        float(value.strip())):
+                    return True
+            except ValueError as exc:
+                _ = exc  # ordinary status vocabulary
         elif key in _NESTED_KEYS and _depth < 3 and isinstance(
                 value, (dict, list, tuple, str, bool)):
             # result=False / result=[{ok: False}] /

@@ -300,6 +300,16 @@ _PRONOUN_TARGETS = frozenset((
     "davikadcha", "davikadchi", "ujvikadcha",
     "ujvikadchi", "mageel", "pudheel", "varil",
     "khalil", "dayein", "bayein",
+    # prod17-b: bare ikde/tikde/samorch/varch/khalch/
+    # bajuch/javalch/pichhl demonstratives and the
+    # davya/ujvya-bajucha pair opened as apps; which
+    # surface they point at lives on the screen.
+    "ikdecha", "ikdechi", "tikdecha", "tikdechi",
+    "samorcha", "samorchi", "varcha", "varchi",
+    "khalcha", "khalchi", "bajucha", "bajuchi",
+    "javalcha", "javalchi", "pichhla", "pichhli",
+    "davya bajucha", "davya bajuchi",
+    "ujvya bajucha", "ujvya bajuchi",
     "हा", "हे", "ती", "तो", "ते", "यह", "वह"))
 # Instruction words that must never be typed/searched as
 # content: a correction ("no wait"), a trailing "instead",
@@ -466,7 +476,16 @@ _POLLUTED_TEXT_RE = re.compile(
     r"navyane\s+suru(?:\s+kara)?|"
     r"survatipasun(?:\s+suru)?|"
     r"एक\s+सेकंड|शुरू\s+से|नए\s+सिरे\s+से|"
-    r"सुरुवातीपासून)\s+"
+    r"सुरुवातीपासून|"
+    # prod17-b: bare one-moment and restart-auxiliary
+    # forms (punha-suru-kara, phir-se-shuru-karo and
+    # Devanagari kin) typed the superseded reading
+    # beside the marker. Marker must precede a repeated
+    # imperative; trailing dictation stays.
+    r"one\s+moment|punha\s+suru\s+kara|"
+    r"parat\s+suru\s+kara|"
+    r"फिर\s+से\s+शुरू\s+करो|दोबारा\s+शुरू\s+करो|"
+    r"पुन्हा\s+सुरू\s+करा)\s+"
     r"(?:type|open|click|search|write|kholo|ughad)\b|"
     # Alternative imperatives (prod9-b): "open chrome or
     # search cats" decomposed into both branches and acted
@@ -850,7 +869,10 @@ _IDENTITY_CONTENT_RE = re.compile(
     # prod16-b: har-ek/sab-logon referent content typed
     # literally.
     r"har\s+ek\s+(?:ka|ki|ke)|"
-    r"sab\s+logon\s+(?:ka|ki|ke)|the)"
+    r"sab\s+logon\s+(?:ka|ki|ke)|"
+    # prod17-b: dusre/dusri-ka referent content typed
+    # literally.
+    r"dusre\s+(?:ka|ki|ke)|dusri\s+(?:ka|ki|ke)|the)"
     r"\s+(?:name|naam|nav|address|"
     r"pata|patta|पत्ता|email|phone(?:\s+number)?|number|password|"
     r"जवाब|संदेश|मैसेज|ईमेल|नंबर|पता|नाम|नाव|उत्तर|"
@@ -888,6 +910,16 @@ _IDENTITY_CONTENT_RE = re.compile(
     r"mobile\s+number|birth\s+date|"
     r"vehicle\s+number|मोबाईल\s+नंबर|"
     r"जन्मतारीख|जन्मतिथि|"
+    # prod17-b: email-id/bare-licence-number/voter-id-
+    # number/card-PIN, the no.-abbreviated number
+    # referents and Devanagari phone/email-id typed
+    # literally; longer dictation carrying a value
+    # stays.
+    r"email\s+id|licen[cs]e\s+number|"
+    r"voter\s+id\s+number|card\s+pin|"
+    r"(?:passport|account|phone|mobile|"
+    r"bank\s+account)\s+no|"
+    r"फोन\s+नंबर|ईमेल\s+आयडी|"
     r"account(?:\s+number)?|details)$", re.IGNORECASE)
 # "write hello in notepad" / "notepad mein hello likho":
 # the locative names the surface. A plan that only types
@@ -1423,6 +1455,9 @@ def _polluted_step_reason(goal: str, steps,
                 r"dusre\s+(?:ka|ki|ke)|dusryachi|"
                 # prod16-b possessive-generic ring.
                 r"sarvanchya|jananchi|jananchya|"
+                # prod17-b: konachya-hi/kunachya-hi
+                # possessive-generic ring.
+                r"konachya\s+hi|kunachya\s+hi|"
                 r"itaranchya|konachya|kunachya|"
                 r"itaranchi|dusrya\s+(?:cha|chi|che))\s+"
                 + re.escape(target) + r"\b",
@@ -1481,6 +1516,8 @@ def _polluted_step_reason(goal: str, steps,
                     r"dusre\s+(?:ka|ki|ke)|dusryachi|"
                     # prod16-b possessive-generic ring.
                     r"sarvanchya|jananchi|jananchya|"
+                    # prod17-b possessive-generic ring.
+                    r"konachya\s+hi|kunachya\s+hi|"
                     r"itaranchya|konachya|kunachya|"
                     r"itaranchi|dusrya\s+(?:cha|chi|che))\s+"
                     r"(?:file|folder|document|page|app|"
@@ -1559,6 +1596,12 @@ def _polluted_step_reason(goal: str, steps,
                     r"davikadchi|ujvikadcha|ujvikadchi|"
                     r"mageel|pudheel|aage|peeche|left|"
                     r"right|varil|khalil|"
+                    # prod17-b demonstrative wala ring.
+                    r"ikdecha|ikdechi|tikdecha|"
+                    r"tikdechi|pichhla|pichhli|"
+                    r"davya\s+bajucha|davya\s+bajuchi|"
+                    r"ujvya\s+bajucha|ujvya\s+bajuchi|"
+                    r"next|previous|"
                     r"khalche|varchya|khalchya)\s+"
                     # prod15-b: wala/wali before the generic
                     # noun ("saamne wali file") is the same
@@ -3225,6 +3268,18 @@ class GoalPlanner:
         # for the wrong-file gate to decline whole
         # (prod6-c/suite50), never laundered by retarget.
         # Two named files stay ambiguous and untouched.
+        # One grounded exception (live prod17-c Hinglish:
+        # goal named machhar.md, the model researched the
+        # goal's own topic words verbatim and wrote the
+        # translated mosquito.md; declining whole lost a
+        # correct plan over a translated stem). When the
+        # sole write follows research actually performed,
+        # the goal file's stem is a topic word in the typed
+        # query, and the model's stem appears nowhere in
+        # the goal, the write is the ordered summary under
+        # a translated name and retargets to the named
+        # file. A plan that never searched, or whose query
+        # drops the goal stem, keeps the decline.
         if steps:
             _destinations = _goal_write_destinations(
                 goal_text)
@@ -3239,12 +3294,55 @@ class GoalPlanner:
                                 s, "target", "") or "")
                             .strip().lower())[-1] == _only
                         for s in steps):
-                    for s in steps:
+                    _writes = [
+                        s for s in steps
+                        if getattr(s, "action", "")
+                        == "write_file"]
+                    for _wi, s in enumerate(steps):
                         if getattr(s, "action", "") \
                                 == "write_file":
                             if _write_target_is_label(
                                     getattr(s, "target", "")):
                                 s.target = _only
+                            elif len(_writes) == 1:
+                                _before = steps[:_wi]
+                                _query_words = set()
+                                for _q in _before:
+                                    if getattr(
+                                            _q, "action",
+                                            "") == "type":
+                                        _query_words |= set(
+                                            re.findall(
+                                                r"[a-z]{3,}",
+                                                str(getattr(
+                                                    _q, "text",
+                                                    "") or "")
+                                                .lower()))
+                                _goal_stem = set(re.findall(
+                                    r"[a-z]{3,}",
+                                    _only.rsplit(".", 1)[0]))
+                                _model_stem = set(
+                                    re.findall(
+                                        r"[a-z]{3,}",
+                                        re.split(
+                                            r"[/\\]",
+                                            str(getattr(
+                                                s, "target",
+                                                "") or "")
+                                            .strip().lower()
+                                        )[-1].rsplit(
+                                            ".", 1)[0]))
+                                _goal_words = set(
+                                    re.findall(
+                                        r"[a-z]{3,}",
+                                        goal_text))
+                                if _research_performed(
+                                        _before) \
+                                        and _goal_stem \
+                                        & _query_words \
+                                        and not _model_stem \
+                                        & _goal_words:
+                                    s.target = _only
                             break
         if not _RESEARCH_GOAL_RE.search(goal_text):
             return

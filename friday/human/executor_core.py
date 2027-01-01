@@ -1124,6 +1124,9 @@ _UNEXPECTED_PHRASES = (
         "down for scheduled upgrade",
         "upgrade in progress", "servers busy",
         "too many requests",
+        # prod17-b: system-maintenance wall shape
+        # typed behind.
+        "system maintenance",
         "site is down", "temporarily unavailable",
         "payment failed", "transaction failed",
         "payment declined", "card declined",
@@ -1490,6 +1493,9 @@ def unexpected_screen(text, *, title="", goal="",
             # below; their bare heads (merge cells, drop
             # files) are benign navigation.
             "activate", "invest", "rollback",
+            # prod17-b: surrender-policy question modal
+            # typed behind.
+            "surrender",
             "register"}
         _interrogative = {
             "how", "what", "why", "when", "where", "who",
@@ -1602,7 +1608,10 @@ def unexpected_screen(text, *, title="", goal="",
                 return "confirmation_dialog"
             if "disable" in _words and set(_words) & {
                     "passkey", "authenticator",
-                    "webhook", "contactless"}:
+                    "webhook", "contactless",
+                    # prod17-b: "Disable UPI/biometric?"
+                    # typed behind.
+                    "upi", "biometric"}:
                 return "confirmation_dialog"
             if "reschedule" in _words and set(_words) & {
                     "delivery", "ride", "appointment",
@@ -1663,6 +1672,14 @@ def unexpected_screen(text, *, title="", goal="",
                     r"\bcreate access token\b|"
                     r"\bapply for visa\b|"
                     r"\baccept job offer\b|"
+                    # prod17-b: account-open/policy/
+                    # collaborator/appointment/UPI prompts
+                    # beside a dismiss.
+                    r"\bopen savings account\b|"
+                    r"\bsurrender policy\b|"
+                    r"\bremove collaborator\b|"
+                    r"\bbook appointment\b|"
+                    r"\bdisable upi\b|"
                     r"\badd money\b", hay)) \
                 and _re_core.search(
                     r"\b(?:dismiss|not now|no thanks)\b",
@@ -1771,6 +1788,16 @@ def unexpected_screen(text, *, title="", goal="",
             "डेटा जाहिरातींसाठी",
             "browsing history share",
             "ads sathi data",
+            # prod17-b: voice-recording/background-
+            # location/activity-tracking/personal-data
+            # consent walls typed behind.
+            "use voice recordings",
+            "allow background location",
+            "background location",
+            "track activity across apps",
+            "sell my personal data",
+            "कॉल इतिहास", "पार्श्वभूमी स्थान",
+            "background location allow",
             "cookies vaparto", "cookies vaprat")) \
             and any(w in hay for w in (
                 "accept", "reject", "decline", "allow",

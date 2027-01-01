@@ -341,6 +341,20 @@ def background_decision(presence: Presence,
     # probe left on_battery at its False default.
     on_battery = _signal(presence.on_battery)
     plugged_in = _signal(presence.plugged_in)
+    # The two are complements of one physical fact (the
+    # sampler derives on_battery = not plugged_in): a known
+    # one beside an explicitly absent (None) other decides
+    # the power state, instead of deferring forever on
+    # "power source unknown" when e.g. only plugged_in was
+    # read. A present-but-corrupt value is not absent and
+    # still gates below; a contradictory known pair keeps
+    # the deferring reading via the battery check.
+    if on_battery is None and plugged_in is not None \
+            and presence.on_battery is None:
+        on_battery = not plugged_in
+    if plugged_in is None and on_battery is not None \
+            and presence.plugged_in is None:
+        plugged_in = not on_battery
     if on_battery is None or plugged_in is None:
         if presence.on_battery is None \
                 and presence.plugged_in is None:
@@ -356,8 +370,11 @@ def background_decision(presence: Presence,
         if battery < 0:
             reasons.append("battery level unknown on battery")
         elif battery < b.battery_defer_below_percent:
+            # One decimal, trimmed: 29.9% must not read as
+            # "battery 30% below 30%".
+            level = f"{battery:.1f}".rstrip("0").rstrip(".")
             reasons.append(
-                f"battery {battery:.0f}% below "
+                f"battery {level}% below "
                 f"{b.battery_defer_below_percent}%")
     for name, value, label, unknown in (
             ("thermal", presence.thermal_throttling,

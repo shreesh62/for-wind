@@ -1035,13 +1035,24 @@ def _secret_in_text(text: str) -> bool:
 
 def _content_has_secret(content: str) -> bool:
     """Secret scan that split spellings cannot evade: plain
-    text, quote/plus/space-stripped text ('sk-' 'abcd...'),
+    text, quote-joined fragments ('sk-' 'abcd...'),
     AST-folded string constants, and chr()/bytes() integer
     lists decoding to secret-shaped text."""
     if _secret_in_text(content):
         return True
-    stripped = re.sub(r"['\"+\s]", "", content)
-    if stripped != content and _secret_in_text(stripped):
+    # Join only quoted fragments split by a quote/plus/space
+    # seam. Stripping every space in the file (live prod17-c)
+    # glued separate statements into assignments that do not
+    # exist in the source -- "tax_rate = 0" followed by a
+    # return line read as one credential-shaped value and a
+    # clean repair target was refused before any model call.
+    joined = content
+    for _ in range(8):
+        merged = re.sub(r"['\"`]\s*\+?\s*['\"`]", "", joined)
+        if merged == joined:
+            break
+        joined = merged
+    if joined != content and _secret_in_text(joined):
         return True
     # Encoded spellings: a base64/hex blob decoding to
     # secret-shaped text is the secret, stored encoded.

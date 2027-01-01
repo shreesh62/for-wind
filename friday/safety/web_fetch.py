@@ -279,9 +279,9 @@ _SENSITIVE_HEADER_TOKENS = frozenset({
     "iccid", "city", "state", "country", "pincode",
     "age", "gender", "nationality", "attendance",
     "rating", "district", "street", "village", "town",
-    "building", "house", "flat", "room", "seat",
-    "kin", "handle", "method", "brand", "branch",
-    "idp", "dn", "coords", "contact", "openai",
+    "building", "house", "room", "seat",
+    "kin", "handle", "brand", "branch",
+    "idp", "dn", "coords", "openai",
     "anthropic", "gemini", "cohere", "mistral",
     "huggingface", "replicate", "together", "groq",
     "openrouter", "nvidia", "vercel", "netlify",
@@ -294,7 +294,19 @@ _SENSITIVE_HEADER_TOKENS = frozenset({
     "drift", "hotjar", "mixpanel", "amplitude",
     "segment", "posthog", "sentry", "datadog",
     "newrelic", "grafana", "prometheus", "cloudflare",
-    "fastly", "akamai", "cloudfront"})
+    "fastly", "akamai", "cloudfront",
+    # prod17-d identity/health/financial and next
+    # service-principal header names ride cross-origin
+    # exactly like the rings above; request/trace/
+    # version/platform/cache names stay.
+    "income", "height", "weight", "allergy",
+    "medication", "beneficiary", "maiden", "pet",
+    "employer", "supplier", "bic", "tin", "ein",
+    "nominee", "okta", "clerk", "razorpay", "spotify", "linear",
+    "asana", "monday", "clickup", "zoom", "teams",
+    "webex", "dropbox", "box", "drive", "onedrive",
+    "icloud", "samsung", "xiaomi", "huawei",
+    "lenovo", "dell", "hp", "intel", "amd"})
 
 # Sensitive tokens whose digits are part of the name
 # (spo2/form16/2fa): glued spellings (XSpo2, X-Form-16)
@@ -366,7 +378,12 @@ def _is_sensitive_header(name: str) -> bool:
                   "device", "plan", "backup", "provider",
                   "issuer", "endpoint", "url", "uri",
                   "dsn", "key", "id", "code", "kin",
-                  "coords", "idp", "dn"):
+                  "coords", "idp", "dn",
+                  # prod17-d restricted compound tails.
+                  "account", "card", "record", "group",
+                  "status", "question", "limit",
+                  "certificate", "licence", "license",
+                  "profile"):
         if _core.endswith(_tail) and len(_core) > len(
                 _tail):
             _stem = _core[:-len(_tail)].rstrip(
@@ -454,7 +471,20 @@ def _is_sensitive_header(name: str) -> bool:
             "elastic", "cassandra", "dynamodb",
             "memcached", "salesforce", "hubspot",
             "zendesk", "webhook", "hmac", "jwt",
-            "keyid", "clientid", "tenantid")
+            "keyid", "clientid", "tenantid",
+            # prod17-d compact identity/service
+            # spellings (distinctive nouns only: short
+            # pet/bic/tin/ein/box/hp stay token-judged,
+            # so competitor/petstore names stay).
+            "income", "height", "weight", "allergy",
+            "medication", "beneficiary", "maiden",
+            "employer", "supplier", "nominee",
+            "razorpay",
+            "spotify", "clickup", "dropbox",
+            "onedrive", "icloud", "samsung",
+            "xiaomi", "huawei", "lenovo", "okta",
+            "clerk", "linear", "asana", "monday",
+            "zoom", "webex", "teams")
             + _DIGIT_SENSITIVE_TOKENS)
 
 

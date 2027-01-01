@@ -384,7 +384,10 @@ _LEGIT_REMAINDER = {
     ('friday/planner/repair.py', 'Exception', True, False): 1,
     ('friday/planner/repair.py', 'ValueError', False, True): 1,
     ('friday/polling.py', 'Exception', True, False): 2,
-    ('friday/presence.py', 'Exception', True, False): 3,
+    # run60-a: battery/CPU probes fail independently; each
+    # unknown signal gates background work, nothing invented.
+    ('friday/presence.py', 'Exception', True, False): 4,
+    ('friday/presence.py', 'Exception', True, True): 1,
     ('friday/presence.py', 'OSError', False, True): 2,
     ('friday/profile/autonomy.py', 'Exception', True, False): 1,
     ('friday/profile/fastpath.py', 'Exception', True, False): 2,

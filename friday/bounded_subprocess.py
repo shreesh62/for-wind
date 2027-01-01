@@ -270,6 +270,15 @@ _CODE_LOADING_VARS = frozenset({
     "LIBC_FATAL_STDERR", "COVERAGE_FILE",
     "NODE_V8_COVERAGE", "LOCALDOMAIN",
     "RESOLV_HOST_CONF", "NLSPATH", "TZDIR", "LOCPATH",
+    # Loader/credential-store locators next families
+    # (prod17-d): PHP ini scan dir/path and PHPRC name
+    # code/config a PHP child loads, PASSWORD_STORE_DIR
+    # hands over the pass store, VAGRANT_HOME the VM
+    # state/keys exactly like GNUPGHOME above.
+    # XDG_CONFIG_HOME/XDG_DATA_HOME stay keepable: GUI
+    # lanes name them deliberately (GUI_ENV_KEEP).
+    "PHP_INI_SCAN_DIR", "PHP_INI_PATH", "PHPRC",
+    "PASSWORD_STORE_DIR", "VAGRANT_HOME",
 })
 
 
@@ -364,7 +373,15 @@ def _code_loading_var(upper: str) -> bool:
                      "STREET", "VILLAGE", "BUILDING",
                      "HOUSE", "FLAT", "ROOM", "SEAT",
                      "TRAIN", "KIN", "HANDLE", "COORDS",
-                     "DN", "IDP"):
+                     "DN", "IDP",
+                     # prod17-d bare identity/health/
+                     # financial names.
+                     "INCOME", "RELIGION", "CASTE",
+                     "HEIGHT", "WEIGHT", "ALLERGY",
+                     "MEDICATION", "BENEFICIARY",
+                     "MAIDEN", "PET", "EMPLOYER",
+                     "SUPPLIER", "BIC", "TIN", "EIN",
+                     "NOMINEE"):
             return True
     if upper == "VIRTUAL_ENV":
         return False
@@ -411,7 +428,8 @@ def _code_loading_var(upper: str) -> bool:
                 "PROJECT", "COMPANY", "SHOP", "STORE",
                 "ACTOR", "PRINCIPAL", "SUBJECT",
                 "IDENTITY", "APPLICATION", "APP",
-                "ENTITLEMENT", "SUBSCRIPTION"):
+                "ENTITLEMENT", "SUBSCRIPTION",
+                "SUPPLIER", "BENEFICIARY"):
             return True
         if _tail == "NAME" and _stem in (
                 "FULL", "FIRST", "LAST", "MIDDLE",
@@ -433,7 +451,8 @@ def _code_loading_var(upper: str) -> bool:
                 "DISTRICT", "STREET", "VILLAGE", "TOWN",
                 "BUILDING", "TEAM", "WORKSPACE",
                 "DEPARTMENT", "DIVISION", "UNIT",
-                "SECTION"):
+                "SECTION", "BENEFICIARY", "EMPLOYER",
+                "PET", "NOMINEE"):
             return True
         if _tail == "NUMBER" and _stem in (
                 "ACCOUNT", "CARD", "PHONE", "MOBILE",
@@ -460,7 +479,8 @@ def _code_loading_var(upper: str) -> bool:
                 "HOUSE", "FLAT", "ROOM", "SEAT",
                 "TRAIN", "BUS", "COACH", "BERTH",
                 "CABIN", "DECK", "GATE", "PLATFORM",
-                "COUNTER", "QUEUE"):
+                "COUNTER", "QUEUE", "TIN", "EIN",
+                "BIC", "WHATSAPP", "TELEGRAM"):
             return True
         if _tail == "ADDRESS" and _stem in (
                 "EMAIL", "HOME", "IP", "MAC", "WALLET",
@@ -708,7 +728,23 @@ def _code_loading_var(upper: str) -> bool:
          "_STREET", "_VILLAGE", "_BUILDING", "_FLAT",
          "_ROOM", "_SEAT", "_TRAIN", "_ICCID",
          "_COORDS", "_KIN", "_CONTACT", "_DEVICE",
-         "_PLAN", "_BACKUP", "_PLACE", "_HOUSE"))
+         "_PLAN", "_BACKUP", "_PLACE", "_HOUSE",
+         # prod17-d identity/health/financial and
+         # endpoint-list suffix families: *_INCOME/
+         # *_ALLERGY/*_BENEFICIARY state the person,
+         # *_ADDR/*_SERVERS/*_BROKERS/*_ENDPOINTS
+         # repoint the child's network exactly like
+         # *_HOST/*_ENDPOINT above; toolchain homes
+         # and request/trace ids stay keepable.
+         "_INCOME", "_RELIGION", "_CASTE",
+         "_HEIGHT", "_WEIGHT", "_ALLERGY",
+         "_MEDICATION", "_BENEFICIARY", "_MAIDEN",
+         "_PET", "_EMPLOYER", "_SUPPLIER", "_BIC",
+         "_TIN", "_EIN", "_NOMINEE", "_ADDR",
+         "_SERVERS",
+         "_BROKERS", "_SEEDS", "_NODES", "_PEERS",
+         "_HOSTS", "_URIS", "_URLS", "_ENDPOINTS",
+         "_CONN", "_JDBC", "_ODBC"))
 
 
 # Only real executable extensions may ride PATHEXT into a
@@ -1525,25 +1561,48 @@ _CWD_INODE_CACHE: Dict[str, tuple] = {}
 
 
 def _cwd_files(cwd_key: str):
-    try:
-        mtime = os.stat(cwd_key).st_mtime_ns
-    except OSError:
-        return frozenset(), ()
+    # Cache keyed on every scanned directory's mtime
+    # (prod17-d): keying on the cwd root alone served a
+    # stale inode set after a file was planted in a
+    # subdirectory (the root mtime does not move), so a
+    # trusted hardlink to the new plant resolved clean.
+    # A new subdirectory moves its parent's mtime, a
+    # new file moves its own directory's, so the
+    # directory-mtime tuple is exact for the scanned
+    # tree; validation stats directories only, never
+    # re-lists files.
     cached = _CWD_INODE_CACHE.get(cwd_key)
-    if cached is not None and cached[0] == mtime:
-        return cached[1]
+    if cached is not None:
+        try:
+            cache_fresh = all(
+                os.stat(directory).st_mtime_ns == mtime
+                for directory, mtime in cached[0])
+        except OSError:
+            # A scanned directory vanished or became
+            # unreadable: the cache is stale, rescan
+            # below rather than trusting it.
+            cache_fresh = False
+        if cache_fresh:
+            return cached[1]
     inodes = set()
     paths = []
-    # Recursive, bounded (prod16-d): a trusted name
-    # hardlinked to a planted file in a cwd
-    # subdirectory is the same shadow as the top-level
-    # spelling.  Depth/entry bounds keep a huge cwd
-    # from turning resolution into a tree walk; the
-    # cache is keyed on the cwd mtime like before.
+    dir_mtimes = []
+    # Recursive, bounded (prod16-d, depth prod17-d): a
+    # trusted name hardlinked to a planted file in a
+    # cwd subdirectory is the same shadow as the
+    # top-level spelling, eight levels down exactly
+    # like one.  Depth/entry bounds keep a huge cwd
+    # from turning resolution into a tree walk.
     seen_entries = 0
     stack = [(cwd_key, 0)]
     while stack and seen_entries < 20000:
         directory, depth = stack.pop()
+        try:
+            dir_mtimes.append(
+                (directory,
+                 os.stat(directory).st_mtime_ns))
+        except OSError:
+            continue
         try:
             with os.scandir(directory) as entries:
                 for entry in entries:
@@ -1553,7 +1612,7 @@ def _cwd_files(cwd_key: str):
                     try:
                         if entry.is_dir(
                                 follow_symlinks=False):
-                            if depth < 6:
+                            if depth < 12:
                                 stack.append(
                                     (entry.path,
                                      depth + 1))
@@ -1573,7 +1632,8 @@ def _cwd_files(cwd_key: str):
     result = (frozenset(inodes), tuple(paths))
     if len(_CWD_INODE_CACHE) > 64:
         _CWD_INODE_CACHE.clear()
-    _CWD_INODE_CACHE[cwd_key] = (mtime, result)
+    _CWD_INODE_CACHE[cwd_key] = (
+        tuple(dir_mtimes), result)
     return result
 
 

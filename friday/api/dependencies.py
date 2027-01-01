@@ -249,19 +249,34 @@ def mask_glued_secrets(text: str) -> str:
 
 
 def explicit_failure_value(value) -> bool:
-    """False in any explicit spelling: False, 0, NaN, "false"."""
+    """False in any explicit spelling: False, 0, NaN, "false".
+
+    A nonfinite number in string spelling ("nan"/"NaN"/
+    "-Infinity"/"1e999", run60-b) is the same corrupt
+    verdict as the float: backends that stringify numbers
+    must not launder it past a verdict check that the
+    numeric form fails. Ordinary text ("nanometer") is
+    not a number and stays clean here.
+    """
     if value is False:
         return True
     if isinstance(value, (int, float)) \
             and not isinstance(value, bool):
         return value == 0 or value != value or value in (
             float("inf"), float("-inf"))
-    return isinstance(value, str) and \
-        value.strip().lower() in (
+    if not isinstance(value, str):
+        return False
+    text = value.strip().lower()
+    if text in (
             "false", "failed", "failure", "error", "refused",
             "denied", "cancelled", "canceled", "killed",
             "not_done", "not-done", "incomplete", "no", "off",
-            "0", "pending", "queued", "partial", "unknown")
+            "0", "pending", "queued", "partial", "unknown"):
+        return True
+    try:
+        return not math.isfinite(float(text))
+    except ValueError:
+        return False
 
 
 def explicit_true_value(value) -> bool:
