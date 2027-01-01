@@ -1979,9 +1979,13 @@ class PanelState:
                 # silent boot of whoever sorts first. The
                 # corrupt bytes are quarantined by the
                 # pointer write below, not erased.
+                # An ambiguous legacy pointer still boots
+                # its folder-exact choice (prod16-a): say
+                # booted that folder, not "instead".
                 self.degraded_notices.append(
                     _pointer_error + "; booted "
-                    + (f"'{chosen}' instead"
+                    + (f"'{chosen}'"
+                       + ("" if active else " instead")
                        if chosen else "a fresh profile")
                     + " -- switch in the Profiles section "
                     "and restart if that is not you")

@@ -808,7 +808,8 @@ class Scheduler:
                               ("paused_at","REAL"),
                               ("ends_at","REAL"),
                               ("max_runs","INTEGER"),
-                              ("runs_done","INTEGER DEFAULT 0")):
+                              ("runs_done","INTEGER DEFAULT 0"),
+                              ("attempt_key","TEXT")):
                 if col not in cols:
                     conn.execute(
                         f"ALTER TABLE jobs ADD COLUMN {col} {decl}")
@@ -930,6 +931,91 @@ class Scheduler:
             (job_id,)).fetchone()
         claim_until = row[0] if row else None
         return self._lease_expiry(claim_until)
+
+    def _standing_lease(self, job_id: str):
+        """Raw claim lease standing on the row, or None.
+
+        Unlike _live_lease this reports expired and
+        implausible-future leases too: those are the
+        hard-kill evidence _run_due_locked resolves as
+        landed-unknown instead of refiring."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT claim_until FROM jobs WHERE id=?",
+                (job_id,)).fetchone()
+        value = row[0] if row else None
+        if isinstance(value, (int, float)) \
+                and not isinstance(value, bool) \
+                and _is_finite_number(value):
+            return float(value)
+        return None
+
+    @staticmethod
+    def _occurrence_key(job: Job) -> str:
+        pending = getattr(job, "_pending_watch_state", None)
+        return (f"{job.next_run!r}|"
+                f"{pending if pending is not None else job.watch_state or ''}")
+
+    def _mark_attempt_started(self, job: Job) -> bool:
+        """Journal that the runner is about to execute
+        this occurrence, guarded by the claim token.
+
+        This is the hard-kill boundary (prod16-a): a
+        crash after claim but before this mark never
+        ran, so lease-expiry takeover refires it
+        (prod4-a/crazy73 recovery); a crash after it
+        may have landed a side effect, so the next
+        tick resolves landed-unknown instead of
+        duplicating it."""
+        token = getattr(job, "_claim_token", None)
+        if not token:
+            return False
+        with self._lock:
+            cur = self._conn.execute(
+                "UPDATE jobs SET attempt_key=? "
+                "WHERE id=? AND status='active' "
+                "AND claim_token=?",
+                (self._occurrence_key(job), job.id, token))
+            self._conn.commit()
+            return cur.rowcount > 0
+
+    def _prior_attempt_unknown(self, job: Job,
+                               now: float) -> bool:
+        lease = self._standing_lease(job.id)
+        if lease is None or now <= lease <= now + 86400:
+            return False
+        # Only a started attempt on this exact occurrence
+        # is landed-unknown evidence. A tokenless/
+        # unstarted expired or far-future lease is the
+        # corrupt/skewed/never-ran row prod4-a/prod9-a
+        # unblock by takeover-and-run; treating it as
+        # an attempt would lose a job that never ran.
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT attempt_key FROM jobs "
+                "WHERE id=?", (job.id,)).fetchone()
+        return bool(row and row[0]
+                    == self._occurrence_key(job))
+
+    def _landed_unknown_result(self, job: Job, now: float,
+                               trigger: str) -> dict:
+        """Resolve a claimed occurrence whose previous
+        attempt died without recording an outcome."""
+        goal = _safe_text(job.goal, 500)
+        detail = ("previous run outcome unknown after "
+                  "restart/hard kill; not refiring this "
+                  "occurrence to avoid a duplicate")
+        if not self._advance(job, now, "landed_unknown"):
+            return {"job": job.id, "goal": goal,
+                    "status": "superseded",
+                    "detail": detail, "trigger": trigger}
+        self._notify_safe(
+            f"Scheduled task outcome unknown: {goal}",
+            detail + "; check whether it already "
+            "happened before re-creating it")
+        return {"job": job.id, "goal": goal,
+                "status": "landed_unknown",
+                "detail": detail, "trigger": trigger}
 
     def _prune_terminal(self) -> int:
         """Bounded terminal retention: keep the newest
@@ -1595,7 +1681,7 @@ class Scheduler:
             cur = self._conn.execute(
                 "UPDATE jobs SET status='cancelled',"
                 " claim_token=NULL, claim_until=NULL,"
-                " paused_at=NULL"
+                " attempt_key=NULL, paused_at=NULL"
                 " WHERE id=? AND status IN "
                 "('active','paused')", (job_id,))
             self._conn.commit()
@@ -1704,7 +1790,8 @@ class Scheduler:
                     "UPDATE jobs SET next_run=?, last_run=?,"
                     " last_status=?, status=?, watch_state=?,"
                     " retry_count=?, retry_after=?, runs_done=?,"
-                    " claim_token=NULL, claim_until=NULL"
+                    " claim_token=NULL, claim_until=NULL,"
+                    " attempt_key=NULL"
                     " WHERE id=? AND status='active'"
                     " AND claim_token=?",
                     (job.next_run, job.last_run, job.last_status,
@@ -1716,7 +1803,8 @@ class Scheduler:
                     "UPDATE jobs SET next_run=?, last_run=?,"
                     " last_status=?, status=?, watch_state=?,"
                     " retry_count=?, retry_after=?, runs_done=?,"
-                    " claim_token=NULL, claim_until=NULL"
+                    " claim_token=NULL, claim_until=NULL,"
+                    " attempt_key=NULL"
                     " WHERE id=? AND status='active'"
                     " AND claim_token IS NULL",
                     (job.next_run, job.last_run, job.last_status,
@@ -1733,16 +1821,50 @@ class Scheduler:
         for external side effects is impossible in general; the
         lease (renewed by heartbeat during long runs) makes
         double-fire require a crash mid-run plus lease expiry,
-        and that state is visible in the row."""
+        and that state is visible in the row.
+
+        Occurrence-exact (prod16-a): the claim also requires
+        the row to still be the candidate this tick read --
+        same goal/kind/schedule/next_run/watch_state/
+        retry_after. A tick that read its candidates, then
+        waited (validation, fingerprint, GIL) while a peer
+        ran and advanced the job, edited its goal, or put
+        it in retry backoff, used to claim the *new* row
+        the moment the peer's lease cleared: tomorrow's
+        daily occurrence fired today, the old goal ran
+        after the edit, backoff was ignored. Text guards
+        mirror _row_job's caps so a corrupt over-long row
+        still claims for quarantine."""
         token = uuid.uuid4().hex
         with self._lock:
             until = now + self._lease()
             cur = self._conn.execute(
-                "UPDATE jobs SET claim_token=?, claim_until=?"
+                "UPDATE jobs SET claim_token=?, claim_until=?, "
+                "attempt_key=NULL"
                 " WHERE id=? AND status='active'"
                 " AND (claim_until IS NULL OR claim_until<?"
-                " OR claim_until>?)",
-                (token, until, job.id, now, now + 86400))
+                " OR claim_until>?)"
+                " AND (typeof(goal)<>\'text\' OR coalesce(substr(goal,1,4000),\'\')=?)"
+                " AND (typeof(toggle)<>\'text\' OR coalesce(substr(toggle,1,64),\'\')=?)"
+                " AND (typeof(kind)<>\'text\' OR coalesce(substr(kind,1,64),\'\')=?)"
+                " AND (typeof(missed_policy)<>\'text\' OR coalesce(substr(missed_policy,1,64),\'\')=?)"
+                " AND next_run IS ? AND retry_after IS ?"
+                " AND (typeof(watch_state)<>\'text\' OR coalesce(substr(watch_state,1,1024),\'\')=?)"
+                " AND (typeof(watch_path)<>\'text\' OR coalesce(substr(watch_path,1,8192),\'\')=?)"
+                " AND (typeof(daily_time)<>\'text\' OR coalesce(substr(daily_time,1,64),\'\')=?)"
+                " AND weekday IS ? AND month_day IS ?"
+                " AND month IS ? AND interval_seconds IS ?"
+                " AND run_at IS ?"
+                " AND (typeof(tz_name)<>\'text\' OR coalesce(substr(tz_name,1,128),\'\')=?)",
+                (token, until, job.id, now, now + 86400,
+                 job.goal, job.toggle, job.kind,
+                 job.missed_policy, job.next_run,
+                 job.retry_after, job.watch_state or "",
+                 job.watch_path or "", job.daily_time or "",
+                 job.weekday, job.month_day,
+                 getattr(job, "month", None),
+                 job.interval_seconds, job.run_at,
+                 getattr(job, "tz_name", "") or ""))
             self._conn.commit()
             if cur.rowcount > 0:
                 job._claim_token = token  # type: ignore[attr-defined]
@@ -1842,7 +1964,8 @@ class Scheduler:
             cur = self._conn.execute(
                 "UPDATE jobs SET status='cancelled', last_run=?,"
                 " last_status=?, claim_token=NULL,"
-                " claim_until=NULL WHERE id=?"
+                " claim_until=NULL, attempt_key=NULL "
+                "WHERE id=?"
                 " AND status='active' AND claim_token=?",
                 (now, f"invalid: {detail}"[:200], job.id,
                  getattr(job, "_claim_token", None)))
@@ -2155,13 +2278,22 @@ class Scheduler:
                     # never presented as on-time.
                     trigger = "missed"
                 if missed and job.missed_policy == "skip":
+                    _unknown = self._prior_attempt_unknown(
+                        job, now)
                     if not self._claim(job, now):
                         results.append(
                             {"job": job.id, "goal": _safe_text(job.goal, 500),
                              "status": "claimed_elsewhere"})
                         continue
                     handled += 1
-                    if self._advance(job, now, "skipped (missed)"):
+                    if _unknown:
+                        # A prior attempt may already have
+                        # landed; a silent missed-skip would
+                        # hide that (prod16-a).
+                        results.append(
+                            self._landed_unknown_result(
+                                job, now, trigger))
+                    elif self._advance(job, now, "skipped (missed)"):
                         results.append(
                             {"job": job.id, "goal": _safe_text(job.goal, 500),
                              "status": "skipped_missed"})
@@ -2176,13 +2308,18 @@ class Scheduler:
                 # dedupe, or by another process): the identical
                 # job already handled this tick, so this copy
                 # advances without executing a second time.
+                _unknown = self._prior_attempt_unknown(job, now)
                 if not self._claim(job, now):
                     results.append(
                         {"job": job.id, "goal": _safe_text(job.goal, 500),
                          "status": "claimed_elsewhere"})
                     continue
                 handled += 1
-                if self._advance(job, now, "duplicate skipped"):
+                if _unknown:
+                    results.append(
+                        self._landed_unknown_result(
+                            job, now, trigger))
+                elif self._advance(job, now, "duplicate skipped"):
                     results.append(
                         {"job": job.id, "goal": _safe_text(job.goal, 500),
                          "status": "duplicate_skipped"})
@@ -2192,11 +2329,35 @@ class Scheduler:
                          "status": "superseded"})
                 continue
             seen_identities.add(identity)
+            # Hard-kill landed-unknown (prod16-a): a
+            # standing expired/implausible claimed lease
+            # on a due job means a previous tick claimed this
+            # occurrence and never recorded an outcome --
+            # the process died mid-run (or its heartbeat
+            # did), and the runner's side effect may
+            # already have landed. Refiring on lease
+            # expiry was at-least-once by design and
+            # duplicated that side effect silently. Claim
+            # the occurrence to arbitrate, then resolve
+            # it as landed-unknown: advance past it,
+            # notify visibly, never execute it again.
+            # Every recorded outcome (advance/retry/
+            # superseded) clears the lease, so a standing
+            # claimed lease has no innocent explanation
+            # left; a claim that died before the runner
+            # started loses this occurrence visibly
+            # instead of risking a duplicate send/action.
+            _landed_unknown = self._prior_attempt_unknown(
+                job, now)
             if not self._claim(job, now):
                 results.append({"job": job.id, "goal": _safe_text(job.goal, 500),
                                 "status": "claimed_elsewhere"})
                 continue
             handled += 1
+            if _landed_unknown:
+                results.append(self._landed_unknown_result(
+                    job, now, trigger))
+                continue
             results.append(self._run_one(job, now, trigger))
         self._prune_terminal()
         if deferred:
@@ -2345,6 +2506,21 @@ class Scheduler:
                 "no operator runtime attached yet; "
                 "job kept due, not dropped",
                 notify_body="no operator runtime attached yet")
+        try:
+            started = self._mark_attempt_started(job)
+        except Exception as exc:  # noqa: BLE001
+            # No journal, no execution: running unmarked
+            # would reopen duplicate-on-hard-kill.
+            return self._retry_result(
+                job, now, trigger, "error",
+                "attempt journal failed: "
+                f"{type(exc).__name__}",
+                stored_status="journal_error")
+        if not started:
+            return self._superseded_result(
+                job, now, trigger, "superseded",
+                "job changed before the run started",
+                executed=False)
         stop_heartbeat = self._claim_heartbeat(job)
         try:
             outcome = self.runner(job)
@@ -2461,9 +2637,12 @@ class Scheduler:
         job.last_run = now
         job.last_status = status
         # A firing consumes max_runs; a missed/duplicate skip
-        # consumes only that occurrence (crazy78).
+        # consumes only that occurrence (crazy78). A
+        # landed-unknown attempt may have fired, so it
+        # consumes the bound too (prod16-a).
         if status in self._SUCCESS_STATUSES or \
-                status == "error (gave up)":
+                status in ("error (gave up)",
+                           "landed_unknown"):
             job.runs_done = getattr(job, "runs_done", 0) + 1
         pending = getattr(job, "_pending_watch_state", None)
         if pending is not None:

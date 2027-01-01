@@ -2101,6 +2101,13 @@ _NEG_BRIDGE = {"to", "be", "been", "yet", "still", "fully",
                # "unable to pledge shares" / "unable to
                # exit position" false-oked.
                "drop", "pledge", "exit",
+               # prod16-b: "unable to unblock card" /
+               # "unable to pause sip" / "unable to
+               # rotate token" / "unable to withdraw
+               # application" / "unable to settle loan"
+               # false-oked.
+               "unblock", "pause", "rotate",
+               "withdraw", "settle",
                "decline", "hold", "lock",
                # suite49: keep/close/discard are the same
                # dialog-answer verb class as delete/remove.
@@ -2400,7 +2407,15 @@ def _expect_scan(haystack: str, expect: str):
                         _negated = True
                     if len(_tail) >= 2 and _tail[1] in (
                             "pending", "processing",
-                            "queued", "प्रलंबित", "लंबित") \
+                            "queued", "प्रलंबित", "लंबित",
+                            # prod16-b: Indic pending/failure
+                            # past the verb ("card unblock
+                            # baaki", "token rotate lambit",
+                            # "sip pause fail") false-oked.
+                            "baaki", "baki", "lambit",
+                            "बाकी", "fail", "asafal",
+                            "ayashasvi", "विफल", "असफल",
+                            "अयशस्वी") \
                             and _tail[1] not in _exp_tokens:
                         # Pending past the verb (prod15-b):
                         # "account freeze pending" /
@@ -2459,6 +2474,13 @@ def _expect_scan(haystack: str, expect: str):
                                 # course not-completed
                                 # false-oked.
                                 "exited", "pledged",
+                                # prod16-b: card/SIP/token/
+                                # loan/application/offer
+                                # not-completed false-oked.
+                                "unblocked", "paused",
+                                "generated", "rotated",
+                                "settled", "withdrawn",
+                                "declined", "scheduled",
                                 "dropped") \
                             and "not" not in _exp_tokens:
                         # Negated completion after the noun
@@ -2590,6 +2612,14 @@ def _expect_scan(haystack: str, expect: str):
                         "गोठवले", "गोठवला", "तयार",
                         "विलीन", "create", "merge",
                         "raise", "drop", "pledge",
+                        # prod16-b: unblock/pause/rotate/
+                        # reschedule/withdraw participles
+                        # ("कार्ड अनब्लॉक झाले नाही",
+                        # "sip pause zala nahi", "araj
+                        # mage ghetla nahi").
+                        "अनब्लॉक", "pause", "rotate",
+                        "reschedule", "mage", "ghetla",
+                        "ghetli", "settle", "unblock",
                         "exit",
                         "freeze", "badla", "kadhla",
                         "kadhli", "parat",
@@ -5389,8 +5419,16 @@ class HumanOperator:
                     # Line boundaries bound the header value:
                     # element labels/values are their own
                     # lines, never glued onto the header.
+                    # The title is a header surface too and
+                    # every element counts (prod16-b): a
+                    # "To: Rahul" title, an element label+
+                    # value Cc pair, or a Cc past the old
+                    # 128-element cap typed into the wrong
+                    # draft beside an exact text header.
                     _hay = "\n".join(
-                        [str(getattr(before, "text", "")
+                        [str(getattr(before, "title", "")
+                             or ""),
+                         str(getattr(before, "text", "")
                              or "")] + [
                             str(getattr(e, "label", "")
                                 or "") + " " + str(
@@ -5398,7 +5436,7 @@ class HumanOperator:
                                 or "")
                             for e in (
                                 getattr(before, "elements",
-                                        ()) or ())[:128]]
+                                        ()) or ())]
                     )
                     # ; and | separate recipients in the
                     # header (prod14-b): excluding them
@@ -5418,6 +5456,27 @@ class HumanOperator:
                             r"(?i)(?<![a-zA-Z])"
                             r"(to|recipient|cc|bcc)"
                             r"\s*:\s*([^\n]{1,80})", _hay):
+                        _pair = (_name.lower(), " ".join(
+                            _val.split()).rstrip("."))
+                        if _pair[1] and _pair not in _seen:
+                            _seen.append(_pair)
+                    # Own-line header shapes (prod16-b): a
+                    # non-colon "Cc Rahul" line, an element
+                    # label+value pair ("Cc" / "Rahul"), or
+                    # an attn/addressee/for header is the
+                    # same recipient identity without the
+                    # colon spelling. Line-anchored and
+                    # name-shaped, so body prose ("to be
+                    # or not") is not a header; an exact
+                    # repeat dedups against the colon form.
+                    for _name, _val in _re.findall(
+                            r"(?im)^[ \t]*"
+                            r"(to|recipient|cc|bcc|attn|"
+                            r"addressee|for)"
+                            r"(?:\s*:\s*|\s+)"
+                            r"([A-Z][\w.'-]*"
+                            r"(?:[ \t]+[A-Z][\w.'-]*){0,2})"
+                            r"[ \t]*$", _hay):
                         _pair = (_name.lower(), " ".join(
                             _val.split()).rstrip("."))
                         if _pair[1] and _pair not in _seen:

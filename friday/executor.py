@@ -1740,7 +1740,15 @@ class GoalExecutor:
                     if not _root or _root in _seen_roots:
                         continue
                     _seen_roots.add(_root)
-                    _cand = _os.path.join(_root, _rest) \
+                    # One separator spelling (run59): a
+                    # forward-slash rest joined onto a
+                    # Windows root named the landing with
+                    # mixed separators, a different string
+                    # than the file the writer created.
+                    _cand = _os.path.normpath(_os.path.join(
+                        _root,
+                        _rest.replace("/", _os.sep).replace(
+                            "\\", _os.sep))) \
                         if _rest else _root
                     # Fallback (file currently vanished, so
                     # no size proof is possible) is the
@@ -1785,7 +1793,10 @@ class GoalExecutor:
                 _cands = []
                 if _name.startswith("~") or \
                         _os2.path.isabs(_name):
-                    _cands.append(_os2.path.expanduser(_name))
+                    _cands.append(_os2.path.normpath(
+                        _os2.path.expanduser(_name).replace(
+                            "/", _os2.sep).replace(
+                                "\\", _os2.sep)))
                 else:
                     _tool = self._file_tool_for()
                     # Output-dir spelling first (run57):
@@ -1812,7 +1823,23 @@ class GoalExecutor:
                         _root = _os2.path.expanduser(_root)
                         if not _os2.path.isabs(_root):
                             continue
-                        _cand = _os2.path.join(_root, _name)
+                        # One separator spelling (run59):
+                        # the requested name may carry
+                        # forward slashes ("sub/notes.txt")
+                        # while the root is a Windows path,
+                        # so the raw join named the landing
+                        # with mixed separators and
+                        # created_files disagreed with the
+                        # file on disk.  The writer treats
+                        # both separators as separators on
+                        # every host, so the rebuilt landing
+                        # does too.
+                        _cand = _os2.path.normpath(
+                            _os2.path.join(
+                                _root,
+                                _name.replace(
+                                    "/", _os2.sep).replace(
+                                        "\\", _os2.sep)))
                         if _cand not in _cands:
                             _cands.append(_cand)
                 _want_size = _evidence.get("size") \
@@ -1842,8 +1869,17 @@ class GoalExecutor:
                     "not a real" in _note:
                 return ("File creation failed: format "
                         f"fallback, {_note[:200]}")
-            _want = _os.path.basename(str(filename))
-            _got = _os.path.basename(_real_path)
+            # Both separators name the leaf on every
+            # host (run59): the writer treats a
+            # backslash name as a subdir path even on
+            # POSIX, so basename() alone read the
+            # whole "sub\\notes.txt" as the wanted
+            # name and failed a verified create.
+            import re as _re_leaf
+            _want = _re_leaf.split(
+                r"[\\/]+", str(filename))[-1]
+            _got = _re_leaf.split(
+                r"[\\/]+", _real_path)[-1]
             if _want and _got.lower() != _want.lower():
                 return ("File creation failed: created "
                         f"{_got}, not the requested {_want} "
@@ -1924,8 +1960,7 @@ class GoalExecutor:
                     _tb = _nb.replace("\\", "/").split("/")
                     if len(_ta) >= 2 and len(_tb) >= 2 \
                             and _ta[-2:] == _tb[-2:] \
-                            and _ta[-1] == _os.path.basename(
-                                str(filename)).casefold():
+                            and _ta[-1] == _want.casefold():
                         return True
                     # A lossy-redacted component (suite49)
                     # cannot compare equal to the real
@@ -1934,8 +1969,7 @@ class GoalExecutor:
                     # read-back below is the proof, so a
                     # "[redacted]" segment beside the
                     # requested name is the same landing.
-                    _want_name = _os.path.basename(
-                        str(filename)).casefold()
+                    _want_name = _want.casefold()
                     return _ta[-1:] == [_want_name] \
                         and _tb[-1:] == [_want_name] \
                         and ("[redacted]" in _ta

@@ -945,14 +945,46 @@ class ConversationEngine:
         base = getattr(self.panel, "profile_dir", None)
         return (base / "pending-conversation.json") if base else None
 
+    def _pending_foreign_kind(self, path):
+        """(detail, exc type) when the state path exists
+        but is neither a regular file nor a symlink -- a
+        directory left by a sync/backup restore, a FIFO,
+        another special file. None when absent, regular,
+        or a symlink (those keep their existing lanes).
+        A directory used to read as "absent" at load and
+        as "changed" on save, so every save then died
+        replacing a temp file onto it (IsADirectoryError)
+        and clarify state never persisted again (suite52).
+        It is foreign state at our path, not absence: the
+        caller quarantines it by rename, contents intact,
+        or refuses honestly when the rename fails."""
+        try:
+            st = path.lstat()
+        except (OSError, ValueError):
+            return None
+        import stat as _stat
+        if _stat.S_ISREG(st.st_mode) \
+                or _stat.S_ISLNK(st.st_mode):
+            return None
+        if _stat.S_ISDIR(st.st_mode):
+            return ("a directory, not a file",
+                    IsADirectoryError)
+        return ("not a regular file", OSError)
+
     def _quarantine_pending(self, path, exc,
                             keep_pending: bool = False,
-                            expected_sig=None) -> bool:
+                            expected_sig=None,
+                            detail: str = "") -> bool:
         """False when the corrupt file is no longer on
         disk (peer instance quarantined it and may have
         saved fresh pending clarify): moving that fresh
         file aside erased it (prod11-a). Caller reloads /
-        retries instead of wedging quarantine-failed."""
+        retries instead of wedging quarantine-failed.
+        ``detail`` names a foreign kind (directory etc.)
+        in the notice instead of the exception type; the
+        exception text itself is never surfaced, it can
+        carry file content snippets."""
+        _what = detail or type(exc).__name__
         try:
             from friday.atomic_io import quarantine_move
             dest = quarantine_move(
@@ -965,7 +997,7 @@ class ConversationEngine:
             self._pending_quarantine_failed = True
             self.pending_load_error = (
                 f"pending-conversation.json was corrupt "
-                f"({type(exc).__name__}) and could not be "
+                f"({_what}) and could not be "
                 f"quarantined ({type(q_exc).__name__}); "
                 + ("kept the in-memory pending clarify"
                    if keep_pending else
@@ -983,7 +1015,7 @@ class ConversationEngine:
         self._pending_file_hash = None
         self.pending_load_error = (
             f"pending-conversation.json was corrupt "
-            f"({type(exc).__name__}); quarantined to "
+            f"({_what}); quarantined to "
             f"{dest.name} and "
             + ("kept the in-memory pending clarify"
                if keep_pending else
@@ -1010,10 +1042,21 @@ class ConversationEngine:
         import hashlib
         from friday.atomic_io import file_signature
         _sig = file_signature(path)
+        _foreign = None
         try:
             if path.is_symlink():
                 raise OSError(
                     "pending-conversation.json is a symlink")
+            _foreign = self._pending_foreign_kind(path)
+            if _foreign is not None:
+                # Directory/special file appeared at the
+                # state path after load: quarantine it
+                # whole (rename preserves its contents)
+                # instead of treating it as absent and
+                # dying on the atomic replace every save.
+                raise _foreign[1](
+                    "pending-conversation.json is "
+                    + _foreign[0])
             if not path.is_file():
                 return "changed"
             from friday.bounded_io import read_bytes_capped
@@ -1023,7 +1066,8 @@ class ConversationEngine:
         except Exception as exc:  # noqa: BLE001
             handled = self._quarantine_pending(
                 path, exc, keep_pending=True,
-                expected_sig=_sig)
+                expected_sig=_sig,
+                detail=_foreign[0] if _foreign else "")
             # Changed under us: refuse this save; the next
             # save re-reads and merges the fresh file
             # instead of overwriting it sight unseen.
@@ -1209,8 +1253,28 @@ class ConversationEngine:
 
     def _load_pending(self, _attempt: int = 0):
         path = self._pending_path()
-        if path is None or (not path.is_file()
-                            and not path.is_symlink()):
+        if path is None:
+            return
+        _foreign = self._pending_foreign_kind(path)
+        if _foreign is not None:
+            # Directory/special file at the state path is
+            # corrupt state, not an empty store: quarantine
+            # it whole at boot (contents preserved by the
+            # rename) and say so, instead of starting empty
+            # silently and wedging every later save on an
+            # atomic replace onto a directory (suite52).
+            from friday.atomic_io import file_signature
+            if not self._quarantine_pending(
+                    path,
+                    _foreign[1](
+                        "pending-conversation.json is "
+                        + _foreign[0]),
+                    expected_sig=file_signature(path),
+                    detail=_foreign[0]) \
+                    and _attempt < 2:
+                self._load_pending(_attempt + 1)
+            return
+        if not path.is_file() and not path.is_symlink():
             return
         from friday.atomic_io import file_signature
         _sig = file_signature(path)

@@ -271,7 +271,30 @@ _SENSITIVE_HEADER_TOKENS = frozenset({
     "mysql", "rabbitmq", "elastic", "cassandra",
     "dynamodb", "memcached", "nginx", "apache",
     "tomcat", "sap", "salesforce", "hubspot",
-    "zendesk", "chat", "bot"})
+    "zendesk", "chat", "bot",
+    # prod16-d: identity/location header families and
+    # the next service-principal names ride cross-origin
+    # exactly like the identity/service rings above;
+    # request/trace/version/platform/cache names stay.
+    "iccid", "city", "state", "country", "pincode",
+    "age", "gender", "nationality", "attendance",
+    "rating", "district", "street", "village", "town",
+    "building", "house", "flat", "room", "seat",
+    "kin", "handle", "method", "brand", "branch",
+    "idp", "dn", "coords", "contact", "openai",
+    "anthropic", "gemini", "cohere", "mistral",
+    "huggingface", "replicate", "together", "groq",
+    "openrouter", "nvidia", "vercel", "netlify",
+    "render", "railway", "heroku", "fly", "doppler",
+    "infisical", "consul", "nomad", "circleci",
+    "travis", "bitbucket", "jira", "confluence",
+    "notion", "airtable", "zapier", "ifttt",
+    "sendgrid", "mailgun", "shopify", "woocommerce",
+    "magento", "freshdesk", "intercom", "crisp",
+    "drift", "hotjar", "mixpanel", "amplitude",
+    "segment", "posthog", "sentry", "datadog",
+    "newrelic", "grafana", "prometheus", "cloudflare",
+    "fastly", "akamai", "cloudfront"})
 
 # Sensitive tokens whose digits are part of the name
 # (spo2/form16/2fa): glued spellings (XSpo2, X-Form-16)
@@ -320,6 +343,45 @@ def _is_sensitive_header(name: str) -> bool:
                 break
             token = token[:-1]
     compact = re.sub(r"[^a-z0-9]", "", low)
+    # Compact/digit core (prod16-d): XAuth2/XSSO2/
+    # XLDAP2/XOpenAI/XClientNumber tokenise to one
+    # innocuous word exactly like XPassword; judge the
+    # core with the x- prefix and trailing digits
+    # stripped, and a compound core whose tail is a
+    # restricted noun over an identity/service stem.
+    # Request/trace/build/version/platform/cache cores
+    # carry no such stem and stay.
+    _core = compact[1:] if compact.startswith("x") \
+        and len(compact) > 1 else compact
+    _core = _core.rstrip("0123456789")
+    if _core in _SENSITIVE_HEADER_TOKENS or _core in (
+            "user", "client", "account", "customer",
+            "login", "auth", "sso", "ldap", "oauth",
+            "saml", "security", "access"):
+        return True
+    for _tail in ("number", "name", "address", "date",
+                  "handle", "method", "brand", "branch",
+                  "town", "district", "street", "house",
+                  "room", "seat", "train", "contact",
+                  "device", "plan", "backup", "provider",
+                  "issuer", "endpoint", "url", "uri",
+                  "dsn", "key", "id", "code", "kin",
+                  "coords", "idp", "dn"):
+        if _core.endswith(_tail) and len(_core) > len(
+                _tail):
+            _stem = _core[:-len(_tail)].rstrip(
+                "0123456789")
+            if _stem in _SENSITIVE_HEADER_TOKENS or \
+                    _stem in (
+                        "user", "client", "account",
+                        "customer", "login", "auth",
+                        "sso", "ldap", "oauth", "saml",
+                        "security", "access", "home",
+                        "birth", "work", "emergency",
+                        "next", "nextof", "mfa", "upi", "seed",
+                        "payment", "card", "bank",
+                        "district", "street"):
+                return True
     return bool(tokens & _SENSITIVE_HEADER_TOKENS) or any(
         t.startswith(("cookie", "auth")) for t in tokens) or any(
         marker in compact for marker in (

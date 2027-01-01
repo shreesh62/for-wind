@@ -2358,6 +2358,30 @@ _CLI_GATE = ("mysql", "mariadb", "htpasswd", "useradd",
              "sha256sum", "sha1sum", "sha512sum",
              "md5sum", "openssl passwd",
              "openssl dgst", "openssl enc",
+             # prod16-d: config-set/env assignment frames,
+             # stdin consumers and flag families below.
+             "glab variable", "vault kv", "nomad var",
+             "pulumi config", "terraform", "helm install",
+             "helm upgrade", "--set", "-var", "docker run",
+             "podman run", "nerdctl run", "env ", "export ",
+             "set ", "setx", "launchctl", "set-environment",
+             "$env:", "op item", "secrets import",
+             "secret create", "--csrf", "--xsrf", "--mac",
+             "--ip", "--gps", "--location", "--biometric",
+             "--fingerprint", "--conn-str", "--jdbc",
+             "-csrf", "-mac", "-gps", "-location",
+             "--secret", "--session", "--cookie",
+             "--bearer", "--oauth", "--saml", "--sso",
+             "--ldap", "--github", "--stripe",
+             "--payroll", "--kubernetes", "--iccid",
+             "--pin", "--cvv", "--otp", "--totp",
+             "--mfa", "--ssn", "--iban",
+             "cryptsetup", "systemd-ask-password",
+             "pinentry", "ftp ", "telnet",
+             "nc ", "ncat", "socat", "curl -k", "wget --",
+             "| od", "| rev", "| tr ", "| gzip", "| zstd",
+             "| xz", "| uuencode", "age -r", "gpg -c",
+             "gpg --symmetric",
              # Restricted-compound flag tails: any
              # *-name/*-id/*-number/*-address/*-date
              # flag must reach the pattern judge (the
@@ -2597,7 +2621,14 @@ _CLI_TEXT_PATTERNS = (
       "wrangler", "firebase", "base64", "base32",
       "xxd", "sha256sum", "sha1sum", "sha512sum",
       "md5sum", "openssl passwd", "openssl dgst",
-      "openssl enc"),
+      "openssl enc",
+      # prod16-d stdin consumers / encoder pipes.
+      "systemd-ask-password", "pinentry", "ftp",
+      "secret create", "podman",
+      "telnet", "nc ", "ncat", "socat", "curl", "wget",
+      "| od", "| rev", "| tr ", "| gzip", "| zstd",
+      "| xz", "| uuencode", "age -r", "gpg -c",
+      "gpg --symmetric", "login"),
      r"(?i)\becho\s++(?:-[a-z]+\s++)?"
      r"(?P<val>'[^'\n]{3,}'|\"[^\"\n]{3,}\"|[^\s|]{3,})"
      r"\s*+\|[^\n]{0,160}?(?:--password-stdin|"
@@ -2627,11 +2658,30 @@ _CLI_TEXT_PATTERNS = (
      r"\bkeybase\s++(?:login|pgp\s++decrypt)\b|"
      r"\bwrangler\s++secret\s++put\b|"
      r"\bfirebase\b[^\n|]{0,80}?secrets:set\b|"
+     r"\b(?:docker|podman|nerdctl|buildah)\s++secret\s++"
+     r"create\b[^\n|]{0,80}?\s-|"
      r"\b(?:base64|base32|base58|xxd|sha1sum|"
      r"sha224sum|sha256sum|sha384sum|sha512sum|"
      r"md5sum|cksum)\b|"
      r"\bopenssl\b[^\n|]{0,80}?\s(?:passwd|dgst|enc|"
      r"base64)\b|"
+     # prod16-d: age recipient / gpg symmetric
+     # encryption, bare cryptsetup, ask-password /
+     # pinentry / login / ftp / telnet / nc / socat
+     # stdin, curl config / wget file from stdin, and
+     # the od/rev/tr/compressor encoder pipes read the
+     # piped value exactly like base64 above.
+     r"\bage\b[^\n|]{0,80}?\s-[A-Za-z]*r[A-Za-z]*\b|"
+     r"\bgpg\b[^\n|]{0,80}?(?:\s-[A-Za-z]*c[A-Za-z]*\b|"
+     r"--symmetric\b)|"
+     r"\bcryptsetup\b|"
+     r"\b(?:systemd-ask-password|pinentry|login|ftp|"
+     r"telnet|nc|ncat|netcat|socat)\b|"
+     r"\bcurl\b[^\n|]{0,80}?(?:-K\s*+-|--config\s++-)|"
+     r"\bwget\b[^\n|]{0,80}?--(?:input|post)-file"
+     r"(?:=|\s++)-|"
+     r"\b(?:od|rev|tr|gzip|zstd|xz|bzip2|lz4|brotli|"
+     r"uuencode)\b|"
      r"\bvault\s++login\s++-(?:\s|$))"),
     (("password-stdin", "with-token", "token-stdin",
       "sudo", "gpg", "openssl", "vault login", "passwd",
@@ -2649,7 +2699,14 @@ _CLI_TEXT_PATTERNS = (
       "wrangler", "firebase", "base64", "base32",
       "xxd", "sha256sum", "sha1sum", "sha512sum",
       "md5sum", "openssl passwd", "openssl dgst",
-      "openssl enc"),
+      "openssl enc",
+      # prod16-d stdin consumers / encoder pipes.
+      "systemd-ask-password", "pinentry", "ftp",
+      "secret create", "podman",
+      "telnet", "nc ", "ncat", "socat", "curl", "wget",
+      "| od", "| rev", "| tr ", "| gzip", "| zstd",
+      "| xz", "| uuencode", "age -r", "gpg -c",
+      "gpg --symmetric", "login"),
      r"(?i)\bprintf\s++(?:'[^'\n]*'|\"[^\"\n]*\"|"
      r"%[a-z%](?:\\n)?)\s++"
      r"(?P<val>'[^'\n]{3,}'|\"[^\"\n]{3,}\"|[^\s|]{3,})"
@@ -2680,11 +2737,30 @@ _CLI_TEXT_PATTERNS = (
      r"\bkeybase\s++(?:login|pgp\s++decrypt)\b|"
      r"\bwrangler\s++secret\s++put\b|"
      r"\bfirebase\b[^\n|]{0,80}?secrets:set\b|"
+     r"\b(?:docker|podman|nerdctl|buildah)\s++secret\s++"
+     r"create\b[^\n|]{0,80}?\s-|"
      r"\b(?:base64|base32|base58|xxd|sha1sum|"
      r"sha224sum|sha256sum|sha384sum|sha512sum|"
      r"md5sum|cksum)\b|"
      r"\bopenssl\b[^\n|]{0,80}?\s(?:passwd|dgst|enc|"
      r"base64)\b|"
+     # prod16-d: age recipient / gpg symmetric
+     # encryption, bare cryptsetup, ask-password /
+     # pinentry / login / ftp / telnet / nc / socat
+     # stdin, curl config / wget file from stdin, and
+     # the od/rev/tr/compressor encoder pipes read the
+     # piped value exactly like base64 above.
+     r"\bage\b[^\n|]{0,80}?\s-[A-Za-z]*r[A-Za-z]*\b|"
+     r"\bgpg\b[^\n|]{0,80}?(?:\s-[A-Za-z]*c[A-Za-z]*\b|"
+     r"--symmetric\b)|"
+     r"\bcryptsetup\b|"
+     r"\b(?:systemd-ask-password|pinentry|login|ftp|"
+     r"telnet|nc|ncat|netcat|socat)\b|"
+     r"\bcurl\b[^\n|]{0,80}?(?:-K\s*+-|--config\s++-)|"
+     r"\bwget\b[^\n|]{0,80}?--(?:input|post)-file"
+     r"(?:=|\s++)-|"
+     r"\b(?:od|rev|tr|gzip|zstd|xz|bzip2|lz4|brotli|"
+     r"uuencode)\b|"
      r"\bvault\s++login\s++-(?:\s|$))"),
     (("password-stdin", "with-token", "token-stdin",
       "sudo", "gpg", "openssl", "vault login", "passwd",
@@ -2702,7 +2778,14 @@ _CLI_TEXT_PATTERNS = (
       "wrangler", "firebase", "base64", "base32",
       "xxd", "sha256sum", "sha1sum", "sha512sum",
       "md5sum", "openssl passwd", "openssl dgst",
-      "openssl enc"),
+      "openssl enc",
+      # prod16-d stdin consumers / encoder pipes.
+      "systemd-ask-password", "pinentry", "ftp",
+      "secret create", "podman",
+      "telnet", "nc ", "ncat", "socat", "curl", "wget",
+      "| od", "| rev", "| tr ", "| gzip", "| zstd",
+      "| xz", "| uuencode", "age -r", "gpg -c",
+      "gpg --symmetric", "login"),
      r"(?i)\bprintf\s++"
      r"(?P<val>'[^'\n]{3,}'|\"[^\"\n]{3,}\"|[^\s|]{3,})"
      r"\s*+\|[^\n]{0,160}?(?:--password-stdin|"
@@ -2732,11 +2815,30 @@ _CLI_TEXT_PATTERNS = (
      r"\bkeybase\s++(?:login|pgp\s++decrypt)\b|"
      r"\bwrangler\s++secret\s++put\b|"
      r"\bfirebase\b[^\n|]{0,80}?secrets:set\b|"
+     r"\b(?:docker|podman|nerdctl|buildah)\s++secret\s++"
+     r"create\b[^\n|]{0,80}?\s-|"
      r"\b(?:base64|base32|base58|xxd|sha1sum|"
      r"sha224sum|sha256sum|sha384sum|sha512sum|"
      r"md5sum|cksum)\b|"
      r"\bopenssl\b[^\n|]{0,80}?\s(?:passwd|dgst|enc|"
      r"base64)\b|"
+     # prod16-d: age recipient / gpg symmetric
+     # encryption, bare cryptsetup, ask-password /
+     # pinentry / login / ftp / telnet / nc / socat
+     # stdin, curl config / wget file from stdin, and
+     # the od/rev/tr/compressor encoder pipes read the
+     # piped value exactly like base64 above.
+     r"\bage\b[^\n|]{0,80}?\s-[A-Za-z]*r[A-Za-z]*\b|"
+     r"\bgpg\b[^\n|]{0,80}?(?:\s-[A-Za-z]*c[A-Za-z]*\b|"
+     r"--symmetric\b)|"
+     r"\bcryptsetup\b|"
+     r"\b(?:systemd-ask-password|pinentry|login|ftp|"
+     r"telnet|nc|ncat|netcat|socat)\b|"
+     r"\bcurl\b[^\n|]{0,80}?(?:-K\s*+-|--config\s++-)|"
+     r"\bwget\b[^\n|]{0,80}?--(?:input|post)-file"
+     r"(?:=|\s++)-|"
+     r"\b(?:od|rev|tr|gzip|zstd|xz|bzip2|lz4|brotli|"
+     r"uuencode)\b|"
      r"\bvault\s++login\s++-(?:\s|$))"),
     # Here-string / heredoc to a stdin credential
     # consumer (prod12-d): the echoed-pipe shapes above
@@ -2761,7 +2863,8 @@ _CLI_TEXT_PATTERNS = (
      r"|\bopenssl\b[^;\n|<]{0,80}?-pass(?:in)?\s++stdin\b"
      r"[^;\n|<]{0,80}?"
      r"|\bvault\s++login\s++-[^;\n|<]{0,80}?"
-     r"|\bdocker\s++(?:login\b[^;\n|<]{0,80}?"
+     r"|\b(?:docker|podman|nerdctl|buildah)\s++"
+     r"(?:login\b[^;\n|<]{0,80}?"
      r"--password-stdin|secret\s++create\b"
      r"[^;\n|<]{0,80}?\s-)[^;\n|<]{0,80}?"
      r"|\bgh\s++auth\s++login\b[^;\n|<]{0,80}?"
@@ -2807,7 +2910,21 @@ _CLI_TEXT_PATTERNS = (
      r"|\bfirebase\b[^;\n|<]{0,80}?secrets:set\b"
      r"[^;\n|<]{0,80}?"
      r"|\bopenssl\b[^;\n|<]{0,80}?"
-     r"\s(?:passwd|dgst|enc|base64)\b[^;\n|<]{0,80}?)"
+     r"\s(?:passwd|dgst|enc|base64)\b[^;\n|<]{0,80}?"
+     # prod16-d stdin consumers / encoder pipes, the
+     # here-string/heredoc forms of the pipe shapes.
+     r"|\bage\b[^;\n|<]{0,80}?"
+     r"\s-[A-Za-z]*r[A-Za-z]*\b[^;\n|<]{0,80}?"
+     r"|\bgpg\b[^;\n|<]{0,80}?(?:\s-[A-Za-z]*c[A-Za-z]*\b|"
+     r"--symmetric\b)[^;\n|<]{0,80}?"
+     r"|\b(?:cryptsetup|systemd-ask-password|pinentry|"
+     r"login|ftp|telnet|nc|ncat|netcat|socat|od|rev|tr|"
+     r"gzip|zstd|xz|bzip2|lz4|brotli|uuencode)\b"
+     r"[^;\n|<]{0,80}?"
+     r"|\bcurl\b[^;\n|<]{0,80}?(?:-K\s*+-|--config\s++-)"
+     r"[^;\n|<]{0,80}?"
+     r"|\bwget\b[^;\n|<]{0,80}?--(?:input|post)-file"
+     r"(?:=|\s++)-[^;\n|<]{0,80}?)"
 
      r"\s*+<<<\s*+"
      r"(?P<val>'[^'\n]{3,}'|\"[^\"\n]{3,}\"|[^\s;|&]{3,})"),
@@ -2819,7 +2936,8 @@ _CLI_TEXT_PATTERNS = (
      r"|\bopenssl\b[^;\n|<]{0,80}?-pass(?:in)?\s++stdin\b"
      r"[^;\n|<]{0,80}?"
      r"|\bvault\s++login\s++-[^;\n|<]{0,80}?"
-     r"|\bdocker\s++(?:login\b[^;\n|<]{0,80}?"
+     r"|\b(?:docker|podman|nerdctl|buildah)\s++"
+     r"(?:login\b[^;\n|<]{0,80}?"
      r"--password-stdin|secret\s++create\b"
      r"[^;\n|<]{0,80}?\s-)[^;\n|<]{0,80}?"
      r"|\bgh\s++auth\s++login\b[^;\n|<]{0,80}?"
@@ -2865,7 +2983,21 @@ _CLI_TEXT_PATTERNS = (
      r"|\bfirebase\b[^;\n|<]{0,80}?secrets:set\b"
      r"[^;\n|<]{0,80}?"
      r"|\bopenssl\b[^;\n|<]{0,80}?"
-     r"\s(?:passwd|dgst|enc|base64)\b[^;\n|<]{0,80}?)"
+     r"\s(?:passwd|dgst|enc|base64)\b[^;\n|<]{0,80}?"
+     # prod16-d stdin consumers / encoder pipes, the
+     # here-string/heredoc forms of the pipe shapes.
+     r"|\bage\b[^;\n|<]{0,80}?"
+     r"\s-[A-Za-z]*r[A-Za-z]*\b[^;\n|<]{0,80}?"
+     r"|\bgpg\b[^;\n|<]{0,80}?(?:\s-[A-Za-z]*c[A-Za-z]*\b|"
+     r"--symmetric\b)[^;\n|<]{0,80}?"
+     r"|\b(?:cryptsetup|systemd-ask-password|pinentry|"
+     r"login|ftp|telnet|nc|ncat|netcat|socat|od|rev|tr|"
+     r"gzip|zstd|xz|bzip2|lz4|brotli|uuencode)\b"
+     r"[^;\n|<]{0,80}?"
+     r"|\bcurl\b[^;\n|<]{0,80}?(?:-K\s*+-|--config\s++-)"
+     r"[^;\n|<]{0,80}?"
+     r"|\bwget\b[^;\n|<]{0,80}?--(?:input|post)-file"
+     r"(?:=|\s++)-[^;\n|<]{0,80}?)"
 
      r"\s*+<<-?(?![<])\s*+['\"]?"
      r"(?P<tag>[A-Za-z_][\w-]*)['\"]?"
@@ -2890,6 +3022,16 @@ _CLI_TEXT_PATTERNS = (
      r"\b(?:pass|gopass)\s++(?:insert|add)\b|"
      r"\bwrangler\s++secret\s++put\b|"
      r"\bfirebase\b[^\n|]{0,80}?secrets:set\b|"
+     # prod16-d consumers in the cat-heredoc form.
+     r"\bage\b[^\n|]{0,80}?\s-[A-Za-z]*[pdr][A-Za-z]*\b|"
+     r"\bgpg\b[^\n|]{0,80}?(?:\s-[A-Za-z]*c[A-Za-z]*\b|"
+     r"--symmetric\b)|"
+     r"\b(?:cryptsetup|systemd-ask-password|pinentry|"
+     r"login|ftp|telnet|nc|ncat|netcat|socat|od|rev|tr|"
+     r"gzip|zstd|xz|bzip2|lz4|brotli|uuencode)\b|"
+     r"\bcurl\b[^\n|]{0,80}?(?:-K\s*+-|--config\s++-)|"
+     r"\bwget\b[^\n|]{0,80}?--(?:input|post)-file"
+     r"(?:=|\s++)-|"
      r"\bvault\s++login\s++-)[^\n]{0,160}\n"
      r"(?P<val>[^\n]{3,})\n[ \t]*(?P=tag)\b"),
     # Env-assignment frames (prod12-d, widened
@@ -3096,7 +3238,18 @@ _CLI_TEXT_PATTERNS = (
       # only has to let *-name/-id/-number/-address/
       # -date flags reach it.
       "-name", "-id", "-number", "-address",
-      "-date"),
+      "-date",
+      # prod16-d flag families.
+      "--csrf", "--xsrf", "--mac", "--ip", "--gps",
+      "--location", "--biometric", "--fingerprint",
+      "--conn", "--jdbc", "-csrf", "-mac", "-gps",
+      "-location", "--secret", "--session",
+      "--cookie", "--bearer", "--oauth", "--saml",
+      "--sso", "--ldap", "--github", "--stripe",
+      "--payroll", "--kubernetes", "--iccid",
+      "--city", "--pincode", "--pin", "--cvv",
+      "--otp", "--totp", "--mfa", "--ssn",
+      "--iban"),
      # Single-dash long flags (-pass/-password/-token,
      # the Java/Windows spelling) and the access-key /
      # secret-key / private-token / subscription-key
@@ -3172,6 +3325,20 @@ _CLI_TEXT_PATTERNS = (
      r"email|phone|mobile|aadhaar|aadhar|pan|"
      r"passport|voter|dob|address|salary|ifsc|upi|"
      r"wallet|imei|imsi|restricted|"
+     # prod16-d: csrf/xsrf/mac/ip/gps/location/
+     # biometric/fingerprint and connection-string
+     # spellings state the principal/credential exactly
+     # like the identity stems above; metadata tails
+     # (csrf-header, gps-format, ip-version) are not
+     # value suffixes and stay.
+     r"csrf|xsrf|mac|ip|gps|location|biometric|"
+     r"fingerprint|conn[-_]?str|jdbc[-_]?url|"
+     r"secret|session|cookie|bearer|credential|"
+     r"oauth|saml|sso|ldap|kerberos|radius|snmp|"
+     r"github|stripe|kubernetes|payroll|iccid|city|"
+     r"state|country|pincode|age|gender|nationality|"
+     r"attendance|rating|otp|pin|cvv|cvc|totp|mfa|"
+     r"ssn|iban|hmac|nonce|salt|seed|"
      r"(?:[a-z][a-z0-9]*[-_])*(?:full|first|last|middle|maiden|father|"
      r"mother|parent|guardian|spouse|emergency|"
      r"contact|customer|employee|student|patient|"
@@ -3208,7 +3375,11 @@ _CLI_TEXT_PATTERNS = (
      r"(?:[a-z][a-z0-9]*[-_])+(?:email|phone|mobile|"
      r"aadhaar|aadhar|passport|salary|"
      r"ifsc|imei|imsi|dob)|"
-     r"auth)(?:=|\s++)"
+     # Digit-suffixed flag spellings (prod16-d):
+     # --token2/--oauth2/--client-id2 are the same flag
+     # however numbered; a metadata tail after the
+     # digit (--token2-count) still does not match.
+     r"auth)\d*(?:=|\s++)"
      r"(?P<val>'[^'\n]{3,}'|\"[^\"\n]{3,}\"|"
      r"(?![-])[^\s;|&]{3,})"),
     # Build-property assignments (-Dpassword=<value> in
@@ -3264,6 +3435,75 @@ _CLI_TEXT_PATTERNS = (
      r"(?:--global\s++)?[^\s]+\s++[^\s:]+:)"
      r"(?P<val>'[^'\n]{3,}'|\"[^\"\n]{3,}\"|"
      r"(?![-])[^\s;|&]{3,})"),
+    # Secret-store set positionals next families
+    # (prod16-d): glab variable set / vault kv put /
+    # nomad var put state the value whatever innocuous
+    # key names it, exactly like heroku config:set, and
+    # pulumi config set <key> <value> --secret states it
+    # with the secret marker trailing.  Get/list forms
+    # state no value and stay clean.
+    (("glab variable", "vault kv", "nomad var",
+      "pulumi config"),
+     r"(?i)(?:\bglab\s++variable\s++set\s++"
+     r"(?:--(?:scope|group|project|environment)"
+     r"(?:=|\s++)[^\s]+\s++)*[^\s=]{1,64}(?:=|\s++)"
+     r"|\bvault\s++kv\s++put\s++"
+     r"(?:-(?:mount|namespace)(?:=|\s++)[^\s]+\s++)*"
+     r"[^\s]{1,128}\s++[^\s=]{1,64}(?:=|\s++)"
+     r"|\bnomad\s++var\s++put\s++[^\s]{1,128}\s++"
+     r"[^\s=]{1,64}="
+     r"|\bpulumi\s++config\s++set\s++[^\s]{1,64}\s++"
+     r"(?=[^\s]+\s++--secret\b))"
+     r"(?P<val>'[^'\n]{3,}'|\"[^\"\n]{3,}\"|"
+     r"(?![-])[^\s;|&]{3,})"),
+    # Assignment frames (prod16-d): terraform -var /
+    # helm --set / docker -e / env / export / set /
+    # systemctl set-environment / op item create / fly
+    # secrets import state a credential-shaped value
+    # (letter+digit+symbol, the consul kv precedent)
+    # under an innocuous key; a plain region/replicas/
+    # log-level value states none and stays usable.
+    (("terraform", "helm", "docker run", "podman run",
+      "nerdctl run", "env ", "export ", "set ",
+      "set-environment",
+      "op item", "secrets import", "--set", "-var"),
+     r"(?i)(?:\bterraform\b[^;\n]{0,120}?\s-var(?:=|\s++)"
+     r"|\bhelm\b[^;\n]{0,120}?\s--set(?:-string)?"
+     r"(?:=|\s++)"
+     r"|\b(?:docker|podman|nerdctl)\s++"
+     r"(?:run|create|exec)\b[^;\n]{0,160}?"
+     r"\s(?:-e|--env)(?:=|\s++)"
+     r"|\benv\s++(?:-[A-Za-z]+\s++)?"
+     r"|\bexport\s++|\bset\s++"
+     r"|\bsystemctl\s++set-environment\s++"
+     r"|\bop\s++item\s++create\b[^;\n]{0,160}?\s"
+     r"|\bfly(?:ctl)?\s++secrets\s++import\b"
+     r"[^;\n]{0,80}?<<<\s*+)"
+     r"['\"]?[A-Za-z_][\w.-]{0,63}=['\"]?"
+     r"(?P<val>(?=[^\s;|&'\"]*[A-Za-z])"
+     r"(?=[^\s;|&'\"]*\d)"
+     r"(?=[^\s;|&'\"]*[!@#$%^&*])"
+     r"[^\s;|&'\"]{6,})"),
+    # Space-form assignment frames (prod16-d): setx /
+    # launchctl setenv / PowerShell $env: state the
+    # same credential-shaped value after the key.
+    (("setx", "launchctl", "$env:"),
+     r"(?i)(?:\bsetx\s++[^\s]+\s++"
+     r"|\blaunchctl\s++setenv\s++[^\s]+\s++"
+     r"|\$env:[A-Za-z_][\w]*\s*+=\s*+['\"]?)"
+     r"(?P<val>(?=[^\s;|&'\"]*[A-Za-z])"
+     r"(?=[^\s;|&'\"]*\d)"
+     r"(?=[^\s;|&'\"]*[!@#$%^&*])"
+     r"[^\s;|&'\"]{6,})"),
+    # Positional-token logins: the bare token after the
+    # login verb is the credential, but a username
+    # selector assignment in that slot states who is
+    # logging in, not the credential (the assignment
+    # lane judges its value: a plain username stays
+    # usable, a colon-joined or credential-shaped
+    # value stays masked there).  Masking the selector
+    # token whole also overlapped the assignment span
+    # on a quoted value and left its tail visible.
     (("cargo login", "vault login", "bw unlock",
       "bw login", "keyring set", "composer config"),
      r"(?i)(?:\b(?:cargo|vault)\s++login\s++"
@@ -3273,8 +3513,29 @@ _CLI_TEXT_PATTERNS = (
      r"|\bcomposer\s++config\s++(?:--auth\s++"
      r"[^\s]+\s++|http-basic\.[^\s]+\s++"
      r"[^\s]+\s++))"
+     r"(?![\"']?(?:[A-Za-z][A-Za-z0-9_-]*?)?"
+     r"(?:username|user[-_]?name)[0-9]*[\"']?\s*+=)"
      r"(?P<val>'[^'\n]{3,}'|\"[^\"\n]{3,}\"|"
      r"(?![-])[^\s;|&]{3,})"),
+    # A bare token after the username selector in a
+    # positional-token login still occupies the
+    # credential slot; a following flag or assignment
+    # (password=/token=) is judged by its own lane.
+    (("cargo login", "vault login", "bw unlock",
+      "bw login"),
+     r"(?i)\b(?:(?:cargo|vault)\s++login"
+     r"|bw\s++(?:unlock|login))\b[^;\n|&]{0,120}?"
+     r"\s[\"']?(?:[A-Za-z][A-Za-z0-9_-]*?)?"
+     r"(?:username|user[-_]?name)[0-9]*[\"']?\s*+=\s*+"
+     r"(?:'[^'\n]{2,}'|\"[^\"\n]{2,}\"|[^\s;|&]{2,})"
+     r"\s++(?![-])(?![A-Za-z][A-Za-z0-9_-]*\s*+=)"
+     # A following command start (repeated login
+     # commands pasted without a separator) is not
+     # the credential slot either.
+     r"(?![A-Za-z][\w.-]*\s++(?:log[-_]?in|log[-_]?on|"
+     r"sign[-_]?in|sign[-_]?on|auth|unlock)\b)"
+     r"(?P<val>'[^'\n]{3,}'|\"[^\"\n]{3,}\"|"
+     r"[^\s;|&]{3,})"),
     # Echoed PAT piped to a stdin login with no flag
     # spelling (az devops login reads it from stdin).
     (("devops login",),
@@ -3396,6 +3657,18 @@ def _cli_credential_spans(text: str, _limit=None):
         if gate == ("<<",) and not _heredoc_possible:
             continue
         if not _gate_open(gate):
+            continue
+        # Head-literal gate (prod16-d): the echo/printf/
+        # cat pipe patterns share one consumer gate, so a
+        # paste repeating only echo paid three whole-text
+        # regex scans (printf formats included) per
+        # redact.  A pattern whose head word is absent
+        # cannot match, exactly like the consumer gate.
+        if r"\becho" in pat and "echo" not in low:
+            continue
+        if r"\bprintf" in pat and "printf" not in low:
+            continue
+        if r"\bcat\s" in pat and "cat" not in low:
             continue
         for m in re.finditer(pat, text):
             span = _cli_value_span(
@@ -4120,9 +4393,24 @@ def _cli_credential_spans(text: str, _limit=None):
                     "--env-file", "--file")
                 _bound = min(len(args), rest + 40)
                 _positionals = 0
+                # Overlapping command windows re-scan the
+                # same assignment tokens (prod16-d: a
+                # repeated config:set paste paid the
+                # key/value judgement ~9x per assignment,
+                # once per window covering it).  A token
+                # judged as an assignment under this
+                # command yields one span; seen starts are
+                # per _cli_credential_spans call.
+                _config_seen = _flag_seen.setdefault(
+                    ("config-set", cmd), {})
                 i = rest
                 while i < _bound:
                     raw, start, end = args[i]
+                    if start in _config_seen:
+                        if _config_seen[start]:
+                            _positionals += 1
+                        i += 1
+                        continue
                     if raw == "--set" and i + 1 < _bound:
                         i += 1
                         continue
@@ -4148,6 +4436,11 @@ def _cli_credential_spans(text: str, _limit=None):
                                     end)
                             if span:
                                 spans.append(span)
+                            _config_seen[start] = True
+                            for _used in range(
+                                    1, used):
+                                _config_seen[
+                                    args[i + _used][1]] = False
                             _positionals += 1
                             i += used
                             continue
@@ -4176,6 +4469,10 @@ def _cli_credential_spans(text: str, _limit=None):
                             args, i + 1, vraw, vstart, vend)
                         if span:
                             spans.append(span)
+                        _config_seen[start] = True
+                        for _used in range(1, 1 + used):
+                            _config_seen[
+                                args[i + _used][1]] = False
                         _positionals += 1
                         i += 1 + used
                         continue
@@ -4709,10 +5006,45 @@ _IDENTITY_BARE = frozenset((
     "dob", "aadhaar", "aadhar", "ifsc", "imei", "imsi",
     "emailaddress", "phonenumber", "mobilenumber",
     "clientid", "userid", "customerid", "tenantid",
-    "accountid", "fullname", "firstname", "lastname"))
+    "accountid", "fullname", "firstname", "lastname",
+    # prod16-d bare identity/auth/service/location
+    # stems state the principal exactly like email;
+    # digit spellings reach here digit-stripped by the
+    # segment judgement below (CSRF2, OAUTH2, GPS2).
+    "iccid", "city", "state", "country", "pincode",
+    "age", "gender", "nationality", "attendance",
+    "rating", "biometric", "fingerprint", "location",
+    "gps", "iban", "authorization", "csrf", "xsrf",
+    "mfa", "hmac", "nonce", "salt", "seed", "upi",
+    "mac", "sim", "puk", "esim", "chassis", "engine",
+    "vehicle", "plate", "pan", "voter", "oauth",
+    "saml", "sso", "ldap", "github", "stripe",
+    "kubernetes", "payroll", "jwt", "bearer", "cookie",
+    "session", "cvv", "cvc", "otp", "pin", "totp",
+    "ssn", "passport", "salary", "wallet", "town",
+    "district", "street", "village", "building",
+    "house", "flat", "room", "seat", "train", "kin",
+    "handle", "coords", "dn", "idp", "dsn"))
 _IDENTITY_NOUNS = frozenset((
     "email", "phone", "mobile", "username", "aadhaar",
-    "aadhar", "passport", "dob", "ifsc", "imei", "imsi"))
+    "aadhar", "passport", "dob", "ifsc", "imei", "imsi",
+    # prod16-d suffix families: FOO_JWT/FOO_OAUTH/
+    # FOO_LOCATION/FOO_ICCID state it exactly like
+    # FOO_EMAIL above.
+    "iccid", "city", "state", "country", "pincode",
+    "age", "gender", "nationality", "attendance",
+    "rating", "biometric", "fingerprint", "location",
+    "gps", "iban", "authorization", "csrf", "xsrf",
+    "mfa", "hmac", "nonce", "salt", "seed", "upi",
+    "mac", "sim", "puk", "esim", "chassis", "engine",
+    "vehicle", "plate", "pan", "voter", "oauth",
+    "saml", "sso", "ldap", "github", "stripe",
+    "kubernetes", "payroll", "jwt", "bearer", "cookie",
+    "session", "cvv", "cvc", "otp", "pin", "totp",
+    "ssn", "salary", "wallet", "address", "town",
+    "district", "street", "village", "building",
+    "house", "flat", "room", "seat", "train", "kin",
+    "handle", "coords", "dn", "idp", "dsn"))
 _IDENTITY_ID_STEMS = frozenset((
     "client", "tenant", "subscription", "account", "user",
     "customer", "device", "employee", "student", "patient",
@@ -4740,7 +5072,12 @@ _IDENTITY_NAME_STEMS = frozenset((
     "seller", "buyer", "owner", "author", "editor",
     "creator", "assignee", "reporter", "approver",
     "reviewer", "machine", "school", "college", "company",
-    "organization", "organisation"))
+    "organization", "organisation",
+    # prod16-d restricted name stems.
+    "district", "street", "village", "town",
+    "building", "team", "workspace",
+    "department", "division", "unit",
+    "section"))
 _IDENTITY_NUMBER_STEMS = frozenset((
     "account", "card", "phone", "mobile", "passport",
     "license", "licence", "serial", "registration", "roll",
@@ -4751,13 +5088,26 @@ _IDENTITY_NUMBER_STEMS = frozenset((
     "vehicle", "plate", "invoice", "order", "ticket",
     "booking", "reservation", "flight", "hotel",
     "transaction", "reference", "tracking", "awb", "lr",
-    "bill", "receipt"))
+    "bill", "receipt",
+    # prod16-d restricted number stems.
+    "client", "tenant", "merchant", "vendor", "seller",
+    "buyer", "owner", "author", "editor", "creator",
+    "assignee", "reporter", "approver", "reviewer",
+    "machine", "school", "college", "company",
+    "organization", "organisation", "district",
+    "street", "house", "flat", "room", "seat", "train",
+    "bus", "coach", "berth", "cabin", "deck", "gate",
+    "platform", "counter", "queue"))
 _IDENTITY_ADDRESS_STEMS = frozenset((
     "email", "home", "ip", "mac", "wallet", "billing",
     "shipping", "postal", "permanent", "current",
     "residential", "office", "work", "personal", "contact",
     "customer", "employee", "student", "patient", "bank",
-    "branch"))
+    "branch",
+    # prod16-d restricted address stems.
+    "district", "street", "village", "town", "city",
+    "state", "country", "building", "house", "flat",
+    "room"))
 _IDENTITY_DATE_STEMS = frozenset((
     "birth", "expiry", "joining", "leaving", "retirement",
     "admission", "graduation", "wedding", "anniversary",
@@ -4769,6 +5119,60 @@ _IDENTITY_TAIL_STEMS = {
     "number": _IDENTITY_NUMBER_STEMS,
     "address": _IDENTITY_ADDRESS_STEMS,
     "date": _IDENTITY_DATE_STEMS,
+    # prod16-d compound tails: UPI_HANDLE/PAYMENT_METHOD/
+    # CARD_BRAND/BANK_BRANCH/SAML2_IDP/LDAP_BIND_DN/
+    # OAUTH2_CLIENT/SSO_PROVIDER/OIDC_ISSUER/
+    # WEBHOOK_ENDPOINT/CALLBACK_URL/REDIRECT_URI/
+    # SENTRY_DSN/POSTHOG_KEY/HOME_TOWN/NEXT_OF_KIN/
+    # GPS_COORDS state it exactly like the restricted
+    # compounds above.
+    "handle": frozenset(("upi", "wallet", "payment",
+                         "social", "user", "customer")),
+    "method": frozenset(("payment", "billing", "auth",
+                         "login", "verification")),
+    "brand": frozenset(("card", "bank", "payment")),
+    "branch": frozenset(("bank", "home", "work",
+                         "office", "customer")),
+    "idp": frozenset(("saml", "sso", "oidc", "oauth",
+                      "ldap", "auth")),
+    "dn": frozenset(("bind", "ldap", "user", "admin",
+                     "service")),
+    "client": frozenset(("oauth", "oidc", "sso", "auth",
+                         "api", "service")),
+    "provider": frozenset(("sso", "oauth", "oidc",
+                           "auth", "identity", "payment")),
+    "issuer": frozenset(("oidc", "oauth", "sso", "auth",
+                         "token", "jwt")),
+    "endpoint": frozenset(("webhook", "callback", "auth",
+                           "oauth", "api", "service")),
+    "url": frozenset(("callback", "redirect", "webhook",
+                      "return", "notify", "ping", "health",
+                      "metrics", "trace", "database",
+                      "redis", "mongo", "amqp", "smtp")),
+    "uri": frozenset(("redirect", "callback", "return",
+                      "database", "mongo", "redis",
+                      "amqp", "connection")),
+    "dsn": frozenset(("sentry", "database", "db",
+                      "connection", "service")),
+    "key": frozenset(("posthog", "segment", "mixpanel",
+                      "amplitude", "launchdarkly", "split",
+                      "api", "secret", "private", "signing",
+                      "encryption", "master", "session",
+                      "webhook", "license", "activation")),
+    "town": frozenset(("home", "birth", "work", "native")),
+    "kin": frozenset(("next", "emergency", "family")),
+    "coords": frozenset(("gps", "location", "home",
+                         "work")),
+    "place": frozenset(("birth", "home", "work",
+                        "native")),
+    "contact": frozenset(("emergency", "next", "family",
+                          "customer", "user")),
+    "device": frozenset(("mfa", "auth", "trusted",
+                         "user", "customer")),
+    "plan": frozenset(("subscription", "billing",
+                       "payment", "entitlement")),
+    "backup": frozenset(("seed", "recovery", "wallet",
+                         "auth")),
 }
 
 
@@ -4783,6 +5187,15 @@ def _identity_assignment_key_raw(key) -> bool:
                     spaced.lower()) if seg]
     segments = [seg for seg in segments if seg]
     if not segments:
+        return False
+    if len(segments) > 1 and segments[-1] in (
+            "address", "name") and segments[-2] in (
+            "server", "bind", "listen", "service",
+            "display", "project", "file", "city",
+            "state", "country"):
+        # Public/run labels, not the principal
+        # (prod16-d): server_address/project_name/
+        # city_name stay usable exactly like prod15.
         return False
     if "".join(segments) in _IDENTITY_BARE:
         return True
@@ -4809,6 +5222,64 @@ def _identity_assignment_key(key) -> bool:
         _identity_assignment_key_raw)
 
 
+# A bare username selector inside an authentication
+# command segment states who is logging in, not a
+# credential: the CLI flag lane has always kept the
+# --username/-u spellings usable for exactly that
+# reason, and the key=value spelling of the same
+# selector (the form several login tools take) is the
+# same statement.  The identity assignment lane above
+# still owns a standalone username assignment, and
+# this exemption is narrow on purpose: identity-only
+# keys (never a secret/compound key), a plain
+# username-shaped value (a colon-joined user:password
+# value or a credential-shaped value is not plain and
+# stays masked), and an auth/login word earlier in
+# the same command segment, so a login word in a
+# previous segment cannot launder a config assignment.
+_CLI_AUTH_WORD_RE = re.compile(
+    r"(?i)(?<![A-Za-z0-9])"
+    r"(?:log[-_]?in|log[-_]?on|sign[-_]?in|sign[-_]?on|"
+    r"auth|authenticate|authentication|unlock)"
+    r"(?![A-Za-z0-9])")
+_PLAIN_USERNAME_RE = re.compile(
+    r"[A-Za-z0-9][A-Za-z0-9._@+\-]{0,127}"
+    r"(?:\\[A-Za-z0-9][A-Za-z0-9._@+\-]{0,63})?")
+
+
+def _cli_username_selector(text, match) -> bool:
+    key = match.group("key")
+    folded = fold_key_name(key)
+    spaced = _CAMEL_LOWER_RE.sub("_", folded)
+    spaced = _CAMEL_UPPER_RE.sub("_", spaced)
+    segments = [re.sub(r"\d+$", "", seg)
+                for seg in _SEGMENT_SPLIT_RE.split(
+                    spaced.lower()) if seg]
+    if not segments:
+        return False
+    if segments[-1] != "username" and segments[-2:] != [
+            "user", "name"]:
+        return False
+    if not _PLAIN_USERNAME_RE.fullmatch(match.group("val")):
+        return False
+    quote = match.group("quote")
+    if quote and (match.end("val") >= len(text)
+                  or text[match.end("val")] != quote):
+        # A quoted value running past the plain token
+        # states more than the selector; leave it to
+        # the assignment lane.
+        return False
+    # Bounded lookback: the auth word must sit in this
+    # command segment, and a long paste of repeats
+    # must not rescan the whole prefix per assignment.
+    prefix = text[max(0, match.start("key") - 512):
+                  match.start("key")]
+    cut = max(prefix.rfind(sep) for sep in ";&|\n\r")
+    if cut >= 0:
+        prefix = prefix[cut + 1:]
+    return bool(_CLI_AUTH_WORD_RE.search(prefix))
+
+
 def _assignment_spans(text: str):
     if ":" not in text and "=" not in text:
         return []
@@ -4822,10 +5293,28 @@ def _assignment_spans(text: str):
             # the whole scheme line; masking the first token
             # here (IBAN prefix, auth scheme) left the rest
             # visible and broke those lanes' patterns.
-            continue
-        if not (_is_secret_key(key)
-                or _compound_secret_key(key)
+            # Only those shapes defer (prod16-d): a bare
+            # IBAN=<value> / AUTHORIZATION=<value> with no
+            # grouping or scheme is this lane's to mask.
+            _first = m.group("val").lower()
+            if key.lower() == "iban":
+                if re.fullmatch(r"[a-z]{2}\d{2}[a-z0-9]*",
+                                _first) and re.match(
+                        r"[ \t]+\d", text[m.end("val"):]):
+                    continue
+            elif _first in (
+                    "bearer", "basic", "digest",
+                    "negotiate", "ntlm", "token", "apikey",
+                    "aws4-hmac-sha256", "hmac", "oauth",
+                    "signature", "sigv4", "aws"):
+                continue
+        secret_key = _is_secret_key(key)
+        compound_key = _compound_secret_key(key)
+        if not (secret_key or compound_key
                 or _identity_assignment_key(key)):
+            continue
+        if not secret_key and not compound_key \
+                and _cli_username_selector(text, m):
             continue
         val = m.group("val")
         start, end = m.start("val"), m.end("val")
@@ -4856,6 +5345,19 @@ def _assignment_spans(text: str):
                 val = nxt.group(3)
         if _is_yaml_property(val):
             continue  # property with no value node after it
+        if not (_is_secret_key(key)
+                or _compound_secret_key(key)) and \
+                re.split(r"[-_.]", key.lower())[-1] == \
+                "provider" and val.isalpha():
+            # A plain provider name
+            # (oauth_provider=example) is not a
+            # credential; a credential-shaped value
+            # under the same key still masks.  A
+            # username assignment is identity and
+            # stays masked standalone (suite52); only
+            # the auth-segment selector exemption
+            # above leaves a login username usable.
+            continue
         if val.lower() in (
                 "bearer", "basic", "is", "hai", "hain", "are",
                 "was", "were", "the", "my", "your", "mera",
@@ -5170,6 +5672,19 @@ def _exfil_spans(text: str, depth: int = 0):
                                   m.group("val")):
                 continue
             val = m.group("val").strip(",.;:)]}>([{<")
+            if val.lstrip("-").rstrip(":").lower().rstrip(
+                    "0123456789") in (
+                    "password", "passwd", "passcode", "otp",
+                    "pin", "cvv", "cvc", "token", "secret",
+                    "api-key", "apikey", "code", "pincode",
+                    "zipcode", "postcode"):
+                # A repeated flag/label spelling is not
+                # the previous label's value (prod16-d:
+                # "--password " x12000 masked every flag
+                # name and paid per-match judgement for
+                # each); the real value, if any, follows
+                # its own label.
+                continue
             if _is_redacted_placeholder(m.group("val")):
                 continue
             if _is_schema_type_token(m.group("val")):

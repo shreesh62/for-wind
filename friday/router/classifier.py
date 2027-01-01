@@ -142,12 +142,19 @@ _ACTION_VERBS: Set[str] = {
     # twin "volume vadhav" was FRIDAY; decrease/do are the
     # same action class in both scripts).
     "kami", "kara", "karo", "ghatao", "badhao", "vadha",
+    # Play/remove imperatives (prod16-c: "gana baja do",
+    # Marathi-Devanagari play and remove-file goals
+    # classified JARVIS while their English twins were
+    # FRIDAY; question forms still route JARVIS above).
+    "baja", "bajao", "bajav", "vajav", "vajva", "lava",
+    "lav", "hatao", "hata",
     # Devanagari imperatives (Hindi + Marathi)
     "खोलो", "खोलें", "उघडा", "उघड", "खोजो", "शोधा", "सहेजो",
     "जतन", "भेजो", "पाठवा", "लिहा", "लिखो", "बनाओ", "बनवा",
     "चलाओ", "चालू", "पढ़ो", "वाचा", "दिखाओ", "दाखवा",
     "तपासा", "बघा", "पहा", "कमी", "करा", "करो", "घटाओ",
-    "बढ़ाओ", "वाढवा",
+    "बढ़ाओ", "वाढवा", "बजा", "बजाओ", "वाजव", "वाजवा",
+    "लाव", "लावा", "हटव", "हटवा", "काढा",
 }
 
 # Indic conjunctions/sequencers: multi-step only beside an

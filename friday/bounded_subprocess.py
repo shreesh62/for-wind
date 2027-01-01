@@ -245,6 +245,31 @@ _CODE_LOADING_VARS = frozenset({
     "BASHOPTS", "PS4", "GLOBIGNORE", "FIGNORE",
     "MAILPATH", "GIT_CEILING_DIRECTORIES",
     "GIT_DISCOVERY_ACROSS_FILESYSTEM", "SSH_AGENT_PID",
+    # Loader/debugger/archive-option spellings
+    # (prod16-d): archive option variables inject
+    # extraction flags, prompt/history/terminfo/man
+    # and plugin search paths name code or state a
+    # child runs, credential-file locators (pgpass,
+    # ldap config, TNS admin) hand over the store,
+    # and glibc/malloc/coverage knobs repoint the
+    # child's runtime exactly like LD_* above.
+    # Toolchain homes a lane names deliberately
+    # (CARGO_HOME/JAVA_HOME/NODE_PATH/FONTCONFIG_FILE)
+    # stay keepable.
+    "GZIP", "ZIPOPT", "UNZIPOPT", "GIT_CURL_VERBOSE",
+    "HGEDITOR", "HGRCPATH", "CVSEDITOR", "PS1", "PS2",
+    "PS3", "HISTFILE", "TERMINFO", "TERMINFO_DIRS",
+    "MANPATH", "INFOPATH", "LADSPA_PATH", "DSSI_PATH",
+    "LV2_PATH", "VST_PATH", "CLAP_PATH",
+    "MAGICK_CONFIGURE_PATH", "GS_LIB", "SASL_PATH",
+    "LDAPCONF", "LDAPRC", "PGPASSFILE", "PGHOST",
+    "PGPORT", "PGUSER", "PGDATABASE", "PGSERVICEFILE",
+    "PGSYSCONFDIR", "MYSQL_TCP_PORT", "TNS_ADMIN",
+    "GLIBC_TUNABLES", "MALLOC_CHECK",
+    "MALLOC_PERTURB", "MALLOC_TRACE",
+    "LIBC_FATAL_STDERR", "COVERAGE_FILE",
+    "NODE_V8_COVERAGE", "LOCALDOMAIN",
+    "RESOLV_HOST_CONF", "NLSPATH", "TZDIR", "LOCPATH",
 })
 
 
@@ -270,6 +295,13 @@ def _code_loading_var(upper: str) -> bool:
         # it, exactly like VIRTUAL_ENV and the _ENV family.
         return False
     upper = re.sub(r"(_[A-Z]+)\d+$", r"\1", upper)
+    # Digit-spelled segments name the same family
+    # (prod16-d): SAML2_IDP/OAUTH2/CLIENT_ID2/TOKEN2
+    # are the SAML/OAuth/client-id/token variables
+    # however numbered, exactly like the trailing
+    # digit strip above.  Exact names (PS4) already
+    # returned; toolchain homes carry no such segment.
+    upper = re.sub(r"([A-Z])\d+(?=_|$)", r"\1", upper)
     if "_" not in upper:
         upper = re.sub(r"([A-Z])\d+$", r"\1", upper)
         if upper in ("TOKEN", "SECRET", "PASSWORD",
@@ -323,7 +355,16 @@ def _code_loading_var(upper: str) -> bool:
                      "HEALTH", "DIAGNOSIS",
                      "PRESCRIPTION", "DOCTOR", "TEACHER",
                      "MANAGER", "DEPARTMENT", "BONUS",
-                     "TAX", "PAYROLL"):
+                     "TAX", "PAYROLL",
+                     # prod16-d bare identity/location.
+                     "ICCID", "CITY", "STATE", "COUNTRY",
+                     "PINCODE", "AGE", "GENDER",
+                     "NATIONALITY", "ATTENDANCE",
+                     "RATING", "TOWN", "DISTRICT",
+                     "STREET", "VILLAGE", "BUILDING",
+                     "HOUSE", "FLAT", "ROOM", "SEAT",
+                     "TRAIN", "KIN", "HANDLE", "COORDS",
+                     "DN", "IDP"):
             return True
     if upper == "VIRTUAL_ENV":
         return False
@@ -369,7 +410,8 @@ def _code_loading_var(upper: str) -> bool:
                 "TEAM", "WORKSPACE", "ORG", "GROUP",
                 "PROJECT", "COMPANY", "SHOP", "STORE",
                 "ACTOR", "PRINCIPAL", "SUBJECT",
-                "IDENTITY", "APPLICATION", "APP"):
+                "IDENTITY", "APPLICATION", "APP",
+                "ENTITLEMENT", "SUBSCRIPTION"):
             return True
         if _tail == "NAME" and _stem in (
                 "FULL", "FIRST", "LAST", "MIDDLE",
@@ -386,7 +428,12 @@ def _code_loading_var(upper: str) -> bool:
                 "ASSIGNEE", "REPORTER", "APPROVER",
                 "REVIEWER", "MACHINE", "SCHOOL",
                 "COLLEGE", "COMPANY", "ORGANIZATION",
-                "ORGANISATION"):
+                "ORGANISATION",
+                # prod16-d restricted name stems.
+                "DISTRICT", "STREET", "VILLAGE", "TOWN",
+                "BUILDING", "TEAM", "WORKSPACE",
+                "DEPARTMENT", "DIVISION", "UNIT",
+                "SECTION"):
             return True
         if _tail == "NUMBER" and _stem in (
                 "ACCOUNT", "CARD", "PHONE", "MOBILE",
@@ -401,7 +448,19 @@ def _code_loading_var(upper: str) -> bool:
                 "INVOICE", "ORDER", "TICKET", "BOOKING",
                 "RESERVATION", "FLIGHT", "HOTEL",
                 "TRANSACTION", "REFERENCE", "TRACKING",
-                "AWB", "LR", "BILL", "RECEIPT"):
+                "AWB", "LR", "BILL", "RECEIPT",
+                # prod16-d restricted number stems.
+                "CLIENT", "TENANT", "MERCHANT", "VENDOR",
+                "SELLER", "BUYER", "OWNER", "AUTHOR",
+                "EDITOR", "CREATOR", "ASSIGNEE",
+                "REPORTER", "APPROVER", "REVIEWER",
+                "MACHINE", "SCHOOL", "COLLEGE",
+                "COMPANY", "ORGANIZATION",
+                "ORGANISATION", "DISTRICT", "STREET",
+                "HOUSE", "FLAT", "ROOM", "SEAT",
+                "TRAIN", "BUS", "COACH", "BERTH",
+                "CABIN", "DECK", "GATE", "PLATFORM",
+                "COUNTER", "QUEUE"):
             return True
         if _tail == "ADDRESS" and _stem in (
                 "EMAIL", "HOME", "IP", "MAC", "WALLET",
@@ -638,7 +697,18 @@ def _code_loading_var(upper: str) -> bool:
          "_TIMESHEET", "_ATTENDANCE", "_PERFORMANCE",
          "_RATING", "_FEEDBACK", "_REVIEW",
          "_APPRAISAL", "_PROMOTION", "_TRANSFER",
-         "_POSTING", "_BIRTH", "_EXPIRY", "_REPO"))
+         "_POSTING", "_BIRTH", "_EXPIRY", "_REPO",
+         # prod16-d identity/auth/location suffix
+         # families: *_IDP/*_DN/*_HANDLE/*_METHOD/
+         # *_BRAND/*_BRANCH/*_TOWN/*_DISTRICT kin state
+         # the principal exactly like *_EMAIL above;
+         # toolchain homes stay keepable.
+         "_IDP", "_DN", "_HANDLE", "_METHOD",
+         "_BRAND", "_BRANCH", "_TOWN", "_DISTRICT",
+         "_STREET", "_VILLAGE", "_BUILDING", "_FLAT",
+         "_ROOM", "_SEAT", "_TRAIN", "_ICCID",
+         "_COORDS", "_KIN", "_CONTACT", "_DEVICE",
+         "_PLAN", "_BACKUP", "_PLACE", "_HOUSE"))
 
 
 # Only real executable extensions may ride PATHEXT into a
@@ -1141,7 +1211,16 @@ def _windows_canonical(path: str, *,
         stripped = part.rstrip(". ")
         if not stripped:
             return None
-        if stripped.split(".", 1)[0].upper() \
+        # NFKC folds fullwidth/circled/superscript
+        # spellings to the device name they impersonate
+        # (prod16-d: com\u2460 and fullwidth com1), and
+        # a space before the extension ("con .exe") is
+        # stripped by Windows exactly like a trailing
+        # one.
+        import unicodedata as _ud
+        _stem = _ud.normalize(
+            "NFKC", stripped.split(".", 1)[0])
+        if _stem.rstrip(". ").upper() \
                 in _RESERVED_DEVICE_COMPONENTS:
             return None
         parts.append(stripped)
@@ -1309,8 +1388,37 @@ def _has_forbidden_space(text: str) -> bool:
     import unicodedata
     return any(c != " " and (ord(c) < 32 or c.isspace()
                              or unicodedata.category(c) in (
-                                 "Cc", "Cf", "Zl", "Zp"))
+                                 "Cc", "Cf", "Zl", "Zp")
+                             # Invisible combining marks
+                             # (prod16-d): grapheme joiner,
+                             # variation selectors and
+                             # enclosing marks spoof the
+                             # plain spelling exactly like
+                             # zero-width format chars.
+                             or ord(c) in (
+                                 0x034F, 0x17B4, 0x17B5,
+                                 0x180E)
+                             or 0xFE00 <= ord(c) <= 0xFE0F
+                             or 0xE0100 <= ord(c) <= 0xE01EF
+                             or 0x20D0 <= ord(c) <= 0x20F0)
                for c in text)
+
+
+def _in_cwd_tree(dir_key, cwd_key) -> bool:
+    """True when ``dir_key`` is cwd or a descendant.
+
+    A hit in a cwd subdirectory is the cwd shadow one
+    level down (prod16-d): the planted binary need not
+    sit at the top level for a PATH entry, symlink or
+    which hit spelled into the tree to name it.
+    Comparison is on path keys, so case/8.3/device
+    spellings judge the same tree."""
+    if not dir_key or not cwd_key:
+        return False
+    dir_key = dir_key.rstrip("/") or "/"
+    cwd_key = cwd_key.rstrip("/") or "/"
+    return dir_key == cwd_key or dir_key.startswith(
+        cwd_key.rstrip("/") + "/")
 
 
 def _file_realpath_in_cwd(candidate, cwd_key) -> bool:
@@ -1321,12 +1429,22 @@ def _file_realpath_in_cwd(candidate, cwd_key) -> bool:
     exactly like a junction-spelled directory."""
     if not cwd_key:
         return False
+    # An explicitly spelled candidate inside the cwd
+    # tree is intentional PATH config (prod3 pin: a
+    # realbin/tools descendant wins over the cwd
+    # shadow); only a trusted spelling resolving or
+    # hardlinking into the tree is the shadow.
+    _spelled_dir = os.path.dirname(str(candidate))
+    if _spelled_dir and _in_cwd_tree(
+            _path_key(_spelled_dir), cwd_key):
+        return False
     try:
         real_dir = os.path.dirname(
             os.path.realpath(candidate))
     except OSError:
         return False
-    if bool(real_dir) and _path_key(real_dir) == cwd_key:
+    if bool(real_dir) and _in_cwd_tree(
+            _path_key(real_dir), cwd_key):
         return True
     # A hardlink in a trusted directory to the planted
     # cwd binary (prod14-d): realpath spells the trusted
@@ -1357,36 +1475,102 @@ def _file_realpath_in_cwd(candidate, cwd_key) -> bool:
         stat = os.stat(candidate)
     except OSError:
         return False
-    if getattr(stat, "st_nlink", 1) <= 1:
+    # No st_nlink gate (run59): Windows stat does not
+    # reliably report the hardlink count, so a trusted
+    # name hardlinked to the planted cwd file read as
+    # singly-linked and walked past.  Inode identity
+    # against the bounded, cached cwd set decides on
+    # every host; a zero inode (a host that cannot
+    # report one) falls back to samefile against the
+    # same bounded cwd file set, never to trust.
+    inodes, paths = _cwd_files(cwd_key)
+    if stat.st_ino:
+        return (stat.st_dev, stat.st_ino) in inodes
+    # No inode to compare (and samefile compares
+    # inodes, so it cannot help): a cwd file with the
+    # candidate's exact size, mtime and bounded
+    # head/tail content is the planted shadow's other
+    # name until proven otherwise -- refusing is the
+    # safe side, a distinct clean tool differs.
+    for path in paths:
+        try:
+            other = os.stat(path)
+            if other.st_size != stat.st_size or \
+                    other.st_mtime_ns != stat.st_mtime_ns:
+                continue
+            if _same_bounded_content(candidate, path,
+                                     stat.st_size):
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def _same_bounded_content(left, right, size) -> bool:
+    try:
+        with open(left, "rb") as lf, \
+                open(right, "rb") as rf:
+            if lf.read(65536) != rf.read(65536):
+                return False
+            if size > 65536:
+                lf.seek(max(0, size - 65536))
+                rf.seek(max(0, size - 65536))
+                return lf.read(65536) == rf.read(65536)
+            return True
+    except OSError:
         return False
-    return (stat.st_dev, stat.st_ino) in _cwd_inodes(cwd_key)
 
 
 _CWD_INODE_CACHE: Dict[str, tuple] = {}
 
 
-def _cwd_inodes(cwd_key: str):
+def _cwd_files(cwd_key: str):
     try:
         mtime = os.stat(cwd_key).st_mtime_ns
     except OSError:
-        return frozenset()
+        return frozenset(), ()
     cached = _CWD_INODE_CACHE.get(cwd_key)
     if cached is not None and cached[0] == mtime:
         return cached[1]
     inodes = set()
-    try:
-        with os.scandir(cwd_key) as entries:
-            for entry in entries:
-                try:
-                    if entry.is_file(follow_symlinks=False):
-                        stat = entry.stat(
-                            follow_symlinks=False)
-                        inodes.add((stat.st_dev, stat.st_ino))
-                except OSError:
-                    continue
-    except OSError:
-        return frozenset()
-    result = frozenset(inodes)
+    paths = []
+    # Recursive, bounded (prod16-d): a trusted name
+    # hardlinked to a planted file in a cwd
+    # subdirectory is the same shadow as the top-level
+    # spelling.  Depth/entry bounds keep a huge cwd
+    # from turning resolution into a tree walk; the
+    # cache is keyed on the cwd mtime like before.
+    seen_entries = 0
+    stack = [(cwd_key, 0)]
+    while stack and seen_entries < 20000:
+        directory, depth = stack.pop()
+        try:
+            with os.scandir(directory) as entries:
+                for entry in entries:
+                    seen_entries += 1
+                    if seen_entries >= 20000:
+                        break
+                    try:
+                        if entry.is_dir(
+                                follow_symlinks=False):
+                            if depth < 6:
+                                stack.append(
+                                    (entry.path,
+                                     depth + 1))
+                        elif entry.is_file(
+                                follow_symlinks=False):
+                            stat = entry.stat(
+                                follow_symlinks=False)
+                            paths.append(entry.path)
+                            if stat.st_ino:
+                                inodes.add(
+                                    (stat.st_dev,
+                                     stat.st_ino))
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+    result = (frozenset(inodes), tuple(paths))
     if len(_CWD_INODE_CACHE) > 64:
         _CWD_INODE_CACHE.clear()
     _CWD_INODE_CACHE[cwd_key] = (mtime, result)
@@ -1429,7 +1613,10 @@ def resolve_executable(name, env=None) -> Optional[str]:
         # (prod13-d).  A reserved device stem is not a
         # program however it is spelled.
         name = name.rstrip(". ")
-        if name.split(".", 1)[0].upper() \
+        import unicodedata as _ud
+        if _ud.normalize(
+                "NFKC", name.split(".", 1)[0]
+                ).rstrip(". ").upper() \
                 in _RESERVED_DEVICE_COMPONENTS:
             return None
     if ":" in name and "/" not in name and "\\" not in name:

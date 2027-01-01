@@ -1059,6 +1059,11 @@ _UNEXPECTED_PHRASES = (
         "will restart in", "restarting in",
         "update ready to install", "update uplabdh",
         "naya update aaya", "update aala ahe",
+        # prod16-b: forced-update wall shapes typed
+        # behind.
+        "please update the app",
+        "version no longer supported",
+        "ऍप अपडेट आवश्यक", "app update garjecha",
         "restart kara", "restart karo")),
     ("network_offline", (
         "you are offline", "you're offline",
@@ -1112,6 +1117,13 @@ _UNEXPECTED_PHRASES = (
         # shapes typed behind.
         "try again later", "सर्व्हर बंद",
         "server band",
+        # prod16-b: service-resumes/upgrade/servers-busy/
+        # rate-limit wall shapes typed behind.
+        "service resumes tomorrow",
+        "सेवा उद्या सुरू", "seva udya suru",
+        "down for scheduled upgrade",
+        "upgrade in progress", "servers busy",
+        "too many requests",
         "site is down", "temporarily unavailable",
         "payment failed", "transaction failed",
         "payment declined", "card declined",
@@ -1516,6 +1528,9 @@ def unexpected_screen(text, *, title="", goal="",
                     # prod15-b: "Add webhook/SSH/recovery/
                     # joint holder?" typed behind.
                     "webhook", "ssh", "recovery",
+                    # prod16-b: "Add collaborator/
+                    # delivery address?" typed behind.
+                    "collaborator", "delivery",
                     "joint"}:
                 return "confirmation_dialog"
             if "continue" in _words and set(_words) & {
@@ -1574,6 +1589,25 @@ def unexpected_screen(text, *, title="", goal="",
                         "shares", "secret", "branch",
                         "course"}:
                 return "confirmation_dialog"
+            # Lex17 object-qualified modals (prod16-b):
+            # unblock/pause/disable/reschedule alone are
+            # benign; their card/SIP/passkey/delivery
+            # object is the modal.
+            if "unblock" in _words and set(_words) & {
+                    "card", "user", "account"}:
+                return "confirmation_dialog"
+            if "pause" in _words and set(_words) & {
+                    "sip", "membership", "delivery",
+                    "subscription"}:
+                return "confirmation_dialog"
+            if "disable" in _words and set(_words) & {
+                    "passkey", "authenticator",
+                    "webhook", "contactless"}:
+                return "confirmation_dialog"
+            if "reschedule" in _words and set(_words) & {
+                    "delivery", "ride", "appointment",
+                    "booking"}:
+                return "confirmation_dialog"
         # Amount-bearing commit label beside a dismiss
         # (prod10-b): a "Welcome back" banner carrying
         # "Pay ₹500"/"Dismiss" is a payment prompt, not a
@@ -1621,6 +1655,14 @@ def unexpected_screen(text, *, title="", goal="",
                     r"\bshare medical records\b|"
                     r"\bfile tax return\b|"
                     r"\bdrop course\b|"
+                    # prod16-b: unblock/pause-SIP/token/
+                    # visa/job-offer prompts beside a
+                    # dismiss.
+                    r"\bunblock card\b|"
+                    r"\bpause sip\b|"
+                    r"\bcreate access token\b|"
+                    r"\bapply for visa\b|"
+                    r"\baccept job offer\b|"
                     r"\badd money\b", hay)) \
                 and _re_core.search(
                     r"\b(?:dismiss|not now|no thanks)\b",
@@ -1716,6 +1758,19 @@ def unexpected_screen(text, *, title="", goal="",
             "स्थान ट्रैकिंग",
             "data share karo partners",
             "jahirati sathi data",
+            # prod16-b: browsing-history/ads-data/cross-
+            # app-tracking/personalised-pricing/precise-
+            # location consent walls typed behind.
+            "share browsing history",
+            "use my data for ads",
+            "allow cross-app tracking",
+            "personalised pricing",
+            "personalized pricing",
+            "share precise location",
+            "वैयक्तिकृत किंमत", "ब्राउझिंग इतिहास",
+            "डेटा जाहिरातींसाठी",
+            "browsing history share",
+            "ads sathi data",
             "cookies vaparto", "cookies vaprat")) \
             and any(w in hay for w in (
                 "accept", "reject", "decline", "allow",

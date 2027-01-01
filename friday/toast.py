@@ -576,6 +576,21 @@ class ToastLane:
             return True
         return self._governor(self.enabled_fn) is True
 
+    def _presence_quiet(self) -> bool:
+        if self.presence_fn is None:
+            return False
+        snapshot = self._governor(self.presence_fn)
+        return getattr(snapshot, "quiet", None) is True
+
+    def _kill_paused_reason(self) -> Optional[str]:
+        if self.kill_fn is not None and \
+                self._governor(self.kill_fn) is not False:
+            return "kill switch tripped or unreadable"
+        if self.paused_fn is not None and \
+                self._governor(self.paused_fn) is not False:
+            return "JARVIS paused or pause state unreadable"
+        return None
+
     def _hold_reason(self) -> Optional[str]:
         """Why a non-urgent toast must defer, or None.
 
@@ -583,18 +598,12 @@ class ToastLane:
         known quiet presence holds. Unknown presence does
         not (OS Focus Assist is the backstop).
         """
-        if self.kill_fn is not None and \
-                self._governor(self.kill_fn) is not False:
-            return "kill switch tripped or unreadable"
-        if self.paused_fn is not None and \
-                self._governor(self.paused_fn) is not False:
-            return "JARVIS paused or pause state unreadable"
-        if self.presence_fn is not None:
-            snapshot = self._governor(self.presence_fn)
-            quiet = getattr(snapshot, "quiet", None)
-            if quiet is True:
-                return ("quiet presence (fullscreen/meeting/"
-                        "OS busy/presentation)")
+        reason = self._kill_paused_reason()
+        if reason is not None:
+            return reason
+        if self._presence_quiet():
+            return ("quiet presence (fullscreen/meeting/"
+                    "OS busy/presentation)")
         return None
 
     def _quiet_unknown(self) -> bool:
@@ -943,24 +952,35 @@ class ToastLane:
         # pause; checking only before them surfaced the
         # toast behind that refusal. Callers queue/requeue
         # on these statuses -- nothing was attempted yet.
-        # Two full passes (prod15-a): one pass still had a
-        # last-read window -- a toggle/pause landing
-        # during the final presence probe itself (after
-        # the toggle check, inside _hold_reason) surfaced
-        # behind the refusal. The second pass re-reads
-        # every governor, so a flip during any read of
-        # the first pass is the verdict of the second.
+        # Two full passes (prod15-a), read order reversed
+        # (prod16-a): presence first, then kill/pause,
+        # toggle last. The old order ended each pass on
+        # the presence probe, so a toggle/pause landing
+        # during the second pass's probe itself -- after
+        # that pass's toggle/pause checks -- still
+        # surfaced behind the refusal. Now every slower
+        # probe is followed by the refusal governors in
+        # the same pass, and the second pass catches a
+        # flip during any read of the first. The only
+        # window left is a flip during the final toggle
+        # read itself or inside the backend call, where
+        # submission is already the act being refused.
         for _pass in range(2):
+            if not urgent:
+                if self._presence_quiet():
+                    return self._finish(ToastResult(
+                        "deferred",
+                        "quiet presence (fullscreen/meeting/"
+                        "OS busy/presentation)"))
+                reason = self._kill_paused_reason()
+                if reason is not None:
+                    return self._finish(ToastResult(
+                        "deferred", reason))
             if not self._enabled():
                 return self._finish(ToastResult(
                     "disabled",
                     "OS toast toggle off or unreadable; "
                     "notice kept in panel inbox"))
-            if not urgent:
-                reason = self._hold_reason()
-                if reason is not None:
-                    return self._finish(ToastResult(
-                        "deferred", reason))
         if self.backend is None and self.platform != "win32":
             return self._finish(ToastResult(
                 "unavailable",

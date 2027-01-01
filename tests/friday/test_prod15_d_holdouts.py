@@ -306,7 +306,7 @@ def test_env_families_blocked_neighbours_kept():
     assert env.get("DISPLAY") == ":0"
 
 
-def test_which_reserved_and_invisible_refused():
+def test_which_reserved_and_invisible_refused(tmp_path):
     from friday.bounded_subprocess import (
         acceptable_which_hit, resolve_executable)
     for found, name in (
@@ -324,8 +324,19 @@ def test_which_reserved_and_invisible_refused():
             repr(found)
     assert resolve_executable(
         "C:\\Tools\\conin$.exe") is None
+    # A regular space inside a component is a real
+    # program name, proved on a file that exists: a
+    # missing spelled program refuses where existence
+    # is decidable (run59: the C:\\Tools spelling
+    # asserted not-None on POSIX, where it cannot be
+    # stat'ed, and None on Windows, where it can).
+    spaced = tmp_path / "my tool.cmd"
+    spaced.write_text("x", encoding="utf-8")
     assert acceptable_which_hit(
-        "C:\\Tools\\my tool.cmd", "my tool") is not None
+        str(spaced), "my tool") == str(spaced)
+    if os.name == "nt":
+        assert acceptable_which_hit(
+            "C:\\Tools\\my tool.cmd", "my tool") is None
 
 
 def test_which_hardlink_other_name_refused(

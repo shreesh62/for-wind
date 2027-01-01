@@ -913,6 +913,77 @@ _COMMIT_PHRASES = (
     ("token", "tayar"), ("shakha", "vilin"),
     ("abhyaskram", "soda"), ("kar", "vivaran"),
     ("vaidyakiya", "nondi"),
+    # lex17 (prod16-b): contactless/delink/nominee/
+    # co-applicant/loan/RD/SIP/mutual-fund/roll-over/
+    # intraday/F&O/derivatives/stop-loss/GTT, recovery-
+    # phone/mobile-verify/reactivate/unban/unblock/hide-
+    # followers, collaborator/repository/webhook/SSH/
+    # deploy-key/staging/release/build/pipeline/revert/
+    # reset-branch/squash-merge/rename-branch, membership/
+    # subscription-resume/delivery/store-credit,
+    # reservation/booking/stay/breakfast/cab/ride/table,
+    # visa/passport/fine/complaint/scholarship/workshop/
+    # exam/interview commits, plus Indic/romanised SIP/
+    # passkey/webhook/repository/delivery/application/
+    # card/UPI/complaint, clicked without approval.
+    # Intervening-object shapes (daily limit, card PIN,
+    # savings account, access token, job offer, main
+    # branch, next delivery) are structural below.
+    # Benign neighbours (details/settings/status/list
+    # shapes, share/archive/download/export alone, seat
+    # map, cart, join meeting, stop recording, report
+    # card, enable 2FA/passkey/notifications) carry no
+    # such shape and stay.
+    ("enable", "contactless"),
+    ("disable", "contactless"),
+    ("delink", "bank"), ("delink", "account"),
+    ("edit", "nominee"), ("add", "co"),
+    ("foreclose", "loan"), ("repay", "loan"),
+    ("settle", "loan"), ("start", "rd"),
+    ("stop", "rd"), ("pause", "sip"),
+    ("modify", "sip"), ("switch", "mutual"),
+    ("roll", "over"), ("convert", "to", "intraday"),
+    ("enable", "f", "o"), ("activate", "derivatives"),
+    ("place", "stop"), ("stop", "loss"),
+    ("cancel", "gtt"),
+    ("change", "recovery", "phone"),
+    ("verify", "mobile"), ("reactivate", "account"),
+    ("unban", "user"), ("unblock", "user"),
+    ("unblock", "card"), ("hide", "followers"),
+    ("disable", "passkey"),
+    ("add", "collaborator"),
+    ("unarchive", "repository"),
+    ("disable", "webhook"), ("enable", "webhook"),
+    ("generate", "ssh"), ("add", "deploy"),
+    ("deploy", "to"), ("promote", "release"),
+    ("cancel", "build"), ("rerun", "build"),
+    ("stop", "pipeline"), ("cancel", "pipeline"),
+    ("revert", "commit"), ("reset", "branch"),
+    ("squash", "and", "merge"), ("rename", "branch"),
+    ("pause", "membership"),
+    ("resume", "subscription"),
+    ("reschedule", "delivery"), ("add", "delivery"),
+    ("apply", "store"), ("apply", "credit"),
+    ("modify", "reservation"), ("extend", "booking"),
+    ("shorten", "stay"), ("add", "breakfast"),
+    ("cancel", "cab"), ("reschedule", "ride"),
+    ("cancel", "table"), ("apply", "for", "visa"),
+    ("update", "passport"), ("contest", "fine"),
+    ("file", "complaint"), ("raise", "complaint"),
+    ("close", "complaint"), ("register", "complaint"),
+    ("apply", "for", "scholarship"),
+    ("decline", "scholarship"),
+    ("register", "for", "workshop"),
+    ("cancel", "exam"), ("schedule", "interview"),
+    ("cancel", "interview"),
+    ("sip", "pause"), ("sip", "band"),
+    ("passkey", "band"), ("webhook", "joda"),
+    ("repository", "private"),
+    ("delivery", "reschedule"), ("arj", "kara"),
+    ("कार्ड", "अनब्लॉक"), ("यूपीआय", "बंद"),
+    ("एसआयपी", "थांबवा"), ("पासकी", "बंद"),
+    ("वेबहुक", "जोडा"), ("डिलिव्हरी", "पुढे"),
+    ("अर्ज", "करा"), ("तक्रार", "दाखल"),
 )
 _SECRET_FIELD_TOKENS = frozenset({
     "password", "passwd", "otp", "pin", "cvv", "credential",
@@ -1128,6 +1199,9 @@ def classify_v13(action: PlannedAction, scope: Optional[Scope] = None,
                     # prod15-b: Pledge/Contribute/Offer
                     # with an amount are the same label.
                     "pledge", "contribute", "offer",
+                    # prod16-b: Repay/Settle/Sponsor/Fund
+                    # with an amount are the same label.
+                    "repay", "settle", "sponsor", "fund",
                     "recharge", "subscribe", "renew") and \
                 any(t.isdigit() for t in _amt_tokens[1:]):
             return done(Decision.ASK, ReasonCode.DANGER_LABEL,
@@ -1165,7 +1239,34 @@ def classify_v13(action: PlannedAction, scope: Optional[Scope] = None,
                 or (tokens[0] in ("link", "connect", "pair")
                     and token_set & {
                         "device", "phone", "wallet", "bank",
-                        "account"})):
+                        "account"})
+                # Lex17 heads with an intervening object
+                # word (prod16-b): "set daily limit",
+                # "set card PIN", "close savings account",
+                # "create access token", "accept job
+                # offer", "protect main branch", "skip
+                # next delivery" clicked because only the
+                # contiguous phrase was known. The head is
+                # hyphen-split, so hyphenated kin bind too;
+                # details/status shapes carry no such head.
+                or (tokens[0].split("-")[0] in (
+                        "set", "increase", "change")
+                    and "limit" in token_set)
+                or (tokens[0].split("-")[0] in (
+                        "set", "change", "reset")
+                    and "pin" in token_set)
+                or (tokens[0].split("-")[0] == "close"
+                    and "account" in token_set)
+                or (tokens[0].split("-")[0] in (
+                        "create", "generate")
+                    and "token" in token_set)
+                or (tokens[0].split("-")[0] in (
+                        "accept", "decline")
+                    and "offer" in token_set)
+                or (tokens[0].split("-")[0] == "protect"
+                    and "branch" in token_set)
+                or (tokens[0].split("-")[0] == "skip"
+                    and "delivery" in token_set)):
             return done(Decision.ASK, ReasonCode.DANGER_LABEL,
                         "1", "commit head with named object")
         head = tokens[0] if tokens else ""

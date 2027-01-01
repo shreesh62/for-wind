@@ -24,6 +24,16 @@ logger = logging.getLogger(__name__)
 
 PROFILE_FILE = "profile.toml"
 ACTIVE_FILE = "active-profile.txt"
+# Pointer format (prod16-a): current writes name the exact
+# folder as "folder:<name>". A bare legacy slug is
+# ambiguous under slug collision -- folder "a-b" holding
+# "A B" vs display name "a-b" in a hashed folder -- and
+# no bare value can say which person was meant. Legacy
+# pointers resolve folder-exact (the semantics every
+# release since prod13 wrote), warn once when a twin
+# makes them ambiguous, and migrate to the prefixed
+# form so the ambiguity cannot recur.
+_POINTER_PREFIX = "folder:"
 _SECRET_HINTS = ("password", "passwd", "secret", "token",
                  "apikey", "credential", "privatekey",
                  "authorization", "cookie", "bearer",
@@ -458,6 +468,32 @@ class ProfileStore:
         except OSError:
             return  # write below surfaces the real error
 
+    def _write_pointer_locked(self, folder_name: str) -> None:
+        from friday.atomic_io import write_text_atomic
+        self._prepare_pointer_write_locked()
+        write_text_atomic(
+            self.root / ACTIVE_FILE,
+            _POINTER_PREFIX + folder_name)
+        self.active_pointer_error = ""
+
+    def _migrate_legacy_pointer(self, raw: str,
+                                folder_name: str) -> bool:
+        """Rewrite a bare legacy pointer in prefixed form.
+
+        Re-reads under the profiles-root lock: a peer
+        switch landing between our read and the migration
+        must never be overwritten by the stale choice."""
+        from friday.atomic_io import interprocess_lock
+        try:
+            with interprocess_lock(self.root / ACTIVE_FILE):
+                current, error = self._read_active_pointer()
+                if error or current != raw:
+                    return False
+                self._write_pointer_locked(folder_name)
+                return True
+        except (OSError, ValueError, TimeoutError):
+            return False  # boot still works unmigrated
+
     def active_profile(self) -> Optional[str]:
         """Pinned profile if JARVIS_PROFILE_DIR named one,
         else the slug recorded at last save; survives rename
@@ -481,9 +517,63 @@ class ProfileStore:
         if not slug:
             self.active_pointer_error = ""
             return None
-        if self.exists(slug):
+        if slug.startswith(_POINTER_PREFIX):
+            folder_name = slug[len(_POINTER_PREFIX):]
+            try:
+                self._exact_folder(folder_name)
+            except ValueError:
+                self.active_pointer_error = (
+                    "active profile pointer names folder "
+                    f"'{folder_name}', whose profile folder "
+                    "is missing or a symlink; refusing to "
+                    "boot it")
+                return None
             self.active_pointer_error = ""
-            return slugify(slug)
+            return folder_name
+        if self.exists(slug):
+            # Legacy bare slug: resolve the folder boot
+            # will actually use, warn once if a slug twin
+            # makes the bare value ambiguous, and migrate
+            # to the prefixed form (prod16-a).
+            exact = slugify(slug)
+            exact_dir = self.root / exact
+            ambiguous = False
+            if not exact_dir.is_symlink() and \
+                    (exact_dir / PROFILE_FILE).is_file():
+                chosen = exact
+                hashed = self._collision_dir(slug)
+                if hashed != exact_dir and \
+                        not hashed.is_symlink() and \
+                        (hashed / PROFILE_FILE).is_file():
+                    try:
+                        ambiguous = (
+                            self._identity_in(hashed)
+                            != self._identity_in(exact_dir))
+                    except (OSError, ValueError, TypeError,
+                            KeyError, AttributeError):
+                        ambiguous = True
+            else:
+                try:
+                    chosen = self._folder_for_identity(
+                        slug).name
+                except (OSError, ValueError):
+                    chosen = exact
+            migrated = self._migrate_legacy_pointer(
+                slug, chosen)
+            if ambiguous:
+                self.active_pointer_error = (
+                    "active profile pointer was a legacy "
+                    f"bare slug '{slug}', ambiguous with a "
+                    "slug-colliding profile; it has been "
+                    "recorded as the exact folder "
+                    f"'{chosen}'" if migrated else
+                    "active profile pointer is a legacy "
+                    f"bare slug '{slug}', ambiguous with a "
+                    "slug-colliding profile, and could not "
+                    "be recorded unambiguously")
+            else:
+                self.active_pointer_error = ""
+            return chosen
         # Readable pointer, unusable folder (deleted, or
         # a symlink out of the root): boot falls back,
         # but visibly -- the recorded choice is named in
@@ -499,18 +589,14 @@ class ProfileStore:
             # Never point the active pointer at a profile that
             # does not exist (next boot boots nobody/wrong one).
             raise ValueError("no such profile to activate")
-        from friday.atomic_io import (
-            interprocess_lock, write_text_atomic)
+        from friday.atomic_io import interprocess_lock
         # Pointer names the folder: a slug-colliding profile
         # lives in its hashed folder, not the shared slug.
         # Serialised with claim_active: an explicit switch
         # and a stale save's claim must not interleave.
         folder = self._folder_for_identity(name)
         with interprocess_lock(self.root / ACTIVE_FILE):
-            self._prepare_pointer_write_locked()
-            write_text_atomic(
-                self.root / ACTIVE_FILE, folder.name)
-            self.active_pointer_error = ""
+            self._write_pointer_locked(folder.name)
 
     def _exact_folder(self, folder_name: str) -> Path:
         """Folder named exactly ``folder_name``, or raise.
@@ -541,13 +627,9 @@ class ProfileStore:
         (switch/boot/create paths that already hold a
         folder name, never a display name)."""
         folder = self._exact_folder(folder_name)
-        from friday.atomic_io import (
-            interprocess_lock, write_text_atomic)
+        from friday.atomic_io import interprocess_lock
         with interprocess_lock(self.root / ACTIVE_FILE):
-            self._prepare_pointer_write_locked()
-            write_text_atomic(
-                self.root / ACTIVE_FILE, folder.name)
-            self.active_pointer_error = ""
+            self._write_pointer_locked(folder.name)
 
     def load_folder(self, folder_name: str) -> Profile:
         """Load the profile in an exact folder (active
@@ -592,16 +674,12 @@ class ProfileStore:
             self._exact_folder(folder_name)
         except ValueError:
             return False
-        from friday.atomic_io import (
-            interprocess_lock, write_text_atomic)
+        from friday.atomic_io import interprocess_lock
         with interprocess_lock(self.root / ACTIVE_FILE):
             active = self.active_profile()
             if active is not None and active != folder_name:
                 return False
-            self._prepare_pointer_write_locked()
-            write_text_atomic(
-                self.root / ACTIVE_FILE, folder_name)
-            self.active_pointer_error = ""
+            self._write_pointer_locked(folder_name)
             return True
 
     def list_profiles(self) -> List[str]:

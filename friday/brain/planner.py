@@ -295,6 +295,11 @@ _PRONOUN_TARGETS = frozenset((
     # varche/khalche-wale demonstratives opened as apps.
     "dusre wale", "saamne wala", "bagal wala",
     "paas wala", "varche wale", "khalche wale",
+    # prod16-b: bare side/positional demonstratives
+    # opened as apps.
+    "davikadcha", "davikadchi", "ujvikadcha",
+    "ujvikadchi", "mageel", "pudheel", "varil",
+    "khalil", "dayein", "bayein",
     "हा", "हे", "ती", "तो", "ते", "यह", "वह"))
 # Instruction words that must never be typed/searched as
 # content: a correction ("no wait"), a trailing "instead",
@@ -446,7 +451,22 @@ _POLLUTED_TEXT_RE = re.compile(
     r"visra\s+te|navin\s+suru|parat\s+ghe|"
     r"एक\s+मिनट|ज़रा\s+ठहरो|भूल\s+जाओ|"
     r"फिर\s+से\s+शुरू|दोबारा\s+शुरू|थांबा\s+जरा|"
-    r"विसरा\s+ते|नव्याने\s+सुरू)\s+"
+    r"विसरा\s+ते|नव्याने\s+सुरू|"
+    # prod16-b: wait-a-bit/pause-there/stop-right-there/
+    # scratch-everything/from-scratch/wipe-that/bin-that,
+    # shuru-se/naye-sire-se/navyane-suru/survatipasun and
+    # Devanagari kin typed the superseded reading beside
+    # the marker.
+    r"wait\s+a\s+bit|pause\s+there|"
+    r"stop\s+right\s+there|scratch\s+everything|"
+    r"forget\s+everything|"
+    r"(?:start|begin)\s+from\s+scratch|"
+    r"wipe\s+that|bin\s+that|"
+    r"shuru\s+se(?:\s+karo)?|naye\s+sire\s+se|"
+    r"navyane\s+suru(?:\s+kara)?|"
+    r"survatipasun(?:\s+suru)?|"
+    r"एक\s+सेकंड|शुरू\s+से|नए\s+सिरे\s+से|"
+    r"सुरुवातीपासून)\s+"
     r"(?:type|open|click|search|write|kholo|ughad)\b|"
     # Alternative imperatives (prod9-b): "open chrome or
     # search cats" decomposed into both branches and acted
@@ -826,7 +846,11 @@ _IDENTITY_CONTENT_RE = re.compile(
     r"everyone'?s|har\s+kisi\s+(?:ka|ki|ke)|"
     r"kisi\s+aur\s+(?:ka|ki|ke)|dusryacha|dusryachi|"
     r"itarancha|itaranchi|इतरांचा|इतरांची|"
-    r"हर\s+किसी\s+(?:का|की|के)|the)"
+    r"हर\s+किसी\s+(?:का|की|के)|"
+    # prod16-b: har-ek/sab-logon referent content typed
+    # literally.
+    r"har\s+ek\s+(?:ka|ki|ke)|"
+    r"sab\s+logon\s+(?:ka|ki|ke)|the)"
     r"\s+(?:name|naam|nav|address|"
     r"pata|patta|पत्ता|email|phone(?:\s+number)?|number|password|"
     r"जवाब|संदेश|मैसेज|ईमेल|नंबर|पता|नाम|नाव|उत्तर|"
@@ -854,10 +878,16 @@ _IDENTITY_CONTENT_RE = re.compile(
     # prod15-b: voter-id/driving-licence/home-and-email-
     # address/medical-history and Devanagari pan/aadhaar
     # referents typed literally; longer dictation stays.
-    r"voter\s+id|driving\s+licen[cs]e|"
+    r"voter\s+id|driving\s+licen[cs]e(?:\s+number)?|"
     r"home\s+address|email\s+address|"
     r"medical\s+history|पैन(?:\s+नंबर)?|"
     r"आधार(?:\s+नंबर)?|"
+    # prod16-b: mobile-number/birth-date/vehicle-number
+    # and Devanagari mobile/birthdate referents typed
+    # literally; longer dictation carrying a value stays.
+    r"mobile\s+number|birth\s+date|"
+    r"vehicle\s+number|मोबाईल\s+नंबर|"
+    r"जन्मतारीख|जन्मतिथि|"
     r"account(?:\s+number)?|details)$", re.IGNORECASE)
 # "write hello in notepad" / "notepad mein hello likho":
 # the locative names the surface. A plan that only types
@@ -1391,6 +1421,9 @@ def _polluted_step_reason(goal: str, steps,
                 # prod15-b possessive-generic ring.
                 r"pratyekachya|lokanchya|dusryanchya|"
                 r"dusre\s+(?:ka|ki|ke)|dusryachi|"
+                # prod16-b possessive-generic ring.
+                r"sarvanchya|jananchi|jananchya|"
+                r"itaranchya|konachya|kunachya|"
                 r"itaranchi|dusrya\s+(?:cha|chi|che))\s+"
                 + re.escape(target) + r"\b",
                 goal_text):
@@ -1446,6 +1479,9 @@ def _polluted_step_reason(goal: str, steps,
                     # prod15-b possessive-generic ring.
                     r"pratyekachya|lokanchya|dusryanchya|"
                     r"dusre\s+(?:ka|ki|ke)|dusryachi|"
+                    # prod16-b possessive-generic ring.
+                    r"sarvanchya|jananchi|jananchya|"
+                    r"itaranchya|konachya|kunachya|"
                     r"itaranchi|dusrya\s+(?:cha|chi|che))\s+"
                     r"(?:file|folder|document|page|app|"
                     r"application|website|photo|video|"
@@ -1497,6 +1533,9 @@ def _polluted_step_reason(goal: str, steps,
                     # prod15-b bare possessives.
                     "pratyekachya", "lokanchya",
                     "dusryanchya", "dusryachi",
+                    # prod16-b bare possessives.
+                    "sarvanchya", "jananchi", "jananchya",
+                    "itaranchya", "konachya", "kunachya",
                     "itaranchi")
                 # Demonstrative wala/generic target
                 # (prod12-b): "open yehi wala file" /
@@ -1515,6 +1554,11 @@ def _polluted_step_reason(goal: str, steps,
                     r"bajucha|bajuchi|javalcha|javalchi|"
                     # prod15-b demonstrative wala ring.
                     r"dusre|saamne|bagal|paas|varche|"
+                    # prod16-b demonstrative wala ring.
+                    r"dayein|bayein|davikadcha|"
+                    r"davikadchi|ujvikadcha|ujvikadchi|"
+                    r"mageel|pudheel|aage|peeche|left|"
+                    r"right|varil|khalil|"
                     r"khalche|varchya|khalchya)\s+"
                     # prod15-b: wala/wali before the generic
                     # noun ("saamne wali file") is the same
@@ -3356,6 +3400,13 @@ class GoalPlanner:
                     if getattr(s, "action", "") == "type":
                         s.text = " ".join(list(dict.fromkeys(
                             _goal_dev_words))[:8])
+                # Same wrong topic can ride the short write
+                # label (prod16-c Marathi-Dev: query replaced
+                # with goal words, label still named an
+                # invented English topic). Mark it for the
+                # label rescue below, like the roman path.
+                _mistranslated_goal_words = (
+                    set(_goal_dev_words) | _stem_words)
         # Purpose/count filler at query edges (live
         # prod15-c Marathi: query "kairi pikatana kharab
         # upay summary" and Devanagari "तीन तरीके आंबे
@@ -3398,8 +3449,64 @@ class GoalPlanner:
                             and _tokens[-1].lower().strip(".,")
                             in _summary_words)):
                     _tokens.pop()
+                # Count+method filler also rides the tail
+                # (prod16-c Hinglish query ended "... teen
+                # tareeke"; Marathi-roman ended "... upay
+                # angan", method word plus a repeated topic
+                # token). Strip a trailing count/method pair
+                # or lone method word, and a trailing token
+                # already present earlier, keeping topic.
+                _method = {
+                    "tareeke", "tarike", "tareeka", "upay",
+                    "ways", "methods", "तरीके", "उपाय"}
+                _count = {"teen", "three", "तीन", "3"}
+                while len(_tokens) > 3:
+                    _last = _tokens[-1].lower().strip(".,")
+                    _prev = _tokens[-2].lower().strip(".,")
+                    if _last in _method and _prev in _count:
+                        del _tokens[-2:]
+                    elif any(
+                            len(_last) >= 4 and (
+                                _t == _last
+                                or _t.startswith(_last)
+                                or _last.startswith(_t))
+                            for _t in (
+                                t.lower().strip(".,")
+                                for t in _tokens[:-1])):
+                        # Method word before a repeated
+                        # topic token is filler too; a lone
+                        # trailing method word is kept
+                        # (prod15 pin: "... kharab upay").
+                        _tokens.pop()
+                        if len(_tokens) > 3 and _tokens[-1] \
+                                .lower().strip(".,") in _method:
+                            _tokens.pop()
+                    else:
+                        break
                 if _tokens != _orig and len(_tokens) >= 2:
                     s.text = " ".join(_tokens)
+        # Unsubmitted search (prod16-c Hinglish: type into
+        # the search box, then read -- no Enter, so the
+        # read sees the unsubmitted page). A research plan
+        # that types a query and next reads results needs
+        # the submit key the prompt already specifies;
+        # inserting it loses nothing. A click or key step
+        # between type and read is the model's own submit
+        # and stays untouched.
+        if steps:
+            _i = 0
+            while _i + 1 < len(steps):
+                _cur, _nxt = steps[_i], steps[_i + 1]
+                if getattr(_cur, "action", "") == "type" \
+                        and "search" in str(getattr(
+                            _cur, "target", "") or "").lower() \
+                        and getattr(_nxt, "action", "") \
+                        == "read":
+                    steps.insert(_i + 1, RoutineStep(
+                        "key", "enter", "",
+                        "results loaded"))
+                    _i += 1
+                _i += 1
         quoted = {
             a or b for a, b in re.findall(
                 r'"([^"\n]{1,500})"|\'([^\'\n]{1,500})\'',
@@ -3441,7 +3548,10 @@ class GoalPlanner:
                 if _mistranslated_goal_words and not (
                         set(re.findall(
                             r"[a-z]{4,}", stripped.lower()))
-                        & _mistranslated_goal_words):
+                        & _mistranslated_goal_words) and not any(
+                        w in stripped
+                        for w in _mistranslated_goal_words
+                        if not w.isascii()):
                     _stem = str(getattr(
                         step, "target", "") or "") \
                         .rsplit("/", 1)[-1].rsplit("\\", 1)[-1]
