@@ -247,6 +247,17 @@ def quarantine_copy(path, max_bytes: int = 16777216):
     overwrite the only copy. Unique name, owner-only."""
     path = Path(path)
     try:
+        # Wrong-type original (folder/FIFO/broken or
+        # folder-pointing link, prod20-a): there are no
+        # bytes to copy, and returning None wedged every
+        # quarantine_copy caller (breaker/vault/cache/
+        # cleanup/memory stores) refusing to persist
+        # forever standalone. Moving the blocker aside
+        # preserves it exactly; a link to a regular file
+        # keeps the linked refusal below.
+        dest = recover_wrong_type_state_file(path)
+        if dest is not None:
+            return dest
         if path.is_symlink() or not path.is_file() \
                 or path.stat().st_nlink > 1:
             return None
@@ -608,6 +619,100 @@ def _ipc_refuse_leaf(lock_path, result=None) -> None:
             "through it -- remove it, then try again")
 
 
+def _ipc_leaf_recoverable(lock_path) -> bool:
+    """Wrong-type lock leaf a recovery may move aside
+    (prod20-a): a folder/FIFO/socket/device, or a link
+    whose target is not a regular file (broken, folder,
+    FIFO). No cooperating peer can be holding such a
+    leaf -- acquisition refuses it before opening -- so
+    quarantining it (contents/link preserved, target
+    untouched) restores locking instead of demanding
+    manual removal forever when a store is used without
+    the panel boot sweep. A link to a regular file may
+    alias a live lock inode and a hardlinked leaf is a
+    victim file: both keep the refusal."""
+    import stat as _stat
+    try:
+        result = os.lstat(str(lock_path))
+    except OSError:
+        return False
+    if _stat.S_ISLNK(result.st_mode):
+        try:
+            target = os.stat(str(lock_path))
+        except OSError:
+            return True  # broken link
+        return not _stat.S_ISREG(target.st_mode)
+    return not _stat.S_ISREG(result.st_mode)
+
+
+def _ipc_recover_leaf(lock_path, deadline=None) -> bool:
+    """Quarantine a wrong-type lock leaf exactly once.
+
+    Arbitration cannot use the leaf itself (that is the
+    broken object), so recovery claims an exclusive
+    sibling directory by mkdir: one recoverer moves the
+    leaf, peers wait bounded and then re-judge whatever
+    stands there, so a loser can never rename the
+    winner's fresh lock file aside and split the lock.
+    A claim abandoned by a crash goes stale and is
+    stolen by rename (one winner) after a grace period
+    far longer than a rename takes. Returns True when
+    this call moved the leaf."""
+    lock_path = Path(lock_path)
+    if not _ipc_leaf_recoverable(lock_path):
+        return False
+    claim = lock_path.with_name(
+        lock_path.name + ".recover-claim")
+    wait_deadline = time.monotonic() + 10.0
+    if deadline is not None:
+        wait_deadline = min(wait_deadline, deadline)
+    delay = 0.005
+    while True:
+        try:
+            claim.mkdir()
+            break
+        except FileExistsError:
+            if not _ipc_leaf_recoverable(lock_path):
+                return False  # peer recovered it
+            try:
+                stale = time.time() - claim.stat().st_mtime \
+                    > 15.0
+            except OSError:
+                stale = False
+            if stale:
+                import uuid as _uuid
+                try:
+                    os.rename(claim, claim.with_name(
+                        claim.name + ".stale-"
+                        + _uuid.uuid4().hex[:8]))
+                except OSError:
+                    pass  # another peer stole it first
+                continue
+            if time.monotonic() >= wait_deadline:
+                _ipc_refuse_leaf(lock_path)
+                return False
+            _sleep(delay)
+            delay = min(delay * 2, 0.05)
+        except OSError:
+            return False  # parent unusable: refusal below
+    try:
+        if not _ipc_leaf_recoverable(lock_path):
+            return False
+        import uuid as _uuid
+        dest = lock_path.with_name(
+            f"{lock_path.name}.corrupt-{int(time.time())}-"
+            f"{_uuid.uuid4().hex[:8]}")
+        os.rename(lock_path, dest)
+        return True
+    except OSError:
+        return False
+    finally:
+        try:
+            claim.rmdir()
+        except OSError:
+            pass
+
+
 def _ipc_try_lock(fd: int) -> bool:
     """One non-blocking lock attempt; False when held elsewhere.
 
@@ -689,6 +794,12 @@ def _ipc_cached_fd(key, lock_path):
                 with _IPC_LOCKS_GUARD:
                     _IPC_FDS.pop(key, None)
                 os.close(fd)
+                # Wrong-type leaf swapped in while our fd
+                # sat cached idle (prod20-a): quarantine
+                # it and open fresh, like a first acquire.
+                # Link-to-file/hardlink keeps the refusal.
+                if _ipc_recover_leaf(lock_path):
+                    return None
                 _ipc_refuse_leaf(lock_path, theirs)
             try:
                 mine = os.fstat(fd)
@@ -901,6 +1012,13 @@ class interprocess_lock:
         while True:
             if fd is None:
                 try:
+                    # Wrong-type leaf (folder/FIFO/link to
+                    # a non-file, prod20-a): quarantine it
+                    # exactly once and create a real leaf,
+                    # instead of refusing every save until
+                    # manual removal. Link-to-file and
+                    # hardlink leaves still refuse below.
+                    _ipc_recover_leaf(lock_path, deadline)
                     _ipc_refuse_leaf(lock_path)
                     lock_path.parent.mkdir(
                         parents=True, exist_ok=True)
@@ -933,8 +1051,19 @@ class interprocess_lock:
                     # swapped for a hardlink/FIFO between
                     # the lstat and the open is the same
                     # refusal, before any lock byte lands.
-                    _ipc_refuse_leaf(
-                        lock_path, os.fstat(fd))
+                    # A wrong-type swap (FIFO/device) is
+                    # recovered and retried like the
+                    # pre-open shape (prod20-a); a
+                    # hardlinked regular leaf still refuses.
+                    import stat as _stat
+                    _opened = os.fstat(fd)
+                    if not _stat.S_ISREG(_opened.st_mode):
+                        os.close(fd)
+                        fd = None
+                        _ipc_recover_leaf(
+                            lock_path, deadline)
+                        continue
+                    _ipc_refuse_leaf(lock_path, _opened)
                     if os.fstat(fd).st_size == 0:
                         # Windows byte-range locking wants
                         # a real byte at offset 0. Best
@@ -947,7 +1076,8 @@ class interprocess_lock:
                             pass
                         os.lseek(fd, 0, os.SEEK_SET)
                 except BaseException:
-                    os.close(fd)
+                    if fd is not None:
+                        os.close(fd)
                     raise
                 self._cached = _ipc_cache_fd(self._key, fd)
             try:
@@ -1225,6 +1355,65 @@ def ensure_state_dir(path, *, create=True):
     return recovered
 
 
+def recover_wrong_type_state_file(
+        path, *, recover_symlink_to_file: bool = False):
+    """Quarantine a non-file standing where a state file
+    belongs; return the quarantine dest or None.
+
+    The mirror of ensure_state_dir for the file itself
+    (prod20-a): a directory/FIFO/socket/device, or a
+    link to one of those (or broken), restored over a
+    state file read as "absent" in store after store
+    when the store was constructed standalone -- the
+    panel boot sweep was the only recovery, so a daemon/
+    second instance/standalone store booted silent and
+    every persist failed against the wrong type forever
+    (a FIFO ledger even hung the append). The blocker
+    is moved aside with contents/link preserved (a
+    link's target is never touched) under the
+    interprocess lock, re-judged inside it, so
+    concurrent cold boots recover exactly once: the
+    loser finds the winner's absent/fresh file and
+    moves nothing. Absent and regular files (hardlinked
+    included: writers refuse those honestly) return
+    None. A link to a regular file is left alone by
+    default -- some stores treat it as a deliberate
+    relocation or a refusal -- and recovered only for
+    callers that refuse to read through a link at all
+    (inbox/toast/routines/credentials index), where
+    moving the link is the established recovery.
+    Genuine failures raise for the caller to surface."""
+    path = Path(path)
+    import stat as _stat
+
+    def _needs_recovery() -> bool:
+        try:
+            st = path.lstat()
+        except OSError:
+            return False  # absent / parent unusable
+        if _stat.S_ISLNK(st.st_mode):
+            if recover_symlink_to_file:
+                return True
+            try:
+                target = path.stat()
+            except OSError:
+                return True  # broken link
+            return not _stat.S_ISREG(target.st_mode)
+        return not _stat.S_ISREG(st.st_mode)
+
+    if not _needs_recovery():
+        return None
+    with interprocess_lock(path):
+        if not _needs_recovery():
+            return None
+        # Signature captured inside the lock: a fresh
+        # regular file swapped in by a non-cooperating
+        # writer between the re-judge and the move has a
+        # different signature and is never moved.
+        return quarantine_move(
+            path, file_signature(path), allow_symlink=True)
+
+
 # -- hash-chain head anchor ------------------------------------------
 # A hash chain alone cannot detect truncation: any valid
 # prefix verifies, and the next append forks silently from
@@ -1251,7 +1440,21 @@ def read_chain_anchor(path):
     unreadable/corrupt/linked -- never read as "no anchor",
     which would silently re-bless a truncated chain."""
     anchor = chain_anchor_path(path)
-    if anchor.is_symlink():
+    # Judge the type before reading (prod20-a): a FIFO
+    # anchor blocked read_bytes forever (verify/record
+    # hung), a folder anchor read as a raw error, and a
+    # huge regular anchor was read whole before the size
+    # check. Only a small single-link regular file is an
+    # anchor; anything else present is corrupt evidence.
+    import stat as _stat
+    try:
+        st = anchor.lstat()
+    except FileNotFoundError:
+        return None
+    except OSError:
+        return False
+    if not _stat.S_ISREG(st.st_mode) or st.st_nlink > 1 \
+            or st.st_size > 4096:
         return False
     try:
         raw = anchor.read_bytes()

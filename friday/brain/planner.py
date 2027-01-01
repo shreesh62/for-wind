@@ -320,6 +320,9 @@ _PRONOUN_TARGETS = frozenset((
     "beech wala", "aakhri wala", "madhalcha",
     "madhalchi", "shevatcha", "shevatchi", "kontihi",
     "kontahi", "kuthlahi",
+    # prod20-b: kontyahi / jo-bhi bare indefinites
+    # opened as apps; which surface is on screen.
+    "kontyahi", "jo bhi",
     "हा", "हे", "ती", "तो", "ते", "यह", "वह"))
 # Instruction words that must never be typed/searched as
 # content: a correction ("no wait"), a trailing "instead",
@@ -528,7 +531,22 @@ _POLLUTED_TEXT_RE = re.compile(
     r"sagle\s+visrun\s+taka|"
     r"एक\s+पल\s+रुको|थोड़ा\s+ठहरो|"
     r"सब\s+रद्द\s+करो|थांब\s+ना\s+जरा|"
-    r"सगळं\s+कॅन्सल\s+करा)\s+"
+    r"सगळं\s+कॅन्सल\s+करा|"
+    # prod20-b: no-no-no / forget-I-said-that /
+    # delete-undo-cancel-the-last-bit / hold-it /
+    # pause-stop-a-bit / give-me-just-wait-a-minute,
+    # ruk-jao-zara and Devanagari ek-minute-ruko /
+    # aakhri-wala-radd forms typed the superseded
+    # reading beside the marker. Marker must precede
+    # a repeated imperative; trailing dictation stays.
+    r"(?:no\s+){2}no|forget\s+i\s+said\s+that|"
+    r"(?:delete|undo|cancel|erase|scratch)\s+"
+    r"(?:the|that)\s+last\s+bit|hold\s+it|"
+    r"(?:pause|stop)\s+a\s+bit|"
+    r"(?:give\s+me|just|wait)\s+a\s+minute|"
+    r"ruk\s+jao\s+zara|"
+    r"एक\s+मिनट\s+रुको|"
+    r"आखिरी\s+वाला\s+रद्द\s+करो)\s+"
     r"(?:type|open|click|search|write|kholo|ughad)\b|"
     # Alternative imperatives (prod9-b): "open chrome or
     # search cats" decomposed into both branches and acted
@@ -981,6 +999,16 @@ _IDENTITY_CONTENT_RE = re.compile(
     r"(?:enrollment|imei|sim|ticket)\s+number|"
     r"(?:ग्राहक|विद्यार्थी|रोल|पॉलिसी|तिकीट)\s+"
     r"(?:नंबर|क्रमांक)|"
+    # prod20-b: client/policy/loan/wallet/merchant/
+    # vendor/driver/customer/employee/student/patient
+    # id, pin code and Devanagari khata/grahak-id/
+    # karmachari/parvana referents typed literally;
+    # longer dictation carrying a value stays.
+    r"(?:client|policy|loan|wallet|merchant|vendor|"
+    r"driver|customer|employee|student|patient)\s+id|"
+    r"pin\s+code|"
+    r"(?:खाता|ग्राहक|कर्मचारी|परवाना)\s+"
+    r"(?:नंबर|क्रमांक|आयडी|आईडी)|"
     r"account(?:\s+number)?|details)$", re.IGNORECASE)
 # "write hello in notepad" / "notepad mein hello likho":
 # the locative names the surface. A plan that only types
@@ -1581,6 +1609,11 @@ def _polluted_step_reason(goal: str, steps,
                     r"konachya\s+hi|kunachya\s+hi|"
                     r"itaranchya|konachya|kunachya|"
                     r"itaranchi|dusrya\s+(?:cha|chi|che))\s+"
+                    # prod20-b: possessive + wala/wali +
+                    # generic ("uska wala file", "tyacha
+                    # wala file") is the same identityless
+                    # possessive shape with wala between.
+                    r"(?:(?:wala|wali|wale)\s+)?"
                     r"(?:file|folder|document|page|app|"
                     r"application|website|photo|video|"
                     r"account)",
@@ -1689,6 +1722,14 @@ def _polluted_step_reason(goal: str, steps,
                     r"shevatcha|shevatchi|dusri|"
                     r"kontihi|kontahi|kuthlahi|"
                     r"kuch\s+bhi|"
+                    # prod20-b: andar/bahar/khal wala,
+                    # kontyahi/kuthlyahi, kahi-pan/tari
+                    # and jo-bhi targets opened as apps;
+                    # which surface they point at is on
+                    # screen.
+                    r"andar|bahar|khal|kontyahi|"
+                    r"kuthlyahi|kahi\s+pan|"
+                    r"kahi\s+tari|jo\s+bhi|"
                     r"khalche|varchya|khalchya)\s+"
                     # prod15-b: wala/wali before the generic
                     # noun ("saamne wali file") is the same
@@ -3173,7 +3214,15 @@ class GoalPlanner:
             "{\"action\": \"read\", \"target\": \"results\", "
             "\"text\": \"\", \"expect\": \"options visible\"}, "
             "{\"action\": \"write_file\", "
-            "\"target\": \"notes.md\", \"text\": \"short label\", "
+            # Placeholder, never a real filename (prod20-c
+            # live: the example target notes.md was copied
+            # verbatim for a Marathi goal naming
+            # kanda-pavus.md, and the wrong-file gate then
+            # declined the whole grounded plan). A copied
+            # angle placeholder is a label target, which
+            # normalisation retargets to the goal file.
+            "\"target\": \"<filename named in the goal>\", "
+            "\"text\": \"short label\", "
             "\"expect\": \"file saved\"}]}\n"
             "A type step target is the field label (for "
             "example search box) and text is exactly what "
@@ -3191,7 +3240,7 @@ class GoalPlanner:
             "or prose refusal. A goal naming a browser and a "
             "search/compare topic already has its starting "
             "point (open that browser, then search), and a "
-            "goal naming a save file (for example notes.md) "
+            "goal naming a save file "
             "already names the destination: write_file "
             "target is that filename, no folder clarification "
             "is needed, so never decline for a missing folder "
@@ -3423,12 +3472,37 @@ class GoalPlanner:
                                     re.findall(
                                         r"[a-z]{3,}",
                                         goal_text))
+                                # A generic placeholder stem
+                                # (notes/summary/output/...)
+                                # names no chosen destination
+                                # either (prod20-c live: model
+                                # wrote notes.md, the prompt
+                                # example, for a researched
+                                # Marathi goal naming
+                                # kanda-pavus.md; the translated
+                                # query shared no goal stem, so
+                                # the exception above missed and
+                                # the whole plan declined).
+                                # Research performed + sole
+                                # write still required, so the
+                                # pinned open+write wrong-file
+                                # declines (prod6-c/suite50)
+                                # stay declines; a specific
+                                # different file still declines.
+                                _generic = _model_stem and \
+                                    _model_stem <= {
+                                        "notes", "note",
+                                        "summary", "output",
+                                        "result", "results",
+                                        "report", "file",
+                                        "document", "doc"}
                                 if _research_performed(
-                                        _before) \
-                                        and _goal_stem \
-                                        & _query_words \
-                                        and not _model_stem \
-                                        & _goal_words:
+                                        _before) and (
+                                        _generic or (
+                                            _goal_stem
+                                            & _query_words
+                                            and not _model_stem
+                                            & _goal_words)):
                                     s.target = _only
                             break
         if not _RESEARCH_GOAL_RE.search(goal_text):

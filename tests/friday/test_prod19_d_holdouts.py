@@ -71,6 +71,7 @@ no PC, no voice, no sends.  Defects pinned here:
   bound now refuses by targeted identity search,
   and a clean tool in the same huge cwd resolves.
 """
+import errno
 import lzma
 import os
 import struct
@@ -91,6 +92,42 @@ def _masked(text):
 def _clean(text):
     from friday.secrets_text import contains_secret, redact
     return not contains_secret(text) and redact(text) == text
+
+
+def _link_planted(planted, target, staging_dir):
+    """Hardlink ``planted`` to ``target``, genuinely.
+
+    Some hosts refuse link creation from a very deep
+    path with EXDEV even inside one filesystem
+    (suite56: an 80-deep plant on this VM's workspace
+    filesystem), and renaming the deep file back to a
+    shallow path is EXDEV too, although creating the
+    directories and renaming a shallow file down into
+    the deep path both work.  The plant must stay a
+    real hardlink -- same inode, real link count -- or
+    the truncated-scan refusal proves nothing, so on
+    EXDEV the plant is recreated at a shallow staging
+    path with the same content and mode, linked there,
+    and renamed down into place.  Any other link
+    error is a real setup failure.
+    """
+    try:
+        os.link(planted, target)
+        return
+    except OSError as exc:
+        if exc.errno != errno.EXDEV:
+            raise
+    import stat as _stat
+    data = planted.read_bytes()
+    mode = _stat.S_IMODE(os.stat(planted).st_mode)
+    planted.unlink()
+    staged = staging_dir / (planted.name + ".staged")
+    staged.write_bytes(data)
+    staged.chmod(mode)
+    try:
+        os.link(staged, target)
+    finally:
+        os.rename(staged, planted)
 
 
 @pytest.mark.parametrize("form", [
@@ -674,7 +711,7 @@ def test_which_truncated_scan_ignores_link_count(
     planted = sub / "planted"
     planted.write_text("y", encoding="utf-8")
     planted.chmod(0o755)
-    os.link(planted, tools / "realbreadth")
+    _link_planted(planted, tools / "realbreadth", cwd)
     deep = cwd
     for i in range(80):
         deep = deep / ("d%d" % i)
@@ -682,7 +719,15 @@ def test_which_truncated_scan_ignores_link_count(
     deep_planted = deep / "planted"
     deep_planted.write_text("z", encoding="utf-8")
     deep_planted.chmod(0o755)
-    os.link(deep_planted, tools / "realdeep")
+    # Deep link creation is EXDEV on some hosts even
+    # within one filesystem (suite56); the fallback
+    # still plants a genuine hardlink, proven by
+    # identity before the lying stat below.
+    _link_planted(deep_planted, tools / "realdeep", cwd)
+    assert os.stat(planted).st_ino == \
+        os.stat(tools / "realbreadth").st_ino
+    assert os.stat(deep_planted).st_ino == \
+        os.stat(tools / "realdeep").st_ino
     real_stat = os.stat
 
     def lying_stat(path, *args, **kwargs):

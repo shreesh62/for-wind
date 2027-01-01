@@ -838,7 +838,17 @@ def backup_profile(profile_dir, dest, *, overwrite: bool = False) -> dict:
                 seen_casefold.add(_fold_member(rel))
                 candidates.append((rel, source, None))
 
-        dest.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            dest.parent.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            # Wrong-type destination parent (a file where
+            # the folder belongs, prod20-a) is a refused
+            # backup with a reason, not a raw errno; the
+            # user's file is never quarantined to make
+            # room for an archive they chose the path of.
+            raise ValueError(
+                "backup destination folder is not usable "
+                f"({exc_note(exc)}); backup refused") from exc
         fd, tmp_name = tempfile.mkstemp(
             prefix=".jarvis-backup-", suffix=".tmp",
             dir=dest.parent)
@@ -904,11 +914,24 @@ def backup_profile(profile_dir, dest, *, overwrite: bool = False) -> dict:
                 os.chmod(tmp, 0o600)
             except OSError:
                 pass
-            from friday.atomic_io import replace_atomic
-            if dest.exists() and not overwrite:
-                raise FileExistsError(
-                    f"backup already exists: {dest}")
-            replace_atomic(tmp, dest)
+            if overwrite:
+                from friday.atomic_io import replace_atomic
+                replace_atomic(tmp, dest)
+            else:
+                # Exactly once without overwrite
+                # (prod20-a): check-then-replace let two
+                # concurrent backups both pass the exists
+                # check and the later silently overwrite
+                # the earlier archive. A hardlink claim is
+                # atomic no-clobber on the same folder;
+                # the loser refuses with the archive the
+                # winner landed untouched.
+                try:
+                    os.link(tmp, dest)
+                except FileExistsError:
+                    raise FileExistsError(
+                        f"backup already exists: {dest}")
+                tmp.unlink(missing_ok=True)
         except BaseException:
             tmp.unlink(missing_ok=True)
             raise
@@ -954,7 +977,12 @@ def restore_profile(archive, profiles_root, *,
         raise ValueError("backup archive does not exist")
     if root.exists() and not root.is_dir():
         raise ValueError("profiles root is not a folder")
-    root.mkdir(parents=True, exist_ok=True)
+    try:
+        root.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise ValueError(
+            "profiles root is not usable "
+            f"({exc_note(exc)}); restore refused") from exc
 
     try:
         zf = zipfile.ZipFile(archive)
@@ -1211,27 +1239,52 @@ def restore_profile(archive, profiles_root, *,
                 sanitised, staged_profile / "profile.toml")
 
             slug = slugify(profile.user_name) or "profile"
-            final = root / slug
-            if final.exists() or final.is_symlink():
-                if on_collision == "refuse":
-                    raise FileExistsError(
-                        f"profile already exists: {slug}; "
-                        "restore never overwrites a live "
-                        "profile (use on_collision='rename')")
-                n = 1
-                while True:
-                    candidate = root / (
+            # Concurrent restores (prod20-a): candidate
+            # selection and rename are not one atomic
+            # claim, so two rename-mode restores picked
+            # the same free folder and the loser refused
+            # with a raw collision instead of landing in
+            # the next restored folder. Retry selection
+            # on a lost race; refuse mode keeps refusing.
+            n = 0
+            while True:
+                if n == 0:
+                    final = root / slug
+                else:
+                    final = root / (
                         f"{slug}-restored" if n == 1
                         else f"{slug}-restored-{n}")
-                    if not candidate.exists() and \
-                            not candidate.is_symlink():
-                        final = candidate
-                        break
+                if final.exists() or final.is_symlink():
+                    if on_collision == "refuse":
+                        raise FileExistsError(
+                            f"profile already exists: "
+                            f"{slug}; restore never "
+                            "overwrites a live profile "
+                            "(use on_collision='rename')")
                     n += 1
-            if final.exists() or final.is_symlink():
-                raise FileExistsError(
-                    f"profile already exists: {final.name}")
-            os.rename(staged_profile, final)
+                    if n > 100:
+                        raise FileExistsError(
+                            "too many restored profile "
+                            f"folders for {slug}; refusing")
+                    continue
+                try:
+                    os.rename(staged_profile, final)
+                    break
+                except OSError:
+                    if not (final.exists()
+                            or final.is_symlink()):
+                        raise
+                    if on_collision == "refuse":
+                        raise FileExistsError(
+                            f"profile already exists: "
+                            f"{slug}; restore never "
+                            "overwrites a live profile "
+                            "(use on_collision='rename')")
+                    n += 1
+                    if n > 100:
+                        raise FileExistsError(
+                            "too many restored profile "
+                            f"folders for {slug}; refusing")
         except FileExistsError as exc:
             if exc.errno is None:
                 raise  # our collision refusal, not an FS error

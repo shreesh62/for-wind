@@ -449,6 +449,14 @@ class ProfileStore:
                     "active profile pointer is a symlink; "
                     "refusing to follow it")
             if not pointer.is_file():
+                if pointer.exists():
+                    # Folder/FIFO over the pointer read as
+                    # "no pointer" silently (prod20-a):
+                    # boot fell back and the next write
+                    # failed against the blocker.
+                    return None, (
+                        "active profile pointer is not a "
+                        "regular file; refusing to trust it")
                 return None, ""
             if pointer.stat().st_nlink > 1:
                 return None, (
@@ -476,6 +484,13 @@ class ProfileStore:
         linked pointer refuses, as the atomic writer
         already does, without touching its target."""
         pointer = self.root / ACTIVE_FILE
+        # Wrong-type pointer (prod20-a): quarantine the
+        # folder/FIFO/broken-or-folder link (preserved,
+        # target untouched) so the write can land; a
+        # link to a regular file keeps the refusal.
+        from friday.atomic_io import (
+            recover_wrong_type_state_file)
+        recover_wrong_type_state_file(pointer)
         if pointer.is_symlink():
             raise OSError(
                 "active profile pointer is a symlink; "
@@ -1108,7 +1123,22 @@ class ProfileStore:
                 return None
             return self._exact_folder(folder.name)
         except (ValueError, OSError):
-            return None
+            # Wrong-type profile.toml (folder/FIFO/link,
+            # prod20-a): _exact_folder requires a regular
+            # file, so quarantine resolved to None and
+            # every save refused forever. The exact
+            # folder under the root holding a present
+            # profile entry is still this folder's to
+            # quarantine.
+            try:
+                exact = self.root / folder.name
+                if exact.is_symlink() \
+                        or not exact.is_dir():
+                    return None
+                (exact / PROFILE_FILE).lstat()
+                return exact
+            except OSError:
+                return None
 
     def quarantine_folder(
             self, folder_name: str) -> Optional[Path]:
@@ -1167,8 +1197,15 @@ class ProfileStore:
 
     def _quarantine_in(self, folder: Path) -> Optional[Path]:
         target = folder / PROFILE_FILE
-        if not target.is_file() and not target.is_symlink():
+        try:
+            target.lstat()
+        except OSError:
             return None
+        # Any present shape moves aside (prod20-a): a
+        # folder/FIFO profile.toml returned None here,
+        # so quarantine_unloadable_profile refused every
+        # save until manual removal. Rename preserves
+        # contents/link; the target is never followed.
         import time as _time
         import uuid as _uuid
         # Unique: two corruptions in the same second must not

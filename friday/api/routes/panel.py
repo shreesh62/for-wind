@@ -2360,8 +2360,10 @@ class PanelState:
                 self.degraded_notices.append(
                     f"{_marker.name} is not a regular "
                     f"file; staying {_held} (fail "
-                    "closed) until it is removed or "
-                    "repaired")
+                    "closed) until an explicit "
+                    + ("kill reset" if _held == "killed"
+                       else "resume")
+                    + " quarantines it")
         if self.settings_migration_notes:
             try:
                 self.save()
@@ -2378,6 +2380,13 @@ class PanelState:
                     + "); it will retry on the next save")
         self.broker.attach_index(
             profile_dir / "credentials-index.json")
+        if getattr(self.broker, "last_error", ""):
+            # Corrupt/wrong-type credential index recovery
+            # was recorded on the broker but never surfaced
+            # at boot (prod20-a): handles lost/reset must
+            # be a visible degraded notice.
+            self.degraded_notices.append(
+                self.broker.last_error)
         self.routines = RoutineStore(profile_dir)
         if getattr(self.routines, "load_error", ""):
             self.degraded_notices.append(
@@ -3172,6 +3181,16 @@ class PanelState:
             if _dir_error and _dir_error not in seen:
                 self.degraded_notices.append(_dir_error)
                 seen += " " + _dir_error
+            # Wrong-type ledger/audit/marker recovery a
+            # store recorded on open (prod20-a): same
+            # visible-degraded contract, never a silent
+            # restart-empty chain.
+            for _field in ("recovered", "last_recovery"):
+                _note = getattr(attr, _field, "")
+                if isinstance(_note, str) and _note \
+                        and _note not in seen:
+                    self.degraded_notices.append(_note)
+                    seen += " " + _note
         for attr in list(vars(self).values()):
             dest = getattr(attr, "quarantined", None)
             if not dest or not isinstance(dest, str):
@@ -3365,9 +3384,53 @@ class PanelState:
         if path is None:
             return False
         try:
-            return path.is_symlink() or path.exists()
+            path.lstat()
+            return True
+        except FileNotFoundError:
+            # Blocked by a non-folder ancestor: the
+            # marker is inaccessible, not absent --
+            # exists() read it as resumed (prod20-a,
+            # mirrors KillSwitch).
+            ancestor = path.parent
+            while True:
+                try:
+                    ancestor.lstat()
+                except FileNotFoundError:
+                    if ancestor.parent == ancestor:
+                        return True
+                    ancestor = ancestor.parent
+                    continue
+                except OSError:
+                    return True
+                return not ancestor.is_dir()
         except OSError:
             return True  # unreadable is not resumed
+
+    def _recover_pause_marker(self, path) -> None:
+        """Explicit pause/resume quarantines a wrong-type
+        marker/parent (prod20-a, mirrors KillSwitch):
+        folder/FIFO/broken or folder-pointing link is
+        preserved aside exactly once instead of staying
+        paused until manual removal. A link to a regular
+        file keeps the refusal. Boot never recovers."""
+        from friday.atomic_io import (
+            ensure_state_dir, recover_wrong_type_state_file)
+        notes = []
+        for blocker, dest in ensure_state_dir(path.parent):
+            notes.append(
+                f"{blocker.name} was not a folder; "
+                + (f"quarantined to {dest.name}"
+                   if dest is not None else
+                   "unlinked (hardlink keeps the data)"))
+        dest = recover_wrong_type_state_file(path)
+        if dest is not None:
+            notes.append(
+                "pause marker was not a regular file; "
+                f"quarantined to {dest.name} (contents "
+                "preserved)")
+        for note in notes:
+            if note not in self.degraded_notices:
+                self.degraded_notices.append(note)
 
     @property
     def paused(self):
@@ -3395,9 +3458,9 @@ class PanelState:
             if path is None:
                 return
             try:
+                self._recover_pause_marker(path)
                 if path.is_symlink():
                     raise OSError("pause state path is a symlink")
-                path.parent.mkdir(parents=True, exist_ok=True)
                 from friday.atomic_io import write_text_atomic
                 write_text_atomic(path, "paused\n")
             except Exception as exc:  # noqa: BLE001
@@ -3422,6 +3485,7 @@ class PanelState:
         # (or clear one they were not).
         if path is not None and self._pause_marker_present():
             try:
+                self._recover_pause_marker(path)
                 if path.is_symlink():
                     raise OSError("pause state path is a symlink")
                 path.unlink(missing_ok=True)
@@ -3607,6 +3671,14 @@ class PanelState:
             raise ValueError(
                 "inbox is a symlink; refusing to overwrite it")
         if not path.is_file():
+            if path.exists():
+                # Wrong-type disk inbox is corrupt state,
+                # not an absent one (prod20-a): persist
+                # recovery quarantines it first; anything
+                # still standing here fails closed.
+                raise ValueError(
+                    "inbox is not a regular file; "
+                    "refusing to overwrite it")
             return None
         from friday.bounded_io import read_text_capped
 
@@ -3724,6 +3796,25 @@ class PanelState:
             from friday.atomic_io import interprocess_lock
             with _inbox_persist_lock(self._inbox_path()), \
                     interprocess_lock(self._inbox_path()):
+                # Mid-run wrong-type swap (prod20-a): a
+                # folder/link over the inbox read as absent
+                # in the merge and every persist failed
+                # against it, resurrecting decided
+                # approvals on restart. Quarantine the
+                # blocker (preserved) and persist memory.
+                from friday.atomic_io import (
+                    recover_wrong_type_state_file)
+                _dest = recover_wrong_type_state_file(
+                    self._inbox_path(),
+                    recover_symlink_to_file=True)
+                if _dest is not None:
+                    _note = (
+                        "approvals/tasks inbox was not a "
+                        "regular file; quarantined to "
+                        f"{_dest.name} (contents preserved) "
+                        "and re-persisted from memory")
+                    if _note not in self.degraded_notices:
+                        self.degraded_notices.append(_note)
                 # Disk read outside _inbox_lock (run60-b):
                 # the persist locks above already exclude
                 # peer writers, and in-process transitions
@@ -3754,7 +3845,33 @@ class PanelState:
 
     def _load_inbox(self, _attempt: int = 0) -> None:
         path = self._inbox_path()
-        if not path.is_file() and not path.is_symlink():
+        # Wrong-type/linked inbox standalone (prod20-a):
+        # a folder/FIFO read as an absent inbox (silent
+        # empty, every persist failing) when the panel
+        # sweep had not run; quarantine it visibly.
+        try:
+            from friday.atomic_io import (
+                recover_wrong_type_state_file)
+            _dest = recover_wrong_type_state_file(
+                path, recover_symlink_to_file=True)
+        except Exception as exc:  # noqa: BLE001
+            self._inbox_quarantine_failed = True
+            self.degraded_notices.append(
+                "approvals/tasks inbox is not a regular "
+                "file and could not be quarantined ("
+                + _typed_error(exc)
+                + "); started with empty inbox and "
+                "refusing to overwrite it")
+            return
+        if _dest is not None:
+            self._inbox_quarantine_failed = False
+            self.degraded_notices.append(
+                "approvals/tasks inbox was not a regular "
+                f"file; quarantined to {_dest.name} "
+                "(contents preserved) and started with "
+                "empty inbox")
+            return
+        if not path.is_file():
             return
         from friday.atomic_io import file_signature
         _inbox_sig = file_signature(path)

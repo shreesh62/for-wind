@@ -653,12 +653,84 @@ class CredentialBroker:
         from friday.atomic_io import file_signature
         return file_signature(path)
 
+    def _recover_index_wrong_type(self):
+        """Quarantine a folder/FIFO/link standing where
+        the index file belongs (prod20-a); dest or None.
+
+        Standalone attach read a wrong-type index as
+        absent with no error, store() reported success
+        while the index save failed against the blocker,
+        and a restart silently lost every handle (secrets
+        orphaned in the keychain). A link imported a
+        foreign index and then refused every save. The
+        blocker is preserved aside, target untouched,
+        exactly once under the index lock; the caller
+        re-persists its in-memory handles so a mid-run
+        swap loses nothing. Raises on genuine failure."""
+        from friday.atomic_io import (
+            recover_wrong_type_state_file)
+        dest = recover_wrong_type_state_file(
+            self._index_path, recover_symlink_to_file=True)
+        if dest is not None:
+            self.last_error = (
+                "credential index was not a regular file; "
+                f"quarantined to {dest.name} (contents "
+                "preserved) so handles can persist again")
+            log.warning("%s", self.last_error)
+        return dest
+
+    def _backup_corrupt_index(self) -> None:
+        """Preserve a corrupt index beside itself once.
+
+        A wrong-type backup path (folder/link restored
+        over it, prod20-a) used to skip the backup
+        silently: quarantine that blocker first, and say
+        so when preservation still fails."""
+        try:
+            backup = self._index_path.with_suffix(
+                ".json.corrupt")
+            from friday.atomic_io import (
+                recover_wrong_type_state_file)
+            recover_wrong_type_state_file(
+                backup, recover_symlink_to_file=True)
+            if backup.exists() or backup.is_symlink():
+                return  # an earlier preserved copy stands
+            if self._index_path.stat().st_size \
+                    <= 1024 * 1024:
+                backup.write_bytes(
+                    self._index_path.read_bytes())
+        except Exception as exc:  # noqa: BLE001
+            self.last_error += (
+                "; corrupt backup failed: "
+                f"{type(exc).__name__}")
+            log.warning("%s", self.last_error)
+
     def attach_index(self, path) -> None:
         """Persist handle metadata (never values) so CRUD survives
         restart; secrets stay in the keychain. A corrupt index is
         preserved as a .corrupt backup, not silently overwritten."""
         from pathlib import Path
         self._index_path = Path(path)
+        try:
+            from friday.atomic_io import ensure_state_dir
+            ensure_state_dir(self._index_path.parent)
+            dest = self._recover_index_wrong_type()
+        except Exception as exc:  # noqa: BLE001
+            self._index_baseline = ({}, {})
+            self._index_sig = self._sig_of(self._index_path)
+            self.last_error = (
+                "credential index is not a regular file "
+                "and could not be quarantined "
+                f"({type(exc).__name__}); handles may not "
+                "persist")
+            log.warning("%s", self.last_error)
+            return
+        if dest is not None:
+            self._index_baseline = ({}, {})
+            self._index_sig = None
+            if self._handles:
+                self._save_index_safe()
+            return
         if not self._index_path.is_file():
             self._index_baseline = ({}, {})
             self._index_sig = None
@@ -679,20 +751,7 @@ class CredentialBroker:
             self.last_error = (f"credential index unreadable: "
                                f"{type(exc).__name__}")
             log.warning("%s", self.last_error)
-            try:
-                backup = self._index_path.with_suffix(
-                    ".json.corrupt")
-                if not backup.is_symlink() \
-                        and not backup.exists() and \
-                        self._index_path.stat().st_size \
-                        <= 1024 * 1024:
-                    backup.write_bytes(
-                        self._index_path.read_bytes())
-            except Exception as exc2:  # noqa: BLE001
-                self.last_error += (
-                    f"; corrupt backup failed: "
-                    f"{type(exc2).__name__}")
-                log.warning("%s", self.last_error)
+            self._backup_corrupt_index()
 
     def _refresh_index(self) -> None:
         """Adopt another instance's index changes on read.
@@ -716,6 +775,26 @@ class CredentialBroker:
             from friday.atomic_io import interprocess_lock
             with interprocess_lock(path):
                 if self._sig_of(path) == self._index_sig:
+                    return
+                # Mid-run wrong-type swap (prod20-a):
+                # reading it as absent silently cleared
+                # every handle in memory. Quarantine the
+                # blocker and re-persist memory instead.
+                try:
+                    dest = self._recover_index_wrong_type()
+                except Exception as exc:  # noqa: BLE001
+                    self.last_error = (
+                        "credential index is not a regular "
+                        "file and could not be quarantined "
+                        f"({type(exc).__name__}); handles "
+                        "kept in memory")
+                    log.warning("%s", self.last_error)
+                    self._index_sig = self._sig_of(path)
+                    return
+                if dest is not None:
+                    self._index_baseline = ({}, {})
+                    self._index_sig = None
+                    self._save_index_safe()
                     return
                 if not path.is_file():
                     self._handles = {}
@@ -764,9 +843,17 @@ class CredentialBroker:
         # entry; our deletions win outright; concurrent
         # lockout changes keep the stronger lockout.
         with interprocess_lock(self._index_path):
+            # Wrong-type swap since attach/refresh
+            # (prod20-a): quarantine the blocker and
+            # persist our snapshot whole -- the merge
+            # below would otherwise read the absent disk
+            # index as a peer deleting every handle.
+            if self._recover_index_wrong_type() is not None:
+                self._index_baseline = ({}, {})
             disk_handles, disk_attempts = {}, {}
             disk_ok = True
-            if self._index_path.is_file():
+            if self._index_path.is_file() \
+                    and not self._index_path.is_symlink():
                 try:
                     disk_handles, disk_attempts = \
                         self._parse_index(self._index_path)
@@ -776,20 +863,7 @@ class CredentialBroker:
                         "credential index unreadable: "
                         f"{type(exc).__name__}")
                     log.warning("%s", self.last_error)
-                    try:
-                        backup = self._index_path.with_suffix(
-                            ".json.corrupt")
-                        if not backup.is_symlink() \
-                                and not backup.exists() and \
-                                self._index_path.stat().st_size \
-                                <= 1024 * 1024:
-                            backup.write_bytes(
-                                self._index_path.read_bytes())
-                    except Exception as exc2:  # noqa: BLE001
-                        self.last_error += (
-                            f"; corrupt backup failed: "
-                            f"{type(exc2).__name__}")
-                        log.warning("%s", self.last_error)
+                    self._backup_corrupt_index()
             if disk_ok and self._index_baseline is not None:
                 base_h, base_a = self._index_baseline
                 our_h, our_a = self._index_snapshot()

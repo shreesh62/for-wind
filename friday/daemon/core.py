@@ -68,7 +68,17 @@ def _explicit_failure(result: Any) -> bool:
     return explicit_failure_payload(result)
 
 def _atomic_write_json(path: Path, data: dict) -> None:
-    from friday.atomic_io import write_text_atomic
+    # Wrong-type heartbeat/control file or state folder
+    # (prod20-a): every heartbeat write failed against
+    # the blocker, so a live daemon read as dead/stale
+    # forever. Quarantine-preserve the blocker exactly
+    # once, then write; a link to a regular file keeps
+    # the atomic writer's refusal.
+    from friday.atomic_io import (
+        ensure_state_dir, recover_wrong_type_state_file,
+        write_text_atomic)
+    ensure_state_dir(Path(path).parent)
+    recover_wrong_type_state_file(path)
     write_text_atomic(path, json.dumps(data, indent=2))
 
 

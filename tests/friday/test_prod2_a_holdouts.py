@@ -154,19 +154,34 @@ def test_toast_queue_hand_edited_secret_recleaned(tmp_path):
 
 
 def test_toast_persist_failure_is_honest_not_durable(tmp_path):
-    # Queue path whose parent is a file: persist must fail
-    # visibly, in-memory queue still flushes exactly once.
+    # Queue parent as a file at boot: prod19-a recovery
+    # supersedes the old persist-failure contract. The
+    # blocker is quarantined with bytes preserved, the
+    # folder recreated, and the held toast is genuinely
+    # durable -- so the detail must NOT claim in-memory
+    # only. Genuine persist/lock failures still report
+    # in memory only (suite56-a holdouts).
     blocker = tmp_path / "blocker"
     blocker.write_text("x", encoding="utf-8")
     calls = []
     state = {"paused": True}
     lane = _lane(state, calls, blocker / "q.json")
+    assert lane.state_dir_recovered
+    kept = sorted(tmp_path.glob("blocker.corrupt-*"))
+    assert len(kept) == 1
+    assert kept[0].read_text(encoding="utf-8") == "x"
     result = lane.send("held")
     assert result.status == "deferred"
-    assert "in memory only" in result.detail
-    assert lane.persistence_error
+    assert "in memory only" not in result.detail
+    assert lane.persistence_error == ""
+    assert (blocker / "q.json").is_file()
+    # Restart while paused: durable queue stands.
+    lane2 = _lane(state, calls, blocker / "q.json")
+    assert lane2.deferred_count == 1
     state["paused"] = False
-    assert lane.flush_deferred()[0].status == "submitted"
+    assert lane2.flush_deferred()[0].status == "submitted"
+    assert [t for t, _b in calls] == ["held"]
+    assert lane2.flush_deferred() == []
     assert [t for t, _b in calls] == ["held"]
 
 

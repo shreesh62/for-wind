@@ -144,7 +144,7 @@ def test_server_lock_uses_pinned_profile(tmp_path, monkeypatch,
     monkeypatch.delenv("JARVIS_DRY_RUN", raising=False)
     monkeypatch.delenv("FRIDAY_DRY_RUN", raising=False)
     from friday.api.server import _acquire_instance_lock
-    lock, error = _acquire_instance_lock()
+    lock, error, _notices = _acquire_instance_lock()
     try:
         assert error == ""
         assert lock is not None and lock.held

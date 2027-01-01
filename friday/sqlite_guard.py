@@ -320,8 +320,47 @@ def _with_identity(sig, digest, size, since):
         sig, digest=digest, size=size, since=since)
 
 
+def _recover_wrong_type_db(path) -> Optional[str]:
+    """Quarantine a folder/FIFO/link-to-non-file standing
+    where the DB (or a -wal/-shm/-journal sidecar)
+    belongs; return the main dest, else a sidecar dest,
+    else None (prod20-a).
+
+    Standalone, such a DB degraded to a fresh recovered
+    sibling on every boot -- quota/scheduler state lost
+    on every restart, sibling clutter growing -- and
+    only the panel boot sweep ever moved the blocker.
+    Contents/link are preserved, a link's target is
+    untouched, and recovery is exactly once under the
+    store lock. A link to a regular DB keeps the
+    linked-store refusal; a linked sidecar is foreign
+    state SQLite would write through, so its link is
+    quarantined like the inbox/toast contract."""
+    from friday.atomic_io import (
+        recover_wrong_type_state_file)
+    dest = recover_wrong_type_state_file(path)
+    side_dest = None
+    for suffix in ("-wal", "-shm", "-journal"):
+        kept = recover_wrong_type_state_file(
+            Path(str(path) + suffix),
+            recover_symlink_to_file=True)
+        if kept is not None and side_dest is None:
+            side_dest = kept
+    chosen = dest or side_dest
+    return str(chosen) if chosen is not None else None
+
+
 def quarantine_if_corrupt(path) -> Optional[str]:
     path = Path(path)
+    try:
+        recovered = _recover_wrong_type_db(path)
+    except OSError as exc:
+        logger.warning(
+            "sqlite wrong-type recovery failed for %s (%s)",
+            path.name, type(exc).__name__)
+        return "unmovable"
+    if recovered is not None:
+        return recovered
     if _is_linked(path):
         # A linked DB aliases a file outside the profile:
         # checking/quarantining through it (or reporting it
@@ -786,13 +825,25 @@ def open_resilient(path, init):
     path = Path(path)
     try:
         # A missing profile subdir must not silently degrade
-        # the store to :memory: (session-only data loss).
-        path.parent.mkdir(parents=True, exist_ok=True)
+        # the store to :memory: (session-only data loss);
+        # a subdir restored as a file is quarantined and
+        # recreated (prod20-a) instead of degrading every
+        # standalone store under it to a sibling/memory.
+        from friday.atomic_io import ensure_state_dir
+        ensure_state_dir(path.parent)
     except OSError as exc:
         logger.warning("sqlite parent mkdir failed (%s); "
                        "open may degrade", type(exc).__name__)
     quarantined = None
-    if _is_linked(path):
+    try:
+        quarantined = _recover_wrong_type_db(path)
+    except OSError as exc:
+        logger.warning(
+            "sqlite wrong-type recovery failed for %s (%s); "
+            "open may degrade", path.name,
+            type(exc).__name__)
+        quarantined = "unmovable"
+    if quarantined == "unmovable" or _is_linked(path):
         # Never connect/write through a symlinked or
         # hardlinked DB path; degrade to a recovered
         # sibling with the honest unmovable marker.

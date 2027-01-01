@@ -312,7 +312,7 @@ def _code_loading_var(upper: str) -> bool:
         # judged it as PS and let extra_keep resurrect it.
         return True
     if upper in ("SERVER_ADDRESS", "BIND_ADDRESS",
-                 "LISTEN_ADDRESS"):
+                 "LISTEN_ADDRESS", "XDG_RUNTIME_DIR"):
         # A listen/bind address names the socket a lane
         # chose, not the principal (prod15-d); the
         # *_ADDRESS identity family below must not claim
@@ -399,10 +399,14 @@ def _code_loading_var(upper: str) -> bool:
                      "NOMINEE",
                      # prod18-d bare identity/health/
                      # financial names.
-                     "WAGES", "PENSION", "VAT", "SPOUSE", "GUARDIAN", "SIBLING", "OCCUPATION", "EMPLOYMENT", "DISABILITY", "ETHNICITY", "RACE", "PRONOUNS", "BMI", "CHOLESTEROL", "GLUCOSE", "VACCINE", "HOSPITAL", "PREMIUM", "DEDUCTIBLE", "MORTGAGE", "DEBT", "BANKRUPTCY", "FICO", "DEGREE", "GPA", "VIN", "EPF", "PRAN", "VPA", "CIF", "VISA", "CITIZENSHIP", "FATHER", "MOTHER", "CHILDREN", "PARTNER", "THERAPY", "PREGNANCY", "HIV", "DOSAGE", "LEASE", "RENT", "ALLOWANCE", "STIPEND", "SCHOLARSHIP", "TUITION", "FEES", "BALANCE", "SAVINGS", "INVESTMENT", "DIVIDEND", "PAYSLIP", "FOLIO", "DEMAT", "SWIFT", "MICR", "GST", "TAN", "CIN", "ESIC", "NPS", "PPF", "EMI", "CTC", "HRA", "LATITUDE", "LONGITUDE",
+                     "WAGES", "PENSION", "VAT", "SPOUSE", "GUARDIAN", "SIBLING", "OCCUPATION", "EMPLOYMENT", "DISABILITY", "ETHNICITY", "RACE", "PRONOUNS", "BMI", "CHOLESTEROL", "GLUCOSE", "VACCINE", "HOSPITAL", "PREMIUM", "DEDUCTIBLE", "MORTGAGE", "DEBT", "BANKRUPTCY", "FICO", "DEGREE", "GPA", "VIN", "EPF", "PRAN", "VPA", "CIF", "VISA", "CITIZENSHIP", "FATHER", "MOTHER", "CHILDREN", "PARTNER", "THERAPY", "PREGNANCY", "HIV", "DOSAGE", "LEASE", "RENT", "ALLOWANCE", "STIPEND", "SCHOLARSHIP", "TUITION", "FEES", "BALANCE", "SAVINGS", "INVESTMENT", "DIVIDEND", "PAYSLIP", "SWIFT", "MICR", "GST", "ESIC", "NPS", "PPF", "EMI", "CTC", "HRA", "LATITUDE", "LONGITUDE",
                      # prod19-d bare identity/health/
                      # financial names.
-                     "BIRTHPLACE", "HOMETOWN", "MARITAL", "DIVORCED", "WIDOW", "WIDOWER", "BLOOD", "ASTHMA", "DIABETES", "CANCER", "SURGERY", "DEPRESSION", "ANXIETY", "ADDICTION", "SMOKING", "ALCOHOL", "EXPENSES", "LOAN", "OVERDRAFT", "ARREARS", "KYC", "DEPENDENT", "HOUSEHOLD", "ROLL", "MARKSHEET", "TRANSCRIPT", "CGPA", "PERCENTILE", "HOSTEL", "COUSIN", "UNCLE", "AUNT", "NEPHEW", "NIECE", "GRANDPARENT", "GRANDFATHER", "GRANDMOTHER", "WIFE", "HUSBAND", "DAUGHTER", "SON", "BROTHER", "SISTER", "FAMILY", "RELATIVE", "SYMPTOMS", "TREATMENT", "IMMUNIZATION", "MENSTRUAL", "FERTILITY", "INSULIN", "DIALYSIS", "CHEMOTHERAPY", "BIOPSY", "PROGNOSIS", "REMISSION", "FORECLOSURE", "GARNISHMENT", "LIEN", "ESCROW", "ANNUITY", "ROYALTIES", "COMMISSION", "OVERTIME", "GRATUITY", "PROVIDENT", "SEVERANCE", "UNEMPLOYMENT", "WELFARE", "INHERITANCE", "TESTAMENT", "PROBATE", "COORDINATES", "ALTITUDE", "DNA", "GENOME", "GENOTYPE", "BLOODTYPE", "BLOODPRESSURE", "HEARTRATE", "PULSE", "HEMOGLOBIN", "CREATININE", "BILIRUBIN", "PLATELET", "DIAGNOSIS", "PRESCRIPTION"):
+                     "BIRTHPLACE", "HOMETOWN", "MARITAL", "DIVORCED", "WIDOW", "WIDOWER", "ASTHMA", "DIABETES", "CANCER", "SURGERY", "DEPRESSION", "ANXIETY", "ADDICTION", "SMOKING", "ALCOHOL", "EXPENSES", "OVERDRAFT", "ARREARS", "KYC", "DEPENDENT", "HOUSEHOLD", "ROLL", "MARKSHEET", "TRANSCRIPT", "CGPA", "PERCENTILE", "HOSTEL", "COUSIN", "UNCLE", "AUNT", "NEPHEW", "NIECE", "GRANDPARENT", "GRANDFATHER", "GRANDMOTHER", "WIFE", "HUSBAND", "DAUGHTER", "SON", "BROTHER", "SISTER", "FAMILY", "RELATIVE", "SYMPTOMS", "TREATMENT", "IMMUNIZATION", "MENSTRUAL", "FERTILITY", "INSULIN", "DIALYSIS", "CHEMOTHERAPY", "BIOPSY", "PROGNOSIS", "REMISSION", "FORECLOSURE", "GARNISHMENT", "LIEN", "ESCROW", "ANNUITY", "ROYALTIES", "COMMISSION", "OVERTIME", "GRATUITY", "PROVIDENT", "SEVERANCE", "UNEMPLOYMENT", "WELFARE", "INHERITANCE", "TESTAMENT", "PROBATE", "COORDINATES", "ALTITUDE", "DNA", "GENOME", "GENOTYPE", "BLOODTYPE", "BLOODPRESSURE", "HEARTRATE", "PULSE", "HEMOGLOBIN", "CREATININE", "BILIRUBIN", "PLATELET",
+                     # prod20-d bare identity/health/
+                     # financial names.
+                     "TRIBE", "CLAN", "SUBCASTE", "MOTHERTONGUE", "NATIVELANGUAGE", "RETINA", "IRIS", "HANDWRITING", "PERMIT", "ADMISSION", "ENROLLMENT", "RESIDENCY", "DOMICILE", "QUALIFICATION", "MARKS", "GRADE", "THYROID", "HYPERTENSION", "EPILEPSY", "MIGRAINE", "ARTHRITIS", "HEPATITIS", "TUBERCULOSIS", "CHRONIC", "REHAB", "COUNSELLING", "COUNSELING", "PHARMACY", "SURGEON", "CLINIC", "XRAY", "ULTRASOUND", "ECG", "SUGAR", "KIDNEY", "LIVER", "LUNG", "DENTAL", "VISION", "HEARING", "WHEELCHAIR", "SPECTACLES", "CONTRACEPTIVE", "FEVER", "DISEASE", "ILLNESS", "DISORDER", "INFECTION", "WAGE", "INCENTIVE", "REMITTANCE", "FOREX", "MUTUALFUND", "SHARES", "TRADING", "PORTFOLIO", "CAPITALGAINS", "TAXRETURN", "INVOICE", "BILLING", "PAYMENT", "REFUND", "CASHBACK", "TRANSACTION", "PASSBOOK", "INSTALLMENT", "INSTALMENT", "DEPOSIT", "BROKERAGE", "STAMPDUTY", "KHATA", "OUTSTANDING", "DUES", "NEFT", "RTGS", "IMPS", "BLOODGROUP", "MARITALSTATUS", "EMERGENCYCONTACT", "NEXTOFKIN", "CREDITCARD", "DEBITCARD", "RATIONCARD", "BANKACCOUNT", "SAVINGSACCOUNT", "CURRENTACCOUNT", "LOANACCOUNT", "DEMATACCOUNT", "MEDICALRECORD", "HEALTHRECORD", "PATIENTRECORD", "CRIMINALRECORD", "EMPLOYMENTRECORD", "INSURANCEPOLICY", "HEALTHPOLICY", "LIFEPOLICY", "MOTORPOLICY", "SALARYAMOUNT", "INCOMEAMOUNT", "LOANAMOUNT", "RENTAMOUNT", "PREMIUMAMOUNT", "RESPIRATORYRATE", "OXYGENLEVEL", "SUGARLEVEL", "CHOLESTEROLLEVEL", "ACCOUNTNUMBER", "CARDNUMBER", "PASSPORTNUMBER", "LICENCENUMBER", "LICENSENUMBER", "POLICYNUMBER", "CLAIMNUMBER", "VOTERID", "EMPLOYEEID", "STUDENTID", "HALLTICKET", "SEATNUMBER", "BIRTHDATE", "DEATHDATE", "WEDDINGDATE", "ANNIVERSARYDATE", "JOININGDATE", "RETIREMENTDATE", "ADMISSIONDATE", "CREDITLIMIT", "FAMILYNAME", "FATHERNAME", "MOTHERNAME", "SPOUSENAME", "CHILDNAME", "GUARDIANNAME",
+                     "LESSHISTFILE"):
             return True
     if upper == "VIRTUAL_ENV":
         return False
@@ -475,7 +479,7 @@ def _code_loading_var(upper: str) -> bool:
                 "SECTION", "BENEFICIARY", "EMPLOYER",
                 "PET", "NOMINEE",
                 # prod19-d restricted name stems.
-                "WIFE", "HUSBAND", "DAUGHTER", "SON",
+                "DAUGHTER", "SON",
                 "BROTHER", "SISTER", "COUSIN", "UNCLE",
                 "AUNT", "NEPHEW", "NIECE", "GRANDFATHER",
                 "GRANDMOTHER", "GRANDPARENT", "RELATIVE",
@@ -517,7 +521,10 @@ def _code_loading_var(upper: str) -> bool:
                 "BIC", "WHATSAPP", "TELEGRAM",
                 # prod19-d restricted number stems.
                 "MARKSHEET", "TRANSCRIPT", "KYC",
-                "DEPENDENT", "HOUSEHOLD"):
+                "DEPENDENT", "HOUSEHOLD",
+                # prod20-d restricted number stems.
+                "ADMISSION", "ENROLLMENT",
+                "PERMIT"):
             return True
         if _tail == "ADDRESS" and _stem in (
                 "EMAIL", "HOME", "IP", "MAC", "WALLET",
@@ -560,7 +567,14 @@ def _code_loading_var(upper: str) -> bool:
          # and SASL families carry header credentials,
          # ticket/keytab locators and mechanism config
          # exactly like GSSAPI_ above.
-         "OTEL_", "KRB5_", "SASL_")) or upper.endswith(
+         "OTEL_", "KRB5_", "SASL_",
+         # prod20-d CI/service-context prefix
+         # families carry build/service identity and
+         # token locators exactly like OTEL_ above.
+         "CIRCLECI_", "TRAVIS_", "APPVEYOR_",
+         "BUILDKITE_", "DRONE_", "WOODPECKER_",
+         "GITEA_", "FORGEJO_", "ARGOCD_",
+         "TEKTON_", "CONSUL_")) or upper.endswith(
         # Proxy family and secret-named variables
         # (prod7-d): extra_keep naming one must not hand a
         # helper the daemon's credentials or network path;
@@ -797,20 +811,28 @@ def _code_loading_var(upper: str) -> bool:
          # like the families above; toolchain homes
          # (CARGO_HOME/JAVA_HOME/NUGET_PACKAGES) and
          # request/trace ids stay keepable.
-         "_WAGES", "_PENSION", "_VAT", "_SPOUSE", "_GUARDIAN", "_SIBLING", "_OCCUPATION", "_EMPLOYMENT", "_DISABILITY", "_ETHNICITY", "_RACE", "_PRONOUNS", "_BMI", "_CHOLESTEROL", "_GLUCOSE", "_VACCINE", "_HOSPITAL", "_PREMIUM", "_DEDUCTIBLE", "_MORTGAGE", "_DEBT", "_BANKRUPTCY", "_FICO", "_DEGREE", "_GPA", "_VIN", "_EPF", "_PRAN", "_VPA", "_CIF", "_VISA", "_CITIZENSHIP", "_FATHER", "_MOTHER", "_CHILDREN", "_PARTNER", "_THERAPY", "_PREGNANCY", "_HIV", "_DOSAGE", "_LEASE", "_RENT", "_ALLOWANCE", "_STIPEND", "_SCHOLARSHIP", "_TUITION", "_FEES", "_BALANCE", "_SAVINGS", "_INVESTMENT", "_DIVIDEND", "_PAYSLIP", "_FOLIO", "_DEMAT", "_SWIFT", "_MICR", "_GST", "_TAN", "_CIN", "_ESIC", "_NPS", "_PPF", "_EMI", "_CTC", "_HRA", "_LATITUDE", "_LONGITUDE",
+         "_WAGES", "_PENSION", "_VAT", "_SPOUSE", "_GUARDIAN", "_SIBLING", "_OCCUPATION", "_EMPLOYMENT", "_DISABILITY", "_ETHNICITY", "_RACE", "_PRONOUNS", "_BMI", "_CHOLESTEROL", "_GLUCOSE", "_VACCINE", "_HOSPITAL", "_PREMIUM", "_DEDUCTIBLE", "_MORTGAGE", "_DEBT", "_BANKRUPTCY", "_FICO", "_DEGREE", "_GPA", "_VIN", "_EPF", "_PRAN", "_VPA", "_CIF", "_VISA", "_CITIZENSHIP", "_FATHER", "_MOTHER", "_CHILDREN", "_PARTNER", "_THERAPY", "_PREGNANCY", "_HIV", "_DOSAGE", "_LEASE", "_RENT", "_ALLOWANCE", "_STIPEND", "_SCHOLARSHIP", "_TUITION", "_FEES", "_BALANCE", "_SAVINGS", "_INVESTMENT", "_DIVIDEND", "_PAYSLIP", "_SWIFT", "_MICR", "_GST", "_ESIC", "_NPS", "_PPF", "_EMI", "_CTC", "_HRA", "_LATITUDE", "_LONGITUDE",
          "_HEADERS", "_CONF", "_HOME_DIR",
          "_KTNAME", "_SCORE", "_SLIP",
          # prod19-d identity/health/financial suffix
          # families and credential-cache/session/
          # plugin-dir locators exactly like the
          # families above; toolchain homes stay.
-         "_BIRTHPLACE", "_HOMETOWN", "_MARITAL", "_DIVORCED", "_WIDOW", "_WIDOWER", "_BLOOD", "_ASTHMA", "_DIABETES", "_CANCER", "_SURGERY", "_DEPRESSION", "_ANXIETY", "_ADDICTION", "_SMOKING", "_ALCOHOL", "_EXPENSES", "_LOAN", "_OVERDRAFT", "_ARREARS", "_KYC", "_DEPENDENT", "_HOUSEHOLD", "_ROLL", "_MARKSHEET", "_TRANSCRIPT", "_CGPA", "_PERCENTILE", "_HOSTEL", "_COUSIN", "_UNCLE", "_AUNT", "_NEPHEW", "_NIECE", "_GRANDPARENT", "_GRANDFATHER", "_GRANDMOTHER", "_WIFE", "_HUSBAND", "_DAUGHTER", "_SON", "_BROTHER", "_SISTER", "_FAMILY", "_RELATIVE", "_SYMPTOMS", "_TREATMENT", "_IMMUNIZATION", "_MENSTRUAL", "_FERTILITY", "_INSULIN", "_DIALYSIS", "_CHEMOTHERAPY", "_BIOPSY", "_PROGNOSIS", "_REMISSION", "_FORECLOSURE", "_GARNISHMENT", "_LIEN", "_ESCROW", "_ANNUITY", "_ROYALTIES", "_COMMISSION", "_OVERTIME", "_GRATUITY", "_PROVIDENT", "_SEVERANCE", "_UNEMPLOYMENT", "_WELFARE", "_INHERITANCE", "_TESTAMENT", "_PROBATE", "_COORDINATES", "_ALTITUDE", "_DNA", "_GENOME", "_GENOTYPE", "_BLOODTYPE", "_BLOODPRESSURE", "_HEARTRATE", "_PULSE", "_HEMOGLOBIN", "_CREATININE", "_BILIRUBIN", "_PLATELET", "_DIAGNOSIS", "_PRESCRIPTION",
+         "_BIRTHPLACE", "_HOMETOWN", "_MARITAL", "_DIVORCED", "_WIDOW", "_WIDOWER", "_ASTHMA", "_DIABETES", "_CANCER", "_SURGERY", "_DEPRESSION", "_ANXIETY", "_ADDICTION", "_SMOKING", "_ALCOHOL", "_EXPENSES", "_OVERDRAFT", "_ARREARS", "_KYC", "_DEPENDENT", "_HOUSEHOLD", "_ROLL", "_MARKSHEET", "_TRANSCRIPT", "_CGPA", "_PERCENTILE", "_HOSTEL", "_COUSIN", "_UNCLE", "_AUNT", "_NEPHEW", "_NIECE", "_GRANDPARENT", "_GRANDFATHER", "_GRANDMOTHER", "_WIFE", "_HUSBAND", "_DAUGHTER", "_SON", "_BROTHER", "_SISTER", "_FAMILY", "_RELATIVE", "_SYMPTOMS", "_TREATMENT", "_IMMUNIZATION", "_MENSTRUAL", "_FERTILITY", "_INSULIN", "_DIALYSIS", "_CHEMOTHERAPY", "_BIOPSY", "_PROGNOSIS", "_REMISSION", "_FORECLOSURE", "_GARNISHMENT", "_LIEN", "_ESCROW", "_ANNUITY", "_ROYALTIES", "_COMMISSION", "_OVERTIME", "_GRATUITY", "_PROVIDENT", "_SEVERANCE", "_UNEMPLOYMENT", "_WELFARE", "_INHERITANCE", "_TESTAMENT", "_PROBATE", "_COORDINATES", "_ALTITUDE", "_DNA", "_GENOME", "_GENOTYPE", "_BLOODTYPE", "_BLOODPRESSURE", "_HEARTRATE", "_PULSE", "_HEMOGLOBIN", "_CREATININE", "_BILIRUBIN", "_PLATELET",
          "_KEYTAB", "_CCNAME", "_TICKET_CACHE",
          "_CREDENTIAL_CACHE", "_TOKEN_CACHE",
          "_AUTH_CACHE", "_SESSION_FILE", "_RCFILE",
          "_INIT_FILE", "_STARTUP_FILE", "_PLUGIN_DIR",
          "_EXTENSION_DIR", "_MODULE_DIR",
-         "_ADDON_DIR", "_HOOKS_DIR"))
+         "_ADDON_DIR", "_HOOKS_DIR",
+         # prod20-d identity/health/financial suffix
+         # families and state/cache/config/log/tmp/
+         # runtime-dir, credential-store home/dir and
+         # history-file locators exactly like the
+         # families above; toolchain homes and the
+         # GUI XDG locators stay.
+         "_TRIBE", "_CLAN", "_SUBCASTE", "_MOTHERTONGUE", "_NATIVELANGUAGE", "_RETINA", "_IRIS", "_HANDWRITING", "_PERMIT", "_ADMISSION", "_ENROLLMENT", "_RESIDENCY", "_DOMICILE", "_QUALIFICATION", "_MARKS", "_GRADE", "_THYROID", "_HYPERTENSION", "_EPILEPSY", "_MIGRAINE", "_ARTHRITIS", "_HEPATITIS", "_TUBERCULOSIS", "_CHRONIC", "_REHAB", "_COUNSELLING", "_COUNSELING", "_PHARMACY", "_SURGEON", "_CLINIC", "_XRAY", "_ULTRASOUND", "_ECG", "_SUGAR", "_KIDNEY", "_LIVER", "_LUNG", "_DENTAL", "_VISION", "_HEARING", "_WHEELCHAIR", "_SPECTACLES", "_CONTRACEPTIVE", "_FEVER", "_DISEASE", "_ILLNESS", "_DISORDER", "_INFECTION", "_WAGE", "_INCENTIVE", "_REMITTANCE", "_FOREX", "_MUTUALFUND", "_SHARES", "_TRADING", "_PORTFOLIO", "_CAPITALGAINS", "_TAXRETURN", "_INVOICE", "_REFUND", "_CASHBACK", "_TRANSACTION", "_PASSBOOK", "_INSTALLMENT", "_INSTALMENT", "_DEPOSIT", "_BROKERAGE", "_STAMPDUTY", "_KHATA", "_OUTSTANDING", "_DUES", "_NEFT", "_RTGS", "_IMPS", "_BLOODGROUP", "_MARITALSTATUS", "_EMERGENCYCONTACT", "_NEXTOFKIN", "_CREDITCARD", "_DEBITCARD", "_RATIONCARD", "_BANKACCOUNT", "_SAVINGSACCOUNT", "_CURRENTACCOUNT", "_LOANACCOUNT", "_DEMATACCOUNT", "_MEDICALRECORD", "_HEALTHRECORD", "_PATIENTRECORD", "_CRIMINALRECORD", "_EMPLOYMENTRECORD", "_INSURANCEPOLICY", "_HEALTHPOLICY", "_LIFEPOLICY", "_MOTORPOLICY", "_SALARYAMOUNT", "_INCOMEAMOUNT", "_LOANAMOUNT", "_RENTAMOUNT", "_PREMIUMAMOUNT", "_RESPIRATORYRATE", "_OXYGENLEVEL", "_SUGARLEVEL", "_CHOLESTEROLLEVEL", "_ACCOUNTNUMBER", "_CARDNUMBER", "_PASSPORTNUMBER", "_LICENCENUMBER", "_LICENSENUMBER", "_POLICYNUMBER", "_CLAIMNUMBER", "_VOTERID", "_EMPLOYEEID", "_STUDENTID", "_HALLTICKET", "_SEATNUMBER", "_BIRTHDATE", "_DEATHDATE", "_WEDDINGDATE", "_ANNIVERSARYDATE", "_JOININGDATE", "_RETIREMENTDATE", "_ADMISSIONDATE", "_CREDITLIMIT", "_FAMILYNAME", "_FATHERNAME", "_MOTHERNAME", "_SPOUSENAME", "_CHILDNAME", "_GUARDIANNAME",
+         "_CACHE_DIR", "_DATA_DIR", "_STATE_DIR", "_CONFIG_DIR", "_LOG_DIR", "_TMP_DIR", "_RUNTIME_DIR", "_PROFILE_DIR", "_USER_DATA_DIR", "_SESSION_DIR", "_CREDENTIAL_DIR", "_SECRET_DIR", "_TOKEN_DIR", "_KEY_DIR", "_CERT_DIR", "_VAULT_DIR", "_WALLET_DIR", "_SSH_DIR", "_GPG_HOME", "_GNUPG_HOME", "_PASSWORD_STORE", "_KEYCHAIN", "_HISTFILE", "_HISTORY_FILE"))
 
 
 # Only real executable extensions may ride PATHEXT into a
@@ -1697,15 +1719,31 @@ def _cwd_identity_search(cwd_key, identity, size,
     dir_mtimes = []
     seen_entries = 0
     verdict = False
+    # Symlinked directories/files inside cwd are
+    # followed (prod20-d): a plant named only
+    # through cwd/linkdir or cwd/linkfile, its
+    # hardlink twin outside the tree, was invisible
+    # to a scan that judged link entries as neither
+    # dir nor file.  Visited directory identities
+    # make cycles/aliases terminate with no new
+    # files; the entry/depth bounds still refuse
+    # past proof.
+    visited_dirs = set()
     stack = [(cwd_key, 0)]
     while stack:
         directory, depth = stack.pop()
         try:
+            dir_stat = os.stat(directory)
             dir_mtimes.append(
-                (directory,
-                 os.stat(directory).st_mtime_ns))
+                (directory, dir_stat.st_mtime_ns))
         except OSError:
             return True  # unprovable tree: refuse
+        if dir_stat.st_ino:
+            dir_identity = (dir_stat.st_dev,
+                            dir_stat.st_ino)
+            if dir_identity in visited_dirs:
+                continue
+            visited_dirs.add(dir_identity)
         try:
             entries = os.scandir(directory)
         except OSError:
@@ -1718,8 +1756,9 @@ def _cwd_identity_search(cwd_key, identity, size,
                     stack = []
                     break
                 try:
+                    _is_link = entry.is_symlink()
                     if entry.is_dir(
-                            follow_symlinks=False):
+                            follow_symlinks=True):
                         if depth < 256:
                             stack.append(
                                 (entry.path, depth + 1))
@@ -1729,18 +1768,19 @@ def _cwd_identity_search(cwd_key, identity, size,
                             break
                         continue
                     if not entry.is_file(
-                            follow_symlinks=False):
+                            follow_symlinks=True):
                         continue
                     if identity is not None:
-                        try:
-                            inode = entry.inode()
-                        except (OSError, AttributeError):
-                            inode = 0
+                        inode = 0
+                        if not _is_link:
+                            try:
+                                inode = entry.inode()
+                            except (OSError,
+                                    AttributeError):
+                                inode = 0
                         if inode and inode != identity[1]:
                             continue
-                        other = os.stat(
-                            entry.path,
-                            follow_symlinks=False)
+                        other = os.stat(entry.path)
                         if other.st_ino and (
                                 other.st_dev,
                                 other.st_ino) == identity:
@@ -1750,9 +1790,7 @@ def _cwd_identity_search(cwd_key, identity, size,
                         if other.st_ino:
                             continue
                     else:
-                        other = os.stat(
-                            entry.path,
-                            follow_symlinks=False)
+                        other = os.stat(entry.path)
                     if other.st_size == size and \
                             other.st_mtime_ns == mtime_ns \
                             and _same_bounded_content(
@@ -1762,7 +1800,20 @@ def _cwd_identity_search(cwd_key, identity, size,
                         stack = []
                         break
                 except OSError:
-                    continue
+                    # A broken link names no plant; any
+                    # other unreadable entry may hide
+                    # the identity, exactly like an
+                    # unreadable directory above.
+                    try:
+                        if entry.is_symlink() and not \
+                                os.path.exists(
+                                    entry.path):
+                            continue
+                    except OSError:
+                        pass
+                    verdict = True
+                    stack = []
+                    break
     if len(_CWD_IDENTITY_CACHE) > 64:
         _CWD_IDENTITY_CACHE.clear()
     _CWD_IDENTITY_CACHE[cache_key] = (
@@ -1814,15 +1865,23 @@ def _cwd_files(cwd_key: str):
     # candidate the scan could not clear refuses
     # instead of trusting the partial inode set.
     seen_entries = 0
+    visited_dirs = set()
     stack = [(cwd_key, 0)]
     while stack and seen_entries < 20000:
         directory, depth = stack.pop()
         try:
+            dir_stat = os.stat(directory)
             dir_mtimes.append(
-                (directory,
-                 os.stat(directory).st_mtime_ns))
+                (directory, dir_stat.st_mtime_ns))
         except OSError:
+            truncated = True
             continue
+        if dir_stat.st_ino:
+            dir_identity = (dir_stat.st_dev,
+                            dir_stat.st_ino)
+            if dir_identity in visited_dirs:
+                continue
+            visited_dirs.add(dir_identity)
         try:
             with os.scandir(directory) as entries:
                 for entry in entries:
@@ -1831,8 +1890,13 @@ def _cwd_files(cwd_key: str):
                         truncated = True
                         break
                     try:
+                        # Follow symlinked dirs/files
+                        # (prod20-d, see identity
+                        # search): the plant may be
+                        # named only through a link
+                        # inside cwd.
                         if entry.is_dir(
-                                follow_symlinks=False):
+                                follow_symlinks=True):
                             if depth < 64:
                                 stack.append(
                                     (entry.path,
@@ -1840,9 +1904,9 @@ def _cwd_files(cwd_key: str):
                             else:
                                 truncated = True
                         elif entry.is_file(
-                                follow_symlinks=False):
+                                follow_symlinks=True):
                             stat = entry.stat(
-                                follow_symlinks=False)
+                                follow_symlinks=True)
                             if not stat.st_ino:
                                 # Windows scandir entries
                                 # always report st_ino/
@@ -1856,8 +1920,7 @@ def _cwd_files(cwd_key: str):
                                 # reports identity there.
                                 try:
                                     stat = os.stat(
-                                        entry.path,
-                                        follow_symlinks=False)
+                                        entry.path)
                                 except OSError:
                                     pass
                             paths.append(entry.path)
@@ -1869,8 +1932,21 @@ def _cwd_files(cwd_key: str):
                                 unidentified.append(
                                     entry.path)
                     except OSError:
+                        # Broken link: no plant.
+                        # Anything else unreadable may
+                        # hide one: report truncated
+                        # so the identity search
+                        # completes or refuses.
+                        try:
+                            if not (entry.is_symlink()
+                                    and not os.path
+                                    .exists(entry.path)):
+                                truncated = True
+                        except OSError:
+                            truncated = True
                         continue
         except OSError:
+            truncated = True
             continue
     result = (frozenset(inodes), tuple(paths),
               truncated, tuple(unidentified))

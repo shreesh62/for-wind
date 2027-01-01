@@ -83,19 +83,35 @@ def _lane(state, calls, queue_path):
 
 
 def test_never_persisted_toast_flushes_exactly_once(tmp_path):
+    # Parent-as-file at boot is no longer never-persisted:
+    # prod19-a quarantines the blocker (bytes preserved)
+    # and the queue persists durably, so no in-memory-only
+    # claim and no resurrection after the flush. The
+    # genuine never-persisted shapes (lock sidecar as a
+    # folder, parent swapped to a file after boot) flush
+    # exactly once in memory (suite56-a holdouts).
     blocker = tmp_path / "blocker"
     blocker.write_text("x", encoding="utf-8")
     calls, state = [], {"paused": True}
     lane = _lane(state, calls, blocker / "q.json")
+    assert lane.state_dir_recovered
+    kept = sorted(tmp_path.glob("blocker.corrupt-*"))
+    assert len(kept) == 1
+    assert kept[0].read_text(encoding="utf-8") == "x"
     result = lane.send("held")
     assert result.status == "deferred"
-    assert "in memory only" in result.detail
+    assert "in memory only" not in result.detail
+    assert lane.persistence_error == ""
     state["paused"] = False
     assert [r.status for r in lane.flush_deferred()] == [
         "submitted"]
     assert calls == ["held"]
     assert lane.flush_deferred() == []
     assert calls == ["held"]  # exactly once
+    lane2 = _lane(state, calls, blocker / "q.json")
+    assert lane2.deferred_count == 0  # no resurrection
+    assert lane2.flush_deferred() == []
+    assert calls == ["held"]
 
 
 def test_empty_durable_queue_then_unpersisted_entry_flushes(

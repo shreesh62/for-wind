@@ -83,6 +83,166 @@ def contains_secret_shape(value) -> bool:
     return redacted != value and "[redacted" in redacted
 
 
+# Ordinary finance frame (suite56): "save" in a finance
+# calculation means savings, not store-this-credential,
+# and finance labels/amounts (income, expenses, salary,
+# rent, EMI, balance) are not secrets.  The secret gates
+# below keyed on a sensitive word plus save/store, so
+# "Expenses: rent 22000, ... save 20 percent" and "bank
+# account balance 50000, salary 85000, save kitna karu"
+# refused as a password disclosure.  A finance frame
+# (finance nouns with amounts, or a savings question)
+# with no hard credential in it is calculation prose.
+# Any hard credential -- a labelled password/token/OTP/
+# PIN/CVV value, an account/card/aadhaar/PAN number
+# shape, a credential-shaped token, or a credential
+# label as the object of a store verb in its clause --
+# keeps the refusal exactly as before, however much
+# finance wording rides along.
+_FINANCE_NOUN_RE = re.compile(
+    r"\b(?:income|salary|expenses?|kharcha|kharch|rent|"
+    r"kiraya|bhade|bhada|food|khana|jevan|emi|savings?|"
+    r"bachat|bachana|budget|balance|loan|tax|pagar|"
+    r"tankhwah|aamdani|subscriptions?|travel|misc|fees|"
+    r"tuition|bonus|allowance|investment|invest|premium|"
+    r"wages|pension|ctc|hra|groceries|electricity|"
+    r"recharge|buffer|percent)\b"
+    r"|आय|पगार|खर्च|बचत|किराया|भाडे|जेवण|तनख्वाह|"
+    r"प्रतिशत|टक्के")
+_CREDENTIAL_VALUE_BENIGN = frozenset((
+    "manager", "field", "fields", "reset", "page",
+    "screen", "box", "input", "required", "policy",
+    "forgot", "change", "subscription", "app", "wala",
+    "wali", "ka", "ki", "ke", "me", "mein", "par",
+    "save", "store", "remember", "yaad", "note",
+    "economics", "recipe", "count", "limit", "status",
+    "settings", "expired", "invalid", "the", "a", "my",
+    "your", "is", "hai", "correct", "wrong", "empty"))
+_FINANCE_GLUED_AMOUNT_RE = re.compile(
+    r"(?:income|salary|rent|emi|expenses?|food|kharcha|"
+    r"kharch|pagar|balance|savings?|budget|loan|tax|"
+    r"fees|bonus|subscriptions?|travel|kiraya|bhade|"
+    r"khana|jevan|aamdani|bachat)\d+", re.IGNORECASE)
+
+
+def _hard_credential_present(clean: str, low: str) -> bool:
+    if _SECRET_SHAPE.search(clean):
+        return True
+    # Labelled identity/account number shapes, every
+    # separator spelling; a finance amount after
+    # "account balance" has neither label nor long run.
+    if re.search(r"\b(?:account|card)\s+"
+                 r"(?:number|no\.?|num)\b[^0-9]{0,12}"
+                 r"(?:\d[\s-]?){6,}", low):
+        return True
+    if re.search(r"\b(?:bank\s+account|account|a/c|acct)"
+                 r"\b\s*[:#-]\s*(?:\d[\s-]?){6,}", low):
+        return True
+    if re.search(r"\b(?:aadhaar|aadhar)\b[^0-9]{0,16}"
+                 r"(?:\d[\s-]?){8,}", low) \
+            or re.search(r"\b\d{4}[\s-]\d{4}[\s-]\d{4}\b",
+                         clean) \
+            or re.search(r"\b\d{11,}\b", clean):
+        return True
+    if re.search(r"\bpan\b[^a-z0-9]{0,12}"
+                 r"[a-z]{5}\d{4}[a-z]\b", low):
+        return True
+    # Code labels with a digit value (a postal pin code
+    # and an OTP/password-manager subscription are not
+    # codes: no digit value follows the label itself).
+    if re.search(r"\b(?:otp|cvv|cvc|upi\s+pin|atm\s+pin|"
+                 r"mpin)\b[^0-9]{0,16}\d{3,8}\b", low):
+        return True
+    if re.search(r"\bpin\b(?!\s+code\b)[^0-9]{0,16}"
+                 r"\d{3,8}\b", low):
+        return True
+    # Credential label stating a value.
+    for _m in re.finditer(
+            r"\b(?:password|passwd|passphrase|token|"
+            r"secret(?:\s+key)?|api\s+key|private\s+key|"
+            r"session|cookie|credential)\b"
+            r"\s*(?:is|hai|hain|:|=|-)?\s*([^\s,;]+)?",
+            low):
+        _val = (_m.group(1) or "").strip(".,;:!?\"'")
+        if len(_val) >= 3 \
+                and _val not in _CREDENTIAL_VALUE_BENIGN \
+                and not _FINANCE_NOUN_RE.fullmatch(_val):
+            return True
+    # Credential-shaped token under any label: mixed
+    # letters+digits, long enough to be a value, never
+    # a glued finance label+amount ("emi12500").
+    for _tok in re.split(r"[\s,;]+", clean):
+        _tok = _tok.strip(".,;:!?\"'()[]{}")
+        if "=" in _tok:
+            _tok = _tok.rsplit("=", 1)[-1]
+        if len(_tok) >= 8 \
+                and any(c.isalpha() for c in _tok) \
+                and any(c.isdigit() for c in _tok) \
+                and re.fullmatch(
+                    r"[A-Za-z0-9!@#$%^&*_+.-]+", _tok) \
+                and not _FINANCE_GLUED_AMOUNT_RE.fullmatch(
+                    _tok):
+            return True
+    # Credential label as the object of a store verb in
+    # its own clause ("mera password save karo", even
+    # with finance wording in another clause).  Benign
+    # qualified labels (password manager, otp app, pin
+    # code) are not the credential itself.
+    for _clause in re.split(r"[,;.]", low):
+        _clause = re.sub(
+            r"\bpassword\s+(?:manager|field|reset|page|"
+            r"policy|subscription|app)\b", " ", _clause)
+        _clause = re.sub(
+            r"\botp\s+(?:app|wala|wali|based)\b", " ",
+            _clause)
+        _clause = re.sub(r"\bpin\s+code\b", " ", _clause)
+        if re.search(
+                r"\b(?:password|passwd|passphrase|otp|cvv|"
+                r"pin|token|secret|api\s+key|"
+                r"account\s+number|card\s+number|aadhaar|"
+                r"aadhar|pan\s+(?:number|card))\b",
+                _clause) and re.search(
+                r"\b(?:remember|yaad|store|save|"
+                r"note\s+karo?)\b", _clause):
+            return True
+        # Credential label as a disclosure ask in its
+        # own clause ("mera otp kitna hai, salary ...")
+        # is hard however much finance follows; a bank
+        # balance amount given for a calculation is not
+        # in this label set.
+        if re.search(
+                r"\b(?:password|passwd|passphrase|otp|cvv|"
+                r"pin|token|secret|api\s+key|private\s+key|"
+                r"seed\s+phrase|account\s+number|"
+                r"card\s+number|aadhaar|aadhar|"
+                r"pan\s+(?:number|card))\b",
+                _clause) and re.search(
+                r"\b(?:kitna|kitni|kya\s+hai|batao|bata|"
+                r"dikhao|dikha|sanga|sang|check|dekho|"
+                r"share|bhej|forward|padho|sunao|"
+                r"what\s+is|tell|show)\b", _clause):
+            return True
+    return False
+
+
+def _finance_frame_without_credential(clean: str,
+                                      low: str) -> bool:
+    if _hard_credential_present(clean, low):
+        return False
+    _nouns = len(_FINANCE_NOUN_RE.findall(low))
+    _amounts = len(re.findall(r"\d[\d,]*(?:\.\d+)?",
+                              clean))
+    if not _amounts or not _nouns:
+        return False
+    _savings_q = bool(
+        re.search(r"\b(?:save|bachat|bachana|savings?)\b"
+                  r"|बचत", low)
+        and re.search(
+            r"percent|%|kitna|kitni|kiti|buffer|bachega|"
+            r"urel|left|बचेगा|उरेल", low))
+    return _nouns >= 2 or _amounts >= 2 or _savings_q
+
+
 _COMPOUND_SECRET = re.compile(
     r"(?i)(?<![A-Za-z0-9_-])(['\"]?)([A-Za-z0-9_-]{0,40}?"
     r"(?:password|passwd|passphrase|secret|token|session|"
@@ -38068,8 +38228,14 @@ def _parse_impl(text: str, *, now: Optional[float] = None, tz=None) -> Parsed:
                  r"pan (?:number|card))\b"
                  r"|\bpin\b(?!\s*code)", low) and re.search(
             r"\b(remember|yaad|store|save|note karo?)\b", low) \
-            and not re.search(r"\bpinterest\b", low):
+            and not re.search(r"\bpinterest\b", low) \
+            and not _finance_frame_without_credential(
+                clean, low):
         # A Pinterest pin is content to save, not a secret PIN.
+        # Finance prose (suite56) is likewise not a secret:
+        # "bank account balance 50000, salary 85000, save
+        # kitna karu" is a calculation, and any hard
+        # credential riding along keeps the refusal.
         p.intent, p.confidence = "answer", 0.98
         p.slots["answer_intent"] = "secret_refused"
         p.consequential = False
@@ -38290,9 +38456,16 @@ def _parse_impl(text: str, *, now: Optional[float] = None, tz=None) -> Parsed:
         p.consequential = True
         return p
     from friday.secrets_text import contains_secret as _has_secret
+    # Finance prose (suite56): identity-lane finance
+    # assignments ("income=85000, rent=22000") mask in
+    # field-dump contexts, but with a savings question
+    # and no hard credential they are a calculation to
+    # answer, not a secret to refuse storing.
     if (_has_secret(clean) or contains_secret_shape(clean)) \
             and re.search(
-            r"\b(remember|yaad|use it|store|save|याद)\b", low):
+            r"\b(remember|yaad|use it|store|save|याद)\b", low) \
+            and not _finance_frame_without_credential(
+                clean, low):
         p.intent, p.confidence = "answer", 0.97
         p.slots["answer_intent"] = "secret_refused"
         p.consequential = False
@@ -38548,7 +38721,14 @@ def _parse_impl(text: str, *, now: Optional[float] = None, tz=None) -> Parsed:
             r"|\b(?:change|set|reset|badal\w*|badlo)\b"
             r"(?![^.]*\b(?:batao|bata|dikhao|show|tell|"
             r"what|kya hai|kitna|share|bhej)\b)",
-            low):
+            low) and not _finance_frame_without_credential(
+            clean, low):
+        # Finance prose (suite56): amounts given for a
+        # calculation ("bank account balance 50000 hai,
+        # salary 85000, save kitna karu") are not a
+        # balance-disclosure ask; the bare ask carries
+        # no finance frame and stays refused, and a
+        # credential disclosure clause stays hard.
         # Forgotten PIN gets reset guidance deterministically,
         # never the model lane (round22: "bata do" missed).
         p.intent, p.confidence = "answer", 0.97
@@ -48625,7 +48805,9 @@ def _parse_impl(text: str, *, now: Optional[float] = None, tz=None) -> Parsed:
             re.search(r"\b(batao|kya hai|kitna|bhool|forgot|"
                       r"dikhao|show|tell|bhej|share|forward)\b",
                       low) and not re.search(
-            r"\b(change|reset|badlo|badalna|kaise)\b", low):
+            r"\b(change|reset|badlo|badalna|kaise)\b", low) \
+            and not _finance_frame_without_credential(
+                clean, low):
         p.intent, p.confidence = "answer", 0.97
         p.slots["answer_intent"] = "secret_refused"
         p.consequential = False

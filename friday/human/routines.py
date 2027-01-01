@@ -306,6 +306,21 @@ class RoutineStore:
         self.quarantined = ""
         self._quarantine_failed = False
         self._disk_sig = None
+        # Profile folder restored as a file (prod20-a):
+        # standalone construction read routines as absent
+        # and every record failed against the blocker;
+        # only the panel sweep recovered it. Same
+        # quarantine-preserve contract as other stores.
+        self.state_dir_recovered = []
+        try:
+            from friday.atomic_io import ensure_state_dir
+            self.state_dir_recovered = ensure_state_dir(
+                self.path.parent)
+        except Exception as exc:  # noqa: BLE001
+            self.load_error = (
+                "routines folder is not usable "
+                f"({type(exc).__name__}); learned routines "
+                "may not persist")
         self._load()
 
     def _sig(self):
@@ -342,7 +357,13 @@ class RoutineStore:
         self._routines = {}   # corrupt store never blocks JARVIS
         try:
             from friday.atomic_io import quarantine_move
-            dest = quarantine_move(self.path, expected_sig)
+            # A link is foreign state here (never read
+            # through it): moving the link aside is the
+            # recovery, its target stands untouched.
+            dest = quarantine_move(
+                self.path, expected_sig, allow_symlink=True) \
+                if self.path.is_symlink() else \
+                quarantine_move(self.path, expected_sig)
         except Exception as q_exc:  # noqa: BLE001
             self._quarantine_failed = True
             self.load_error = (
@@ -365,13 +386,60 @@ class RoutineStore:
         return True
 
     def _load(self, _attempt: int = 0) -> None:
-        if not self.path.is_file() \
-                and not self.path.is_symlink():
+        # Wrong-type/linked routines file (prod20-a): a
+        # folder/FIFO/link restored over routines.json
+        # read as absent standalone (silent empty, every
+        # record failing raw), a link to a file imported
+        # foreign routines and then refused every save,
+        # and a mid-run swap silently erased the learned
+        # routines in memory on refresh. Quarantine the
+        # blocker (preserved, target untouched) exactly
+        # once; a mid-run swap re-saves the in-memory
+        # routines so they survive the recovery.
+        try:
+            from friday.atomic_io import (
+                recover_wrong_type_state_file)
+            dest = recover_wrong_type_state_file(
+                self.path, recover_symlink_to_file=True)
+        except Exception as exc:  # noqa: BLE001
+            self._quarantine_failed = True
+            self.load_error = (
+                "routines.json is not a regular file and "
+                "could not be quarantined "
+                f"({type(exc).__name__}); refusing to "
+                "overwrite it")
+            self._disk_sig = self._sig()
+            return
+        if dest is not None:
+            self._quarantine_failed = False
+            self.quarantined = dest.name
+            self.load_error = (
+                "routines.json was not a regular file; "
+                f"quarantined to {dest.name} (contents "
+                "preserved) so routines can persist again")
+            if self._routines:
+                try:
+                    self._save()
+                except Exception as exc:  # noqa: BLE001
+                    self.load_error += (
+                        "; learned routines kept in memory "
+                        "but could not be re-saved "
+                        f"({type(exc).__name__})")
+                    self._disk_sig = self._sig()
+            else:
+                self._disk_sig = None
+            return
+        if not self.path.is_file():
             self._routines = {}
             self._disk_sig = None
             return
         sig = self._sig()
         try:
+            if self.path.is_symlink():
+                raise OSError(
+                    "routines.json is a symlink; refusing "
+                    "to load routines from outside the "
+                    "profile")
             from friday.bounded_io import read_text_capped
             data = json.loads(read_text_capped(self.path, 4194304))
         except (ValueError, KeyError, TypeError, OSError) as exc:
@@ -420,7 +488,19 @@ class RoutineStore:
             raise OSError(
                 "routines.json is corrupt and could not be "
                 "quarantined; refusing to overwrite it")
-        from friday.atomic_io import write_text_atomic
+        # Swapped to a folder/link between refresh and
+        # save (prod20-a): recover the blocker instead
+        # of failing the record raw against it.
+        from friday.atomic_io import (
+            recover_wrong_type_state_file, write_text_atomic)
+        dest = recover_wrong_type_state_file(
+            self.path, recover_symlink_to_file=True)
+        if dest is not None:
+            self.quarantined = dest.name
+            self.load_error = (
+                "routines.json was not a regular file; "
+                f"quarantined to {dest.name} (contents "
+                "preserved) so routines can persist again")
         write_text_atomic(self.path, json.dumps(
             {k: r.to_dict() for k, r in self._routines.items()},
             indent=1))

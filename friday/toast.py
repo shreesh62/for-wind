@@ -247,14 +247,20 @@ class ToastLane:
         self._deferred_overflow_saturated = False
         # Durable held queue (restart persistence). Only a
         # real path counts; anything else is in-memory only
-        # and says so via persistence_error staying empty
-        # with queue_path None (callers that need durability
-        # pass the profile path, panel wiring does).
+        # and the defer detail says so (callers that need
+        # durability pass the profile path, panel wiring
+        # does).
         from pathlib import Path as _Path
         self.queue_path = queue_path \
             if isinstance(queue_path, (str, _Path)) \
             and str(queue_path) else None
         self.persistence_error = ""
+        # Last queue-lock failure, kept apart from
+        # persistence_error so a later unlocked persist
+        # cannot clear it and claim durability the cycle
+        # never had (suite56-a: lock sidecar as a folder
+        # was silently cleared by the queue write).
+        self._queue_lock_error = ""
         self._queue_quarantine_failed = False
         # Cross-process queue state (prod8-a): owner + degraded
         # second instance each build a ToastLane on the same
@@ -319,20 +325,29 @@ class ToastLane:
             except TimeoutError:
                 raise  # genuine contention: caller decides
             except Exception as exc:  # noqa: BLE001
-                # Lock setup itself is impossible (queue
-                # parent is a file, read-only dir): no peer
-                # can be holding this queue either, so the
-                # in-memory cycle proceeds and persist
-                # reports durability honestly instead of
-                # the lane wedging forever.
-                self.persistence_error = (
+                # Lock setup itself is impossible (lock
+                # sidecar is a folder, queue parent became
+                # a file, read-only dir). A peer is in the
+                # same position, so writing the queue
+                # unlocked would race its cycle and break
+                # exactly-once; the in-memory cycle
+                # proceeds instead, _persist_queue_locked
+                # refuses the unlocked write, and the
+                # detail says in memory only instead of
+                # the lane wedging or claiming durability.
+                self._queue_lock_error = (
                     "deferred toast queue lock unavailable "
                     f"({type(exc).__name__}); held toasts "
-                    "are in memory only, a restart would "
-                    "lose them (panel inbox keeps the "
-                    "notices)")
+                    "are in memory only and not durably "
+                    "locked against another JARVIS "
+                    "instance, a restart would lose the "
+                    "latest held-toast update (panel "
+                    "inbox keeps the notices)")
+                self.persistence_error = \
+                    self._queue_lock_error
                 yield
                 return
+            self._queue_lock_error = ""
             try:
                 yield
             finally:
@@ -463,15 +478,36 @@ class ToastLane:
         (prod11-a). The caller reloads instead."""
         from pathlib import Path
         path = Path(self.queue_path)
+        # Wrong-type queue (prod20-a): the disk held no
+        # readable entries, so the in-memory held queue
+        # is the only copy -- clearing it on a mid-run
+        # swap lost held toasts the notice claimed were
+        # kept. A broken/folder-pointing link is moved
+        # aside (target untouched) instead of wedging
+        # quarantine-failed forever standalone; a link
+        # to a regular file keeps the prod11 refusal
+        # (moving it would strand/diverge its target).
+        wrong_type = path.is_symlink() or (
+            path.exists() and not path.is_file())
+        _link_to_nonfile = path.is_symlink() \
+            and not path.is_file()
         try:
             from friday.atomic_io import quarantine_move
-            dest = quarantine_move(path, expected_sig)
+            dest = quarantine_move(
+                path, expected_sig, allow_symlink=True) \
+                if _link_to_nonfile else quarantine_move(
+                    path, expected_sig)
         except Exception as q_exc:  # noqa: BLE001
-            self._deferred = []
-            self._deferred_overflow = 0
-            self._deferred_overflow_keys = set()
-            self._deferred_overflow_saturated = False
-            self._queue_dirty = False
+            if not wrong_type:
+                self._deferred = []
+                self._deferred_overflow = 0
+                self._deferred_overflow_keys = set()
+                self._deferred_overflow_saturated = False
+                self._queue_dirty = False
+            else:
+                self._queue_dirty = bool(
+                    self._deferred
+                    or self._deferred_overflow)
             self._queue_quarantine_failed = True
             self.persistence_error = (
                 "deferred toast queue was corrupt "
@@ -483,16 +519,28 @@ class ToastLane:
             return "failed"
         if dest is None:
             return "changed"
+        notice = (
+            "deferred toast queue was corrupt "
+            f"({type(exc).__name__}); quarantined to "
+            f"{dest.name}, held toasts kept in panel "
+            "inbox")
+        if wrong_type and (self._deferred
+                           or self._deferred_overflow):
+            self._queue_dirty = True
+            self._persist_queue_locked()
+            if not self._queue_dirty:
+                self.persistence_error = notice
+            else:
+                self.persistence_error += (
+                    f"; corrupt queue quarantined to "
+                    f"{dest.name}")
+            return "moved"
         self._deferred = []
         self._deferred_overflow = 0
         self._deferred_overflow_keys = set()
         self._deferred_overflow_saturated = False
         self._queue_dirty = False
-        self.persistence_error = (
-            "deferred toast queue was corrupt "
-            f"({type(exc).__name__}); quarantined to "
-            f"{dest.name}, held toasts kept in panel "
-            "inbox")
+        self.persistence_error = notice
         self._queue_signature = self._queue_sig()
         return "moved"
 
@@ -615,6 +663,17 @@ class ToastLane:
         if self._queue_quarantine_failed:
             self._queue_dirty = True
             return
+        if self._queue_lock_error:
+            # Never write the queue without the
+            # interprocess lock: an unlocked claim/defer
+            # races a peer cycle and can resurrect or
+            # erase held toasts. The update stays in
+            # memory only, honestly reported, and the
+            # next locked cycle persists the union.
+            self._queue_dirty = True
+            self.persistence_error = \
+                self._queue_lock_error
+            return
         try:
             import json as _json
             from friday.atomic_io import write_text_atomic
@@ -682,11 +741,12 @@ class ToastLane:
 
     def _note_queue_lock_failure(self, exc) -> None:
         self._queue_dirty = True
-        self.persistence_error = (
+        self._queue_lock_error = (
             "deferred toast queue is held by another "
             f"JARVIS instance ({type(exc).__name__}); held "
             "toasts are in memory only for now (panel "
             "inbox keeps the notices)")
+        self.persistence_error = self._queue_lock_error
 
 
     def _finish(self, result: ToastResult) -> ToastResult:
@@ -831,9 +891,16 @@ class ToastLane:
                     note = "queued"
                 if queue_lock is not None:
                     self._persist_queue_locked()
-                persist_note = (
-                    f"; {self.persistence_error}"
-                    if self.persistence_error else "")
+                if self.persistence_error:
+                    persist_note = \
+                        f"; {self.persistence_error}"
+                elif self.queue_path is None:
+                    persist_note = (
+                        "; held in memory only (no "
+                        "durable toast queue configured), "
+                        "a restart would lose them")
+                else:
+                    persist_note = ""
             finally:
                 if queue_lock is not None:
                     queue_lock.__exit__(None, None, None)
@@ -1032,7 +1099,10 @@ class ToastLane:
                     "held toasts are being updated by "
                     "another JARVIS instance; still held "
                     "for resume, notices kept in panel "
-                    "inbox"))]
+                    "inbox"
+                    + (f"; {self.persistence_error}"
+                       if self.persistence_error
+                       else "")))]
         if not entries and not overflow:
             return []
         results = []

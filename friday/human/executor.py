@@ -2119,6 +2119,9 @@ _NEG_BRIDGE = {"to", "be", "been", "yet", "still", "fully",
                # dispute/port/waive/invite" false-oked.
                "reissue", "resume", "dispute", "port",
                "waive", "invite",
+               # prod20-b: "unable to backup/restart"
+               # false-oked.
+               "backup", "restart",
                "decline", "hold", "lock",
                # suite49: keep/close/discard are the same
                # dialog-answer verb class as delete/remove.
@@ -2508,6 +2511,10 @@ def _expect_scan(haystack: str, expect: str):
                                 "disputed", "ported",
                                 "waived", "stopped",
                                 "invited",
+                                # prod20-b: database/service
+                                # not-backed-up/restarted
+                                # false-oked.
+                                "backed", "restarted",
                                 "dropped") \
                             and "not" not in _exp_tokens:
                         # Negated completion after the noun
@@ -2665,6 +2672,10 @@ def _expect_scan(haystack: str, expect: str):
                         # "डेटाबेस हटवला नाही").
                         "पुन्हा", "जारी", "पोर्ट",
                         "हटवला", "हटवली", "हटवले",
+                        # prod20-b: database-backup
+                        # participle ("डेटाबेस बॅकअप
+                        # झाला नाही").
+                        "बॅकअप",
                         "band", "revoke", "surrender",
                         "transfer",
                         "exit",
@@ -3020,6 +3031,11 @@ class KillSwitch:
     def __init__(self, state_path=None) -> None:
         self._event = threading.Event()
         self.last_persist_error = ""
+        # Wrong-type marker recovery notice (prod20-a):
+        # an explicit trip/reset quarantined a folder/
+        # link blocker instead of demanding manual
+        # removal; the panel surfaces it as degraded.
+        self.last_recovery = ""
         self._state_path = None
         if state_path is not None:
             from pathlib import Path
@@ -3034,10 +3050,60 @@ class KillSwitch:
 
     def _marker_present(self) -> bool:
         try:
-            return self._state_path.is_symlink() or \
-                self._state_path.exists()
+            self._state_path.lstat()
+            return True
+        except FileNotFoundError:
+            # Absent marker under a folder is clear; a
+            # marker path blocked by a non-folder ancestor
+            # (profile folder restored as a file) is
+            # inaccessible, not clear -- exists() read it
+            # as un-killed at boot (prod20-a).
+            ancestor = self._state_path.parent
+            while True:
+                try:
+                    ancestor.lstat()
+                except FileNotFoundError:
+                    if ancestor.parent == ancestor:
+                        return True
+                    ancestor = ancestor.parent
+                    continue
+                except OSError:
+                    return True
+                return not ancestor.is_dir()
         except OSError:
             return True  # unreadable is not clear
+
+    def _recover_marker(self) -> None:
+        """Make the marker path writable/removable on an
+        explicit trip/reset (prod20-a): quarantine a
+        wrong-type parent/marker (folder, FIFO, broken
+        or folder-pointing link; contents preserved,
+        link target untouched) exactly once, instead of
+        staying tripped until manual removal. A link to
+        a regular file keeps the refusal: it may be a
+        relocated marker, and reset must not delete
+        through it. Boot never recovers -- a wrong-type
+        marker still fails closed until the explicit
+        trip/reset that authorises clearing it."""
+        from friday.atomic_io import (
+            ensure_state_dir, recover_wrong_type_state_file)
+        notes = []
+        for blocker, dest in ensure_state_dir(
+                self._state_path.parent):
+            notes.append(
+                f"{blocker.name} was not a folder; "
+                + (f"quarantined to {dest.name}"
+                   if dest is not None else
+                   "unlinked (hardlink keeps the data)"))
+        dest = recover_wrong_type_state_file(
+            self._state_path)
+        if dest is not None:
+            notes.append(
+                "kill marker was not a regular file; "
+                f"quarantined to {dest.name} (contents "
+                "preserved)")
+        if notes:
+            self.last_recovery = "; ".join(notes)
 
     def trip(self) -> bool:
         """Trip now; True only when also durable. The in-memory
@@ -3047,10 +3113,9 @@ class KillSwitch:
         if self._state_path is None:
             return True
         try:
+            self._recover_marker()
             if self._state_path.is_symlink():
                 raise OSError("kill state path is a symlink")
-            self._state_path.parent.mkdir(
-                parents=True, exist_ok=True)
             from friday.atomic_io import write_text_atomic
             write_text_atomic(self._state_path, "tripped\n")
         except Exception as exc:  # noqa: BLE001
@@ -3069,6 +3134,7 @@ class KillSwitch:
         kill the user was told was cleared (or vice versa)."""
         if self._state_path is not None:
             try:
+                self._recover_marker()
                 if self._state_path.is_symlink():
                     raise OSError("kill state path is a symlink")
                 self._state_path.unlink(missing_ok=True)
@@ -5555,8 +5621,18 @@ class HumanOperator:
                             r"mention|tagged|tag|dm|"
                             r"message|whatsapp|"
                             r"telegram\s+to|signal\s+to|"
-                            r"telegram|signal)"
-                            r"(?:\s*:\s*|\s+)"
+                            r"telegram|signal|"
+                            # prod20-b: replying-to and
+                            # bare send/text/email/call
+                            # recipient headers typed into
+                            # beside an exact text header.
+                            r"replying\s+to|send|text|"
+                            r"email|call)"
+                            # prod20-b: same-line separator
+                            # only; \s+ glued a "Send"
+                            # button line onto the next
+                            # element label as a recipient.
+                            r"(?:[ \t]*:[ \t]*|[ \t]+)"
                             r"@?((?:[A-Z][\w.'-]*|"
                             r"[\u0900-\u097f]+)"
                             r"(?:[ \t]+(?:[A-Z][\w.'-]*|"
@@ -5586,7 +5662,11 @@ class HumanOperator:
                                 "tag", "dm", "message",
                                 "whatsapp", "telegram to",
                                 "signal to", "telegram",
-                                "signal"):
+                                "signal",
+                                # prod20-b alias headers
+                                # normalise to the To pair.
+                                "replying to", "send",
+                                "text", "email", "call"):
                             _norm = "to"
                         _pair = (_norm, " ".join(
                             _val.split()).rstrip("."))
@@ -5615,10 +5695,48 @@ class HumanOperator:
                             r"[ \t]+(?:ko\s+bhejo|"
                             r"ko\s+bhej\s+do|la\s+pathav|"
                             r"la\s+pathva|ला\s+पाठवा|"
-                            r"को\s+भेजो|tagged)"
+                            r"को\s+भेजो|tagged|"
+                            # prod20-b: send-na/bhejna/
+                            # pathavna, for-phrase
+                            # (ke-liye/sathi/साठी) and bare
+                            # dative (la/ko) postposed
+                            # recipient shapes; longer
+                            # forms precede bare la/ko.
+                            r"la\s+pathva\s+na|"
+                            r"ko\s+bhej\s+na|ko\s+bhejna|"
+                            r"la\s+pathavna|ke\s+liye|"
+                            r"sathi|साठी|la|ko)"
                             r"[ \t]*$", _hay):
                         _pair = ("to", " ".join(
                             _val.split()).rstrip("."))
+                        if _pair not in _seen:
+                            _seen.append(_pair)
+                    # Name-first channel-suffix and
+                    # Devanagari dative shapes (prod20-b):
+                    # "Rahul (WhatsApp)", "Rahul - WhatsApp",
+                    # "Rahul | Telegram", "राहुलला",
+                    # "राहुलला पाठवा" own lines typed into
+                    # beside an exact text header.
+                    for _val in _re.findall(
+                            r"(?im)^[ \t]*"
+                            r"((?:[A-Z][\w.'-]*|"
+                            r"[\u0900-\u097f]+)"
+                            r"(?:[ \t]+(?:[A-Z][\w.'-]*|"
+                            r"[\u0900-\u097f]+)){0,2})"
+                            r"[ \t]*(?:\(|\||-)[ \t]*"
+                            r"(?:whatsapp|telegram|signal|"
+                            r"instagram|messenger)\)?"
+                            r"[ \t]*$", _hay):
+                        _pair = ("to", " ".join(
+                            _val.split()).rstrip("."))
+                        if _pair not in _seen:
+                            _seen.append(_pair)
+                    for _val in _re.findall(
+                            r"(?im)^[ \t]*"
+                            r"([\u0900-\u097f]+?)ला"
+                            r"(?:[ \t]+पाठवा)?[ \t]*$",
+                            _hay):
+                        _pair = ("to", _val.rstrip("."))
                         if _pair not in _seen:
                             _seen.append(_pair)
                     if _seen and _seen != [(

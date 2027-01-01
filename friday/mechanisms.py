@@ -594,10 +594,28 @@ class TaskLedger:
 
     def __init__(self, path: Path) -> None:
         self.path = Path(path)
-        self.path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.Lock()
         self._lock_pid = os.getpid()
         self.last_anchor_error = ""
+        # Wrong-type recovery notice (prod20-a), for the
+        # panel's degraded surface: a folder/FIFO/link
+        # restored over the ledger or its head anchor
+        # used to read as absent/corrupt standalone --
+        # record() failed raw on a folder, hung forever
+        # appending to a FIFO, and only the panel boot
+        # sweep ever moved the blocker aside.
+        self.recovered = ""
+        self.state_dir_recovered = []
+        try:
+            from friday.atomic_io import ensure_state_dir
+            self.state_dir_recovered = ensure_state_dir(
+                self.path.parent)
+            self._recover_wrong_type()
+        except Exception as exc:  # noqa: BLE001
+            self.recovered = (
+                "task ledger folder/file is not usable "
+                f"({type(exc).__name__}); appends may fail "
+                "until storage is repaired")
         # Signature-validated chain-hash cache (prod14-a):
         # record() re-scanned every entry on every append
         # to prove the anchor count, O(n^2) over the
@@ -620,6 +638,51 @@ class TaskLedger:
         if getattr(self, "_lock_pid", None) != os.getpid():
             self._lock = threading.Lock()
             self._lock_pid = os.getpid()
+            self._chain_cache = None
+
+    def _recover_wrong_type(self) -> None:
+        """Quarantine a wrong-type ledger/anchor pair.
+
+        A folder/FIFO/link-to-non-file over the ledger
+        is preserved aside together with its head
+        anchor: leaving the anchor naming the lost
+        chain made every later append refuse as a fork
+        forever, so the pair restarts clean with both
+        copies kept. A wrong-type anchor alone is
+        preserved aside and rewritten by the next
+        append (a corrupt regular anchor still fails
+        closed). A link to a regular ledger keeps the
+        existing linked refusal. Exactly once under
+        the ledger lock via the shared recovery."""
+        from friday.atomic_io import (
+            chain_anchor_path, quarantine_move,
+            recover_wrong_type_state_file)
+        notes = []
+        dest = recover_wrong_type_state_file(self.path)
+        if dest is not None:
+            notes.append(
+                "task ledger was not a regular file; "
+                f"quarantined to {dest.name} (contents "
+                "preserved) and restarted empty")
+            anchor = chain_anchor_path(self.path)
+            if anchor.is_symlink() or anchor.exists():
+                kept = quarantine_move(
+                    anchor, allow_symlink=True)
+                if kept is not None:
+                    notes.append(
+                        "its head anchor was quarantined "
+                        f"to {kept.name} with it")
+        else:
+            adest = recover_wrong_type_state_file(
+                chain_anchor_path(self.path))
+            if adest is not None:
+                notes.append(
+                    "task ledger head anchor was not a "
+                    f"regular file; quarantined to "
+                    f"{adest.name} (contents preserved) "
+                    "and rewritten on the next append")
+        if notes:
+            self.recovered = "; ".join(notes)
             self._chain_cache = None
 
     def _recover_torn_tail(self) -> str:
@@ -672,6 +735,11 @@ class TaskLedger:
     def record(self, task_id: str, status: str,
                detail: str = "") -> dict:
         self._ensure_own_lock()
+        # Mid-run wrong-type swap (prod20-a): recover
+        # before the linked check/append, so a folder
+        # fails no longer raw and a FIFO cannot hang
+        # the append open forever.
+        self._recover_wrong_type()
         if self.path.is_symlink() or (
                 self.path.exists() and self.path.is_file()
                 and self.path.stat().st_nlink > 1):

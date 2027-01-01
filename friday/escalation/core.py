@@ -402,7 +402,15 @@ _EXTRA_PATTERNS = [
      "[redacted-key]"),
     (re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b"),
      "[redacted-email]"),
-    (re.compile(r"(?<!\d)(?:\+?\d{1,3}[\s-]?)?\d{10}(?!\d)"),
+    # A phone stands alone (space/colon/paren before it);
+    # a 10-digit run glued into a filename/identifier token
+    # ("profiles.corrupt-<ts>-<rand>", "backup-<ts>.zip") is
+    # that artifact's name, not a phone.  Labelled glued
+    # forms ("phone-<number>") are caught by canonical
+    # policy below.
+    (re.compile(r"(?<![0-9A-Za-z._\-/\\])"
+                r"(?:\+?\d{1,3}[\s-]?)?\d{10}"
+                r"(?!\d)(?![-.]\d)"),
      "[redacted-phone]"),
     (re.compile(r"(?i)\b\d{6}\b(?=\s*(?:is your|otp|code))"),
      "[redacted-code]"),

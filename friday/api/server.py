@@ -337,15 +337,22 @@ def kernel_enabled() -> bool:
 def _acquire_instance_lock():
     """Take the per-profile instance lock before PanelState
     side effects (surface attach, voice autostart, DB/profile
-    creation). Returns (lock, error): lock held by us, or
-    (None, message) when another instance owns the profile —
-    the caller then builds a degraded panel (no surface/voice
-    side effects, scheduler stays with the owner).
+    creation). Returns (lock, error, notices): lock held by
+    us, or (None, message, notices) when another instance
+    owns the profile — the caller then builds a degraded
+    panel (no surface/voice side effects, scheduler stays
+    with the owner). Notices carry any wrong-type state
+    recovery the early ProfileStore already performed
+    (profiles root restored as a file, prod19-a): that
+    store is throwaway, so without the carry-over the
+    quarantine happened silently and the panel booted
+    with no degraded notice (suite56-a).
     Dry-run uses a throwaway profile: no lock needed.
     """
     if os.getenv("JARVIS_DRY_RUN") == "1" \
             or os.getenv("FRIDAY_DRY_RUN") == "1":
-        return None, ""
+        return None, "", []
+    notices = []
     try:
         from friday.daemon.lock import (
             AlreadyRunning, SingleInstanceLock)
@@ -356,6 +363,20 @@ def _acquire_instance_lock():
             "JARVIS_PROFILE_DIR", "").strip() else (
             os.getenv("JARVIS_PROFILES_ROOT") or None)
         store = ProfileStore(Path(root) if root else None)
+        for _blocker, _dest in (
+                getattr(store, "state_dir_recovered", None)
+                or []):
+            notices.append(
+                f"{_blocker.name} was not a folder; "
+                + (f"quarantined to {_dest.name} "
+                   "(bytes preserved) and recreated "
+                   "as a folder"
+                   if _dest is not None else
+                   "its other hardlink keeps the "
+                   "data, so this name was unlinked "
+                   "and recreated as a folder"))
+        if getattr(store, "state_dir_error", ""):
+            notices.append(store.state_dir_error)
         slug = store.active_profile() or (
             store.list_profiles() or ["default"])[0]
         lock_path = store.profile_dir(slug) / "daemon" \
@@ -363,16 +384,18 @@ def _acquire_instance_lock():
         lock = SingleInstanceLock(lock_path)
         try:
             lock.acquire()
-            return lock, ""
+            return lock, "", notices
         except AlreadyRunning as exc:
-            return None, exc_note(exc)
+            return None, exc_note(exc), notices
     except Exception as exc:
         # Ownership unproven (sharing violation, IO failure,
         # corrupt storage): the caller serves degraded and
         # the daemon lifespan promotion loop retries, rather
         # than attaching a second surface/voice/kernel on
         # the guess that nobody else owns the profile.
-        return None, f"instance lock unavailable: {exc_note(exc)}"
+        return None, \
+            f"instance lock unavailable: {exc_note(exc)}", \
+            notices
 
 
 def _attach(kernel, label, fn):
@@ -538,7 +561,8 @@ def create_app():
     print("[✓] Browser: real-Chrome desktop-control path")
 
     # Instance lock BEFORE PanelState side effects.
-    instance_lock, lock_error = _acquire_instance_lock()
+    instance_lock, lock_error, boot_notices = \
+        _acquire_instance_lock()
     # Any lock failure (already running, Windows sharing
     # violation, lock IO failure) means single-instance
     # ownership is unproven: serve degraded with promotion
@@ -582,6 +606,12 @@ def create_app():
             # start(acquire_lock=True) sees it held, heartbeat
             # and stop() operate on this same lock object.
             panel.daemon.lock = instance_lock
+    # Wrong-type recovery the early lock store performed
+    # before PanelState existed (suite56-a): surface it
+    # as a degraded notice, never a silent quarantine.
+    for _notice in boot_notices:
+        if _notice not in panel.degraded_notices:
+            panel.degraded_notices.append(_notice)
     print(f"[panel] surface: {panel.surface_status}")
     print(f"[panel] keyed providers: "
           f"{panel.router_adapter.keyed_providers()}")

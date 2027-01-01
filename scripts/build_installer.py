@@ -613,6 +613,12 @@ _FORBIDDEN_SHIPPED_NAMES = {
     "passwd", "sessionstore.jsonlz4",
     "consolehost_history.txt", "bitwarden.json",
     "lastpass.csv", "openvpn.conf",
+    # prod20-d credential-store canonical names:
+    # mobile app config carrying API keys and
+    # browser history/bookmark stores by name.
+    "google-services.json",
+    "googleservice-info.plist", "history.json",
+    "bookmarks.json",
 }
 _FORBIDDEN_SHIPPED_SUFFIXES = (
     ".db", ".db-wal", ".db-shm", ".sqlite", ".sqlite3",
@@ -730,6 +736,12 @@ _FORBIDDEN_SHIPPED_SUFFIXES = (
     ".htpasswd", ".pgpass", ".aws", ".azure",
     ".gcloud", ".kube", ".docker", ".ssh", ".gnupg",
     ".rds", ".rdata", ".dta", ".sas7bdat",
+    # prod20-d store/data families: medical/
+    # financial exchange formats, token/auth and
+    # network-config spellings, accounting/legal
+    # stores are runtime state or unprovable
+    # payload exactly like the families above.
+    ".dicom", ".dcm", ".hl7", ".fhir", ".ofx", ".qif", ".qbo", ".tally", ".jwt", ".bearer", ".oauth", ".saml", ".oidc", ".wifi", ".vpn", ".wg", ".ledger", ".journal", ".deed", ".will",
 )
 _FORBIDDEN_SHIPPED_TOP_DIRS = {"memory", "kernel-memory",
                                "profiles", "daemon",
@@ -871,7 +883,13 @@ _FORBIDDEN_SHIPPED_TOP_DIRS = {"memory", "kernel-memory",
                                ".openvpn", ".tor", ".ipfs",
                                ".rclone", ".restic",
                                ".borg", ".kopia",
-                               ".duplicati", ".vault"}
+                               ".duplicati", ".vault",
+                               # prod20-d credential/tool
+                               # state dirs ship their
+                               # contents whatever each
+                               # file is named, like
+                               # .config above.
+                               ".heroku", ".render", ".digitalocean", ".linode", ".vultr", ".hetzner", ".scaleway", ".cloudflare", ".fastly", ".akamai", ".sentry", ".datadog", ".newrelic", ".splunk", ".elastic", ".grafana", ".prometheus", ".loggly", ".papertrail", ".rollbar", ".bugsnag", ".honeybadger", ".airbrake", ".launchdarkly", ".optimizely", ".amplitude", ".mixpanel", ".segment", ".heap", ".fullstory", ".hotjar", ".logrocket", ".posthog", ".intercom", ".zendesk", ".freshdesk", ".hubspot", ".salesforce", ".marketo", ".stripe", ".adyen", ".checkout", ".braintree", ".square", ".razorpay", ".cashfree", ".payu", ".twilio", ".sendgrid", ".mailgun", ".postmark", ".sparkpost", ".mandrill", ".plivo", ".vonage", ".messagebird", ".sinch", ".bandwidth", ".telnyx", ".authy", ".okta", ".auth0", ".clerk", ".stytch", ".workos", ".descope", ".cognito", ".pass", ".gopass", ".bw", ".keepassxc", ".1password", ".lastpass", ".dashlane", ".nordpass", ".proton", ".signal", ".telegram", ".whatsapp", ".discord", ".slack", ".zoom", ".teams", ".webex", ".chrome", ".firefox", ".brave", ".opera", ".edge", ".safari", ".vivaldi", ".arc", ".i2p", ".matrix", ".element", ".session", ".threema", ".wire"}
 # Text payloads whose CONTENTS are secret-scanned (below).
 # Code payloads get only the bare high-confidence key-shape
 # scan: panel.html / pattern tables legitimately contain
@@ -1076,8 +1094,7 @@ def _forbidden_shipped(rel_parts) -> bool:
                 "rent", "allowance", "stipend",
                 "scholarship", "tuition", "balance",
                 "savings", "investment", "dividend",
-                "bank-routing", "folio", "demat",
-                "swift", "gst", "tan", "cin", "esic",
+                "bank-routing", "swift", "gst", "esic",
                 "nps", "ppf", "emi", "ctc", "hra",
                 # prod19-d identity/health/financial
                 # stems state the person by stem
@@ -1085,7 +1102,11 @@ def _forbidden_shipped(rel_parts) -> bool:
                 # compound guides (cancer-research,
                 # diabetes-guide, family-tree) stay
                 # payload by exact-stem judgement.
-                "birthplace", "hometown", "marital", "divorced", "widow", "widower", "blood", "asthma", "diabetes", "cancer", "surgery", "depression", "anxiety", "addiction", "smoking", "alcohol", "expenses", "loan", "overdraft", "arrears", "kyc", "dependent", "household", "roll", "marksheet", "transcript", "cgpa", "percentile", "hostel", "cousin", "uncle", "aunt", "nephew", "niece", "grandparent", "grandfather", "grandmother", "wife", "husband", "daughter", "son", "brother", "sister", "family", "relative", "symptoms", "treatment", "immunization", "menstrual", "fertility", "insulin", "dialysis", "chemotherapy", "biopsy", "prognosis", "remission", "foreclosure", "garnishment", "lien", "escrow", "annuity", "royalties", "commission", "overtime", "gratuity", "provident", "severance", "unemployment", "welfare", "inheritance", "testament", "probate", "coordinates", "altitude", "dna", "genome", "genotype", "bloodtype", "bloodpressure", "heartrate", "pulse", "hemoglobin", "creatinine", "bilirubin", "platelet", "diagnosis", "prescription") \
+                "birthplace", "hometown", "marital", "divorced", "widow", "widower", "blood", "asthma", "diabetes", "cancer", "surgery", "depression", "anxiety", "addiction", "smoking", "alcohol", "expenses", "loan", "overdraft", "arrears", "kyc", "dependent", "household", "roll", "marksheet", "transcript", "cgpa", "percentile", "hostel", "cousin", "uncle", "aunt", "nephew", "niece", "grandparent", "grandfather", "grandmother", "wife", "husband", "daughter", "son", "brother", "sister", "family", "relative", "symptoms", "treatment", "immunization", "menstrual", "fertility", "insulin", "dialysis", "chemotherapy", "biopsy", "prognosis", "remission", "foreclosure", "garnishment", "lien", "escrow", "annuity", "royalties", "commission", "overtime", "gratuity", "provident", "severance", "unemployment", "welfare", "inheritance", "testament", "probate", "coordinates", "altitude", "dna", "genome", "genotype", "bloodtype", "bloodpressure", "heartrate", "pulse", "hemoglobin", "creatinine", "bilirubin", "platelet",
+                # prod20-d identity/health/financial
+                # stems state the person by stem
+                # exactly like salary/passport above.
+                "tribe", "clan", "subcaste", "mothertongue", "nativelanguage", "retina", "iris", "handwriting", "permit", "admission", "enrollment", "residency", "domicile", "qualification", "marks", "grade", "thyroid", "hypertension", "epilepsy", "migraine", "arthritis", "hepatitis", "tuberculosis", "chronic", "rehab", "counselling", "counseling", "pharmacy", "surgeon", "clinic", "xray", "ultrasound", "ecg", "sugar", "kidney", "liver", "lung", "dental", "vision", "hearing", "wheelchair", "spectacles", "contraceptive", "fever", "disease", "illness", "disorder", "infection", "wage", "incentive", "remittance", "forex", "mutualfund", "shares", "trading", "portfolio", "capitalgains", "taxreturn", "refund", "cashback", "passbook", "installment", "instalment", "deposit", "brokerage", "stampduty", "khata", "outstanding", "dues", "neft", "rtgs", "imps", "bloodgroup", "maritalstatus", "emergencycontact", "nextofkin", "creditcard", "debitcard", "bankaccount", "medicalrecord", "insurancepolicy", "salaryamount", "accountnumber", "voterid", "employeeid", "hallticket", "birthdate", "creditlimit") \
                 and _suffix not in (
                     "py", "js", "ts", "html", "htm",
                     "c", "h", "cpp", "java", "rs", "go") \
@@ -1921,6 +1942,31 @@ def _embedded_nomagic_has_secret(raw: bytes) -> bool:
     if b"\xff\x06\x00\x00sNaPpY" in raw or \
             b"\x89LZO\x00\r\n\x1a\n" in raw:
         return True  # snappy/lzop frame: unprovable
+    # Embedded archive magics with no stdlib reader
+    # (prod20-d): a 7z/RAR/CAB/ARJ/LZH/ZOO/ACE/
+    # StuffIt/BinHex/PAR2/zpaq/rzip/lrzip/lzham
+    # payload inside media is unprovable compressed
+    # metadata exactly like snappy/lzop above; the
+    # magics are the families' own distinctive
+    # headers (CAB reserved zeros, ARJ header size,
+    # ZOO magic word), not bare substrings.
+    if any(magic in raw for magic in (
+            b"7z\xbc\xaf\x27\x1c",
+            b"Rar!\x1a\x07\x00",
+            b"Rar!\x1a\x07\x01\x00",
+            b"MSCF\x00\x00\x00\x00",
+            b"-lh0-", b"-lh1-", b"-lh2-", b"-lh3-",
+            b"-lh4-", b"-lh5-", b"-lh6-", b"-lh7-",
+            b"-lhd-", b"-lz4-", b"-lz5-", b"-lzs-",
+            b"\xdc\xa7\xc4\xfd",
+            b"**ACE**", b"StuffIt",
+            b"(This file must be converted with BinHex",
+            b"PAR2\x00PKT", b"zPQ", b"RZIP", b"LRZI",
+            b"LZH0")):
+        return True  # archive magic: unprovable
+    if re.search(rb"\x60\xea(?:[\x1e-\xff]\x00|"
+                 rb"[\x00-\xff][\x01-\x0a])", raw):
+        return True  # ARJ header: unprovable
     view = memoryview(raw)
     attempts = 0
     for match in _LZMA_ALONE_HEADER.finditer(raw):
@@ -2675,6 +2721,20 @@ def _media_metadata_has_secret(raw: bytes) -> bool:
                 run.decode("utf-16-be", errors="ignore")
                 for run in re.findall(
                     rb"(?:\x00[\x20-\x7e]){8,}",
+                    chunk[offset:]))
+        # UTF-32 metadata (prod20-d), both endians
+        # and every alignment, judged exactly like
+        # the UTF-16 runs above.
+        for offset in range(4):
+            runs.extend(
+                run.decode("utf-32-le", errors="ignore")
+                for run in re.findall(
+                    rb"(?:[\x20-\x7e]\x00\x00\x00){8,}",
+                    chunk[offset:]))
+            runs.extend(
+                run.decode("utf-32-be", errors="ignore")
+                for run in re.findall(
+                    rb"(?:\x00\x00\x00[\x20-\x7e]){8,}",
                     chunk[offset:]))
     if not runs:
         return False

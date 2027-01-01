@@ -633,12 +633,12 @@ def test_server_lock_error_is_second_instance_path(
         profile / "daemon" / "daemon.lock")
     owner.acquire()
     try:
-        lock, error = _acquire_instance_lock()
+        lock, error, _notices = _acquire_instance_lock()
         assert lock is None
         assert "already running" in error
     finally:
         owner.release()
-    lock, error = _acquire_instance_lock()
+    lock, error, _notices = _acquire_instance_lock()
     try:
         assert error == ""
         assert lock is not None and lock.held

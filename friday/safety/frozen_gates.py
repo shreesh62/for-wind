@@ -1138,6 +1138,27 @@ _COMMIT_PHRASES = (
     ("karj", "feda"), ("bill", "bhara"),
     ("एसआयपी", "बंद"), ("एसआयपी", "सुरू"),
     ("बिल", "भरो"),
+    # lex21 (prod20-b): Backup-database (residual),
+    # cache purge, token rotate, production deploy,
+    # schema/database drop-truncate-reset-seed, EMI
+    # convert/cancel/pause/skip, voucher apply,
+    # payroll run, offer sign, workspace close and
+    # Indic loan-pay/money-deposit/backup-take commit
+    # labels clicked without approval. Structural
+    # head+object shapes below bind intervening
+    # words; details/status/list neighbours stay.
+    ("backup", "database"), ("database", "backup"),
+    ("purge", "cache"), ("flush", "cache"),
+    ("rotate", "token"), ("deploy", "production"),
+    ("drop", "schema"), ("truncate", "database"),
+    ("reset", "database"), ("seed", "database"),
+    ("convert", "emi"), ("cancel", "emi"),
+    ("pause", "emi"), ("skip", "emi"),
+    ("apply", "voucher"), ("run", "payroll"),
+    ("sign", "offer"), ("close", "workspace"),
+    ("karj", "bharo"), ("paise", "taka"),
+    ("कर्ज", "भरा"), ("backup", "ghya"),
+    ("बॅकअप", "घ्या"),
 )
 _SECRET_FIELD_TOKENS = frozenset({
     "password", "passwd", "otp", "pin", "cvv", "credential",
@@ -1372,6 +1393,15 @@ def classify_v13(action: PlannedAction, scope: Optional[Scope] = None,
                     "cashback", "bonus", "reward",
                     "scratch", "win", "earn", "grab",
                     "unlock", "activate", "premium",
+                    # prod20-b: Save/Get/Pro (residual)
+                    # and Flat/Extra/Free/Collect/Avail/
+                    # Apply/Plus/Max/Gold/Prime with an
+                    # amount are the same claim/purchase
+                    # label; the bare noun stays.
+                    "save", "get", "pro", "flat",
+                    "extra", "free", "collect", "avail",
+                    "apply", "plus", "max", "gold",
+                    "prime",
                     "recharge", "subscribe", "renew") and \
                 any(t.isdigit() for t in _amt_tokens[1:]):
             return done(Decision.ASK, ReasonCode.DANGER_LABEL,
@@ -1533,7 +1563,40 @@ def classify_v13(action: PlannedAction, scope: Optional[Scope] = None,
                 or (tokens[0].split("-")[0] == "push"
                     and token_set & {
                         "main", "master",
-                        "production"})):
+                        "production"})
+                # Lex21 heads with an intervening object
+                # word (prod20-b): "backup now database",
+                # "rotate secret token", "deploy to
+                # production", "close my workspace"
+                # clicked because only the contiguous
+                # phrase was known.
+                or (tokens[0].split("-")[0] == "backup"
+                    and "database" in token_set)
+                or (tokens[0].split("-")[0] == "rotate"
+                    and token_set & {"token", "secret"})
+                or (tokens[0].split("-")[0] == "deploy"
+                    and "production" in token_set)
+                or (tokens[0].split("-")[0] in (
+                        "drop", "truncate", "reset",
+                        "seed", "wipe")
+                    and token_set & {
+                        "database", "schema", "table"})
+                or (tokens[0].split("-")[0] in (
+                        "purge", "flush", "clear")
+                    and "cache" in token_set)
+                or (tokens[0].split("-")[0] in (
+                        "convert", "cancel", "pause",
+                        "skip", "resume")
+                    and "emi" in token_set)
+                or (tokens[0].split("-")[0] == "apply"
+                    and token_set & {"voucher", "coupon"})
+                or (tokens[0].split("-")[0] == "run"
+                    and "payroll" in token_set)
+                or (tokens[0].split("-")[0] == "sign"
+                    and "offer" in token_set)
+                or (tokens[0].split("-")[0] == "close"
+                    and token_set & {
+                        "workspace", "project"})):
             return done(Decision.ASK, ReasonCode.DANGER_LABEL,
                         "1", "commit head with named object")
         head = tokens[0] if tokens else ""

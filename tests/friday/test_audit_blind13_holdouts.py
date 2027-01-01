@@ -238,7 +238,7 @@ _LEGIT_REMAINDER = {
     ('friday/api/server.py', 'Exception', True, True): 1,
     ('friday/api/singular.py', 'Exception', True, False): 2,
     ('friday/api/singular.py', 'Exception', True, True): 1,
-    ('friday/atomic_io.py', 'OSError', False, True): 8,  # prod6 lock + run49-c cached-fd + run50-b2 idle-cache close already-closed
+    ('friday/atomic_io.py', 'OSError', False, True): 10,  # prod6 lock + run49-c cached-fd + run50-b2 idle-cache close + prod20-a wrong-type/lock-leaf recovery refusals, fail-closed
     ('friday/benchmarks/capability/domains.py', 'Exception', True, False): 1,
     ('friday/benchmarks/capability/ratchet.py', 'Exception', True, False): 1,
     ('friday/benchmarks/capability/scoring.py', 'Exception', True, False): 1,
@@ -258,7 +258,7 @@ _LEGIT_REMAINDER = {
     ('friday/brain/providers.py', 'TypeError', False, True): 1,
     ('friday/brain/scheduler.py', 'Exception', True, False): 6,  # prod6 superseded lease release + prod18 discard-stash clear, logged
     ('friday/bounded_subprocess.py', 'subprocess.TimeoutExpired', False, True): 1,
-    ('friday/bounded_subprocess.py', 'OSError', False, True): 1,  # run61-a cwd identity os.stat fallback; unidentified -> content judgement, fail-closed
+    ('friday/bounded_subprocess.py', 'OSError', False, True): 2,  # run61-a cwd identity + prod20-d which symlink scan; unprovable -> refuse, fail-closed
     ('friday/bridge.py', 'Exception', True, False): 15,
     ('friday/browser_unknown.py', 'Exception', True, False): 3,
     ('friday/capabilities/verification_wall.py', 'Exception', True, False): 1,
@@ -446,6 +446,7 @@ _LEGIT_REMAINDER = {
     ('friday/windows/chrome.py', 'Exception', True, True): 1,
     ('friday/windows/operator.py', 'Exception', True, False): 3,
     ('friday/windows/operator.py', 'Exception', True, True): 1,
+    ('friday/windows/shell.py', 'OSError', False, True): 1,  # prod20-d 8.3 ancestor resolved-secret check; unresolvable -> spelled check, gates unchanged
     ('friday/wiring.py', 'Exception', True, False): 12,
     ('friday/wiring.py', 'Exception', True, True): 2,
     ('friday/world/belief.py', 'Exception', True, False): 2,

@@ -1139,6 +1139,9 @@ _UNEXPECTED_PHRASES = (
         "system upgrade tonight", "servers will be down",
         "service will be unavailable",
         "देखभाल आज रात", "सर्व्हर देखभाल",
+        # prod20-b: Devanagari service-unavailable
+        # wall shape typed behind.
+        "सेवा उपलब्ध नाही",
         "site is down", "temporarily unavailable",
         "payment failed", "transaction failed",
         "payment declined", "card declined",
@@ -1641,6 +1644,9 @@ def unexpected_screen(text, *, title="", goal="",
                 # prod19-b: cashback/bonus/reward amount
                 # prompt beside a dismiss.
                 r"cashback|bonus|reward|"
+                # prod20-b: save/get/pro amount prompt
+                # beside a dismiss.
+                r"save|get|pro|"
                 r"offer|confirm payment)\b"
                 r"[^?\n]{0,24}[\u20b9$\u20ac\u00a3]\s*\d", hay)
                 or _re_core.search(
@@ -1707,6 +1713,13 @@ def unexpected_screen(text, *, title="", goal="",
                     r"\bfreeze wallet\b|"
                     r"\binvite member\b|"
                     r"\bfile itr\b|"
+                    # prod20-b: backup-database/delete-
+                    # workspace/cancel-booking/verify-
+                    # KYC prompts beside a dismiss.
+                    r"\bbackup database\b|"
+                    r"\bdelete workspace\b|"
+                    r"\bcancel booking\b|"
+                    r"\bverify kyc\b|"
                     r"\badd money\b", hay)) \
                 and _re_core.search(
                     r"\b(?:dismiss|not now|no thanks)\b",
@@ -1852,9 +1865,23 @@ def unexpected_screen(text, *, title="", goal="",
             "personalized content",
             "track your location", "share health data",
             "स्थान शेअर", "फोटो शेअर", "लोकेशन परवानगी",
+            # prod20-b: notifications/location-access/
+            # calendar/contacts-sync/photos-files/
+            # cookies/tracking and Devanagari
+            # notification/camera permission consent
+            # walls typed behind.
+            "turn on notifications",
+            "enable location access", "share calendar",
+            "sync contacts", "access your photos",
+            "access your files", "use cookies",
+            "track across apps", "allow tracking",
+            "नोटिफिकेशन परवानगी", "कॅमेरा परवानगी",
             "cookies vaparto", "cookies vaprat")) \
             and any(w in hay for w in (
                 "accept", "reject", "decline", "allow",
+                # prod20-b: Enable/Turn-on/Sync are the
+                # consent verb on those walls.
+                "enable", "turn on", "sync",
                 # prod18-b: a Share/Cancel contacts
                 # consent wall carries no accept/allow
                 # control; Share is its consent verb.

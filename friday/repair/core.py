@@ -3856,6 +3856,55 @@ class AuditTrail:
         # trusted; peer appends force a rescan.
         self._chain_cache = None
         self._lock_pid = os.getpid()
+        # Wrong-type recovery notice (prod20-a, same
+        # class as TaskLedger): a folder/FIFO/link over
+        # the trail or its anchor refused every append
+        # forever standalone; only the panel sweep
+        # (repair/ folder) ever moved the blocker.
+        self.recovered = ""
+        try:
+            self._recover_wrong_type()
+        except Exception as exc:  # noqa: BLE001
+            self.recovered = (
+                "audit trail file is not usable "
+                f"({type(exc).__name__}); appends may "
+                "fail until storage is repaired")
+
+    def _recover_wrong_type(self) -> None:
+        """Quarantine a wrong-type trail/anchor pair
+        (contents preserved, link target untouched,
+        exactly once); a corrupt regular anchor and a
+        link to a regular trail still fail closed."""
+        from friday.atomic_io import (
+            chain_anchor_path, quarantine_move,
+            recover_wrong_type_state_file)
+        notes = []
+        dest = recover_wrong_type_state_file(self.path)
+        if dest is not None:
+            notes.append(
+                "audit trail was not a regular file; "
+                f"quarantined to {dest.name} (contents "
+                "preserved) and restarted empty")
+            anchor = chain_anchor_path(self.path)
+            if anchor.is_symlink() or anchor.exists():
+                kept = quarantine_move(
+                    anchor, allow_symlink=True)
+                if kept is not None:
+                    notes.append(
+                        "its head anchor was quarantined "
+                        f"to {kept.name} with it")
+        else:
+            adest = recover_wrong_type_state_file(
+                chain_anchor_path(self.path))
+            if adest is not None:
+                notes.append(
+                    "audit trail head anchor was not a "
+                    f"regular file; quarantined to "
+                    f"{adest.name} (contents preserved) "
+                    "and rewritten on the next append")
+        if notes:
+            self.recovered = "; ".join(notes)
+            self._chain_cache = None
 
     def _ensure_own_lock(self) -> None:
         # Fork-inherited trail (prod15-a): the lock
@@ -3981,6 +4030,7 @@ class AuditTrail:
 
     def record(self, event: str, **fields: Any) -> dict:
         self._ensure_own_lock()
+        self._recover_wrong_type()
         if self.path.exists() and not self.path.is_file():
             raise ValueError(
                 "audit trail path is not a file; refusing "

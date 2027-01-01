@@ -163,8 +163,14 @@ _FOREGROUND_MAX_YIELD_S = 4.0
 # A heartbeat lease (below) renews while the foreground
 # command is actually running; the lease itself is
 # time-bounded, so warmup still finishes under soak.
+# The bound must cover a whole cold-compile burst:
+# prod20-c measured a first novel goal at 26.3s cold
+# under load (2,253 regex compiles), so a 15s lease
+# expired mid-burst and warmup resumed competing for
+# the GIL for the rest of the compile. 45s covers the
+# burst; the heartbeat still stops with the command.
 _foreground_lease_until = 0.0
-_FOREGROUND_LEASE_MAX_S = 20.0
+_FOREGROUND_LEASE_MAX_S = 60.0
 # The warmup shapes themselves run the planner, which notes
 # foreground activity; that self-note must not make warmup
 # yield to itself. Marked per thread executing warmup.
@@ -201,7 +207,7 @@ class foreground_lease:
     calling thread is marked), so warmup cannot yield to
     itself through the planner shapes it runs."""
 
-    def __init__(self, max_s: float = 15.0,
+    def __init__(self, max_s: float = 45.0,
                  interval_s: float = 0.4) -> None:
         self._max_s = max(0.1, min(float(max_s),
                                    _FOREGROUND_LEASE_MAX_S))

@@ -19,8 +19,10 @@ Reproduced first on the base, final end states only:
     honestly degraded about surface/kernel/voice.
 (3) Corrupt storage boot: profiles root as a file (or other
     unwritable state) bricked the launcher with a raw
-    traceback. Now the standard boot refusal: named cause,
-    next step, exit 2.
+    traceback. Then the standard boot refusal (named cause,
+    next step, exit 2); prod19-a superseded it with
+    quarantine-preserved degraded boot, and the boot test
+    below asserts that end state (suite56-a).
 
 Plus neighbours: corrupt queued record does not block later
 commands, pre-start/old queued commands never replay (an old
@@ -361,14 +363,49 @@ def test_second_instance_promotes_and_concurrent_cli(tmp_path):
 
 
 def test_boot_profiles_root_is_file_friendly_refusal(tmp_path):
+    # prod19-a supersedes the prod5 rc2 refusal: a
+    # profiles root standing as a file is quarantined
+    # with its bytes preserved and the panel boots
+    # degraded with the notice visible, instead of
+    # refusing (or hanging a boot that now succeeds).
+    # Bounded health wait, process always cleaned up.
     (tmp_path / "profiles").write_text("not a folder",
                                        encoding="utf-8")
-    result = subprocess.run(
-        [sys.executable, "-m", "friday.api.server"],
-        cwd=str(ROOT),
-        env=_child_env(tmp_path, _free_port()),
-        capture_output=True, text=True, timeout=120,
-        encoding="utf-8", errors="replace")
-    assert result.returncode == 2, result.stdout + result.stderr
-    assert "storage is unusable" in result.stdout
-    assert "Traceback" not in result.stdout + result.stderr
+    proc, port = _boot(tmp_path)
+    output = ""
+    try:
+        health = _wait_health(proc, port, timeout=60)
+        assert health["status"] in ("ok", "degraded")
+        assert proc.poll() is None
+        assert (tmp_path / "profiles").is_dir()
+        kept = sorted(tmp_path.glob("profiles.corrupt-*"))
+        assert len(kept) == 1
+        assert kept[0].read_text(
+            encoding="utf-8") == "not a folder"
+        # Degraded notice visible on the live panel, not
+        # a silent quarantine.
+        with urllib.request.urlopen(
+                f"http://127.0.0.1:{port}/api/panel/profile",
+                timeout=10) as resp:
+            profile = json.loads(resp.read())
+        notices = " ".join(profile["degraded_notices"])
+        assert "profiles was not a folder" in notices
+        assert kept[0].name in notices
+        assert "bytes preserved" in notices
+    finally:
+        if proc.poll() is None:
+            if os.name == "nt":
+                from friday.process_kill import (
+                    hard_kill_tree)
+                hard_kill_tree(proc, timeout=30)
+            else:
+                proc.terminate()
+            try:
+                proc.wait(timeout=30)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=30)
+        if proc.stdout is not None:
+            output = proc.stdout.read()
+    assert proc.poll() is not None
+    assert "Traceback" not in output

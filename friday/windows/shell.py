@@ -675,13 +675,33 @@ def validate_launch_target(target: str, *,
             f"refusing {scheme.group(1)}: launch target; only "
             "http/https, known ms-settings pages and allowlisted "
             "app protocols are allowed")
-    if any(re.fullmatch(r"[^.~]{1,6}~\d+(\..*)?", part)
-           for part in re.split(r"[/\\]+", target) if part):
-        # 8.3 short-name spelling aliases a long name the
-        # extension/secret checks cannot see.
+    # 8.3 short-name spelling (prod20-d, run62
+    # residual): a short *final* component aliases the
+    # launched object itself, a long name the
+    # extension/secret checks cannot see, and stays
+    # refused.  A short component that merely spells
+    # an ancestor/root of the target (RUNNER~1 under
+    # Windows TEMP, PROGRA~1, a long profile name's
+    # short form) is how the caller's own root is
+    # named -- refusing it made a just-created file
+    # unopenable by its created spelling, exactly as
+    # in FileTool (run62).  Ancestor shorts are
+    # allowed only after the secret-name check below
+    # and the existing extension/approval/symlink
+    # gates judge the spelled/resolved tail.
+    _components = [
+        part for part in re.split(r"[/\\]+", target)
+        if part and part != "."
+        and not re.fullmatch(r"[A-Za-z]:", part)]
+    _short_positions = [
+        index for index, part in enumerate(_components)
+        if re.fullmatch(r"[^.~]{1,6}~\d+(\..*)?", part)]
+    if _short_positions and _short_positions[-1] == \
+            len(_components) - 1:
         raise SurfaceUnavailable(
             "refusing 8.3 short-name launch target: "
             f"{_shown_target(target)!r}")
+    _short_ancestor = bool(_short_positions)
     if drive and ":" in target[2:]:
         raise SurfaceUnavailable(
             f"refusing NTFS alternate-data-stream target: {_shown_target(target)!r}")
@@ -696,6 +716,64 @@ def validate_launch_target(target: str, *,
     # A document-named symlink whose target is an executable
     # launches the executable, whatever the link is called.
     _candidate = Path(target.replace("\\", "/"))
+    if _short_ancestor:
+        # Secret names under a short ancestor stay
+        # refused (prod20-d): the allowance above is
+        # conditional on this check judging every
+        # non-short spelled component, plus the
+        # resolved spelling where the target exists
+        # (on Windows resolve() expands the short
+        # ancestor to its long name, so a credentials
+        # directory hidden behind the alias is judged
+        # by its real name).  Segment-exact judgement:
+        # secretary/tokenizer guides stay launchable.
+        _secret_segments = {
+            "credential", "credentials", "secret",
+            "secrets", "password", "passwords",
+            "passwd", "token", "tokens", "auth",
+            "private", "keychain", "keyring", "wallet",
+            "vault", "ssh", "aws", "gnupg", "kube",
+            "docker", "azure", "gcloud", "env",
+            "apikey", "api", "key", "id", "rsa",
+            "ed25519", "ecdsa", "dsa", "pgpass",
+            "netrc", "htpasswd", "shadow", "session",
+            "cookie", "cookies"}
+        _judged = list(_components)
+        try:
+            if _candidate.exists() or \
+                    _candidate.is_symlink():
+                _judged += list(
+                    _candidate.resolve().parts)
+        except OSError:
+            pass
+        for _part in _judged:
+            if re.fullmatch(
+                    r"[^.~]{1,6}~\d+(\..*)?", _part):
+                continue
+            _segments = [
+                seg for seg in re.split(
+                    r"[^a-z0-9]+", _part.lower()) if seg]
+            # id_rsa / api-key spellings segment to
+            # innocuous parts; the joined stem is the
+            # secret name.
+            _joined = "".join(_segments)
+            if _joined in (
+                    "idrsa", "ided25519", "idecdsa",
+                    "iddsa", "apikey", "privatekey",
+                    "secretkey", "accesskey") or (
+                    _segments and _segments[0] in
+                    _secret_segments and (
+                        len(_segments) == 1
+                        or _part.lower().startswith(".")
+                        or _segments[-1] in (
+                            "txt", "md", "json", "toml",
+                            "yaml", "yml", "ini", "cfg",
+                            "conf", "env", "key", "pem",
+                            "dat", "db", "sqlite"))):
+                raise SurfaceUnavailable(
+                    "refusing secret-bearing launch "
+                    f"target under 8.3 ancestor: "
+                    f"{_shown_target(target)!r}")
     if _candidate.is_symlink():
         _resolved_ext = _candidate.resolve().suffix.lower()
         if _resolved_ext in EXECUTABLE_EXTS and not (

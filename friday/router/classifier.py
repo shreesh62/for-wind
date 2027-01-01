@@ -173,6 +173,25 @@ _ACTION_VERBS: Set[str] = {
     "वाढव", "बंद", "कर", "बनव", "पाठव", "शोध", "डिलीट",
 }
 
+# Leading-imperative desktop verbs (prod20-c probe:
+# "mute the microphone" / "restart the laptop" / "print
+# this document" classified JARVIS simple-question while
+# "open chrome" was FRIDAY). Imperative position only: as
+# nouns ("the restart button", "a pair of shoes") or in a
+# how-to ("restart kaise karein", "mute kasa karu") these
+# words are not commands, so they never join _ACTION_VERBS
+# (matched anywhere) and an Indic question word beside
+# them keeps the question route.
+_LEADING_ACTION_VERBS: Set[str] = {
+    "mute", "unmute", "lock", "unlock", "rotate", "flip",
+    "crop", "compress", "extract", "print", "scan", "dim",
+    "brighten", "zoom", "refresh", "reload", "bookmark",
+    "pin", "unpin", "eject", "format", "defragment",
+    "restart", "shutdown", "hibernate", "mirror",
+    "duplicate", "disconnect", "toggle", "enable",
+    "disable", "hide", "wake",
+}
+
 # Indic conjunctions/sequencers: multi-step only beside an
 # action verb (ani/aur also open plain questions, so alone
 # they prove nothing).
@@ -283,6 +302,13 @@ class RequestClassifier:
 
         # Check for action verbs
         has_action = bool(words & _ACTION_VERBS)
+        _lead = re.findall(
+            r"[a-z0-9]+|[\u0900-\u097f]+", text_lower)
+        while _lead and _lead[0] in ("please", "hey"):
+            _lead.pop(0)
+        if _lead and _lead[0] in _LEADING_ACTION_VERBS \
+                and not (words & _INDIC_QUESTION_WORDS):
+            has_action = True
 
         # A question followed by an imperative clause is an
         # action request with a question head, not a pure
