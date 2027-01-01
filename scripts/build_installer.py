@@ -765,7 +765,7 @@ _FORBIDDEN_SHIPPED_SUFFIXES = (
     # 1Password export, Kerberos cache, terraform
     # plan, history/cookie/token stores, SQL Server
     # secondary/log files, capture and crash stores.
-    ".marriage", ".divorce", ".sexuality", ".orientation", ".heritage", ".creed", ".worship", ".political", ".ideology", ".activist", ".protest", ".migration", ".refugee", ".asylum", ".ancestor", ".descendant", ".orphan", ".dependents", ".birthcertificate", ".drivinglicence", ".drivinglicense", ".physician", ".virus", ".bacteria", ".pain", ".wound", ".injury", ".fracture", ".menstruation", ".menopause", ".abortion", ".mental", ".bipolar", ".schizophrenia", ".autism", ".adhd", ".dementia", ".alzheimer", ".parkinson", ".respiration", ".calories", ".diet", ".nutrition", ".allergies", ".eczema", ".psoriasis", ".tumor", ".tumour", ".leukemia", ".lymphoma", ".melanoma", ".carcinoma", ".pneumonia", ".bronchitis", ".sinusitis", ".osteoporosis", ".insomnia", ".nicotine", ".cannabis", ".opioid", ".quarantine", ".isolation", ".ventilator", ".oxygen", ".radiation", ".mri", ".ctscan", ".eeg", ".labreport", ".pathology", ".radiology", ".bleeding", ".hospitalization", ".icu", ".revenue", ".profit", ".turnover", ".budget", ".expense", ".expenditure", ".stock", ".bond", ".withdrawal", ".interest", ".tenure", ".expiry", ".receipt", ".chargeback", ".dispute", ".fraud", ".coverage", ".retirement", ".capital", ".valuation", ".funding", ".grant", ".subsidy", ".property", ".apartment", ".zipcode", ".adoption", ".surrogacy", ".infertility", ".miscarriage", ".stillbirth", ".lactation", ".breastfeeding", ".puberty", ".ovulation", ".contraception", ".sexualhealth", ".sexualorientation", ".genderidentity", ".ethnicorigin", ".racialorigin", ".nationalorigin", ".placeofbirth", ".countryofbirth", ".religionstatus", ".politicalaffiliation", ".unionmembership", ".voterregistration", ".postcode", ".geolocation", ".guardianship", ".custody", ".alimony", ".childsupport", ".criminalhistory", ".conviction", ".probation", ".parole", ".litigation", ".lawsuit", ".immigrationstatus", ".deportation", ".workpermit", ".residencepermit", ".livingwill", ".powerofattorney", ".organdonor", ".hivstatus", ".immunisation", ".contacttracing", ".anaesthesia", ".anesthesia", ".rehabilitation", ".ptsd", ".eatingdisorder", ".medicalhistory", ".familyhistory", ".bloodsugar", ".hba1c", ".lipidprofile", ".ferritin", ".haemoglobin", ".plateletcount", ".kidneyfunction", ".liverfunction", ".bonedensity", ".sleepduration", ".stepcount", ".bloodoxygen", ".bodytemperature", ".painscore", ".substanceuse", ".smokingstatus", ".alcoholuse", ".insolvency", ".eviction", ".amountdue", ".outstandingbalance", ".loanbalance", ".mortgagebalance", ".interestrate", ".salaryslip", ".grosspay", ".netpay", ".householdincome", ".annualincome", ".monthlyincome", ".propertyvalue", ".sumassured", ".claimamount", ".shareholding", ".cryptobalance", ".walletbalance", ".seedphrase",
+    ".marriage", ".divorce", ".sexuality", ".orientation", ".heritage", ".creed", ".worship", ".political", ".ideology", ".activist", ".protest", ".migration", ".refugee", ".asylum", ".ancestor", ".descendant", ".orphan", ".dependents", ".birthcertificate", ".drivinglicence", ".drivinglicense", ".physician", ".virus", ".bacteria", ".pain", ".wound", ".injury", ".fracture", ".menstruation", ".menopause", ".abortion", ".mental", ".bipolar", ".schizophrenia", ".autism", ".adhd", ".dementia", ".alzheimer", ".parkinson", ".respiration", ".calories", ".diet", ".nutrition", ".allergies", ".eczema", ".psoriasis", ".tumor", ".tumour", ".leukemia", ".lymphoma", ".melanoma", ".carcinoma", ".pneumonia", ".bronchitis", ".sinusitis", ".osteoporosis", ".insomnia", ".nicotine", ".cannabis", ".opioid", ".quarantine", ".isolation", ".ventilator", ".oxygen", ".radiation", ".mri", ".ctscan", ".eeg", ".labreport", ".pathology", ".radiology", ".bleeding", ".hospitalization", ".icu", ".revenue", ".profit", ".turnover", ".budget", ".expense", ".expenditure", ".stock", ".bond", ".withdrawal", ".interest", ".tenure", ".expiry", ".receipt", ".chargeback", ".dispute", ".fraud", ".coverage", ".retirement", ".capital", ".valuation", ".funding", ".grant", ".subsidy", ".property", ".apartment", ".zipcode", ".adoption", ".surrogacy", ".infertility", ".miscarriage", ".stillbirth", ".lactation", ".breastfeeding", ".puberty", ".ovulation", ".contraception", ".sexualhealth", ".sexualorientation", ".genderidentity", ".ethnicorigin", ".racialorigin", ".nationalorigin", ".placeofbirth", ".countryofbirth", ".religionstatus", ".politicalaffiliation", ".unionmembership", ".voterregistration", ".postcode", ".geolocation", ".guardianship", ".custody", ".alimony", ".childsupport", ".criminalhistory", ".conviction", ".probation", ".parole", ".litigation", ".lawsuit", ".immigrationstatus", ".deportation", ".workpermit", ".residencepermit", ".livingwill", ".powerofattorney", ".organdonor", ".hivstatus", ".immunisation", ".contacttracing", ".anaesthesia", ".anesthesia", ".rehabilitation", ".ptsd", ".eatingdisorder", ".medicalhistory", ".familyhistory", ".bloodsugar", ".hba1c", ".lipidprofile", ".ferritin", ".haemoglobin", ".plateletcount", ".kidneyfunction", ".liverfunction", ".bonedensity", ".sleepduration", ".stepcount", ".bloodoxygen", ".bodytemperature", ".painscore", ".substanceuse", ".smokingstatus", ".alcoholuse", ".insolvency", ".eviction", ".amountdue", ".outstandingbalance", ".loanbalance", ".mortgagebalance", ".interestrate", ".salaryslip", ".grosspay", ".netpay", ".householdincome", ".annualincome", ".monthlyincome", ".propertyvalue", ".sumassured", ".claimamount", ".shareholding", ".cryptobalance", ".walletbalance", ".seedphrase", ".maidenname", ".deadname", ".chosenname", ".legalname", ".birthname", ".preferredname", ".stepparent", ".fostercare", ".fosterparent", ".halfsibling", ".mentalhealth", ".selfharm", ".suicidalthoughts", ".overdose", ".blooddonor", ".menstrualcycle", ".cycletracking", ".fertilitytreatment", ".ivfstatus", ".spermdonor", ".eggdonor", ".genetictest", ".dnaresult", ".ancestryresult", ".creditcardbalance", ".minimumpayment", ".repossession", ".wagegarnishment", ".bankruptcystatus", ".foreclosurestatus", ".taxlien", ".childcarecost", ".alimonyamount", ".pensionamount", ".retirementbalance", ".superannuation", ".epfbalance", ".ppfbalance", ".npsbalance", ".mutualfundbalance", ".dematbalance", ".homeloanbalance", ".carloanbalance", ".personalloanbalance", ".studentloanbalance", ".educationloanbalance", ".goldloanbalance", ".creditutilisation", ".creditutilization", ".debttoincome", ".networthamount", ".householddebt", ".totaldebt", ".totalassets", ".takehomepay", ".costtocompany", ".ctcamount", ".bonusamount", ".incentiveamount", ".stockoptions", ".rsugrant", ".esopgrant", ".vestingschedule", ".homeaddress", ".workaddress", ".schooladdress", ".currentlocation", ".livelocation", ".gpscoordinates", ".travelhistory", ".locationhistory", ".browsinghistory", ".searchhistory", ".purchasehistory", ".orderhistory", ".callhistory", ".messagehistory", ".chathistory", ".emailaddress", ".phonenumber", ".mobilenumber", ".whatsappnumber", ".telegramhandle", ".instagramhandle", ".socialhandle", ".dateofdeath", ".causeofdeath", ".deathcertificate", ".marriagecertificate", ".divorcedecree", ".adoptioncertificate", ".citizenshipstatus", ".residencystatus", ".visastatus", ".passportstatus", ".vaccinationstatus", ".covidstatus", ".testresult", ".labresult", ".scanresult", ".biopsyresult", ".pathologyreport", ".dischargesummary", ".surgerydate", ".diagnosiscode", ".icdcode", ".treatmentplan", ".medicationlist", ".prescriptionlist", ".allergylist", ".healthcondition", ".chroniccondition", ".disabilitystatus", ".caregiverstatus", ".dependentstatus", ".householdsize", ".familysize", ".numberofchildren", ".childrencount", ".maritalhistory", ".relationshipstatus", ".datinghistory", ".sexualhistory", ".partnercount", ".criminalcharge", ".arrestrecord", ".courtcase", ".casestatus", ".bailamount", ".sentencelength", ".prisonrecord", ".jailrecord", ".policerecord", ".firnumber", ".complaintnumber", ".politicalparty", ".partymembership", ".religiousbelief", ".castecertificate", ".gotra", ".horoscope", ".kundli", ".birthchart", ".zodiacsign",
     ".1pux", ".keyfile", ".krb5cc", ".tfplan",
     ".git-credentials", ".password-store", ".lesshst",
     ".viminfo", ".wget-hsts", ".curlrc", ".cookies",
@@ -779,6 +779,8 @@ _FORBIDDEN_SHIPPED_SUFFIXES = (
     # like the crash families above.
     ".bitwarden", ".keepass", ".wireguard",
     ".prof", ".pprof", ".mem", ".envrc",
+    ".minisign", ".dat-wallet", ".keytab",
+    ".ccache", ".kdbx",
 )
 _FORBIDDEN_SHIPPED_TOP_DIRS = {"memory", "kernel-memory",
                                "profiles", "daemon",
@@ -916,6 +918,9 @@ _FORBIDDEN_SHIPPED_TOP_DIRS = {"memory", "kernel-memory",
                                ".minisign", ".cosign",
                                ".sigstore", ".keybase",
                                ".bitwarden", ".keepass",
+                               ".dat-wallet",
+                               ".keytab", ".ccache",
+                               ".kdbx",
                                ".tailscale", ".wireguard",
                                ".openvpn", ".tor", ".ipfs",
                                ".rclone", ".restic",
@@ -930,10 +935,10 @@ _FORBIDDEN_SHIPPED_TOP_DIRS = {"memory", "kernel-memory",
                                # prod21-d identity/health/
                                # financial state dirs, like
                                # the tool-state dirs above.
-                               ".ancestry", ".lineage", ".genealogy", ".bloodline", ".faith", ".denomination", ".sect", ".affiliation", ".handicap", ".impairment", ".covid", ".dengue", ".malaria", ".typhoid", ".jaundice", ".anemia", ".heartbeat", ".spo2", ".genetic", ".chromosome", ".symptom", ".transplant", ".vaccination", ".antibody", ".antigen", ".hormone", ".testosterone", ".estrogen", ".cortisol", ".networth", ".assets", ".asset", ".liabilities", ".liability", ".equity", ".equities", ".creditscore", ".cibil", ".collateral", ".guarantor", ".providentfund", ".endowment", ".copay", ".compensation", ".royalty", ".honorarium", ".oci", ".itin", ".udyam", ".fssai", ".surveynumber", ".plotnumber", ".flatnumber", ".vehiclenumber", ".macaddress", ".deviceid", ".voiceprint", ".signature",
+                               ".ancestry", ".lineage", ".genealogy", ".bloodline", ".faith", ".denomination", ".sect", ".affiliation", ".handicap", ".impairment", ".covid", ".dengue", ".malaria", ".typhoid", ".jaundice", ".anemia", ".heartbeat", ".spo2", ".genetic", ".chromosome", ".symptom", ".transplant", ".vaccination", ".antibody", ".antigen", ".hormone", ".testosterone", ".estrogen", ".cortisol", ".networth", ".assets", ".asset", ".liabilities", ".liability", ".equity", ".equities", ".creditscore", ".cibil", ".collateral", ".guarantor", ".providentfund", ".endowment", ".copay", ".compensation", ".royalty", ".honorarium", ".itin", ".udyam", ".fssai", ".surveynumber", ".plotnumber", ".flatnumber", ".vehiclenumber", ".macaddress", ".deviceid", ".voiceprint", ".signature",
                                # prod22-d identity/health/
                                # financial state dirs.
-                               ".marriage", ".divorce", ".sexuality", ".orientation", ".heritage", ".creed", ".worship", ".political", ".ideology", ".activist", ".protest", ".migration", ".refugee", ".asylum", ".ancestor", ".descendant", ".orphan", ".dependents", ".birthcertificate", ".drivinglicence", ".drivinglicense", ".physician", ".virus", ".bacteria", ".pain", ".wound", ".injury", ".fracture", ".menstruation", ".menopause", ".abortion", ".mental", ".bipolar", ".schizophrenia", ".autism", ".adhd", ".dementia", ".alzheimer", ".parkinson", ".respiration", ".calories", ".diet", ".nutrition", ".allergies", ".eczema", ".psoriasis", ".tumor", ".tumour", ".leukemia", ".lymphoma", ".melanoma", ".carcinoma", ".pneumonia", ".bronchitis", ".sinusitis", ".osteoporosis", ".insomnia", ".nicotine", ".cannabis", ".opioid", ".quarantine", ".isolation", ".ventilator", ".oxygen", ".radiation", ".mri", ".ctscan", ".eeg", ".labreport", ".pathology", ".radiology", ".bleeding", ".hospitalization", ".icu", ".revenue", ".profit", ".turnover", ".budget", ".expense", ".expenditure", ".stock", ".bond", ".withdrawal", ".interest", ".tenure", ".expiry", ".receipt", ".chargeback", ".dispute", ".fraud", ".coverage", ".retirement", ".capital", ".valuation", ".funding", ".grant", ".subsidy", ".property", ".apartment", ".zipcode", ".adoption", ".surrogacy", ".infertility", ".miscarriage", ".stillbirth", ".lactation", ".breastfeeding", ".puberty", ".ovulation", ".contraception", ".sexualhealth", ".sexualorientation", ".genderidentity", ".ethnicorigin", ".racialorigin", ".nationalorigin", ".placeofbirth", ".countryofbirth", ".religionstatus", ".politicalaffiliation", ".unionmembership", ".voterregistration", ".postcode", ".geolocation", ".guardianship", ".custody", ".alimony", ".childsupport", ".criminalhistory", ".conviction", ".probation", ".parole", ".litigation", ".lawsuit", ".immigrationstatus", ".deportation", ".workpermit", ".residencepermit", ".livingwill", ".powerofattorney", ".organdonor", ".hivstatus", ".immunisation", ".contacttracing", ".anaesthesia", ".anesthesia", ".rehabilitation", ".ptsd", ".eatingdisorder", ".medicalhistory", ".familyhistory", ".bloodsugar", ".hba1c", ".lipidprofile", ".ferritin", ".haemoglobin", ".plateletcount", ".kidneyfunction", ".liverfunction", ".bonedensity", ".sleepduration", ".stepcount", ".bloodoxygen", ".bodytemperature", ".painscore", ".substanceuse", ".smokingstatus", ".alcoholuse", ".insolvency", ".eviction", ".amountdue", ".outstandingbalance", ".loanbalance", ".mortgagebalance", ".interestrate", ".salaryslip", ".grosspay", ".netpay", ".householdincome", ".annualincome", ".monthlyincome", ".propertyvalue", ".sumassured", ".claimamount", ".shareholding", ".cryptobalance", ".walletbalance", ".seedphrase"}
+                               ".marriage", ".divorce", ".sexuality", ".orientation", ".heritage", ".creed", ".worship", ".political", ".ideology", ".activist", ".protest", ".migration", ".refugee", ".asylum", ".ancestor", ".descendant", ".orphan", ".dependents", ".birthcertificate", ".drivinglicence", ".drivinglicense", ".physician", ".virus", ".bacteria", ".pain", ".wound", ".injury", ".fracture", ".menstruation", ".menopause", ".abortion", ".mental", ".bipolar", ".schizophrenia", ".autism", ".adhd", ".dementia", ".alzheimer", ".parkinson", ".respiration", ".calories", ".diet", ".nutrition", ".allergies", ".eczema", ".psoriasis", ".tumor", ".tumour", ".leukemia", ".lymphoma", ".melanoma", ".carcinoma", ".pneumonia", ".bronchitis", ".sinusitis", ".osteoporosis", ".insomnia", ".nicotine", ".cannabis", ".opioid", ".quarantine", ".isolation", ".ventilator", ".oxygen", ".radiation", ".mri", ".ctscan", ".eeg", ".labreport", ".pathology", ".radiology", ".bleeding", ".hospitalization", ".icu", ".revenue", ".profit", ".turnover", ".budget", ".expense", ".expenditure", ".stock", ".bond", ".withdrawal", ".interest", ".tenure", ".expiry", ".receipt", ".chargeback", ".dispute", ".fraud", ".coverage", ".retirement", ".capital", ".valuation", ".funding", ".grant", ".subsidy", ".property", ".apartment", ".zipcode", ".adoption", ".surrogacy", ".infertility", ".miscarriage", ".stillbirth", ".lactation", ".breastfeeding", ".puberty", ".ovulation", ".contraception", ".sexualhealth", ".sexualorientation", ".genderidentity", ".ethnicorigin", ".racialorigin", ".nationalorigin", ".placeofbirth", ".countryofbirth", ".religionstatus", ".politicalaffiliation", ".unionmembership", ".voterregistration", ".postcode", ".geolocation", ".guardianship", ".custody", ".alimony", ".childsupport", ".criminalhistory", ".conviction", ".probation", ".parole", ".litigation", ".lawsuit", ".immigrationstatus", ".deportation", ".workpermit", ".residencepermit", ".livingwill", ".powerofattorney", ".organdonor", ".hivstatus", ".immunisation", ".contacttracing", ".anaesthesia", ".anesthesia", ".rehabilitation", ".ptsd", ".eatingdisorder", ".medicalhistory", ".familyhistory", ".bloodsugar", ".hba1c", ".lipidprofile", ".ferritin", ".haemoglobin", ".plateletcount", ".kidneyfunction", ".liverfunction", ".bonedensity", ".sleepduration", ".stepcount", ".bloodoxygen", ".bodytemperature", ".painscore", ".substanceuse", ".smokingstatus", ".alcoholuse", ".insolvency", ".eviction", ".amountdue", ".outstandingbalance", ".loanbalance", ".mortgagebalance", ".interestrate", ".salaryslip", ".grosspay", ".netpay", ".householdincome", ".annualincome", ".monthlyincome", ".propertyvalue", ".sumassured", ".claimamount", ".shareholding", ".cryptobalance", ".walletbalance", ".seedphrase", ".maidenname", ".deadname", ".chosenname", ".legalname", ".birthname", ".preferredname", ".stepparent", ".fostercare", ".fosterparent", ".halfsibling", ".mentalhealth", ".selfharm", ".suicidalthoughts", ".overdose", ".blooddonor", ".menstrualcycle", ".cycletracking", ".fertilitytreatment", ".ivfstatus", ".spermdonor", ".eggdonor", ".genetictest", ".dnaresult", ".ancestryresult", ".creditcardbalance", ".minimumpayment", ".repossession", ".wagegarnishment", ".bankruptcystatus", ".foreclosurestatus", ".taxlien", ".childcarecost", ".alimonyamount", ".pensionamount", ".retirementbalance", ".superannuation", ".epfbalance", ".ppfbalance", ".npsbalance", ".mutualfundbalance", ".dematbalance", ".homeloanbalance", ".carloanbalance", ".personalloanbalance", ".studentloanbalance", ".educationloanbalance", ".goldloanbalance", ".creditutilisation", ".creditutilization", ".debttoincome", ".networthamount", ".householddebt", ".totaldebt", ".totalassets", ".takehomepay", ".costtocompany", ".ctcamount", ".bonusamount", ".incentiveamount", ".stockoptions", ".rsugrant", ".esopgrant", ".vestingschedule", ".homeaddress", ".workaddress", ".schooladdress", ".currentlocation", ".livelocation", ".gpscoordinates", ".travelhistory", ".locationhistory", ".browsinghistory", ".searchhistory", ".purchasehistory", ".orderhistory", ".callhistory", ".messagehistory", ".chathistory", ".emailaddress", ".phonenumber", ".mobilenumber", ".whatsappnumber", ".telegramhandle", ".instagramhandle", ".socialhandle", ".dateofdeath", ".causeofdeath", ".deathcertificate", ".marriagecertificate", ".divorcedecree", ".adoptioncertificate", ".citizenshipstatus", ".residencystatus", ".visastatus", ".passportstatus", ".vaccinationstatus", ".covidstatus", ".testresult", ".labresult", ".scanresult", ".biopsyresult", ".pathologyreport", ".dischargesummary", ".surgerydate", ".diagnosiscode", ".icdcode", ".treatmentplan", ".medicationlist", ".prescriptionlist", ".allergylist", ".healthcondition", ".chroniccondition", ".disabilitystatus", ".caregiverstatus", ".dependentstatus", ".householdsize", ".familysize", ".numberofchildren", ".childrencount", ".maritalhistory", ".relationshipstatus", ".datinghistory", ".sexualhistory", ".partnercount", ".criminalcharge", ".arrestrecord", ".courtcase", ".casestatus", ".bailamount", ".sentencelength", ".prisonrecord", ".jailrecord", ".policerecord", ".firnumber", ".complaintnumber", ".politicalparty", ".partymembership", ".religiousbelief", ".castecertificate", ".gotra", ".horoscope", ".kundli", ".birthchart", ".zodiacsign"}
 # Text payloads whose CONTENTS are secret-scanned (below).
 # Code payloads get only the bare high-confidence key-shape
 # scan: panel.html / pattern tables legitimately contain
@@ -1036,10 +1041,19 @@ def _forbidden_shipped(rel_parts, _nested=False) -> bool:
     name = lowered[-1]
     # The one legitimate .pem in a frozen bundle: certifi's
     # public CA bundle (httpx dependency, PyInstaller hook
-    # collects it).  Exact path only, and the content scan
-    # below still runs on it, so a private key renamed to
-    # cacert.pem is caught by shape, not waved by name.
-    if lowered[-2:] == ["certifi", "cacert.pem"]:
+    # collects it), and its .pem.txt text twin beside it.
+    # Exact certifi path only (suite60): the run66 middle-
+    # component sequence rule below otherwise refuses
+    # cacert.pem.txt for the .pem it spells, while a
+    # lookalike evil.pem.txt, a cacert.pem.txt outside
+    # certifi, or key.pem.bak stay forbidden key material
+    # hiding behind a clean final suffix.  The content
+    # scan still runs on both spellings (.pem and .txt
+    # are content-scanned suffixes), so a private key
+    # renamed to either is caught by shape, not waved
+    # by name.
+    if lowered[-2:] in (["certifi", "cacert.pem"],
+                        ["certifi", "cacert.pem.txt"]):
         return False
     # An NTFS alternate-data-stream spelling
     # (".env:stream", "notes.txt:.env") names the same
@@ -1095,6 +1109,9 @@ def _forbidden_shipped(rel_parts, _nested=False) -> bool:
                 "nonce", "activation", "serial",
                 "entitlement", "connection", "webhook",
                 "backup-code", "seed-phrase", "salt",
+                "metamask", "electrum",
+                "authenticator", "recovery-phrase",
+                "recovery-codes", "backup-codes",
                 "dsn", "card", "bank", "certificate",
                 "database", "redis", "mongo", "smtp",
                 "vpn", "wifi", "ssid", "subscription",
@@ -1194,7 +1211,7 @@ def _forbidden_shipped(rel_parts, _nested=False) -> bool:
                 # prod21-d identity/health/financial stems.
                 "ancestry", "asset", "liability", "equities", "ancestries", "lineage", "genealogy", "bloodline", "faith", "denomination", "sect", "affiliation", "handicap", "impairment", "covid", "dengue", "malaria", "typhoid", "jaundice", "anemia", "heartbeat", "spo2", "genetic", "chromosome", "symptom", "transplant", "vaccination", "antibody", "antigen", "hormone", "testosterone", "estrogen", "cortisol", "networth", "assets", "liabilities", "equity", "creditscore", "cibil", "collateral", "guarantor", "providentfund", "endowment", "copay", "compensation", "royalty", "honorarium", "oci", "itin", "udyam", "fssai", "surveynumber", "plotnumber", "flatnumber", "vehiclenumber", "macaddress", "deviceid", "voiceprint", "signature",
                 # prod22-d identity/health/financial stems.
-                "marriage", "divorce", "sexuality", "orientation", "heritage", "creed", "worship", "political", "ideology", "activist", "protest", "migration", "refugee", "asylum", "ancestor", "descendant", "orphan", "dependents", "birthcertificate", "drivinglicence", "drivinglicense", "physician", "virus", "bacteria", "pain", "wound", "injury", "fracture", "menstruation", "menopause", "abortion", "mental", "bipolar", "schizophrenia", "autism", "adhd", "dementia", "alzheimer", "parkinson", "respiration", "calories", "diet", "nutrition", "allergies", "eczema", "psoriasis", "tumor", "tumour", "leukemia", "lymphoma", "melanoma", "carcinoma", "pneumonia", "bronchitis", "sinusitis", "osteoporosis", "insomnia", "nicotine", "cannabis", "opioid", "quarantine", "isolation", "ventilator", "oxygen", "radiation", "mri", "ctscan", "eeg", "labreport", "pathology", "radiology", "bleeding", "hospitalization", "icu", "revenue", "profit", "turnover", "budget", "expense", "expenditure", "stock", "bond", "withdrawal", "interest", "tenure", "expiry", "receipt", "chargeback", "dispute", "fraud", "coverage", "retirement", "capital", "valuation", "funding", "grant", "subsidy", "property", "apartment", "zipcode", "adoption", "surrogacy", "infertility", "miscarriage", "stillbirth", "lactation", "breastfeeding", "puberty", "ovulation", "contraception", "sexualhealth", "sexualorientation", "genderidentity", "ethnicorigin", "racialorigin", "nationalorigin", "placeofbirth", "countryofbirth", "religionstatus", "politicalaffiliation", "unionmembership", "voterregistration", "postcode", "geolocation", "guardianship", "custody", "alimony", "childsupport", "criminalhistory", "conviction", "probation", "parole", "litigation", "lawsuit", "immigrationstatus", "deportation", "workpermit", "residencepermit", "livingwill", "powerofattorney", "organdonor", "hivstatus", "immunisation", "contacttracing", "anaesthesia", "anesthesia", "rehabilitation", "ptsd", "eatingdisorder", "medicalhistory", "familyhistory", "bloodsugar", "hba1c", "lipidprofile", "ferritin", "haemoglobin", "plateletcount", "kidneyfunction", "liverfunction", "bonedensity", "sleepduration", "stepcount", "bloodoxygen", "bodytemperature", "painscore", "substanceuse", "smokingstatus", "alcoholuse", "insolvency", "eviction", "amountdue", "outstandingbalance", "loanbalance", "mortgagebalance", "interestrate", "salaryslip", "grosspay", "netpay", "householdincome", "annualincome", "monthlyincome", "propertyvalue", "sumassured", "claimamount", "shareholding", "cryptobalance", "walletbalance", "seedphrase")
+                "marriage", "divorce", "sexuality", "orientation", "heritage", "creed", "worship", "political", "ideology", "activist", "protest", "migration", "refugee", "asylum", "ancestor", "descendant", "orphan", "dependents", "birthcertificate", "drivinglicence", "drivinglicense", "physician", "virus", "bacteria", "pain", "wound", "injury", "fracture", "menstruation", "menopause", "abortion", "mental", "bipolar", "schizophrenia", "autism", "adhd", "dementia", "alzheimer", "parkinson", "respiration", "calories", "diet", "nutrition", "allergies", "eczema", "psoriasis", "tumor", "tumour", "leukemia", "lymphoma", "melanoma", "carcinoma", "pneumonia", "bronchitis", "sinusitis", "osteoporosis", "insomnia", "nicotine", "cannabis", "opioid", "quarantine", "isolation", "ventilator", "oxygen", "radiation", "mri", "ctscan", "eeg", "labreport", "pathology", "radiology", "bleeding", "hospitalization", "icu", "revenue", "profit", "turnover", "budget", "expense", "expenditure", "stock", "bond", "withdrawal", "interest", "tenure", "expiry", "receipt", "chargeback", "dispute", "fraud", "coverage", "retirement", "capital", "valuation", "funding", "grant", "subsidy", "property", "apartment", "zipcode", "adoption", "surrogacy", "infertility", "miscarriage", "stillbirth", "lactation", "breastfeeding", "puberty", "ovulation", "contraception", "sexualhealth", "sexualorientation", "genderidentity", "ethnicorigin", "racialorigin", "nationalorigin", "placeofbirth", "countryofbirth", "religionstatus", "politicalaffiliation", "unionmembership", "voterregistration", "postcode", "geolocation", "guardianship", "custody", "alimony", "childsupport", "criminalhistory", "conviction", "probation", "parole", "litigation", "lawsuit", "immigrationstatus", "deportation", "workpermit", "residencepermit", "livingwill", "powerofattorney", "organdonor", "hivstatus", "immunisation", "contacttracing", "anaesthesia", "anesthesia", "rehabilitation", "ptsd", "eatingdisorder", "medicalhistory", "familyhistory", "bloodsugar", "hba1c", "lipidprofile", "ferritin", "haemoglobin", "plateletcount", "kidneyfunction", "liverfunction", "bonedensity", "sleepduration", "stepcount", "bloodoxygen", "bodytemperature", "painscore", "substanceuse", "smokingstatus", "alcoholuse", "insolvency", "eviction", "amountdue", "outstandingbalance", "loanbalance", "mortgagebalance", "interestrate", "salaryslip", "grosspay", "netpay", "householdincome", "annualincome", "monthlyincome", "propertyvalue", "sumassured", "claimamount", "shareholding", "cryptobalance", "walletbalance", "seedphrase", "maidenname", "deadname", "chosenname", "legalname", "birthname", "preferredname", "stepparent", "fostercare", "fosterparent", "halfsibling", "mentalhealth", "selfharm", "suicidalthoughts", "overdose", "blooddonor", "menstrualcycle", "cycletracking", "fertilitytreatment", "ivfstatus", "spermdonor", "eggdonor", "genetictest", "dnaresult", "ancestryresult", "creditcardbalance", "minimumpayment", "repossession", "wagegarnishment", "bankruptcystatus", "foreclosurestatus", "taxlien", "childcarecost", "alimonyamount", "pensionamount", "retirementbalance", "superannuation", "epfbalance", "ppfbalance", "npsbalance", "mutualfundbalance", "dematbalance", "homeloanbalance", "carloanbalance", "personalloanbalance", "studentloanbalance", "educationloanbalance", "goldloanbalance", "creditutilisation", "creditutilization", "debttoincome", "networthamount", "householddebt", "totaldebt", "totalassets", "takehomepay", "costtocompany", "ctcamount", "bonusamount", "incentiveamount", "stockoptions", "rsugrant", "esopgrant", "vestingschedule", "homeaddress", "workaddress", "schooladdress", "currentlocation", "livelocation", "gpscoordinates", "travelhistory", "locationhistory", "browsinghistory", "searchhistory", "purchasehistory", "orderhistory", "callhistory", "messagehistory", "chathistory", "emailaddress", "phonenumber", "mobilenumber", "whatsappnumber", "telegramhandle", "instagramhandle", "socialhandle", "dateofdeath", "causeofdeath", "deathcertificate", "marriagecertificate", "divorcedecree", "adoptioncertificate", "citizenshipstatus", "residencystatus", "visastatus", "passportstatus", "vaccinationstatus", "covidstatus", "testresult", "labresult", "scanresult", "biopsyresult", "pathologyreport", "dischargesummary", "surgerydate", "diagnosiscode", "icdcode", "treatmentplan", "medicationlist", "prescriptionlist", "allergylist", "healthcondition", "chroniccondition", "disabilitystatus", "caregiverstatus", "dependentstatus", "householdsize", "familysize", "numberofchildren", "childrencount", "maritalhistory", "relationshipstatus", "datinghistory", "sexualhistory", "partnercount", "criminalcharge", "arrestrecord", "courtcase", "casestatus", "bailamount", "sentencelength", "prisonrecord", "jailrecord", "policerecord", "firnumber", "complaintnumber", "politicalparty", "partymembership", "religiousbelief", "castecertificate", "gotra", "horoscope", "kundli", "birthchart", "zodiacsign")
                 for _component in _judged_stems) \
                 and _suffix not in (
                     "py", "js", "ts", "html", "htm",
@@ -1670,8 +1687,30 @@ def _path_archive_magic(path: Path):
         return "unscannable"  # unreadable: fail closed
 
 
+def _vault_json_marker(raw: bytes) -> bool:
+    """Wallet/vault export shapes (prod24-d): an
+    Electrum seed/keystore object, a MetaMask
+    data+iv+salt vault, or a Bitwarden encrypted
+    export states the credential store by shape
+    however innocuous its values scan; a lone
+    data/iv/salt key in ordinary JSON stays."""
+    low = raw.lower()
+    if b'"seed_version"' in low or (
+            b'"keystore"' in low and (
+                b'"crypto"' in low
+                or b'"seed"' in low)):
+        return True
+    if all(key in low for key in (
+            b'"data"', b'"iv"', b'"salt"')):
+        return True
+    return b'"encrypted"' in low and (
+        b'"items"' in low or b'"folders"' in low)
+
+
 def _prose_has_secret(raw: bytes) -> bool:
     """Prose secret scan over every plausible decoding."""
+    if _vault_json_marker(raw):
+        return True
     if str(ROOT) not in sys.path:
         sys.path.insert(0, str(ROOT))
     try:
@@ -1704,6 +1743,9 @@ _STRINGS_TRIGGERS = (
     "secret", "api", "auth", "credential", "bearer",
     "private", "session", "cookie", "adoption",
     "custody", "seedphrase", "geolocation",
+    "maidenname", "mentalhealth", "homeaddress",
+    "castecertificate", "gotra", "horoscope",
+    "kundli",
     "amountdue", "salaryslip", "householdincome",
     "medicalhistory", "echo", "printenv", "doppler",
     "dotenv", "feature=", "python", "curl", "wget",
@@ -1714,6 +1756,8 @@ _CRED_TOKEN_RE = re.compile(
 
 
 def _strings_has_secret(raw: bytes) -> bool:
+    if _vault_json_marker(raw):
+        return True
     runs = [run.decode("utf-8", errors="ignore")
             for run in re.findall(rb"[\x20-\x7e]{8,}",
                                   raw)]
@@ -2389,7 +2433,20 @@ def _embedded_nomagic_has_secret(raw: bytes,
             b"\x80\x04\x95", b"\x80\x05\x95",
             b"FEA1", b"MDMP", b"PAGEDUMP",
             b"NTFS    ", b"EXFAT   ", b"MSDOS5.0",
-            b"MSWIN4.1")):
+            b"MSWIN4.1",
+            # prod24-d embedded store/serialised/
+            # filesystem magics: minisign, JCEKS,
+            # LUKS, Java/Ruby serialised objects,
+            # ISO9660, btrfs/XFS/APFS/HFS+ images,
+            # TFLite and Berkeley/GDBM databases
+            # are unprovable exactly like above.
+            b"untrusted comment: minisign",
+            b"\xce\xce\xce\xce", b"LUKS\xba\xbe",
+            b"\xac\xed\x00\x05", b"\x04\x08o:",
+            b"CD001\x01", b"_BHRfS_M", b"XFSB",
+            b"NXSB", b"H+\x00\x04", b"TFL3",
+            b"\x00\x05\x31\x62",
+            b"\x13\x57\x9a\xce", b"T-DB")):
         return True  # archive magic: unprovable
     if re.search(rb"\x60\xea(?:[\x1e-\xff]\x00|"
                  rb"[\x00-\xff][\x01-\x0a])", raw):
@@ -3390,7 +3447,16 @@ def _renamed_magic_kind(head: bytes, suffix: str):
             b"\x03\xd9\xa2\x9a", b"OPDATA01",
             b"kycl\x00\x01", b"openssh-key-v1\x00",
             b"PuTTY-User-Key-File-", b"FEA1",
-            b"MDMP", b"PAGEDUMP")) \
+            b"MDMP", b"PAGEDUMP",
+            # prod24-d closed magics renamed to
+            # an innocent suffix, like above.
+            b"untrusted comment: minisign",
+            b"\xce\xce\xce\xce", b"LUKS\xba\xbe",
+            b"\xac\xed\x00\x05", b"\x04\x08o:",
+            b"_BHRfS_M", b"XFSB", b"NXSB",
+            b"H+\x00\x04",
+            b"\x13\x57\x9a\xce", b"T-DB")) \
+            or head[8:12] == b"DUCK" \
             or head[3:11] in (b"NTFS    ", b"EXFAT   ",
                               b"MSDOS5.0", b"MSWIN4.1") \
             or head[4:8] == b"TFL3" \
@@ -3526,6 +3592,10 @@ def _entry_has_secret(name: str, raw: bytes,
             for part in _decoded.replace(
                 "\\", "/").split("/")):
         return True
+    if name.startswith(("~", "$")) or any(
+            part.startswith(("~", "$"))
+            for part in _raw_parts if part):
+        return True  # home-expansion entry name
     if any(part.rstrip(";") == ".."
            or re.fullmatch(
                r"%[A-Za-z_][A-Za-z0-9_()]*%", part)
@@ -3763,7 +3833,21 @@ def _archive_bytes_has_secret(raw: bytes, name: str,
                 if len(infos) > _ARCHIVE_MAX_ENTRIES:
                     return True
                 total = 0
+                _seen_names = set()
                 for info in infos:
+                    # Case/NFC twins and duplicates
+                    # (prod24-d) collide on Windows
+                    # extraction exactly like dist
+                    # twins: the second entry
+                    # overwrites the first judged.
+                    import unicodedata as _ud24
+                    _folded = _ud24.normalize(
+                        "NFC", info.filename.replace(
+                            "\\", "/").rstrip("/")
+                    ).casefold()
+                    if _folded in _seen_names:
+                        return True
+                    _seen_names.add(_folded)
                     mode = (info.external_attr >> 16) \
                         & 0o170000
                     if mode == 0o120000:
@@ -3825,7 +3909,16 @@ def _archive_bytes_has_secret(raw: bytes, name: str,
                     return True
             total = 0
             count = 0
+            _seen_names = set()
             for member in archive:
+                import unicodedata as _ud24
+                _folded = _ud24.normalize(
+                    "NFC", member.name.replace(
+                        "\\", "/").rstrip("/")
+                ).casefold()
+                if _folded in _seen_names:
+                    return True
+                _seen_names.add(_folded)
                 count += 1
                 if count > _ARCHIVE_MAX_ENTRIES:
                     return True

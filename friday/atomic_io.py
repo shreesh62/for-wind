@@ -345,7 +345,7 @@ def _move_with_transient_retry(
     violations: serialised per destination in-process, a
     transient external hold retried with bounded backoff.
     Shared by replace_atomic (clobbering mover, atomic
-    writers) and quarantine_move (no-clobber mover, fresh
+    writers) and rename_atomic (no-clobber mover, fresh
     destination); a non-transient error -- FileExists from
     the no-clobber mover included -- raises at once for the
     caller to judge."""
@@ -389,6 +389,36 @@ def replace_atomic(src: Union[str, Path],
     """
     return _move_with_transient_retry(
         src, dst, _os_replace, timeout_s=timeout_s)
+
+
+def rename_atomic(src: Union[str, Path],
+                  dst: Union[str, Path], *,
+                  timeout_s: Optional[float] = None) -> Path:
+    """No-clobber rename that survives Windows sharing
+    violations: the quarantine mover (run66), named beside
+    replace_atomic so the two failure lanes stay distinct
+    (suite60). replace_atomic clobbers for the atomic
+    writers; a quarantine destination is freshly generated
+    and whatever stands at a collision name is somebody
+    else's preserved state, so an existing destination --
+    broken link included (lexists, not exists) -- raises
+    FileExistsError for the caller to regenerate around,
+    never to move onto. On Windows os.rename itself also
+    refuses an existing destination and moves link-like
+    entries (broken symlink, directory symlink, junction)
+    that MoveFileEx/REPLACE_EXISTING refuses even onto an
+    absent name. A genuine failure raises with the source
+    still standing where it was: callers keep their
+    quarantine-failed refusal (original preserved, no
+    overwrite) for exactly that case, while a later save
+    failure after a successful quarantine is a different
+    lane -- the corrupt bytes stand preserved at the
+    quarantine name, not lost."""
+    if os.path.lexists(dst):
+        raise FileExistsError(
+            f"rename destination already exists: {dst}")
+    return _move_with_transient_retry(
+        src, dst, _os_rename, timeout_s=timeout_s)
 
 
 def _fsync_dir(parent: Path) -> None:
@@ -1472,8 +1502,7 @@ def _quarantine_rename_no_clobber(path: Path) -> Path:
         if os.path.lexists(dest):
             continue  # sentinel stands there; regenerate
         try:
-            return _move_with_transient_retry(
-                path, dest, _os_rename)
+            return rename_atomic(path, dest)
         except FileExistsError as exc:
             # Sprang up between the lexists check and the
             # rename (or the platform reports the existing

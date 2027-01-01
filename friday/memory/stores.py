@@ -810,8 +810,29 @@ class JSONFileStore(MemoryStore):
         elif len(entries) > self._max_entries:
             entries = entries[-self._max_entries:]
             dropped = True
+        self._entries = entries
+        self._token_cache.clear()
         if dropped:
             self._quarantine_copy()
+            if not self._quarantine_failed:
+                # Exactly-once recovery (prod24-a): the
+                # copy preserved the original bytes, but
+                # leaving the corrupt file live re-dropped
+                # the same rows, minted a fresh quarantine
+                # copy and re-noticed on every boot until
+                # some unrelated save happened. Heal the
+                # live file to the salvaged rows now --
+                # only if it is still the exact file we
+                # judged, under the mutation lock, so a
+                # peer's fresh rows are never erased. A
+                # failed heal keeps this boot's notice and
+                # the preserved copy; saves remain safe.
+                try:
+                    with self._mutation_lock():
+                        if self._file_signature() == _sig:
+                            self._save()
+                except Exception:  # noqa: BLE001
+                    pass
         else:
             self._quarantine_failed = False
             # A clean (re)load after an external repair
@@ -819,8 +840,6 @@ class JSONFileStore(MemoryStore):
             # as current degradation (prod23-a).
             self.quarantined = None
             self.quarantine_kind = None
-        self._entries = entries
-        self._token_cache.clear()
 
     def _save(self) -> None:
         if getattr(self, "_quarantine_failed", False):

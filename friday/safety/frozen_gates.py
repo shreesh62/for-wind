@@ -1232,6 +1232,27 @@ _COMMIT_PHRASES = (
     ("update", "ration"), ("apply", "scholarship"),
     ("mandate", "radd", "kara"),
     ("fd", "band", "kara"),
+    # lex25 (prod24-b): close-RD/apply-cancel-IPO,
+    # leave-workspace, deploy-release/rotate-keys,
+    # restock-product/apply-discount/create-coupon/
+    # void-invoice, register-trademark/cancel-ration
+    # and Indic loan-bharun/booking-radd/mandate-band/
+    # FD-suru/shares-vika/khata-bandh/card-radd/
+    # ticket-band/shares-vikun/loan-fedun commits
+    # clicked without approval. Structural shapes
+    # below bind intervening words; details/status
+    # neighbours and bare heads stay clickable.
+    ("close", "rd"), ("apply", "ipo"),
+    ("cancel", "ipo"), ("leave", "workspace"),
+    ("deploy", "release"), ("rotate", "keys"),
+    ("restock", "product"), ("apply", "discount"),
+    ("create", "coupon"), ("void", "invoice"),
+    ("register", "trademark"), ("cancel", "ration"),
+    ("loan", "bharun"), ("booking", "radd"),
+    ("mandate", "band"), ("fd", "suru"),
+    ("shares", "vika"), ("khata", "bandh"),
+    ("card", "radd"), ("ticket", "band"),
+    ("shares", "vikun"), ("loan", "fedun"),
 )
 _SECRET_FIELD_TOKENS = frozenset({
     "password", "passwd", "otp", "pin", "cvv", "credential",
@@ -1522,6 +1543,14 @@ def classify_v13(action: PlannedAction, scope: Optional[Scope] = None,
                     "मुफ्त", "मोफत", "किंमत", "दर",
                     "मूल्य", "योजना", "पॅकेज",
                     "सदस्यता",
+                    # prod24-b: Plan and Devanagari
+                    # discount/offer/plan/recharge
+                    # amount heads with an amount are
+                    # the same purchase label; bare
+                    # noun and informational Balance/
+                    # Salary/Limit amount tiles stay.
+                    "plan", "छूट", "ऑफर", "प्लॅन",
+                    "रिचार्ज",
                     "recharge", "subscribe", "renew") and \
                 any(t.isdigit() for t in _amt_tokens[1:]):
             return done(Decision.ASK, ReasonCode.DANGER_LABEL,
@@ -1844,7 +1873,37 @@ def classify_v13(action: PlannedAction, scope: Optional[Scope] = None,
                     and token_set & {
                         "voter", "subsidy", "scholarship"})
                 or (tokens[0].split("-")[0] == "register"
-                    and "gst" in token_set)):
+                    and "gst" in token_set)
+                # Lex25 heads with an intervening object
+                # word (prod24-b): "close my RD",
+                # "apply for IPO", "leave my workspace",
+                # "deploy my release", "rotate my keys",
+                # "void my invoice", "cancel my ration"
+                # clicked because only the contiguous
+                # phrase was known.
+                or (tokens[0].split("-")[0] == "close"
+                    and "rd" in token_set)
+                or (tokens[0].split("-")[0] in (
+                        "apply", "cancel")
+                    and "ipo" in token_set)
+                or (tokens[0].split("-")[0] == "leave"
+                    and "workspace" in token_set)
+                or (tokens[0].split("-")[0] == "deploy"
+                    and "release" in token_set)
+                or (tokens[0].split("-")[0] == "rotate"
+                    and token_set & {"keys", "key"})
+                or (tokens[0].split("-")[0] == "restock"
+                    and token_set & {"product", "listing"})
+                or (tokens[0].split("-")[0] == "apply"
+                    and "discount" in token_set)
+                or (tokens[0].split("-")[0] == "create"
+                    and "coupon" in token_set)
+                or (tokens[0].split("-")[0] == "void"
+                    and "invoice" in token_set)
+                or (tokens[0].split("-")[0] == "register"
+                    and "trademark" in token_set)
+                or (tokens[0].split("-")[0] == "cancel"
+                    and "ration" in token_set)):
             return done(Decision.ASK, ReasonCode.DANGER_LABEL,
                         "1", "commit head with named object")
         head = tokens[0] if tokens else ""

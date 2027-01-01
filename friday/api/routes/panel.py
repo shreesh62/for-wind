@@ -3400,6 +3400,37 @@ class PanelState:
                     "(corrupt copy kept for recovery)")
             self._add_degraded_notice(
                 text, key=("quarantine", dest))
+        # Kernel event log (prod24-a): corrupt/duplicate/
+        # tampered lines skipped by the boot scan/replay
+        # were only a count on the store, so the panel
+        # booted healthy over lost history. Surface each
+        # damaged log exactly once per distinct count;
+        # the log itself is preserved in place.
+        for attr in holders:
+            skipped = getattr(
+                attr, "last_replay_skipped", None)
+            if isinstance(skipped, bool) or not isinstance(
+                    skipped, int) or skipped <= 0:
+                continue
+            _path = None
+            for _field in ("_path", "store_path", "path",
+                           "db_path", "_db_path",
+                           "file_path"):
+                _candidate = getattr(attr, _field, None)
+                if isinstance(_candidate, (str, Path)) \
+                        and str(_candidate):
+                    _path = Path(_candidate)
+                    break
+            name = _path.name if _path is not None \
+                else "event log"
+            self._add_degraded_notice(
+                f"{name} had {skipped} corrupt, duplicate "
+                "or tampered line(s) that were skipped on "
+                "replay, so those events were lost; the "
+                "log file is preserved where it stands "
+                "and the rest of the history loaded",
+                key=("event-log-skipped", id(attr),
+                     skipped))
 
 
     def close(self) -> None:
@@ -3543,7 +3574,14 @@ class PanelState:
                     text = redact(text)
                 except Exception:  # noqa: BLE001
                     text = "[redacted notice]"
-            return text[:2000]
+            if len(text) > 2000:
+                # Named truncation (prod24-a): a bare cut
+                # hid the rest of a notice silently.
+                marker = (f"\u2026 [truncated: {len(text)} "
+                          "chars total, rest not shown]")
+                return text[:2000 - len(marker)].rstrip() \
+                    + marker
+            return text
 
         notices = [_safe_notice(n) for n in
                    getattr(self, "degraded_notices", [])]

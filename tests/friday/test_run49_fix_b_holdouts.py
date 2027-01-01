@@ -121,8 +121,8 @@ def test_batch_helper_routes_via_cmd_and_refuses_unquotable():
     argv = _spawn_argv(
         r"C:\tools\claude.cmd", ["-p", "hi there"],
         windows=True, env=env)
-    assert argv[:4] == [env["COMSPEC"], "/d", "/s", "/c"]
-    assert argv[4] == r'"C:\tools\claude.cmd" "-p" "hi there"'
+    assert argv[:5] == [env["COMSPEC"], "/d", "/v:off", "/s", "/c"]
+    assert argv[5] == r'"C:\tools\claude.cmd" "-p" "hi there"'
     for bad in ("%PATH%", 'say "hi"', "line\nbreak"):
         with pytest.raises(OSError):
             _spawn_argv(r"C:\tools\claude.cmd", [bad],

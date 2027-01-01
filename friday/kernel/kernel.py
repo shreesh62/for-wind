@@ -134,14 +134,62 @@ class CognitiveKernel:
         self._running = False
         self._degraded_reasons: List[str] = []
         self._persist_attempts = 0
+        # Event-log damage already reported, so boot scan /
+        # restore / health surface it exactly once per
+        # distinct count instead of never (prod24-a) or
+        # once per health poll.
+        self._event_log_reported: set = set()
 
     # ------------------------------------------------------------------ API
+
+    def _report_event_log_damage(self) -> None:
+        """Surface skipped corrupt event-log lines as a
+        degraded reason, exactly once per distinct count.
+
+        The count used to live only in
+        ``store.last_replay_skipped``: boot never replayed,
+        so a damaged log started with health ok and the
+        lost events were silent (prod24-a)."""
+        skipped = getattr(
+            self._store, "last_replay_skipped", None)
+        if isinstance(skipped, bool) or not isinstance(
+                skipped, int) or skipped <= 0:
+            return
+        reason = f"event_log_lines_skipped={skipped}"
+        with self._lock:
+            # Restore replaces the degraded list from the
+            # checkpoint; a reason wiped there must surface
+            # again, a reason still listed must not double.
+            if reason in self._event_log_reported and \
+                    reason in self._degraded_reasons:
+                return
+            self._event_log_reported.add(reason)
+        self._degrade(reason)
 
     def start(self) -> None:
         with self._lock:
             if self._running is True:
                 return
             self._running = True
+        # Boot scan of the existing log (streaming, no
+        # state applied): corrupt/duplicate/tampered lines
+        # degrade health visibly instead of booting clean
+        # over lost history. An unreadable/linked log is
+        # degraded too, never a silent ok or a boot crash;
+        # appends still fail-degrade per event.
+        try:
+            scan = getattr(self._store, "scan_corrupt", None)
+            if callable(scan):
+                scan()
+            self._report_event_log_damage()
+        except Exception as exc:  # noqa: BLE001
+            reason = (f"event_log_unreadable:"
+                      f"{type(exc).__name__}")
+            with self._lock:
+                fresh = reason not in self._event_log_reported
+                self._event_log_reported.add(reason)
+            if fresh:
+                self._degrade(reason)
         try:
             self._emit("kernel.started", {})
             self._scheduler.start()
@@ -472,7 +520,12 @@ class CognitiveKernel:
             self._capability_requests = requests
             self._degraded_reasons = degraded
         self._clock.restore(clock_state)
-        for event in self._store.replay(from_logical_time=logical_time):
+        _replay = self._store.replay(
+            from_logical_time=logical_time)
+        # Corrupt lines skipped by this replay are lost
+        # history: degrade, not just a count (prod24-a).
+        self._report_event_log_damage()
+        for event in _replay:
             try:
                 self._clock.update(event.logical_time)
             except Exception:  # noqa: BLE001 - corrupt replay row
@@ -509,6 +562,10 @@ class CognitiveKernel:
                         f"{type(exc).__name__}")
 
     def health(self) -> dict:
+        # A replay done outside restore/start (or damage
+        # found since) still degrades health exactly once,
+        # never ok beside a nonzero skipped count.
+        self._report_event_log_damage()
         logical, wall = self._clock.now()
         with self._lock:
             degraded = list(self._degraded_reasons)

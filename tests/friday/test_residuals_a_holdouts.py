@@ -193,7 +193,7 @@ def test_pending_quarantine_failure_refuses_overwrite(
     def _boom(src, dst):
         raise OSError("rename refused")
 
-    monkeypatch.setattr(atomic_io, "replace_atomic", _boom)
+    monkeypatch.setattr(atomic_io, "rename_atomic", _boom)
     engine = _engine(tmp_path)
     assert engine.pending_load_error
     assert "refusing to overwrite" in \

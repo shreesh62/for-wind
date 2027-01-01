@@ -83,6 +83,33 @@ class VisionAnalysis:
             self.confidence = 0.0
 
 
+def _http_status(response):
+    """Numeric HTTP status from an adapter-shaped result, or
+    None when the shape carries no numeric status.  Bools and
+    out-of-range numbers are corrupt, not a status."""
+    for key in ("status", "http_status", "status_code"):
+        value = getattr(response, key, None)
+        if isinstance(value, bool):
+            continue
+        if isinstance(value, int) and 100 <= value <= 599:
+            return value
+        if isinstance(value, str) and value.strip().isdigit():
+            code = int(value.strip())
+            if 100 <= code <= 599:
+                return code
+    return None
+
+
+def _failure_note(response, prefix: str) -> str:
+    """Honest failure wording: a provider outage (503) is not
+    a truncation, and callers deciding retry vs re-observe
+    need the status, not a generic label."""
+    code = _http_status(response)
+    if code is not None and not 200 <= code < 300:
+        return f"{prefix}: provider status {code}"
+    return f"{prefix} truncated/failed"
+
+
 def _response_failed(response) -> bool:
     """Explicit failure beside a verdict: ok/success not True,
     a corrupt/true truncated flag, a failure status, or an
@@ -131,8 +158,24 @@ def _response_failed(response) -> bool:
         # length/content_filter/corrupt finish is a truncated
         # or refused verdict, never a complete analysis.
         return True
+    # Adapter-shaped results carry a numeric HTTP status
+    # (ChatResult.status): 2xx is success-shaped, anything
+    # else is failure.  Reading every non-string status as
+    # failure discarded a genuine 200 grounding answer as
+    # "truncated/failed" (prod24-c live shape audit).
+    _http = _http_status(response)
+    if _http is not None and not 200 <= _http < 300:
+        return True
+    _kind = getattr(response, "error_kind", None)
+    if isinstance(_kind, str) and _kind.strip().lower() not in (
+            "", "none", "no_error", "error_free"):
+        return True
+    if _kind is not None and not isinstance(_kind, str):
+        return True
     for key in ("status", "state", "outcome"):
         status = getattr(response, key, None)
+        if key == "status" and _http is not None:
+            continue
         if hasattr(response, key) and not (
                 isinstance(status, str)
                 and status.strip().lower() in (
@@ -236,8 +279,12 @@ class VisionPerception:
             analysis = self._parse_response(
                 getattr(response, "text", None))
             if _response_failed(response):
-                analysis.error = analysis.error or \
-                    "vision response truncated/failed"
+                # The failed verdict is authoritative: its
+                # note (provider status when known) wins
+                # over a generic parse error like "empty
+                # response" that hides an outage.
+                analysis.error = _failure_note(
+                    response, "vision response")
                 analysis.confidence = 0.0
                 analysis.is_login = False
                 analysis.is_error = False
@@ -376,8 +423,8 @@ class VisionPerception:
                 image_url=image_url,
             )
             if _response_failed(response):
-                self.last_error = \
-                    "vision locate response truncated/failed"
+                self.last_error = _failure_note(
+                    response, "vision locate response")
                 return None
             coords = self._parse_coords(
                 getattr(response, "text", None))

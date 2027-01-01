@@ -150,7 +150,8 @@ def _make_junction(link: Path, target: Path) -> bool:
     result = subprocess.run(
         ["cmd", "/c", "mklink", "/J",
          str(link), str(target)],
-        capture_output=True, text=True, timeout=30)
+        capture_output=True, text=True, encoding="utf-8",
+        errors="replace", timeout=30)
     if result.returncode != 0:
         return False
     from friday.atomic_io import is_link_like

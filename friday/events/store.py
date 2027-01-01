@@ -239,7 +239,39 @@ class EventStore:
             raise ValueError(
                 "event store path is linked; refusing to "
                 "replay through a link")
-        events = []
+        events = list(self._iter_events(threshold))
+        # Eager snapshot: as a generator, validation and the
+        # skipped count were deferred until first iteration,
+        # so a caller checking last_replay_skipped right after
+        # replay() read a stale clean 0, and appends between
+        # call and iteration leaked into the replay.
+        return iter(events)
+
+    def scan_corrupt(self) -> int:
+        """Count corrupt/duplicate/tampered lines without
+        retaining events (boot health, prod24-a).
+
+        Corrupt lines used to surface only as a replay
+        count nobody read at boot: the kernel started over
+        a damaged log and health said ok. Streaming scan
+        with the exact replay parse rules; sets
+        ``last_replay_skipped`` and returns it. Raises the
+        same typed refusal as replay for a linked /
+        wrong-type log so the caller can degrade visibly.
+        """
+        for _event in self._iter_events(-1):
+            pass
+        return self.last_replay_skipped
+
+    def _iter_events(self, threshold):
+        self._refuse_non_file()
+        if self._path.is_symlink() or (
+                self._path.exists()
+                and self._path.is_file()
+                and self._path.stat().st_nlink > 1):
+            raise ValueError(
+                "event store path is linked; refusing to "
+                "replay through a link")
         skipped = 0
         seen_ids = set()
         from contextlib import ExitStack
@@ -257,34 +289,29 @@ class EventStore:
                     if not raw:
                         continue
                     try:
-                        event = Event.from_dict(_strict_loads(raw))
+                        event = Event.from_dict(
+                            _strict_loads(raw))
                     except Exception:
                         skipped += 1
                         continue
-                    # A signed event whose signature no longer
-                    # matches was tampered with or torn; never
-                    # replay it as genuine. Unsigned legacy
-                    # rows still replay.
+                    # A signed event whose signature no
+                    # longer matches was tampered with or
+                    # torn; never replay it as genuine.
+                    # Unsigned legacy rows still replay.
                     if event.signature and not event.verify():
                         skipped += 1
                         continue
                     if event.logical_time > threshold:
-                        # Dedupe among yielded events only: a
-                        # below-threshold first copy must not
-                        # swallow the in-range duplicate.
+                        # Dedupe among yielded events only:
+                        # a below-threshold first copy must
+                        # not swallow the in-range duplicate.
                         if event.id:
                             if event.id in seen_ids:
                                 skipped += 1
                                 continue
                             seen_ids.add(event.id)
-                        events.append(event)
+                        yield event
             self.last_replay_skipped = skipped
-        # Eager snapshot: as a generator, validation and the
-        # skipped count were deferred until first iteration,
-        # so a caller checking last_replay_skipped right after
-        # replay() read a stale clean 0, and appends between
-        # call and iteration leaked into the replay.
-        return iter(events)
 
     def checkpoint(self, state: Dict[str, Any], at_logical_time: int) -> str:
         """Persist a state snapshot; returns the checkpoint file path."""

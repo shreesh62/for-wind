@@ -575,7 +575,29 @@ _POLLUTED_TEXT_RE = re.compile(
     r"galat\s+likha|wrong\s+one\s+delete|"
     r"dobara\s+likho|गलत\s+लिखा|"
     r"फिर\s+से\s+लिखो|नया\s+वाला\s+रखो|"
-    r"जुनं\s+काढा)\s+"
+    r"जुनं\s+काढा|"
+    # prod24-b: rewrite/edit-that, previous/earlier/
+    # first-one-wrong/delete, woh-wala-hatao, sahi/
+    # dusra-wala, purana-wala-mita-do, naya-likho,
+    # chukla-ahe/parat-liha/dusra-theva/juna-kadhun-
+    # taka/barobar-liha and Devanagari woh-wala-hatao/
+    # sahi-wala-likho/dusra-rakho/chukla-ahe/parat-
+    # liha/dusra-theva/barobar-liha corrections typed
+    # beside the superseded reading.
+    r"(?:rewrite|edit)\s+(?:it|that)|"
+    r"(?:previous|earlier|first|last)\s+one\s+"
+    r"(?:wrong|delete)|"
+    r"(?:woh|wo)\s+wala\s+(?:hatao|hata\s+do)|"
+    r"sahi\s+wala\s+likho|"
+    r"dusra\s+wala\s+rakho|"
+    r"purana\s+wala\s+mita\s+do|naya\s+likho|"
+    r"chukla\s+ahe|parat\s+liha|"
+    r"(?:dusra|dusri|dusre)\s+theva|"
+    r"(?:juna|juni|june)\s+kadhun\s+taka|"
+    r"barobar\s+liha|"
+    r"वह\s+वाला\s+हटाओ|सही\s+वाला\s+लिखो|"
+    r"दूसरा\s+रखो|चुकलं\s+आहे|परत\s+लिहा|"
+    r"दुसरं\s+ठेवा|बरोबर\s+लिहा)\s+"
     r"(?:type|open|click|search|write|kholo|ughad)\b|"
     # Alternative imperatives (prod9-b): "open chrome or
     # search cats" decomposed into both branches and acted
@@ -1095,6 +1117,15 @@ _IDENTITY_CONTENT_RE = re.compile(
     r"invite|access)\s+code|"
     r"(?:पुरवठादार|भाडेकरू|घरमालक|कर्ज|चेक|फोलिओ|"
     r"मीटर|बिल|सदस्यता)\s+(?:नंबर|क्रमांक)|"
+    # prod24-b: owner/rider/doctor/teacher/principal
+    # id, parcel/shipment/serial/batch number, zip/
+    # bank code and Devanagari challan/pavati/vahan
+    # referents typed literally; longer dictation
+    # carrying a value stays.
+    r"(?:owner|rider|doctor|teacher|principal)\s+id|"
+    r"(?:parcel|shipment|serial|batch)\s+number|"
+    r"(?:zip|bank)\s+code|"
+    r"(?:चालान|पावती|वाहन)\s+(?:नंबर|क्रमांक)|"
     r"account(?:\s+number)?|details)$", re.IGNORECASE)
 # "write hello in notepad" / "notepad mein hello likho":
 # the locative names the surface. A plan that only types
@@ -1702,7 +1733,13 @@ def _polluted_step_reason(goal: str, steps,
                     r"hyancha|hyanchi|kashacha|"
                     r"kashachi|"
                     # prod23-b possessive-wala ring.
-                    r"bakichyancha|bakichyanchi)\s+"
+                    r"bakichyancha|bakichyanchi|"
+                    # prod24-b possessive-wala ring.
+                    r"dusryacha|dusryachi|itaracha|"
+                    r"itarachi|saglyacha|saglyachi|"
+                    r"bakicha|bakichi|urlelyancha|"
+                    r"shevatchyancha|pahilyancha|"
+                    r"lokacha|lokachi)\s+"
                     # prod20-b: possessive + wala/wali +
                     # generic ("uska wala file", "tyacha
                     # wala file") is the same identityless
@@ -1841,7 +1878,17 @@ def _polluted_step_reason(goal: str, steps,
                     # targets opened as apps.
                     r"edge|front|back|upper|lower|"
                     r"inner|outer|shejari|ujavikadcha|"
-                    r"ujavikadchi|kona|kinari)\s+"
+                    r"ujavikadchi|kona|kinari|"
+                    # prod24-b: topmost/leftmost/
+                    # rightmost/nearest/farthest/
+                    # closest/opposite and pichla/agla/
+                    # madhla/kopryatla wala targets
+                    # opened as apps.
+                    r"topmost|leftmost|rightmost|"
+                    r"nearest|farthest|closest|"
+                    r"opposite|pichla|pichli|agla|"
+                    r"agli|madhla|madhli|kopryatla|"
+                    r"kopryatli)\s+"
                     # prod15-b: wala/wali before the generic
                     # noun ("saamne wali file") is the same
                     # demonstrative shape.

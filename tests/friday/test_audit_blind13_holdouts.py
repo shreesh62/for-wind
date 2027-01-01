@@ -333,6 +333,7 @@ _LEGIT_REMAINDER = {
     ('friday/memory/preference_memory.py', 'Exception', True, False): 1,
     ('friday/memory/retrieval_router.py', 'Exception', True, False): 1,
     ('friday/memory/stores.py', 'Exception', True, False): 3,  # prod11-a quarantine copy centralised
+    ('friday/memory/stores.py', 'Exception', True, True): 1,  # prod24-a exactly-once heal, notice+copy kept
     ('friday/memory_brain/core.py', 'Exception', True, False): 1,
     ('friday/memory_brain/core.py', 'Exception', True, True): 2,
     ('friday/memory_brain/core.py', 'OSError', False, True): 1,

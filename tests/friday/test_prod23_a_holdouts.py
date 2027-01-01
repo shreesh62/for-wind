@@ -58,7 +58,7 @@ def test_kernel_json_quarantine_surfaces_exactly_once(tmp_path):
     kd.mkdir()
     (kd / "failure_memory.json").write_bytes(b"{corrupt!!")
     (kd / "capability_memory.json").write_text(
-        '{"not": "a list"}')
+        '{"not": "a list"}', encoding="utf-8")
     # Editor-encoded valid state is not corrupt.
     (kd / "preference_memory.json").write_bytes(
         "[]".encode("utf-16"))
@@ -91,7 +91,7 @@ def test_kernel_json_copy_salvage_wording_keeps_rows(tmp_path):
     path = tmp_path / "salv.json"
     path.write_text(
         '[{"content": "ok", "tier": "working"},'
-        ' {"content": 123}]')
+        ' {"content": 123}]', encoding="utf-8")
     store = JSONFileStore(str(path))
     assert store.count() == 1
     assert store.quarantine_kind == "copy"
@@ -200,9 +200,11 @@ def test_wrong_type_sweep_covers_kernel_memory(tmp_path):
     prof = tmp_path / "prof"
     kd = prof / "kernel-memory"
     (kd / "events.jsonl").mkdir(parents=True)
-    (kd / "events.jsonl" / "keep.txt").write_text("keepme")
+    (kd / "events.jsonl" / "keep.txt").write_text(
+        "keepme", encoding="utf-8")
     (kd / "failure_memory.json").mkdir()
-    (prof / "daemon").write_text("not a folder")
+    (prof / "daemon").write_text(
+        "not a folder", encoding="utf-8")
     (prof / "kill-switch.state").mkdir()
     panel = _panel()
     panel._recover_wrong_type_state(prof)
@@ -216,7 +218,7 @@ def test_wrong_type_sweep_covers_kernel_memory(tmp_path):
     kept = [p for p in kd.glob("events.jsonl.corrupt-*")
             if (p / "keep.txt").exists()]
     assert kept and kept[0].joinpath(
-        "keep.txt").read_text() == "keepme"
+        "keep.txt").read_text(encoding="utf-8") == "keepme"
     assert (prof / "daemon").is_dir()
     # Safety marker never swept into a silent un-kill.
     assert (prof / "kill-switch.state").is_dir()

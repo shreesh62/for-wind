@@ -491,7 +491,7 @@ def test_pending_external_corrupt_quarantine_failure_refuses(
     def _boom(src, dst):
         raise OSError("rename refused")
 
-    monkeypatch.setattr(atomic_io, "replace_atomic", _boom)
+    monkeypatch.setattr(atomic_io, "rename_atomic", _boom)
     engine._save_pending()
     assert path.read_text(encoding="utf-8") == blob
     assert "refusing to overwrite" in engine.last_error

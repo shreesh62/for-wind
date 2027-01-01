@@ -2136,6 +2136,9 @@ _NEG_BRIDGE = {"to", "be", "been", "yet", "still", "fully",
                "sell", "empty", "invalidate",
                "approve", "downgrade", "dispatch",
                "ship", "unenroll",
+               # prod24-b: "unable to void/leave/
+               # restock" false-oked.
+               "void", "leave", "restock",
                "decline", "hold", "lock",
                # suite49: keep/close/discard are the same
                # dialog-answer verb class as delete/remove.
@@ -2559,7 +2562,13 @@ def _expect_scan(haystack: str, expect: str):
                                 "invalidated",
                                 "downgraded",
                                 "dispatched", "shipped",
-                                "unenrolled") \
+                                "unenrolled",
+                                # prod24-b: invoice/
+                                # workspace/product not-
+                                # voided/left/restocked
+                                # false-oked.
+                                "voided", "void", "left",
+                                "restocked") \
                             and "not" not in _exp_tokens:
                         # Negated completion after the noun
                         # (prod5-b): "payment not completed"
@@ -5641,6 +5650,14 @@ class HumanOperator:
                             r"broadcast\s+list|broadcast|"
                             r"audience|subscribers|"
                             r"carbon\s+copy|blind\s+copy|"
+                            # prod24-b: team/workspace/
+                            # server/community/forum/list/
+                            # contacts/people/friends list
+                            # headers are the same
+                            # identity.
+                            r"team|workspace|server|"
+                            r"community|forum|list|"
+                            r"contacts|people|friends|"
                             r"copy)"
                             r"\s*:\s*([^\n]{1,80})", _hay):
                         _lname = " ".join(
@@ -5658,7 +5675,12 @@ class HumanOperator:
                                       "broadcast list",
                                       "broadcast",
                                       "audience",
-                                      "subscribers")
+                                      "subscribers",
+                                      "team", "workspace",
+                                      "server", "community",
+                                      "forum", "list",
+                                      "contacts", "people",
+                                      "friends")
                                   else "cc" if _lname
                                   in ("carbon copy", "copy")
                                   else "bcc" if _lname
@@ -5766,13 +5788,24 @@ class HumanOperator:
                             r"broadcast\s+list|broadcast|"
                             r"audience|subscribers|"
                             r"carbon\s+copy|blind\s+copy|"
+                            # prod24-b: team/workspace/
+                            # server/community/forum/list/
+                            # contacts/people/friends
+                            # headers name the same
+                            # recipient; a dash separator
+                            # ("Channel - Rahul") and a
+                            # #/@ channel value are the
+                            # same header shape.
+                            r"team|workspace|server|"
+                            r"community|forum|list|"
+                            r"contacts|people|friends|"
                             r"copy)"
                             # prod20-b: same-line separator
                             # only; \s+ glued a "Send"
                             # button line onto the next
                             # element label as a recipient.
-                            r"(?:[ \t]*:[ \t]*|[ \t]+)"
-                            r"@?((?:[A-Z][\w.'-]*|"
+                            r"(?:[ \t]*[:\-][ \t]*|[ \t]+)"
+                            r"[@#]?((?:[A-Z][\w.'-]*|"
                             r"[\u0900-\u097f]+)"
                             r"(?:[ \t]+(?:[A-Z][\w.'-]*|"
                             r"[\u0900-\u097f]+)){0,2})"
@@ -5822,7 +5855,11 @@ class HumanOperator:
                                 "mailing list",
                                 "broadcast list",
                                 "broadcast", "audience",
-                                "subscribers"):
+                                "subscribers", "team",
+                                "workspace", "server",
+                                "community", "forum",
+                                "list", "contacts",
+                                "people", "friends"):
                             _norm = "to"
                         if _norm in ("copy to",
                                      "copied to",
@@ -5887,6 +5924,13 @@ class HumanOperator:
                             r"khatir\s+bhejo|"
                             r"ke\s+liye\s+bhejo|"
                             r"के\s+लिए\s+भेजो|"
+                            # prod24-b: ko-message-bhejo,
+                            # la-message-pathva and
+                            # chya-navane dative shapes.
+                            r"ko\s+message\s+bhejo|"
+                            r"la\s+message\s+"
+                            r"(?:pathva|pathav)|"
+                            r"chya\s+navane|"
                             r"sathi|साठी|la|ko)"
                             r"[ \t]*$", _hay):
                         _pair = ("to", " ".join(
@@ -5925,8 +5969,14 @@ class HumanOperator:
                             # prod23-b: -karita/-khatar
                             # dative too.
                             r"([\u0900-\u097f]+?)"
-                            r"(?:ला|कडे|साठी|करिता|खातर)"
-                            r"(?:[ \t]+पाठवा)?[ \t]*$",
+                            r"(?:ला|कडे|साठी|करिता|खातर|"
+                            # prod24-b: -chya-navane
+                            # dative and a sandesh word
+                            # before pathva/bhejo.
+                            r"च्या[ \t]+नावाने)"
+                            r"(?:[ \t]+संदेश)?"
+                            r"(?:[ \t]+(?:पाठवा|भेजो))?"
+                            r"[ \t]*$",
                             _hay):
                         _pair = ("to", _val.rstrip("."))
                         if _pair not in _seen:
@@ -5955,12 +6005,19 @@ class HumanOperator:
                             r"Messaging|Reply|Forward|"
                             r"Copy|Copied|Also|And|"
                             r"Direct|Recipient|Mailing|"
-                            r"Carbon|Blind|Subscribers)\b)"
+                            r"Carbon|Blind|Subscribers|"
+                            r"Team|Workspace|Server|"
+                            r"Community|Forum|List|"
+                            r"Contacts|People|Friends)\b)"
                             r"([A-Z][\w.'-]*"
                             r"(?:(?:[ \t]*,[ \t]*|"
                             r"[ \t]+and[ \t]+|"
                             r"[ \t]+with[ \t]+|"
-                            r"[ \t]*[&+/|;][ \t]*|"
+                            # prod24-b: bullet/middle-
+                            # dot/em-en-dash/tilde joined
+                            # lists too.
+                            r"[ \t]*[&+/|;•·~][ \t]*|"
+                            r"[ \t]+[—–][ \t]+|"
                             r"[ \t]+-(?![ \t]*(?:WhatsApp|"
                             r"Telegram|Signal|Instagram|"
                             r"Messenger)\b)[ \t]+)"
@@ -5983,9 +6040,40 @@ class HumanOperator:
                             r"(?:[ \t]+[A-Z][\w.'-]*){1,2})"
                             r"[ \t]*$", _hay):
                         _val = " ".join(_val.split())
+                        # prod24-b: the wanted name as
+                        # any token ("Sharma Priya") is
+                        # the same fuller identity; a
+                        # greeting/header first word
+                        # ("Dear Priya") is the alias
+                        # header, not a fuller name.
                         if _val != _want and _want.split() \
-                                and _val.split()[0] == \
-                                _want.split()[0]:
+                                and _want.split()[0] in \
+                                _val.split() \
+                                and _val.split()[0] not in (
+                                    "Dear", "Hi", "Hello",
+                                    "Chat", "Conversation",
+                                    "Group", "Thread",
+                                    "Channel", "Room",
+                                    "Space", "Inbox",
+                                    "Broadcast", "Audience",
+                                    "Members",
+                                    "Participants", "Share",
+                                    "Send", "Text", "Email",
+                                    "Call", "Message",
+                                    "Messaging", "Reply",
+                                    "Forward", "Copy",
+                                    "Copied", "Also", "And",
+                                    "Direct", "Recipient",
+                                    "Mailing", "Carbon",
+                                    "Blind", "Subscribers",
+                                    "Team", "Workspace",
+                                    "Server", "Community",
+                                    "Forum", "List",
+                                    "Contacts", "People",
+                                    "Friends", "To", "Cc",
+                                    "Bcc", "From", "For",
+                                    "Attention", "Ping",
+                                    "Notify", "DM"):
                             _pair = ("to", _val)
                             if _pair not in _seen:
                                 _seen.append(_pair)
@@ -6016,6 +6104,132 @@ class HumanOperator:
                             _val.split()))
                         if _pair not in _seen:
                             _seen.append(_pair)
+                    # Bracket/angle header, #channel,
+                    # possessive-chat, reversed channel
+                    # suffix, qualified other name,
+                    # name-@/#qualifier and case-variant
+                    # own lines (prod24-b): "[To] Rahul",
+                    # "To> Rahul", "#general"/"#Rahul",
+                    # "Rahul's chat"/"Rahul cha chat"/
+                    # Devanagari possessive chat,
+                    # "General channel", "Rahul (office)",
+                    # "Rahul @home"/"Priya #home" and a
+                    # case-variant "priya"/"PRIYA" own
+                    # line typed into beside an exact
+                    # text header. A #channel is never
+                    # the named person, even spelled
+                    # alike; an exact @mention dedups
+                    # above, a case-variant does not.
+                    for _bname, _aname, _val in \
+                            _re.findall(
+                            r"(?im)^[ \t]*"
+                            r"(?:\[\s*(to|recipient|cc|"
+                            r"bcc|channel|group|chat|"
+                            r"team)\s*\]|"
+                            r"(to|recipient|cc|bcc|"
+                            r"channel|group|chat|team)"
+                            r"[ \t]*>)[ \t]*"
+                            r"([A-Z][\w.'-]*)[ \t]*$",
+                            _hay):
+                        _lname = (_bname or _aname) \
+                            .lower()
+                        _pair = (_lname
+                                 if _lname in ("cc", "bcc")
+                                 else "to", _val)
+                        if _pair not in _seen:
+                            _seen.append(_pair)
+                    for _val in _re.findall(
+                            r"(?im)^[ \t]*#"
+                            r"([\w.'-]+)[ \t]*$", _hay):
+                        _pair = ("to", "#" + _val)
+                        if _pair not in _seen:
+                            _seen.append(_pair)
+                    for _val in _re.findall(
+                            r"(?im)^[ \t]*"
+                            r"([A-Z][\w.'-]*)"
+                            r"(?:'s|[ \t]+(?:cha|chi|che))"
+                            r"[ \t]+(?:chat|channel|"
+                            r"group|thread)[ \t]*$",
+                            _hay):
+                        _pair = ("to", _val + " chat")
+                        if _pair not in _seen:
+                            _seen.append(_pair)
+                    for _val in _re.findall(
+                            r"(?m)^[ \t]*"
+                            r"([\u0900-\u097f]+?)"
+                            r"(?:चा|ची|चे)[ \t]+"
+                            r"(?:चॅट|चैनल|ग्रुप)[ \t]*$",
+                            _hay):
+                        _pair = ("to", _val + " chat")
+                        if _pair not in _seen:
+                            _seen.append(_pair)
+                    for _val in _re.findall(
+                            r"(?im)^[ \t]*"
+                            r"([A-Z][\w.'-]*)[ \t]+"
+                            r"(?:channel|group|chat|room|"
+                            r"space)[ \t]*$", _hay):
+                        if _val.lower() not in (
+                                "direct", "group",
+                                "recipient", "mailing",
+                                "broadcast", "create",
+                                "join", "open", "search",
+                                "new", "add", "find",
+                                "browse", "view", "edit",
+                                "delete", "leave",
+                                "manage", "start"):
+                            _pair = ("to",
+                                     _val + " channel")
+                            if _pair not in _seen:
+                                _seen.append(_pair)
+                    for _val in _re.findall(
+                            r"(?m)^[ \t]*"
+                            r"([A-Z][\w.'-]*[ \t]*"
+                            r"\((?!(?:whatsapp|telegram|"
+                            r"signal|instagram|"
+                            r"messenger)\))"
+                            r"[a-z][a-z ]{0,30}\))"
+                            r"[ \t]*$", _hay):
+                        if _val.split()[0].lower() \
+                                in ("search", "settings",
+                                    "filter", "sort",
+                                    "view", "edit",
+                                    "delete", "open",
+                                    "close", "save",
+                                    "download", "upload",
+                                    "share", "print",
+                                    "help", "home",
+                                    "back", "next",
+                                    "cancel", "submit"):
+                            continue
+                        _pair = ("to", " ".join(
+                            _val.split()))
+                        if _pair not in _seen:
+                            _seen.append(_pair)
+                    for _val in _re.findall(
+                            r"(?m)^[ \t]*"
+                            r"([A-Z][\w.'-]*[ \t]+"
+                            r"[@#][a-z][\w.'-]*)"
+                            r"[ \t]*$", _hay):
+                        _pair = ("to", " ".join(
+                            _val.split()))
+                        if _pair not in _seen:
+                            _seen.append(_pair)
+                    for _val in _re.findall(
+                            r"(?im)^[ \t]*@"
+                            r"([a-z][\w.'-]*)[ \t]*$",
+                            _hay):
+                        _pair = ("to", _val.rstrip("."))
+                        if _pair not in _seen:
+                            _seen.append(_pair)
+                    for _val in _re.findall(
+                            r"(?m)^[ \t]*("
+                            + _re.escape(_want)
+                            + r")[ \t]*$", _hay,
+                            flags=_re.IGNORECASE):
+                        if _val != _want:
+                            _pair = ("to", _val)
+                            if _pair not in _seen:
+                                _seen.append(_pair)
                     if _seen and _seen != [(
                             _hdr.group(1).lower(), _want)]:
                         return self._unexpected_human(

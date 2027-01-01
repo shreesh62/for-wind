@@ -384,7 +384,7 @@ def test_batch_comspec_unc_and_shebang_code_flags(
         "x.bat", ["a&b"], windows=True,
         env={"COMSPEC": r"C:\Windows\System32\cmd.exe"})
     assert argv[0].endswith("cmd.exe")
-    assert argv[1:4] == ["/d", "/s", "/c"]
+    assert argv[1:5] == ["/d", "/v:off", "/s", "/c"]
     for bad in ('a"b', "a%b", "a\nb", "a\\"):
         with pytest.raises(OSError):
             _spawn_argv(

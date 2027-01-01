@@ -112,7 +112,8 @@ def test_quarantine_junction_moves_junction_itself(
     made = subprocess.run(
         ["cmd", "/c", "mklink", "/J", str(path),
          str(target)],
-        capture_output=True, text=True, timeout=30)
+        capture_output=True, text=True, encoding="utf-8",
+        errors="replace", timeout=30)
     if made.returncode != 0 or not os.path.lexists(path):
         pytest.skip("mklink /J unavailable")
     dest = recover_wrong_type_state_file(path)

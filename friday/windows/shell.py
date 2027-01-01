@@ -877,7 +877,7 @@ def validate_launch_target(target: str, *,
             "apikey", "api", "key", "id", "rsa",
             "ed25519", "ecdsa", "dsa", "pgpass",
             "netrc", "htpasswd", "shadow", "session",
-            "cookie", "cookies"}
+            "cookie", "cookies", "keyrings", "wallets", "vaults", "sessions", "auths", "bitwarden", "keepass", "1password", "lastpass", "dashlane", "enpass", "roboform", "nordpass", "protonpass"}
         _judged = list(_components)
         try:
             if _candidate.exists() or \
@@ -962,7 +962,7 @@ def validate_launch_target(target: str, *,
                         "key", "rsa", "ed25519",
                         "ecdsa", "dsa", "pgpass",
                         "netrc", "htpasswd", "shadow",
-                        "passwords", "tokens"}) and not (
+                        "passwords", "tokens", "keyrings", "wallets", "vaults", "sessions", "auths", "bitwarden", "keepass", "1password", "lastpass", "dashlane", "enpass", "roboform", "nordpass", "protonpass"}) and not (
                     approved_target is not None
                     and approved_target.strip()
                     == target):
@@ -998,7 +998,7 @@ def validate_launch_target(target: str, *,
                     "session", "cookie", "cookies",
                     "apikey", "key", "rsa", "ed25519",
                     "ecdsa", "dsa", "pgpass", "netrc",
-                    "htpasswd", "shadow"})) and not (
+                    "htpasswd", "shadow", "keyrings", "wallets", "vaults", "sessions", "auths", "bitwarden", "keepass", "1password", "lastpass", "dashlane", "enpass", "roboform", "nordpass", "protonpass"})) and not (
                 approved_target is not None
                 and approved_target.strip() == target):
             raise SurfaceUnavailable(

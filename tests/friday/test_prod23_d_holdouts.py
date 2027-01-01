@@ -408,7 +408,7 @@ def test_batch_separator_and_invisible_spellings():
         "x.bat", ["a&b"], windows=True,
         env={"COMSPEC": r"C:\Windows\System32\cmd.exe"})
     assert argv[0].endswith("cmd.exe")
-    assert argv[1:4] == ["/d", "/s", "/c"]
+    assert argv[1:5] == ["/d", "/v:off", "/s", "/c"]
     assert _spawn_argv(
         "tool.exe", ["a"], windows=True) == [
             "tool.exe", "a"]

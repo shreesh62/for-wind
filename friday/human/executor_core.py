@@ -1181,6 +1181,17 @@ _UNEXPECTED_PHRASES = (
         "bank server down", "प्रणाली बंद",
         "नेटवर्क देखभाल", "पेमेंट बंद",
         "लॉगिन बंद",
+        # prod24-b: no-internet/offline-mode, update-
+        # required, payment/transaction/verification-
+        # pending, server-is-down/site-maintenance and
+        # connection/network-error/request-timeout
+        # walls typed behind.
+        "no internet", "offline mode",
+        "update required", "payment pending",
+        "transaction pending", "verification pending",
+        "server is down", "site maintenance",
+        "connection error", "network error",
+        "request timeout",
         "site is down", "temporarily unavailable",
         "payment failed", "transaction failed",
         "payment declined", "card declined",
@@ -1710,6 +1721,10 @@ def unexpected_screen(text, *, title="", goal="",
                 r"muft|fayda|suvidha|yojana|"
                 r"फायदा|मुफ्त|मोफत|किंमत|मूल्य|"
                 r"योजना|पॅकेज|सदस्यता|"
+                # prod24-b: plan and Devanagari
+                # discount/offer/plan/recharge amount
+                # prompt beside a dismiss.
+                r"plan|छूट|ऑफर|प्लॅन|रिचार्ज|"
                 # prod23-b: a Devanagari amount head
                 # ending in a vowel sign (फायदा/योजना)
                 # has no \b after it; a Latin-letter
@@ -1834,6 +1849,14 @@ def unexpected_screen(text, *, title="", goal="",
                     r"\bempty bucket\b|"
                     r"\bpause ads\b|"
                     r"\bclaim subsidy\b|"
+                    # prod24-b: close-demat/void-
+                    # invoice/apply-IPO/cancel-
+                    # subscription/delete-branch
+                    # prompts beside a dismiss.
+                    r"\bclose demat\b|"
+                    r"\bvoid invoice\b|"
+                    r"\bapply ipo\b|"
+                    r"\bdelete branch\b|"
                     r"\badd money\b", hay)) \
                 and _re_core.search(
                     r"\b(?:dismiss|not now|no thanks)\b",
@@ -1887,7 +1910,10 @@ def unexpected_screen(text, *, title="", goal="",
     # Privacy banner without the word cookie ("We value
     # your privacy" + Accept/Reject) is the same consent
     # modal; require the consent control shape beside it.
-    if any(_phrase_live(hay, p) for p in (
+    # prod24-b: the step target being the consent phrase
+    # itself ("Enable notifications" clicked directly) is
+    # answering that control, not typing behind its wall.
+    _consent_phrases = (
             "we value your privacy",
             "we respect your privacy",
             "your privacy choices",
@@ -2048,7 +2074,31 @@ def unexpected_screen(text, *, title="", goal="",
             "sync passwords", "माइक परवानगी",
             "आरोग्य डेटा", "कॅलेंडर प्रवेश",
             "क्लिपबोर्ड प्रवेश",
-            "स्क्रीन रेकॉर्डिंग")) \
+            "स्क्रीन रेकॉर्डिंग",
+            # prod24-b: camera/location/contacts/
+            # storage/messages/bluetooth access,
+            # nearby-devices/photo-access, location/
+            # notifications enable, camera-access
+            # grant, permission-named walls and
+            # Devanagari camera/photo/location/
+            # contacts consent walls typed behind.
+            "access camera", "access location",
+            "access contacts", "access storage",
+            "access messages", "access bluetooth",
+            "allow nearby devices",
+            "allow photo access", "enable location",
+            "enable notifications",
+            "grant camera access",
+            "camera permission", "location permission",
+            "contacts permission",
+            "microphone permission",
+            "storage permission",
+            "notification permission",
+            "कॅमेरा प्रवेश", "फोटो प्रवेश",
+            "स्थान प्रवेश")
+    if any(_phrase_live(hay, p)
+           for p in _consent_phrases) \
+            and _target not in _consent_phrases \
             and any(w in hay for w in (
                 "accept", "reject", "decline", "allow",
                 # prod20-b: Enable/Turn-on/Sync are the

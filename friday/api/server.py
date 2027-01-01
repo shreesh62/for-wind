@@ -542,6 +542,25 @@ def _build_kernel(panel, singular_memory):
         memory_sink=MemorySink(singular_memory))
     kernel.register_runtime(runtime)
     kernel.start()
+    # Boot scan found corrupt event-log lines (prod24-a):
+    # visible panel notice exactly once, not a healthy
+    # panel over lost kernel history. An unreadable log
+    # degrades the same way.
+    try:
+        panel._collect_quarantine_notices(extra=[kernel])
+        for _reason in kernel.health().get(
+                "degraded_reasons", []):
+            if isinstance(_reason, str) and _reason.startswith(
+                    "event_log_unreadable"):
+                panel._add_degraded_notice(
+                    "the kernel event log could not be "
+                    "read at boot, so earlier kernel "
+                    "history is unavailable this boot; "
+                    "the log file was left untouched",
+                    key=("event-log-unreadable", _reason))
+    except Exception as exc:  # noqa: BLE001
+        print(f"[⚠] Kernel: event-log notice "
+              f"collection failed: {exc_note(exc)}")
     print("[✓] Kernel: goal_execution runtime active")
     return kernel
 

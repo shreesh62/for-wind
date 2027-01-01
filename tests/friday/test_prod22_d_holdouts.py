@@ -642,7 +642,7 @@ def test_batch_spelling_and_shebang_long_options(
         "x.bat", ["a&b"], windows=True,
         env={"COMSPEC": r"C:\Windows\System32\cmd.exe"})
     assert argv[0].endswith("cmd.exe")
-    assert argv[1:4] == ["/d", "/s", "/c"]
+    assert argv[1:5] == ["/d", "/v:off", "/s", "/c"]
     # env long options refuse; inert flags ride.
     for line, ok in (
             ("#!/usr/bin/env --unset=FOO python3",

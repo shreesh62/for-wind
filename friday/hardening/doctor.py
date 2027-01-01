@@ -88,10 +88,17 @@ def _check(name: str, status: str, detail: str,
 
     def _bounded(text, limit):
         text = redact(text)
-        # Truncation is marked, never presented as the whole
-        # detail (a warning cut off mid-sentence read clean).
-        return text if len(text) <= limit else \
-            text[:limit - 1].rstrip() + "\u2026"
+        if len(text) <= limit:
+            return text
+        # Truncation is named with its size, never a bare
+        # ellipsis (prod24-a): a capped detail silently
+        # dropped whole degraded notices / warnings past
+        # the cut, so the reader could not tell anything
+        # was missing or how much.
+        marker = (f"\u2026 [truncated: "
+                  f"{len(text)} chars total, rest not shown]")
+        return text[:max(0, limit - len(marker))].rstrip() \
+            + marker
 
     return {"name": name, "label": _LABELS.get(name, name),
             "status": status,
@@ -838,40 +845,79 @@ def _install_check(install: dict) -> dict:
             "Install degraded-state facts are corrupt, so "
             "Jarvis cannot confirm it started cleanly.",
             "Restart Jarvis and check the panel notices.")
-    if isinstance(degraded, list) and (
-            len(degraded) > 20
-            or any(not isinstance(d, str) or not d.strip()
-                   for d in degraded)):
-        # Junk/overflow notices truncated away read as a
-        # clean start; they are corrupt degraded facts.
-        return _check(
-            "install", "warn",
-            "Install degraded-state facts are corrupt, so "
-            "Jarvis cannot confirm it started cleanly.",
-            "Restart Jarvis and check the panel notices.")
-    degraded = degraded[:20] if isinstance(degraded, list) else []
+    # Any number of notices is a degraded start, never
+    # "corrupt facts" hiding every notice (prod24-a: >20
+    # notices, or one junk entry beside real ones, erased
+    # all of them from doctor). Junk entries are counted,
+    # real notices are shown with an exact total and an
+    # exact not-shown count inside the detail cap.
+    notices = []
+    junk_notices = 0
+    if isinstance(degraded, list):
+        for entry in degraded:
+            if isinstance(entry, str) and entry.strip():
+                notices.append(entry)
+            else:
+                junk_notices += 1
+    notice_total = len(notices) + junk_notices
+
+    def _notice_summary(budget):
+        from friday.secrets_text import redact as _redact
+        header = (f"Jarvis started in a degraded state "
+                  f"({notice_total} notice(s)): ")
+        shown = []
+        used = len(header)
+        for entry in notices:
+            # Redact a bounded window first so bounding
+            # cannot cut a secret label off its value.
+            text = _redact(entry[:4000])
+            if len(text) > 110:
+                text = text[:109].rstrip() + "\u2026"
+            reserve = 90  # room for the not-shown tail
+            if shown and used + 2 + len(text) + reserve \
+                    > budget:
+                break
+            if not shown and used + len(text) > budget:
+                text = text[:max(0, budget - used - 1)] \
+                    .rstrip() + "\u2026"
+            shown.append(text)
+            used += (2 if len(shown) > 1 else 0) + len(text)
+        tail = ""
+        hidden = len(notices) - len(shown)
+        if hidden:
+            tail += (f"; and {hidden} more notice(s) not "
+                     "shown here (see the panel notices)")
+        if junk_notices:
+            tail += (f"; plus {junk_notices} corrupt "
+                     "notice entr"
+                     + ("y" if junk_notices == 1 else "ies")
+                     + " that could not be read")
+        return header + "; ".join(shown) + tail
+
     if install.get("error") or install.get("errors"):
         return _check(
             "install", "warn",
             "Install facts report an error, so Jarvis "
-            "cannot confirm it started cleanly.",
+            "cannot confirm it started cleanly."
+            + (f" It also started degraded "
+               f"({notice_total} notice(s); see the panel "
+               "notices)." if notice_total else ""),
             "Restart Jarvis and check the panel notices.")
     if install.get("profile_writable") is False:
         return _check(
             "install", "fail",
             "Jarvis cannot write to its profile folder, so "
-            "memory, settings and downloads will not save.",
+            "memory, settings and downloads will not save."
+            + (f" It also started degraded "
+               f"({notice_total} notice(s); see the panel "
+               "notices)." if notice_total else ""),
             "Check the profile folder permissions and free "
             "disk space, then restart Jarvis.")
-    if degraded:
-        # _check redacts then bounds; truncating the joined
-        # text first could cut a secret label off its value.
+    if notice_total:
         return _check(
-            "install", "warn",
-            "Jarvis started in a degraded state: "
-            + "; ".join(str(d)[:4000] for d in degraded),
-            "Review the notice at the top of the panel; it "
-            "says what was kept, reset or lost.")
+            "install", "warn", _notice_summary(400),
+            "Review the notices at the top of the panel; "
+            "they say what was kept, reset or lost.")
     if kind not in ("source", "installer") or (
             "profile_writable" in install
             and install.get("profile_writable") is not None

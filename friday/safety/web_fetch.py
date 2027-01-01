@@ -96,6 +96,22 @@ _BLOCKED_HOSTS = ("metadata.google.internal", "metadata",
                   "compute-metadata",
                   "home.arpa", "broadcasthost",
                   "ip6-localhost", "ip6-loopback")
+# Prod24-d: a metadata/instance-data first label
+# names the cloud metadata endpoint under any
+# provider suffix (metadata.packet.net,
+# metadata.azure.com, metadata.oraclecloud.com
+# shipped while metadata.google.internal
+# refused); no legitimate pinned fetch targets
+# a metadata.* host.
+_METADATA_LABELS = frozenset({
+    "metadata", "instance-data",
+    "compute-metadata"})
+
+
+def _is_metadata_label_host(host: str) -> bool:
+    return host.split(".", 1)[0] in _METADATA_LABELS
+
+
 _SENSITIVE_HEADER_TOKENS = frozenset({
     "authorization", "auth", "cookie", "token", "secret",
     "password", "passwd", "credential", "credentials",
@@ -360,7 +376,60 @@ _SENSITIVE_HEADER_TOKENS = frozenset({
     "ancestry", "asset", "liability", "equities", "ancestries", "lineage", "genealogy", "bloodline", "faith", "denomination", "sect", "affiliation", "handicap", "impairment", "covid", "dengue", "malaria", "typhoid", "jaundice", "anemia", "heartbeat", "genetic", "chromosome", "symptom", "transplant", "antibody", "antigen", "hormone", "testosterone", "estrogen", "cortisol", "networth", "assets", "liabilities", "equity", "creditscore", "cibil", "collateral", "guarantor", "providentfund", "endowment", "copay", "compensation", "royalty", "honorarium", "oci", "itin", "fssai", "surveynumber", "plotnumber", "flatnumber", "vehiclenumber", "macaddress", "deviceid", "proton", "chrome", "firefox", "brave", "opera", "edge", "safari", "vivaldi", "arc", "matrix", "element", "threema", "wire",
     # prod22-d identity/health/financial and
     # messaging/social service-principal names.
-    "marriage", "divorce", "sexuality", "orientation", "heritage", "creed", "worship", "political", "ideology", "activist", "protest", "migration", "refugee", "asylum", "ancestor", "descendant", "orphan", "dependents", "birthcertificate", "drivinglicence", "drivinglicense", "physician", "virus", "bacteria", "pain", "wound", "injury", "fracture", "menstruation", "menopause", "abortion", "mental", "bipolar", "schizophrenia", "autism", "adhd", "dementia", "alzheimer", "parkinson", "respiration", "calories", "diet", "nutrition", "allergies", "eczema", "psoriasis", "tumor", "tumour", "leukemia", "lymphoma", "melanoma", "carcinoma", "pneumonia", "bronchitis", "sinusitis", "osteoporosis", "insomnia", "nicotine", "cannabis", "opioid", "quarantine", "isolation", "ventilator", "oxygen", "radiation", "mri", "ctscan", "eeg", "labreport", "pathology", "radiology", "bleeding", "hospitalization", "icu", "revenue", "profit", "turnover", "budget", "expense", "expenditure", "stock", "bond", "withdrawal", "interest", "tenure", "expiry", "chargeback", "dispute", "fraud", "coverage", "retirement", "capital", "valuation", "funding", "subsidy", "property", "apartment", "zipcode", "adoption", "surrogacy", "infertility", "miscarriage", "stillbirth", "lactation", "breastfeeding", "puberty", "ovulation", "contraception", "sexualhealth", "sexualorientation", "genderidentity", "ethnicorigin", "racialorigin", "nationalorigin", "placeofbirth", "countryofbirth", "religionstatus", "politicalaffiliation", "unionmembership", "voterregistration", "postcode", "geolocation", "guardianship", "custody", "alimony", "childsupport", "criminalhistory", "conviction", "probation", "parole", "litigation", "lawsuit", "immigrationstatus", "deportation", "workpermit", "residencepermit", "livingwill", "powerofattorney", "organdonor", "hivstatus", "immunisation", "contacttracing", "anaesthesia", "anesthesia", "rehabilitation", "ptsd", "eatingdisorder", "medicalhistory", "familyhistory", "bloodsugar", "hba1c", "lipidprofile", "ferritin", "haemoglobin", "plateletcount", "kidneyfunction", "liverfunction", "bonedensity", "sleepduration", "stepcount", "bloodoxygen", "bodytemperature", "painscore", "substanceuse", "smokingstatus", "alcoholuse", "insolvency", "eviction", "amountdue", "outstandingbalance", "loanbalance", "mortgagebalance", "interestrate", "salaryslip", "grosspay", "netpay", "householdincome", "annualincome", "monthlyincome", "propertyvalue", "sumassured", "claimamount", "shareholding", "cryptobalance", "walletbalance", "seedphrase", "skype", "viber", "wechat", "kakao", "snapchat", "tiktok", "instagram", "facebook", "twitter", "linkedin", "reddit", "pinterest", "twitch", "youtube", "signal", "whatsapp", "telegram", "discord", "slack", "messenger", "imessage", "facetime", "zoom", "teams", "webex", "mastodon", "bluesky", "threads", "keybase", "simplex", "briar", "session"})
+    "marriage", "divorce", "sexuality", "orientation", "heritage", "creed", "worship", "political",
+    "ideology", "activist", "protest", "migration", "refugee", "asylum", "ancestor", "descendant", "orphan",
+    "dependents", "birthcertificate", "drivinglicence", "drivinglicense", "physician", "virus", "bacteria",
+    "pain", "wound", "injury", "fracture", "menstruation", "menopause", "abortion", "mental", "bipolar",
+    "schizophrenia", "autism", "adhd", "dementia", "alzheimer", "parkinson", "respiration", "calories",
+    "diet", "nutrition", "allergies", "eczema", "psoriasis", "tumor", "tumour", "leukemia", "lymphoma",
+    "melanoma", "carcinoma", "pneumonia", "bronchitis", "sinusitis", "osteoporosis", "insomnia", "nicotine",
+    "cannabis", "opioid", "quarantine", "isolation", "ventilator", "oxygen", "radiation", "mri", "ctscan",
+    "eeg", "labreport", "pathology", "radiology", "bleeding", "hospitalization", "icu", "revenue", "profit",
+    "turnover", "budget", "expense", "expenditure", "stock", "bond", "withdrawal", "interest", "tenure",
+    "expiry", "chargeback", "dispute", "fraud", "coverage", "retirement", "capital", "valuation", "funding",
+    "subsidy", "property", "apartment", "zipcode", "adoption", "surrogacy", "infertility", "miscarriage",
+    "stillbirth", "lactation", "breastfeeding", "puberty", "ovulation", "contraception", "sexualhealth",
+    "sexualorientation", "genderidentity", "ethnicorigin", "racialorigin", "nationalorigin", "placeofbirth",
+    "countryofbirth", "religionstatus", "politicalaffiliation", "unionmembership", "voterregistration",
+    "postcode", "geolocation", "guardianship", "custody", "alimony", "childsupport", "criminalhistory",
+    "conviction", "probation", "parole", "litigation", "lawsuit", "immigrationstatus", "deportation",
+    "workpermit", "residencepermit", "livingwill", "powerofattorney", "organdonor", "hivstatus",
+    "immunisation", "contacttracing", "anaesthesia", "anesthesia", "rehabilitation", "ptsd",
+    "eatingdisorder", "medicalhistory", "familyhistory", "bloodsugar", "hba1c", "lipidprofile", "ferritin",
+    "haemoglobin", "plateletcount", "kidneyfunction", "liverfunction", "bonedensity", "sleepduration",
+    "stepcount", "bloodoxygen", "bodytemperature", "painscore", "substanceuse", "smokingstatus",
+    "alcoholuse", "insolvency", "eviction", "amountdue", "outstandingbalance", "loanbalance",
+    "mortgagebalance", "interestrate", "salaryslip", "grosspay", "netpay", "householdincome", "annualincome",
+    "monthlyincome", "propertyvalue", "sumassured", "claimamount", "shareholding", "cryptobalance",
+    "walletbalance", "seedphrase", "skype", "viber", "wechat", "kakao", "snapchat", "tiktok", "instagram",
+    "facebook", "twitter", "linkedin", "reddit", "pinterest", "twitch", "youtube", "messenger", "imessage",
+    "facetime", "mastodon", "bluesky", "threads", "simplex", "briar", "maidenname", "deadname", "chosenname",
+    "legalname", "birthname", "preferredname", "stepparent", "fostercare", "fosterparent", "halfsibling",
+    "mentalhealth", "selfharm", "suicidalthoughts", "overdose", "blooddonor", "menstrualcycle",
+    "cycletracking", "fertilitytreatment", "ivfstatus", "spermdonor", "eggdonor", "genetictest", "dnaresult",
+    "ancestryresult", "creditcardbalance", "minimumpayment", "repossession", "wagegarnishment",
+    "bankruptcystatus", "foreclosurestatus", "taxlien", "childcarecost", "alimonyamount", "pensionamount",
+    "retirementbalance", "superannuation", "epfbalance", "ppfbalance", "npsbalance", "mutualfundbalance",
+    "dematbalance", "homeloanbalance", "carloanbalance", "personalloanbalance", "studentloanbalance",
+    "educationloanbalance", "goldloanbalance", "creditutilisation", "creditutilization", "debttoincome",
+    "networthamount", "householddebt", "totaldebt", "totalassets", "takehomepay", "costtocompany",
+    "ctcamount", "bonusamount", "incentiveamount", "stockoptions", "rsugrant", "esopgrant",
+    "vestingschedule", "homeaddress", "workaddress", "schooladdress", "currentlocation", "livelocation",
+    "gpscoordinates", "travelhistory", "locationhistory", "browsinghistory", "searchhistory",
+    "purchasehistory", "orderhistory", "callhistory", "messagehistory", "chathistory", "emailaddress",
+    "phonenumber", "mobilenumber", "whatsappnumber", "telegramhandle", "instagramhandle", "socialhandle",
+    "dateofdeath", "causeofdeath", "deathcertificate", "marriagecertificate", "divorcedecree",
+    "adoptioncertificate", "citizenshipstatus", "residencystatus", "visastatus", "passportstatus",
+    "vaccinationstatus", "covidstatus", "testresult", "labresult", "scanresult", "biopsyresult",
+    "pathologyreport", "dischargesummary", "surgerydate", "diagnosiscode", "icdcode", "treatmentplan",
+    "medicationlist", "prescriptionlist", "allergylist", "healthcondition", "chroniccondition",
+    "disabilitystatus", "caregiverstatus", "dependentstatus", "householdsize", "familysize",
+    "numberofchildren", "childrencount", "maritalhistory", "relationshipstatus", "datinghistory",
+    "sexualhistory", "partnercount", "criminalcharge", "arrestrecord", "courtcase", "casestatus",
+    "bailamount", "sentencelength", "prisonrecord", "jailrecord", "policerecord", "firnumber",
+    "complaintnumber", "politicalparty", "partymembership", "religiousbelief", "castecertificate", "gotra",
+    "horoscope", "kundli", "birthchart", "zodiacsign", "line", "kakaotalk", "googlechat", "rocketchat",
+    "mattermost", "zulip", "irc", "xmpp", "mail"})
 
 
 # Sensitive tokens whose digits are part of the name
@@ -619,7 +688,7 @@ def _is_sensitive_header(name: str) -> bool:
             # prod22-d compact spellings (distinctive
             # nouns only: short pain/diet/bond/mri/eeg/
             # icu stay token/core judged).
-            "marriage", "divorce", "sexuality", "orientation", "heritage", "creed", "worship", "political", "ideology", "activist", "protest", "migration", "refugee", "asylum", "ancestor", "descendant", "orphan", "dependents", "birthcertificate", "drivinglicence", "drivinglicense", "physician", "virus", "bacteria", "wound", "injury", "fracture", "menstruation", "menopause", "abortion", "mental", "bipolar", "schizophrenia", "autism", "dementia", "alzheimer", "parkinson", "respiration", "calories", "nutrition", "allergies", "eczema", "psoriasis", "tumor", "tumour", "leukemia", "lymphoma", "melanoma", "carcinoma", "pneumonia", "bronchitis", "sinusitis", "osteoporosis", "insomnia", "nicotine", "cannabis", "opioid", "quarantine", "isolation", "ventilator", "oxygen", "radiation", "ctscan", "labreport", "pathology", "radiology", "bleeding", "hospitalization", "revenue", "profit", "turnover", "budget", "expense", "expenditure", "stock", "withdrawal", "interest", "tenure", "expiry", "receipt", "chargeback", "dispute", "fraud", "coverage", "retirement", "capital", "valuation", "funding", "grant", "subsidy", "property", "apartment", "zipcode", "adoption", "surrogacy", "infertility", "miscarriage", "stillbirth", "lactation", "breastfeeding", "puberty", "ovulation", "contraception", "sexualhealth", "sexualorientation", "genderidentity", "ethnicorigin", "racialorigin", "nationalorigin", "placeofbirth", "countryofbirth", "religionstatus", "politicalaffiliation", "unionmembership", "voterregistration", "postcode", "geolocation", "guardianship", "custody", "alimony", "childsupport", "criminalhistory", "conviction", "probation", "parole", "litigation", "lawsuit", "immigrationstatus", "deportation", "workpermit", "residencepermit", "livingwill", "powerofattorney", "organdonor", "hivstatus", "immunisation", "contacttracing", "anaesthesia", "anesthesia", "rehabilitation", "ptsd", "eatingdisorder", "medicalhistory", "familyhistory", "bloodsugar", "hba1c", "lipidprofile", "ferritin", "haemoglobin", "plateletcount", "kidneyfunction", "liverfunction", "bonedensity", "sleepduration", "stepcount", "bloodoxygen", "bodytemperature", "painscore", "substanceuse", "smokingstatus", "alcoholuse", "insolvency", "eviction", "amountdue", "outstandingbalance", "loanbalance", "mortgagebalance", "interestrate", "salaryslip", "grosspay", "netpay", "householdincome", "annualincome", "monthlyincome", "propertyvalue", "sumassured", "claimamount", "shareholding", "cryptobalance", "walletbalance", "seedphrase", "skype", "viber", "wechat", "kakao", "snapchat", "tiktok", "instagram", "facebook", "twitter", "linkedin", "reddit", "pinterest", "twitch", "youtube", "signal", "whatsapp", "telegram", "discord", "slack", "messenger", "imessage", "facetime", "zoom", "teams", "webex", "mastodon", "bluesky", "threads", "keybase", "simplex", "briar", "session")
+            "marriage", "divorce", "sexuality", "orientation", "heritage", "creed", "worship", "political", "ideology", "activist", "protest", "migration", "refugee", "asylum", "ancestor", "descendant", "orphan", "dependents", "birthcertificate", "drivinglicence", "drivinglicense", "physician", "virus", "bacteria", "wound", "injury", "fracture", "menstruation", "menopause", "abortion", "mental", "bipolar", "schizophrenia", "autism", "dementia", "alzheimer", "parkinson", "respiration", "calories", "nutrition", "allergies", "eczema", "psoriasis", "tumor", "tumour", "leukemia", "lymphoma", "melanoma", "carcinoma", "pneumonia", "bronchitis", "sinusitis", "osteoporosis", "insomnia", "nicotine", "cannabis", "opioid", "quarantine", "isolation", "ventilator", "oxygen", "radiation", "ctscan", "labreport", "pathology", "radiology", "bleeding", "hospitalization", "revenue", "profit", "turnover", "budget", "expense", "expenditure", "stock", "withdrawal", "interest", "tenure", "expiry", "receipt", "chargeback", "dispute", "fraud", "coverage", "retirement", "capital", "valuation", "funding", "grant", "subsidy", "property", "apartment", "zipcode", "adoption", "surrogacy", "infertility", "miscarriage", "stillbirth", "lactation", "breastfeeding", "puberty", "ovulation", "contraception", "sexualhealth", "sexualorientation", "genderidentity", "ethnicorigin", "racialorigin", "nationalorigin", "placeofbirth", "countryofbirth", "religionstatus", "politicalaffiliation", "unionmembership", "voterregistration", "postcode", "geolocation", "guardianship", "custody", "alimony", "childsupport", "criminalhistory", "conviction", "probation", "parole", "litigation", "lawsuit", "immigrationstatus", "deportation", "workpermit", "residencepermit", "livingwill", "powerofattorney", "organdonor", "hivstatus", "immunisation", "contacttracing", "anaesthesia", "anesthesia", "rehabilitation", "ptsd", "eatingdisorder", "medicalhistory", "familyhistory", "bloodsugar", "hba1c", "lipidprofile", "ferritin", "haemoglobin", "plateletcount", "kidneyfunction", "liverfunction", "bonedensity", "sleepduration", "stepcount", "bloodoxygen", "bodytemperature", "painscore", "substanceuse", "smokingstatus", "alcoholuse", "insolvency", "eviction", "amountdue", "outstandingbalance", "loanbalance", "mortgagebalance", "interestrate", "salaryslip", "grosspay", "netpay", "householdincome", "annualincome", "monthlyincome", "propertyvalue", "sumassured", "claimamount", "shareholding", "cryptobalance", "walletbalance", "seedphrase", "skype", "viber", "wechat", "kakao", "snapchat", "tiktok", "instagram", "facebook", "twitter", "linkedin", "reddit", "pinterest", "twitch", "youtube", "signal", "whatsapp", "telegram", "discord", "slack", "messenger", "imessage", "facetime", "zoom", "teams", "webex", "mastodon", "bluesky", "threads", "keybase", "simplex", "briar", "session", "maidenname", "deadname", "chosenname", "legalname", "birthname", "preferredname", "stepparent", "fostercare", "fosterparent", "halfsibling", "mentalhealth", "selfharm", "suicidalthoughts", "overdose", "blooddonor", "menstrualcycle", "cycletracking", "fertilitytreatment", "ivfstatus", "spermdonor", "eggdonor", "genetictest", "dnaresult", "ancestryresult", "creditcardbalance", "minimumpayment", "repossession", "wagegarnishment", "bankruptcystatus", "foreclosurestatus", "taxlien", "childcarecost", "alimonyamount", "pensionamount", "retirementbalance", "superannuation", "epfbalance", "ppfbalance", "npsbalance", "mutualfundbalance", "dematbalance", "homeloanbalance", "carloanbalance", "personalloanbalance", "studentloanbalance", "educationloanbalance", "goldloanbalance", "creditutilisation", "creditutilization", "debttoincome", "networthamount", "householddebt", "totaldebt", "totalassets", "takehomepay", "costtocompany", "ctcamount", "bonusamount", "incentiveamount", "stockoptions", "rsugrant", "esopgrant", "vestingschedule", "homeaddress", "workaddress", "schooladdress", "currentlocation", "livelocation", "gpscoordinates", "travelhistory", "locationhistory", "browsinghistory", "searchhistory", "purchasehistory", "orderhistory", "callhistory", "messagehistory", "chathistory", "emailaddress", "phonenumber", "mobilenumber", "whatsappnumber", "telegramhandle", "instagramhandle", "socialhandle", "dateofdeath", "causeofdeath", "deathcertificate", "marriagecertificate", "divorcedecree", "adoptioncertificate", "citizenshipstatus", "residencystatus", "visastatus", "passportstatus", "vaccinationstatus", "covidstatus", "testresult", "labresult", "scanresult", "biopsyresult", "pathologyreport", "dischargesummary", "surgerydate", "diagnosiscode", "icdcode", "treatmentplan", "medicationlist", "prescriptionlist", "allergylist", "healthcondition", "chroniccondition", "disabilitystatus", "caregiverstatus", "dependentstatus", "householdsize", "familysize", "numberofchildren", "childrencount", "maritalhistory", "relationshipstatus", "datinghistory", "sexualhistory", "partnercount", "criminalcharge", "arrestrecord", "courtcase", "casestatus", "bailamount", "sentencelength", "prisonrecord", "jailrecord", "policerecord", "firnumber", "complaintnumber", "politicalparty", "partymembership", "religiousbelief", "castecertificate", "gotra", "horoscope", "kundli", "birthchart", "zodiacsign", "line", "kakaotalk", "googlechat", "rocketchat", "mattermost", "zulip", "irc", "xmpp", "mail")
             + _DIGIT_SENSITIVE_TOKENS):
         _at = compact.find(marker)
         while _at >= 0:
@@ -1012,6 +1081,7 @@ def resolve_validated(host: str, port: int, *,
             "refusing mixed-script homoglyph host (SSRF guard)")
     if host in _BLOCKED_HOSTS or host.endswith(
             _BLOCKED_HOST_SUFFIXES) or host.endswith(".lan") \
+            or _is_metadata_label_host(host) \
             or ("." not in host and ":" not in host
                 and host != "localhost"):
         # Pinned fetch only (crazy195): a single-label name
@@ -1108,7 +1178,9 @@ def literal_ssrf_refusal(url: str) -> Optional[str]:
         # loopback literal this check never saw.
         return "refusing percent-encoded host (SSRF guard)"
     if host in _BLOCKED_HOSTS or host.endswith(
-            _BLOCKED_HOST_SUFFIXES) or host == "localhost" \
+            _BLOCKED_HOST_SUFFIXES) \
+            or _is_metadata_label_host(host) \
+            or host == "localhost" \
             or host.endswith(".localhost"):
         return f"refusing metadata/intranet host {host} (SSRF guard)"
     literal = _literal_ip(host)

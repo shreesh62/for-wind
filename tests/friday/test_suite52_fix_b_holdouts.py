@@ -158,7 +158,7 @@ def test_directory_quarantine_failure_refuses(tmp_path,
     def _boom(src, dst):
         raise OSError("rename refused by holder")
 
-    monkeypatch.setattr(atomic_io, "replace_atomic", _boom)
+    monkeypatch.setattr(atomic_io, "rename_atomic", _boom)
     engine._save_pending()
     _assert_dir_preserved(path)
     assert "refusing to overwrite" in engine.last_error

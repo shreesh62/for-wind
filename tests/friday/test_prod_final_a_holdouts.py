@@ -166,7 +166,7 @@ def test_routines_quarantine_failure_refuses_overwrite(
         raise OSError("sharing violation")
 
     monkeypatch.setattr(
-        "friday.atomic_io.replace_atomic", _boom)
+        "friday.atomic_io.rename_atomic", _boom)
     store = RoutineStore(tmp_path)
     assert "refusing to overwrite" in store.load_error
     with pytest.raises(OSError):
