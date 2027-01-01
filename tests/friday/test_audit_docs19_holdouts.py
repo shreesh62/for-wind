@@ -10,8 +10,9 @@ superseded marker; OWNER_ACTION_REQUIRED even told the reader to
 kill Chrome and use a dedicated profile. Current docs also
 claimed: personal data could go to NVIDIA via a toggle (code
 hard-blocks/strips it), no root LICENSE/NOTICE (both exist,
-Apache-2.0), Piper TTS fallback (dropped, GPL), faster-whisper as
-the STT path (whisper.cpp is primary), deleted
+Apache-2.0), Piper TTS fallback (dropped, GPL), a removed
+second STT engine as the STT path (TinyASR is the only
+engine), deleted
 friday/brain/{memory_import,people}.py and
 friday/human/route_planner.py as live modules, a reranker in
 production embeddings (adapter exists, never injected), an

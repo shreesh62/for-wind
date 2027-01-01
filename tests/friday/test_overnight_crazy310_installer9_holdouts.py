@@ -466,7 +466,7 @@ def test_nsi_partial_upgrade_wording_round9():
 def test_model_spec_groq_extract_round9():
     from friday.onboarding.models import ModelSpec, _spec_error
     spec = ModelSpec(
-        id="m", role="stt_binary", filename="m.zip",
+        id="m", role="binary", filename="m.zip",
         url="https://github.com/a/b/releases/download/v1/m.zip",
         licence="MIT", approx_bytes=100, exact_bytes=100,
         sha256="a" * 64, hash_verified=True, pinned=True,

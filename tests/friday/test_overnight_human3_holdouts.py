@@ -135,7 +135,7 @@ def test_editor_non_string_value_is_corrupt_not_proof(tmp_path):
 def _spec(data, **kw):
     from friday.onboarding.models import ModelSpec
     return ModelSpec(
-        id="m", role="stt", filename="m.bin",
+        id="m", role="stt_pack", filename="m.bin",
         url="https://example.invalid/m.bin", licence="MIT",
         approx_bytes=len(data), exact_bytes=len(data),
         sha256=hashlib.sha256(data).hexdigest(),
@@ -174,10 +174,10 @@ def test_symlinked_member_is_not_installed(tmp_path):
     data = b"archive-bytes"
     spec = _spec(data)
     spec = dataclasses.replace(
-        spec, role="stt_binary", filename="m.zip",
+        spec, role="binary", filename="m.zip",
         url="https://example.invalid/m.zip",
-        extract_to="whisper.cpp",
-        required_member="whisper.cpp/Release/whisper-cli.exe")
+        extract_to="tool-bin",
+        required_member="tool-bin/Release/tool-cli.exe")
     (tmp_path / "m.zip").write_bytes(data)
     member = tmp_path / spec.required_member
     member.parent.mkdir(parents=True)

@@ -590,7 +590,7 @@ class VoicePipeline:
             self._set(OrbState.ERROR)
             return None
         # Every STT path gets the same gate: whitespace/control/
-        # repetition/hallucination/bounds, not just whisper.cpp.
+        # repetition/hallucination/bounds, for every STT path.
         text = clean_transcript(raw_text, audio)
         log.info("voice stt %.2fs audio=%.2fs chars=%d",
                  time.monotonic() - _t0, len(audio) / 32000.0,

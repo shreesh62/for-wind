@@ -752,8 +752,11 @@ def test_settings_roundtrip_every_registry_key(tmp_path):
         for entry in view["settings"]:
             key, typ = entry["key"], entry["type"]
             if typ == "choice":
-                value = [x for x in entry["choices"]
-                         if x != entry["default"]][0]
+                # A single-choice setting (only one engine)
+                # round-trips its sole value.
+                others = [x for x in entry["choices"]
+                          if x != entry["default"]]
+                value = others[0] if others else entry["default"]
                 if key == "browser.chrome_profile_mode":
                     continue  # cross-field guard tested above
             elif typ == "float":

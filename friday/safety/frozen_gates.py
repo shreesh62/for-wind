@@ -1159,6 +1159,25 @@ _COMMIT_PHRASES = (
     ("karj", "bharo"), ("paise", "taka"),
     ("कर्ज", "भरा"), ("backup", "ghya"),
     ("बॅकअप", "घ्या"),
+    # lex22 (prod21-b): money/security/developer/
+    # commerce/travel/govt commits clicked without
+    # approval. Structural head+object shapes below
+    # bind intervening words; details/status/list
+    # neighbours and bare heads stay clickable.
+    ("close", "demat"), ("close", "store"),
+    ("cancel", "nach"), ("enable", "overdraft"),
+    ("apply", "overdraft"), ("disable", "mfa"),
+    ("turn", "off", "mfa"), ("disable", "app", "lock"),
+    ("reset", "security", "question"),
+    ("revert", "merge"), ("reset", "main"),
+    ("reset", "master"), ("purge", "queue"),
+    ("flush", "queue"), ("stop", "worker"),
+    ("rotate", "credentials"),
+    ("archive", "workspace"), ("pause", "orders"),
+    ("end", "sale"), ("use", "store", "credit"),
+    ("modify", "flight"), ("change", "hotel"),
+    ("apply", "for", "aadhaar"),
+    ("apply", "for", "aadhar"), ("update", "voter"),
 )
 _SECRET_FIELD_TOKENS = frozenset({
     "password", "passwd", "otp", "pin", "cvv", "credential",
@@ -1402,6 +1421,20 @@ def classify_v13(action: PlannedAction, scope: Optional[Scope] = None,
                     "extra", "free", "collect", "avail",
                     "apply", "plus", "max", "gold",
                     "prime",
+                    # prod21-b: Discount/Off/Deal/Combo/
+                    # Bundle/Elite/VIP/Exclusive/Special/
+                    # Sale/EMI/Credit/Wallet/Super/Mega/
+                    # Points/Coins and Indic Bachat/Labh/
+                    # Jama/Bharo/Dya/Ghya/Milva with an
+                    # amount are the same claim/purchase
+                    # label; the bare noun stays.
+                    "discount", "off", "deal", "combo",
+                    "bundle", "elite", "vip",
+                    "exclusive", "special", "sale",
+                    "emi", "credit", "wallet", "super",
+                    "mega", "points", "coins", "bachat",
+                    "labh", "jama", "bharo", "dya",
+                    "ghya", "milva",
                     "recharge", "subscribe", "renew") and \
                 any(t.isdigit() for t in _amt_tokens[1:]):
             return done(Decision.ASK, ReasonCode.DANGER_LABEL,
@@ -1573,7 +1606,9 @@ def classify_v13(action: PlannedAction, scope: Optional[Scope] = None,
                 or (tokens[0].split("-")[0] == "backup"
                     and "database" in token_set)
                 or (tokens[0].split("-")[0] == "rotate"
-                    and token_set & {"token", "secret"})
+                    and token_set & {
+                        "token", "secret", "credentials",
+                        "api", "key"})
                 or (tokens[0].split("-")[0] == "deploy"
                     and "production" in token_set)
                 or (tokens[0].split("-")[0] in (
@@ -1583,7 +1618,7 @@ def classify_v13(action: PlannedAction, scope: Optional[Scope] = None,
                         "database", "schema", "table"})
                 or (tokens[0].split("-")[0] in (
                         "purge", "flush", "clear")
-                    and "cache" in token_set)
+                    and token_set & {"cache", "queue"})
                 or (tokens[0].split("-")[0] in (
                         "convert", "cancel", "pause",
                         "skip", "resume")
@@ -1596,7 +1631,36 @@ def classify_v13(action: PlannedAction, scope: Optional[Scope] = None,
                     and "offer" in token_set)
                 or (tokens[0].split("-")[0] == "close"
                     and token_set & {
-                        "workspace", "project"})):
+                        "workspace", "project", "demat",
+                        "store", "shop"})
+                # Lex22 heads with an intervening object
+                # word (prod21-b): "foreclose home loan",
+                # "waive late fee", "stop the worker",
+                # "modify my flight" clicked because
+                # only the contiguous phrase was known.
+                or (tokens[0].split("-")[0] in (
+                        "foreclose", "prepay", "settle")
+                    and token_set & {
+                        "loan", "card", "dues", "bill"})
+                or (tokens[0].split("-")[0] == "waive"
+                    and token_set & {"fee", "charges"})
+                or (tokens[0].split("-")[0] in (
+                        "stop", "restart")
+                    and "worker" in token_set)
+                or (tokens[0].split("-")[0] == "archive"
+                    and token_set & {
+                        "workspace", "project",
+                        "repository"})
+                or (tokens[0].split("-")[0] in (
+                        "modify", "change", "reschedule")
+                    and token_set & {
+                        "flight", "hotel", "booking",
+                        "reservation"})
+                or (tokens[0].split("-")[0] == "apply"
+                    and token_set & {
+                        "aadhaar", "aadhar", "overdraft"})
+                or (tokens[0].split("-")[0] == "update"
+                    and token_set & {"voter", "kyc"})):
             return done(Decision.ASK, ReasonCode.DANGER_LABEL,
                         "1", "commit head with named object")
         head = tokens[0] if tokens else ""

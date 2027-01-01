@@ -2833,7 +2833,7 @@ function summaryRows(rows) {
     `<li><b>${esc(label)}</b><span>${value}</span></li>`).join("")}${note}</ul>`;
 }
 const VOICE_LABELS = {wake: "Wake word", vad: "Voice activity detection",
-  stt: "Speech to text", tts_model: "Text to speech model",
+  stt: "Speech to text (TinyASR)", tts_model: "Text to speech model",
   tts_voices: "Text to speech voices"};
 const VOICE_OFF_REASONS = {
   toggle_off: "Voice listening is off. Turn on the voice toggle to listen.",
@@ -2844,9 +2844,12 @@ const VOICE_OFF_REASONS = {
   env_disabled: "Voice autostart is disabled by environment.",
   not_running: "Voice is not listening. Press Start listening to begin.",
   unknown: "Voice listening state is unknown."};
-function voiceSummary(files, loop, autostart) {
+function voiceSummary(files, loop, autostart, sttNotice) {
   const entries = files && typeof files === "object"
-      && !Array.isArray(files) ? Object.entries(files) : [];
+      && !Array.isArray(files)
+      ? Object.entries(files).filter(([k]) =>
+          Object.prototype.hasOwnProperty.call(VOICE_LABELS, k))
+      : [];
   const missing = entries.filter(([, s]) => s === "missing");
   const unknown = entries.filter(
     ([, s]) => s !== "installed" && s !== "missing");
@@ -2871,7 +2874,9 @@ function voiceSummary(files, loop, autostart) {
     : `<p>${esc(own(VOICE_OFF_REASONS,
         autostart && autostart.status,
         VOICE_OFF_REASONS.unknown))}</p>`;
-  return `<p>${esc(head)}</p>${summaryRows(rows)}${listening}`;
+  const notice = typeof sttNotice === "string" && sttNotice
+    ? `<p class="err">${esc(sttNotice)}</p>` : "";
+  return `<p>${esc(head)}</p>${notice}${summaryRows(rows)}${listening}`;
 }
 function surfaceSummary(surface) {
   const text = String(surface ?? "");
@@ -3062,7 +3067,8 @@ async function refreshOps() {
     });
     const v = await api("/api/panel/voice", {timeoutMs: 15000});
     setHTML($("voiceOut"), voiceSummary(
-      (v.components || {}).files, v.loop, v.autostart));
+      (v.components || {}).files, v.loop, v.autostart,
+      (v.components || {}).stt_notice));
     const tts = v.tts || {};
     tts.catalog = arr(tts.catalog);
     if (tts.catalog.length && !$("voicePick").options.length) {

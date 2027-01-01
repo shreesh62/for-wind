@@ -183,7 +183,7 @@ def test_speed_frame_odd_and_stage_strictness(monkeypatch):
         monkeypatch.setattr(speed, fn, lambda reps, s=stages: {})
     monkeypatch.setattr(speed, "bench_voice_frontend",
                         lambda reps: stages)
-    monkeypatch.setattr(speed, "bench_stt_tiers", lambda: {})
+    monkeypatch.setattr(speed, "bench_stt_gate", lambda: {})
     report = speed.run_benchmarks(reps=4)
     assert report["all_targets_ok"] is False
     assert not any(v["ok"] for v in report["targets"].values())

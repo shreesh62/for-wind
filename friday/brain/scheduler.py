@@ -2400,7 +2400,8 @@ class Scheduler:
         finally:
             self._run_lock.release()
 
-    def _validate_runnable(self, job: Job) -> None:
+    def _validate_runnable(self, job: Job,
+                           now: float = None) -> None:
         """Full validation for a persisted row about to run,
         including that recurring kinds can compute their next
         occurrence (bad timezone/daily_time quarantines BEFORE
@@ -2411,6 +2412,15 @@ class Scheduler:
             if job.next_run is None:
                 raise ValueError("timed job has no next_run")
             _check_epoch(job.next_run, "job next_run")
+            if now is not None and job.kind != "once" \
+                    and job.next_run > now + 366 * 86400:
+                # A recurring job's next occurrence is at
+                # most one period (<=366d, the snooze cap)
+                # out; further is clock-skew/corruption
+                # stranding it silently for years. A once
+                # job may legitimately be years out.
+                raise ValueError(
+                    "recurring job next_run implausibly far")
         # Dry-run the recurrence so _advance cannot fail after
         # the runner already executed.
         if job.kind == "daily":
@@ -2433,9 +2443,48 @@ class Scheduler:
                          getattr(job, "tz_name", "") or
                          self.timezone_name)
 
+    def _sweep_unknown_status(self, now: float) -> List[dict]:
+        """Rows in a status no code path produces or reads
+        (corruption, a restore from another build, clock-
+        skew 'running' leftovers) were invisible to list/
+        due and stranded silently forever (prod21-a).
+        Cancel each exactly once (the status-guarded
+        update arbitrates concurrent ticks) with a visible
+        notification; never execute it."""
+        results = []
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT id, goal, status FROM jobs WHERE"
+                " status NOT IN ('active','paused','done',"
+                "'cancelled') OR status IS NULL"
+                " ORDER BY COALESCE(next_run, created_at)"
+                " LIMIT ?", (_MAX_JOBS_PER_TICK,)).fetchall()
+        for job_id, goal, status in rows:
+            with self._lock:
+                cur = self._conn.execute(
+                    "UPDATE jobs SET status='cancelled',"
+                    " last_run=?, last_status=?,"
+                    " claim_token=NULL, claim_until=NULL,"
+                    " attempt_key=NULL WHERE id=?"
+                    " AND status IS ?",
+                    (now, "invalid: unknown job status",
+                     job_id, status))
+                self._conn.commit()
+            if cur.rowcount:
+                self._notify_safe(
+                    f"Scheduled task invalid: {job_id}",
+                    "unknown job status; job cancelled, "
+                    "not run")
+                results.append(
+                    {"job": job_id,
+                     "goal": _safe_text(goal, 200),
+                     "status": "invalid",
+                     "detail": "unknown job status"})
+        return results
+
     def _run_due_locked(self, now: float) -> List[dict]:
         self._sweep_discarded_attempts(now)
-        results: List[dict] = []
+        results: List[dict] = self._sweep_unknown_status(now)
         seen_identities = set()
         handled = 0
         deferred = False
@@ -2444,10 +2493,34 @@ class Scheduler:
         # next_run) so they quarantine instead of sitting
         # active forever. Timed jobs order before watchers so
         # a watcher backlog cannot starve reminders.
+        # Implausible-future rows (inf/huge next_run, a
+        # retry_after past the plausible epoch from clock
+        # skew or corruption) never compare due, so the
+        # due-only query stranded them silently forever
+        # with no validation or notice (prod21-a). They
+        # are candidates so _validate_runnable quarantines
+        # them visibly; a legitimate far-future job inside
+        # the plausible window stays untouched until due.
         candidates = self._jobs(
             "status='active' AND (kind='watch_file'"
             " OR typeof(next_run) NOT IN ('integer','real')"
-            " OR next_run<=?)", (now,),
+            " OR next_run<=? OR next_run>?"
+            " OR (retry_after IS NOT NULL AND"
+            " (typeof(retry_after) NOT IN"
+            " ('integer','real') OR retry_after>?))"
+            " OR (run_at IS NOT NULL AND"
+            " (typeof(run_at) NOT IN ('integer','real')"
+            " OR run_at<? OR run_at>?))"
+            " OR (ends_at IS NOT NULL AND"
+            " (typeof(ends_at) NOT IN ('integer','real')"
+            " OR ends_at<? OR ends_at>?))"
+            " OR retry_after>?"
+            " OR (kind NOT IN ('once','watch_file')"
+            " AND next_run>?))",
+            (now, _EPOCH_MAX, _EPOCH_MAX,
+             _EPOCH_MIN, _EPOCH_MAX,
+             _EPOCH_MIN, _EPOCH_MAX,
+             now + 7 * 86400, now + 366 * 86400),
             order="(kind='watch_file'),"
                   " COALESCE(next_run, created_at)",
             limit=_MAX_ACTIVE_JOBS + 1)
@@ -2466,7 +2539,7 @@ class Scheduler:
                 deferred = True
                 break
             try:
-                self._validate_runnable(job)
+                self._validate_runnable(job, now)
             except ValueError as exc:
                 _unknown = self._prior_attempt_unknown(
                     job, now, orphan_counts=True)
@@ -2549,9 +2622,20 @@ class Scheduler:
                     continue
             elif job.next_run is None or job.next_run > now:
                 continue
-            elif job.retry_after and job.retry_after > now:
+            elif job.retry_after and now < job.retry_after \
+                    <= now + 7 * 86400:
                 continue  # backoff: queued job must not refire/spam
             else:
+                if job.retry_after \
+                        and job.retry_after > now + 7 * 86400:
+                    # Backoff is minted at <=3600s; a
+                    # retry_after years out is clock skew
+                    # or corruption stranding a due job
+                    # silently. Clear it visibly and run
+                    # the occurrence instead of losing it.
+                    # Clear only after the claim: the
+                    # claim guards on the row as read.
+                    job._clear_retry_after = True  # type: ignore[attr-defined]
                 trigger = "due"
                 # An occurrence already attempted (runner
                 # error, gate denial, approval wait) is in
@@ -2665,6 +2749,13 @@ class Scheduler:
                                 "status": "claimed_elsewhere"})
                 continue
             handled += 1
+            if getattr(job, "_clear_retry_after", False):
+                job.retry_after = None
+                self._notify_safe(
+                    f"Scheduled task backoff reset: "
+                    f"{_safe_text(job.goal, 200)}",
+                    "implausible retry time cleared; "
+                    "job runs now")
             if _landed_unknown:
                 results.append(self._landed_unknown_result(
                     job, now, trigger))

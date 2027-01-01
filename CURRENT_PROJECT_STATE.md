@@ -807,7 +807,7 @@ documentation masquerading as implementation.
 |---------|-----------------|----------------|
 | Voice input (Porcupine wake word) | `main.py` | ❌ NOT PORTED |
 | TTS output (edge-tts) | `main.py` + `edge_tts_voice.py` | ❌ NOT PORTED |
-| Speech recognition (Groq Whisper) | `main.py` | ❌ NOT PORTED |
+| Speech recognition (Groq cloud) | `main.py` | ❌ NOT PORTED |
 | Windows UIA monitoring | `awareness/windows_accessibility.py` | ❌ BROKEN (state_cache not wired) |
 | System monitor (CPU/RAM alerts) | `awareness/system_monitor.py` | ❌ NOT PORTED |
 | Browser state tracker | `automation/browser_state_tracker.py` | ✅ REPLACED by BrowserController |

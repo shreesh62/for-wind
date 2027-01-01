@@ -2122,6 +2122,9 @@ _NEG_BRIDGE = {"to", "be", "been", "yet", "still", "fully",
                # prod20-b: "unable to backup/restart"
                # false-oked.
                "backup", "restart",
+               # prod21-b: "unable to foreclose/purge/
+               # flush/refund" false-oked.
+               "foreclose", "purge", "flush", "refund",
                "decline", "hold", "lock",
                # suite49: keep/close/discard are the same
                # dialog-answer verb class as delete/remove.
@@ -2429,7 +2432,12 @@ def _expect_scan(haystack: str, expect: str):
                             "baaki", "baki", "lambit",
                             "बाकी", "fail", "asafal",
                             "ayashasvi", "विफल", "असफल",
-                            "अयशस्वी") \
+                            "अयशस्वी",
+                            # prod21-b: failure past a noun
+                            # ("store closure failed").
+                            "failed", "failure", "denied",
+                            "rejected", "declined",
+                            "cancelled", "canceled") \
                             and _tail[1] not in _exp_tokens:
                         # Pending past the verb (prod15-b):
                         # "account freeze pending" /
@@ -2515,7 +2523,12 @@ def _expect_scan(haystack: str, expect: str):
                                 # not-backed-up/restarted
                                 # false-oked.
                                 "backed", "restarted",
-                                "dropped") \
+                                "dropped",
+                                # prod21-b: loan/queue/cache/
+                                # ticket not-foreclosed/purged/
+                                # flushed/refunded false-oked.
+                                "foreclosed", "purged",
+                                "flushed", "refunded") \
                             and "not" not in _exp_tokens:
                         # Negated completion after the noun
                         # (prod5-b): "payment not completed"
@@ -2676,6 +2689,9 @@ def _expect_scan(haystack: str, expect: str):
                         # participle ("डेटाबेस बॅकअप
                         # झाला नाही").
                         "बॅकअप",
+                        # prod21-b: loan-repaid participle
+                        # ("कर्ज फेडले नाही").
+                        "फेडले", "फेडला", "फेडली",
                         "band", "revoke", "surrender",
                         "transfer",
                         "exit",
@@ -5567,9 +5583,17 @@ class HumanOperator:
                     _seen = []
                     for _name, _val in _re.findall(
                             r"(?i)(?<![a-zA-Z])"
-                            r"(to|recipient|cc|bcc)"
+                            # prod21-b: a Group: list header
+                            # is the same recipient identity;
+                            # it normalises to the To pair
+                            # so an exact single member
+                            # dedups and a list mismatches.
+                            r"(to|recipient|cc|bcc|group)"
                             r"\s*:\s*([^\n]{1,80})", _hay):
-                        _pair = (_name.lower(), " ".join(
+                        _pair = (("to" if _name.lower()
+                                  == "group"
+                                  else _name.lower()),
+                                 " ".join(
                             _val.split()).rstrip("."))
                         if _pair[1] and _pair not in _seen:
                             _seen.append(_pair)
@@ -5627,7 +5651,17 @@ class HumanOperator:
                             # recipient headers typed into
                             # beside an exact text header.
                             r"replying\s+to|send|text|"
-                            r"email|call)"
+                            r"email|call|"
+                            # prod21-b: forwarded/quoted/
+                            # greeting/attention/deliver/
+                            # ping/notify recipient headers
+                            # typed into beside an exact
+                            # text header; longer forms
+                            # precede their bare heads.
+                            r"forwarded\s+to|in\s+reply\s+to|"
+                            r"originally\s+from|deliver\s+to|"
+                            r"fwd|quoted|from|dear|hi|hello|"
+                            r"attention|ping|notify)"
                             # prod20-b: same-line separator
                             # only; \s+ glued a "Send"
                             # button line onto the next
@@ -5666,7 +5700,16 @@ class HumanOperator:
                                 # prod20-b alias headers
                                 # normalise to the To pair.
                                 "replying to", "send",
-                                "text", "email", "call"):
+                                "text", "email", "call",
+                                # prod21-b alias headers
+                                # normalise to the To pair.
+                                "forwarded to",
+                                "in reply to",
+                                "originally from",
+                                "deliver to", "fwd",
+                                "quoted", "from", "dear",
+                                "hi", "hello", "attention",
+                                "ping", "notify"):
                             _norm = "to"
                         _pair = (_norm, " ".join(
                             _val.split()).rstrip("."))
@@ -5705,6 +5748,12 @@ class HumanOperator:
                             r"la\s+pathva\s+na|"
                             r"ko\s+bhej\s+na|ko\s+bhejna|"
                             r"la\s+pathavna|ke\s+liye|"
+                            # prod21-b: ke-naam/kade dative
+                            # and bhejna-hai send shapes.
+                            r"ke\s+naam|"
+                            r"kade(?:\s+pathva)?|"
+                            r"ko\s+bhejna\s+hai|"
+                            r"को\s+भेजना\s+है|"
                             r"sathi|साठी|la|ko)"
                             r"[ \t]*$", _hay):
                         _pair = ("to", " ".join(
@@ -5723,9 +5772,13 @@ class HumanOperator:
                             r"[\u0900-\u097f]+)"
                             r"(?:[ \t]+(?:[A-Z][\w.'-]*|"
                             r"[\u0900-\u097f]+)){0,2})"
-                            r"[ \t]*(?:\(|\||-)[ \t]*"
+                            # prod21-b: bracket/bullet/
+                            # en-dash and on/via channel
+                            # suffixes are the same shape.
+                            r"(?:[ \t]*(?:\(|\||-|–|—|•|\[)"
+                            r"[ \t]*|[ \t]+(?:on|via)[ \t]+)"
                             r"(?:whatsapp|telegram|signal|"
-                            r"instagram|messenger)\)?"
+                            r"instagram|messenger)[)\]]?"
                             r"[ \t]*$", _hay):
                         _pair = ("to", " ".join(
                             _val.split()).rstrip("."))
@@ -5733,10 +5786,26 @@ class HumanOperator:
                             _seen.append(_pair)
                     for _val in _re.findall(
                             r"(?im)^[ \t]*"
-                            r"([\u0900-\u097f]+?)ला"
+                            # prod21-b: Marathi -kade dative
+                            # beside -la.
+                            r"([\u0900-\u097f]+?)(?:ला|कडे)"
                             r"(?:[ \t]+पाठवा)?[ \t]*$",
                             _hay):
                         _pair = ("to", _val.rstrip("."))
+                        if _pair not in _seen:
+                            _seen.append(_pair)
+                    # Bare comma group list (prod21-b):
+                    # a "Priya, Rahul" own line is a group
+                    # draft beside the exact text header;
+                    # the whole list is the identity.
+                    for _val in _re.findall(
+                            r"(?im)^[ \t]*"
+                            r"([A-Z][\w.'-]*"
+                            r"(?:[ \t]*,[ \t]*"
+                            r"[A-Z][\w.'-]*)+)"
+                            r"[ \t]*$", _hay):
+                        _pair = ("to", " ".join(
+                            _val.split()).rstrip("."))
                         if _pair not in _seen:
                             _seen.append(_pair)
                     if _seen and _seen != [(

@@ -492,7 +492,7 @@ def test_verification_wall_rename_no_solver():
 
 def test_notice_regenerated_honest():
     notice = Path("NOTICE.md").read_text(encoding="utf-8")
-    assert "faster-whisper" not in notice
+    assert "TinyASR packs" in notice
     assert "stdlib-only" not in notice
     assert "dedicated JARVIS profile + dedicated" not in notice
     assert "python-telegram-bot" in notice

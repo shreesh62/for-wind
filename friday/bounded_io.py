@@ -46,10 +46,50 @@ def read_bytes_capped(path: PathLike, max_bytes: int) -> bytes:
     return data
 
 
+def decode_state_text(raw: bytes) -> str:
+    """Decode own-state text saved by any common editor.
+
+    JARVIS writes UTF-8, but a profile restored through
+    Windows Notepad / PowerShell 5.1 redirection comes back
+    UTF-16LE with a BOM, and other editors add a UTF-8 BOM.
+    Treating those byte-for-byte valid state files as corrupt
+    quarantined routines/toasts/credential handles/inbox
+    tasks and silently reset breakers (prod21-a). BOMs for
+    UTF-8/16/32 are honoured; BOM-less UTF-16 is recognised
+    only by its unmistakable NUL parity (state JSON/TOML is
+    overwhelmingly ASCII), never guessed for arbitrary
+    binary. Anything else is strict UTF-8, so genuinely
+    corrupt bytes still fail closed exactly as before.
+    """
+    if raw.startswith(b"\xef\xbb\xbf"):
+        return raw.decode("utf-8-sig")
+    if raw.startswith((b"\xff\xfe\x00\x00",
+                       b"\x00\x00\xfe\xff")):
+        return raw.decode("utf-32")
+    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return raw.decode("utf-16")
+    if len(raw) >= 4 and len(raw) % 2 == 0:
+        sample = raw[:4096]
+        even_nuls = sample[0::2].count(0)
+        odd_nuls = sample[1::2].count(0)
+        pairs = len(sample) // 2
+        # ASCII text in UTF-16: one parity is mostly NUL,
+        # the other almost never. Require both signals so
+        # binary data with incidental NULs is not decoded.
+        if odd_nuls > pairs * 0.3 and even_nuls < pairs * 0.05:
+            return raw.decode("utf-16-le")
+        if even_nuls > pairs * 0.3 and odd_nuls < pairs * 0.05:
+            return raw.decode("utf-16-be")
+    return raw.decode("utf-8")
+
+
 def read_text_capped(path: PathLike, max_bytes: int,
                      encoding: str = "utf-8",
                      errors: str = "strict") -> str:
-    return read_bytes_capped(path, max_bytes).decode(encoding, errors)
+    raw = read_bytes_capped(path, max_bytes)
+    if encoding in ("utf-8", "utf-8-sig") and errors == "strict":
+        return decode_state_text(raw)
+    return raw.decode(encoding, errors)
 
 
 def read_prefix(path: PathLike, max_bytes: int) -> Tuple[bytes, bool]:
@@ -109,6 +149,10 @@ def tail_lines(path: PathLike, max_lines: int,
         fh.seek(start)
         raw = fh.read(max_bytes)
     text = raw.decode("utf-8", errors="replace")
+    if start == 0:
+        # A UTF-8 BOM an editor prepended is not part of
+        # the first ledger/audit entry (prod21-a).
+        text = text.lstrip("\ufeff")
     lines = _split_lines(text)
     if start > 0 and lines and not at_boundary:
         lines = lines[1:]  # partial line cut by the cap
@@ -122,7 +166,17 @@ def iter_lines_capped(path: PathLike,
     # defers the cap check, so a corrupt cap looked accepted
     # until iteration (or forever, if never iterated).
     _check_cap(max_line_bytes, "max_line_bytes", minimum=1)
-    return _iter_lines_capped(path, max_line_bytes)
+    return _strip_leading_bom(
+        _iter_lines_capped(path, max_line_bytes))
+
+
+def _strip_leading_bom(lines):
+    first = True
+    for line in lines:
+        if first:
+            line = line.lstrip("\ufeff")
+            first = False
+        yield line
 
 
 def _iter_lines_capped(path: PathLike,

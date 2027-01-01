@@ -24,23 +24,23 @@ def opener_ok(url, headers):
 def test_manifest_licences_and_honest_unverified_hashes():
     view = manifest_view()
     assert {m["id"] for m in view["models"]} == {
-        "hey_jarvis", "silero_vad", "whisper_cpp_large_v3_turbo",
-        "whisper_cpp_base_q5_1", "whisper_cpp_small_q5_1",
-        "whisper_cpp_large_v3_turbo_q5_0",
-        "kokoro_voices", "kokoro_82m", "whisper_cpp_binary",
+        "hey_jarvis", "silero_vad",
+        "kokoro_voices", "kokoro_82m",
+        "tinyasr_en_ru_uk", "tinyasr_hi_mr_ur",
         "smart_turn_v3_2"}
-    # download-all ships only the auto STT tier, never full model
-    assert "whisper_cpp_large_v3_turbo" not in view["default_model_ids"]
+    # TinyASR is the only STT engine: both packs are default,
+    # no other STT model/binary exists in the manifest.
+    assert {"tinyasr_en_ru_uk", "tinyasr_hi_mr_ur"} <= \
+        set(view["default_model_ids"])
+    assert {m.role for m in MANIFEST} <= {
+        "wake", "vad", "stt_pack", "tts", "turn"}
     # Smart Turn is optional explicit-id only, never default
     assert "smart_turn_v3_2" not in view["default_model_ids"]
-    assert sum(1 for i in view["default_model_ids"]
-               if i.startswith("whisper_cpp_")
-               and i != "whisper_cpp_binary") == 1
     licences = {m["id"]: m["licence"] for m in view["models"]}
     assert "Apache-2.0" in licences["hey_jarvis"]
     assert "MIT" in licences["silero_vad"]
-    assert "MIT" in licences["whisper_cpp_large_v3_turbo"]
     assert "Apache-2.0" in licences["kokoro_82m"]
+    assert "Apache-2.0" in licences["tinyasr_hi_mr_ur"]
     # honesty: no invented hashes
     for m in MANIFEST:
         assert m.url.startswith("https://")

@@ -221,23 +221,23 @@ def bench_voice_frontend(reps: int) -> Dict[str, dict]:
     return results
 
 
-def bench_stt_tiers() -> dict:
-    """Tier choice + command construction; no weights on the VM."""
-    from friday.voice.interfaces import (WhisperCppSTT, audio_stats,
-                                         choose_stt_tier, is_silence)
-    tiers = {}
-    for label, specs in (("laptop_7520u", {"cpus": 8, "ram_gb": 15.3}),
-                         ("small", {"cpus": 4, "ram_gb": 8}),
-                         ("big", {"cpus": 16, "ram_gb": 32})):
-        tiers[label] = choose_stt_tier(specs)
+def bench_stt_gate() -> dict:
+    """STT silence gate + stats + language routing; no weights
+    on the VM (TinyASR decode is a PC measurement)."""
+    from friday.voice.interfaces import (
+        audio_stats, is_silence, stt_threads)
+    from friday.voice.tinyasr import tinyasr_language
     audio = _frame(8000, 16000)  # 1s @16kHz
     return {
-        "tiers": tiers,
-        "audio_ctx_1s": WhisperCppSTT.audio_ctx(1.0),
-        "audio_ctx_10s": WhisperCppSTT.audio_ctx(10.0),
+        "threads": {label: stt_threads(specs) for label, specs in
+                    (("laptop_7520u", {"cpus": 8, "ram_gb": 15.3}),
+                     ("small", {"cpus": 4, "ram_gb": 8}),
+                     ("big", {"cpus": 16, "ram_gb": 32}))},
+        "language": {lang: tinyasr_language(lang) for lang in
+                     ("en", "hi", "mr", "hinglish")},
         "silence_gate_speech": is_silence(audio),
         "stats": audio_stats(audio),
-        "note": "synthetic: tier/command only, decode needs PC weights",
+        "note": "synthetic: gate/routing only, decode needs PC shim",
     }
 
 
@@ -632,7 +632,7 @@ def run_benchmarks(reps: int = 40) -> dict:
                 and 0 <= p95 <= target
             verdicts[name] = {
                 "target_p95_ms": target, "p95_ms": p95, "ok": ok}
-    return {"stages": stages, "stt_tiers": bench_stt_tiers(),
+    return {"stages": stages, "stt": bench_stt_gate(),
             "targets": verdicts,
             "all_targets_ok": _all_targets_ok(verdicts)}
 

@@ -277,11 +277,19 @@ def bench_panel_path(name: str, *, reps: int = 20, batches: int = 3,
 
 
 class _StubModel:
-    """Fixed-delay model door for GoalPlanner; records invoke time."""
+    """Fixed-delay model door for GoalPlanner.
+
+    Records invoke and return times so the bench can exclude
+    the stub's *actual* delay: under load asyncio.sleep
+    overshoots its nominal delay, and subtracting only the
+    nominal figure billed scheduler wakeup latency to the
+    planner as overhead (suite57).
+    """
 
     def __init__(self, delay_s: float):
         self.delay_s = delay_s
         self.called_at: Optional[float] = None
+        self.returned_at: Optional[float] = None
 
     async def complete(self, prompt, *, privacy=None, capability=None,
                        system_prompt=None):
@@ -289,6 +297,7 @@ class _StubModel:
         self.called_at = time.perf_counter()
         if self.delay_s:
             await asyncio.sleep(self.delay_s)
+        self.returned_at = time.perf_counter()
 
         class _Resp:
             text = json.dumps({
@@ -308,8 +317,9 @@ def bench_planner(*, reps: int = 15, batches: int = 3,
     invalid = 0
     for delay_ms in delays_ms:
         pre_all, total_all = [], []
+        delay_overhead_batches = []
         for batch in range(batches):
-            pre, total = [], []
+            pre, total, overhead = [], [], []
             for rep in range(reps + 1):  # first rep = lane warmup
                 stub = _StubModel(delay_ms / 1000.0)
                 planner = GoalPlanner(privacy_router=stub)
@@ -325,16 +335,28 @@ def bench_planner(*, reps: int = 15, batches: int = 3,
                     continue
                 pre.append((stub.called_at - t0) * 1000.0)
                 total.append(elapsed)
-            overhead_batches.append(
-                [max(0.0, t - delay_ms) for t in total])
+                stub_ms = delay_ms
+                if stub.returned_at is not None:
+                    stub_ms = (stub.returned_at
+                               - stub.called_at) * 1000.0
+                overhead.append(max(0.0, elapsed - stub_ms))
+            overhead_batches.append(overhead)
+            delay_overhead_batches.append(overhead)
             pre_batches.append(pre)
             pre_all.extend(pre)
             total_all.extend(total)
         out[f"delay_{delay_ms}ms"] = {
             "pre_model": summarise(pre_all),
             "total": summarise(total_all),
-            "overhead_excl_delay": summarise(
-                [max(0.0, t - delay_ms) for t in total_all]),
+            # Same budget basis as every other lane in this
+            # harness: least-contended-batch p95, pooled
+            # p50/p95/max alongside (suite57: the pooled p50
+            # alone read 50.8ms under 8-shard load while the
+            # batch verdict passed and isolated overhead is
+            # ~4ms -- pooled median under sustained load
+            # measures the machine, not the planner).
+            "overhead_excl_delay": _batch_stats(
+                delay_overhead_batches),
         }
     overhead_entry = _batch_stats(overhead_batches)
     pre_entry = _batch_stats(pre_batches)

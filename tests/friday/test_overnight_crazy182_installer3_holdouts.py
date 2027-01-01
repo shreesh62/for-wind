@@ -726,8 +726,8 @@ def _archive_bytes(members):
 def _archive_spec(data):
     return _spec(data, filename="w.zip",
                  url="https://models.invalid/w.zip",
-                 extract_to="whisper.cpp",
-                 required_member="whisper.cpp/Release/whisper-cli.exe")
+                 extract_to="tool-bin",
+                 required_member="tool-bin/Release/tool-cli.exe")
 
 
 def test_download_models_dir_symlink_refused(tmp_path):
@@ -758,39 +758,39 @@ def test_download_no_consent_no_mutation(tmp_path, consent):
 
 
 def test_archive_staging_user_folder_preserved(tmp_path):
-    staging = tmp_path / "whisper.cpp.staging"
+    staging = tmp_path / "tool-bin.staging"
     staging.mkdir()
     (staging / "keep.txt").write_text("mine", encoding="utf-8")
-    data = _archive_bytes([("Release/whisper-cli.exe", b"EXE")])
+    data = _archive_bytes([("Release/tool-cli.exe", b"EXE")])
     out = _downloader(tmp_path, data).download(
         _archive_spec(data), consent=True)
     assert out.status == "error"
     assert "staging" in out.detail
     assert (staging / "keep.txt").read_text(
         encoding="utf-8") == "mine"
-    assert not (tmp_path / "whisper.cpp").exists()
+    assert not (tmp_path / "tool-bin").exists()
 
 
 def test_archive_extract_failure_preserves_old_install(tmp_path):
-    old = tmp_path / "whisper.cpp" / "Release"
+    old = tmp_path / "tool-bin" / "Release"
     old.mkdir(parents=True)
-    (old / "whisper-cli.exe").write_bytes(b"OLD")
+    (old / "tool-cli.exe").write_bytes(b"OLD")
     (old / "keep.dll").write_bytes(b"KEEP")
     data = _archive_bytes([("Release/other.dll", b"NEW")])
     out = _downloader(tmp_path, data).download(
         _archive_spec(data), consent=True)
     assert out.status == "error"
-    assert (old / "whisper-cli.exe").read_bytes() == b"OLD"
+    assert (old / "tool-cli.exe").read_bytes() == b"OLD"
     assert (old / "keep.dll").read_bytes() == b"KEEP"
-    assert not (tmp_path / "whisper.cpp.staging").exists()
+    assert not (tmp_path / "tool-bin.staging").exists()
 
 
 def test_archive_replace_failure_rolls_back_old_install(
         tmp_path, monkeypatch):
-    old = tmp_path / "whisper.cpp" / "Release"
+    old = tmp_path / "tool-bin" / "Release"
     old.mkdir(parents=True)
-    (old / "whisper-cli.exe").write_bytes(b"OLD")
-    data = _archive_bytes([("Release/whisper-cli.exe", b"NEWEXE")])
+    (old / "tool-cli.exe").write_bytes(b"OLD")
+    data = _archive_bytes([("Release/tool-cli.exe", b"NEWEXE")])
     import friday.atomic_io as atomic_io
     real_replace = atomic_io.replace_atomic
 
@@ -803,25 +803,25 @@ def test_archive_replace_failure_rolls_back_old_install(
     out = _downloader(tmp_path, data).download(
         _archive_spec(data), consent=True)
     assert out.status == "error"
-    assert (old / "whisper-cli.exe").read_bytes() == b"OLD"
-    assert not (tmp_path / "whisper.cpp.staging").exists()
+    assert (old / "tool-cli.exe").read_bytes() == b"OLD"
+    assert not (tmp_path / "tool-bin.staging").exists()
 
 
 def test_archive_good_upgrade_replaces_old_install(tmp_path):
-    old = tmp_path / "whisper.cpp" / "Release"
+    old = tmp_path / "tool-bin" / "Release"
     old.mkdir(parents=True)
-    (old / "whisper-cli.exe").write_bytes(b"OLD")
+    (old / "tool-cli.exe").write_bytes(b"OLD")
     (old / "stale.dll").write_bytes(b"STALE")
-    data = _archive_bytes([("Release/whisper-cli.exe", b"NEWEXE")])
+    data = _archive_bytes([("Release/tool-cli.exe", b"NEWEXE")])
     out = _downloader(tmp_path, data).download(
         _archive_spec(data), consent=True)
     assert out.status == "installed", out
-    assert (old / "whisper-cli.exe").read_bytes() == b"NEWEXE"
+    assert (old / "tool-cli.exe").read_bytes() == b"NEWEXE"
     assert not (old / "stale.dll").exists()
-    assert not (tmp_path / "whisper.cpp.staging").exists()
+    assert not (tmp_path / "tool-bin.staging").exists()
     # No backup/staging litter left in the single models folder.
     assert sorted(p.name for p in tmp_path.iterdir()) == [
-        "w.zip", "whisper.cpp"]
+        "tool-bin", "w.zip"]
 
 
 def test_checksum_failure_preserves_existing_dest(tmp_path):

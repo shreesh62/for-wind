@@ -344,7 +344,7 @@ def _spec(tmp_path, data=b"model-bytes"):
 
     from friday.onboarding.models import ModelSpec
     return ModelSpec(
-        id="m", role="stt", filename="m.bin",
+        id="m", role="stt_pack", filename="m.bin",
         url="https://example.com/m.bin", licence="MIT",
         approx_bytes=len(data), exact_bytes=len(data),
         sha256=_hashlib.sha256(data).hexdigest(),

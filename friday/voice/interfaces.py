@@ -7,12 +7,9 @@ VAD: Silero VAD v6.3 ONNX directly via onnxruntime (MIT), stateful
 h/c tensors, 16kHz 512-sample windows with the 64-sample left
 context prepended (576-sample input) the upstream model requires;
 feeding 512 alone scored ~0.03 on clear speech on the PC.
-STT: whisper.cpp v1.9.6 primary (MIT), subprocess whisper-cli with
-language forced from profile; faster-whisper is the fallback.
-Model tier auto-picked by specs: full large-v3-turbo took 50-58s
-per short utterance on a Ryzen 5 7520U CPU, so CPU-only machines
-get quantized tiers (small-q5_1 / large-v3-turbo-q5_0); the full
-model is an explicit quality choice, never the CPU default.
+STT: TinyASR only (friday/voice/tinyasr.py), the sole speech
+recognition engine; there is no fallback engine. Missing shim
+or language packs report honestly and voice stays off.
 Silence/near-silence never reaches STT (energy gate), and known
 silence hallucinations are dropped on low-energy audio.
 TTS: Kokoro-82M via kokoro-onnx 0.6.1 file loader
@@ -27,13 +24,9 @@ from __future__ import annotations
 import math
 import re
 import os
-import shutil
 import struct
-import subprocess
-import tempfile
 import threading
 import unicodedata
-import wave
 from pathlib import Path
 from typing import Iterable, Optional, Protocol, runtime_checkable
 
@@ -42,9 +35,9 @@ from friday.verdict import strict_number as _strict_number
 PINS = {
     "livekit-wakeword": "2.1.2",
     "silero-vad": "v6.3 (ONNX, 64-sample context + 512 window)",
-    "whisper.cpp": "v1.9.6 (binary build b5907, pinned sha256)",
-    "stt_model": "auto tier by specs: base-q5_1 / small-q5_1 / "
-                 "large-v3-turbo-q5_0 / large-v3-turbo (GGML)",
+    "tinyasr": "dkaraush/tinyasr 82df8aaa (Apache-2.0), "
+               "en-ru-uk + hi-mr-ur INT4 packs; the only STT "
+               "engine, no fallback (voice.stt_engine)",
     "kokoro-onnx": "0.6.1",
     "sounddevice": ">=0.5",
     "dropped": ["piper (GPL)", "pvporcupine", "edge-tts",
@@ -177,30 +170,6 @@ class VoiceDependencyError(RuntimeError):
     """Optional voice dependency/model not installed yet."""
 
 
-# -- STT tiers -------------------------------------------------------
-# Ordered fastest -> best quality. approx_bytes from upstream HF
-# ggerganov/whisper.cpp; sha256 pinned in onboarding manifest.
-STT_TIERS = [
-    {"tier": "base-q5_1", "filename": "ggml-base-q5_1.bin",
-     "approx_bytes": 59_707_625,
-     "note": "fastest CPU tier; small-q5_1 still took 13-15s on "
-             "Ryzen 7520U, q5_0/full 45-55s (encoder-bound, "
-             "quantization does not speed CPU decode)"},
-    {"tier": "small-q5_1", "filename": "ggml-small-q5_1.bin",
-     "approx_bytes": 190_085_487,
-     "note": "fast CPU tier, conversational latency"},
-    {"tier": "large-v3-turbo-q5_0",
-     "filename": "ggml-large-v3-turbo-q5_0.bin",
-     "approx_bytes": 574_041_195,
-     "note": "balanced quantized tier, stronger Hinglish"},
-    {"tier": "large-v3-turbo", "filename": "ggml-large-v3-turbo.bin",
-     "approx_bytes": 1_624_555_275,
-     "note": "full quality; 50-58s/utterance on Ryzen 7520U CPU, "
-             "explicit choice or GPU only"},
-]
-STT_TIER_BY_NAME = {t["tier"]: t for t in STT_TIERS}
-
-
 def detect_specs() -> dict:
     """Logical CPUs + total RAM (stdlib only, Windows/Linux/macOS)."""
     cpus = max(1, min(256, os.cpu_count() or 4))
@@ -238,49 +207,11 @@ def detect_specs() -> dict:
     return {"cpus": cpus, "ram_gb": round(min(ram_gb, 4096.0), 1)}
 
 
-def choose_stt_tier(specs: Optional[dict] = None, *,
-                    override: str = "",
-                    language: str = "") -> dict:
-    """Auto tier by specs; override wins when it names a tier.
-
-    CPU-only reality (PC evidence, Ryzen 7520U 8 logical):
-    full 45-58s, large-q5_0 54s, small-q5_1 13-15s per short
-    utterance. Quantization shrinks disk, not CPU compute.
-    <=8 logical CPUs or <12GB RAM -> base-q5_1 (latency first).
-    Bigger CPU + RAM -> small-q5_1. large tiers are never
-    auto-picked on CPU; explicit override/GPU path only."""
-    if isinstance(override, str) and override in STT_TIER_BY_NAME:
-        return dict(STT_TIER_BY_NAME[override], reason="override")
-    if not isinstance(specs, dict):
-        specs = detect_specs()
-    cpus_num = _strict_number(specs.get("cpus"))
-    cpus = int(cpus_num) if cpus_num is not None else 4
-    cpus = max(1, min(256, cpus))
-    ram_num = _strict_number(specs.get("ram_gb"))
-    ram = max(0.0, min(4096.0, ram_num)) if ram_num is not None else 0.0
-    lang = language.lower() if isinstance(language, str) else ""
-    if lang in ("hinglish", "hi", "hindi", "mr", "marathi") \
-            and cpus >= 4 and (not ram or ram >= 8):
-        # Base garbles Hindi/Hinglish (PC synthetic + tier notes);
-        # small-q5_1 with -ac sizing is ~3-10s but intelligible.
-        # Quality wins for the owner's actual language; English
-        # profiles keep the latency tier. Override still wins.
-        return dict(STT_TIER_BY_NAME["small-q5_1"],
-                    reason=f"{lang}: Hinglish quality tier")
-    if cpus <= 8 or (ram and ram < 12):
-        tier, why = "base-q5_1", f"{cpus} CPUs/{ram}GB: latency tier"
-    else:
-        tier, why = ("small-q5_1",
-                     f"{cpus} CPUs/{ram}GB: balanced tier")
-    return dict(STT_TIER_BY_NAME[tier], reason=why)
-
-
 def stt_threads(specs: Optional[dict] = None) -> int:
-    """whisper.cpp threads, PC-benchmarked.
+    """STT decode threads for a short utterance burst.
 
-    Ryzen 7520U (8 logical): 8 threads beat 4 by ~20% on every
-    tier (base 2.85->2.37s EN, 4.04->3.07s Hinglish) for a short
-    utterance burst; clamp 2..8 so JARVIS stays a buddy."""
+    Clamp 2..8 so JARVIS stays a buddy on the owner's laptop
+    instead of saturating every logical CPU."""
     if not isinstance(specs, dict):
         specs = detect_specs()
     cpus_num = _strict_number(specs.get("cpus"))
@@ -629,132 +560,6 @@ class SileroVAD:
     def reset(self) -> None:
         self._state = None
         self._context = None
-
-
-class WhisperCppSTT:
-    """whisper.cpp v1.9.6 whisper-cli, auto-tier model.
-
-    Audio arrives as 16kHz mono int16 PCM frames from the loop;
-    written to a temp WAV, decoded once (final decode only,
-    language forced, partials never execute). Latency tuning:
-    greedy decode (beam 1, best-of 1), temperature 0, no-speech
-    threshold + suppress non-speech tokens against hallucinations,
-    threads sized to physical cores. Silence is gated before the
-    decoder ever runs (see is_silence)."""
-
-    LANG = {"en": "en", "hi": "hi", "hinglish": "auto", "mr": "mr"}
-
-    @staticmethod
-    def stt_language(language: str = "en") -> str:
-        """Profile language -> whisper language code. Hinglish is
-        code-switching: forcing hi turned English commands into
-        Devanagari/repetition loops on the VM roundtrip, forcing
-        en mangles Hindi words. "auto" lets whisper pick per
-        utterance. Variants (hi-IN, Hindi, en-US) normalise."""
-        lang = (language if isinstance(language, str) and language else "en").strip().lower().replace("_", "-")
-        if lang in ("hinglish", "hi-en", "en-hi", "auto"):
-            return "auto"
-        if lang.startswith("hi") or lang == "hindi":
-            return "hi"
-        if lang.startswith("mr") or lang == "marathi":
-            return "mr"
-        return "en"
-
-    def __init__(self, model_path: Optional[str] = None,
-                 binary: str = "whisper-cli", *,
-                 runner=None, threads: Optional[int] = None,
-                 tier: str = "") -> None:
-        self.model_path = model_path if isinstance(model_path, str) else None
-        self.binary = binary if isinstance(binary, str) and binary else "whisper-cli"
-        self._runner = runner
-        threads_num = _strict_number(threads)
-        self.threads = (max(1, min(16, int(threads_num)))
-                        if threads_num is not None else stt_threads())
-        self.tier = tier if isinstance(tier, str) else ""
-
-    @staticmethod
-    def audio_ctx(seconds: float) -> int:
-        """Encoder context sized to the utterance (50 frames/s).
-
-        Default 1500 = 30s window dominates CPU latency. PC bench:
-        base EN 2.69s -> 1.06s at -ac 384, long 7.5s exact at 512,
-        too-small 256 truncates/loops on long audio. Formula:
-        duration frames + 128 headroom, clamped 384..1500."""
-        secs = _strict_number(seconds)
-        if secs is None or secs < 0:
-            return 1500  # unknown duration: full context, never crash
-        return max(384, min(1500, int(secs * 50) + 128))
-
-    def command(self, wav_path: str, language: str,
-                seconds: float = 0.0) -> list:
-        lang = self.stt_language(language)
-        if not isinstance(self.model_path, str) or \
-                not self.model_path:
-            raise VoiceDependencyError(
-                "whisper model path is not configured")
-        return [self.binary, "-m", self.model_path,
-                "-f", wav_path, "-l", lang,
-                "-t", str(self.threads),
-                "-ac", str(self.audio_ctx(seconds)),
-                "-bs", "1", "-bo", "1", "-tp", "0",
-                "--no-speech-thold", "0.6", "--suppress-nst",
-                "--no-timestamps",
-                "--output-txt", "--output-file", wav_path + ".out"]
-
-    def transcribe(self, audio: bytes, *, language: str = "en") -> str:
-        if not isinstance(audio, (bytes, bytearray, memoryview)):
-            raise VoiceDependencyError("STT audio must be PCM bytes")
-        audio = _audio_bytes(audio)
-        if len(audio) > MAX_AUDIO_BYTES:
-            raise VoiceDependencyError(
-                "utterance too long for STT (over 35s); refused, "
-                "not truncated into a partial command")
-        if is_silence(audio):
-            return ""   # never decode silence: hallucination + 50s
-        if not self.model_path or not Path(self.model_path).is_file():
-            raise VoiceDependencyError(
-                "whisper.cpp STT model not downloaded; "
-                "run onboarding voice setup")
-        with tempfile.TemporaryDirectory() as tmp:
-            wav_path = str(Path(tmp) / "utterance.wav")
-            with wave.open(wav_path, "wb") as wf:
-                wf.setnchannels(1)
-                wf.setsampwidth(2)
-                wf.setframerate(16000)
-                wf.writeframes(audio)
-            cmd = self.command(wav_path, language,
-                               audio_stats(audio)["seconds"])
-            if self._runner is not None:
-                out = self._runner(cmd)
-                if not isinstance(out, str):
-                    # str(None) == "None" was a fabricated command.
-                    raise VoiceDependencyError(
-                        "STT runner returned non-text transcript")
-                return clean_transcript(out, audio)
-            try:
-                proc = subprocess.run(
-                    cmd, capture_output=True, text=True,
-                    encoding="utf-8", errors="replace", timeout=120)
-            except FileNotFoundError as exc:
-                raise VoiceDependencyError(
-                    f"{self.binary} not found; download the "
-                    "whisper.cpp binary in voice setup "
-                    "(whisper_cpp_binary, consent download)") from exc
-            except subprocess.TimeoutExpired as exc:
-                raise VoiceDependencyError(
-                    "whisper.cpp timed out; transcript unknown") from exc
-            if proc.returncode != 0:
-                raise VoiceDependencyError(
-                    "whisper.cpp failed: "
-                    + redact_bounded(proc.stderr or ""))
-            txt = Path(wav_path + ".out.txt")
-            if not txt.is_file():
-                # stdout is decoder logging, not a transcript.
-                raise VoiceDependencyError(
-                    "whisper.cpp produced no transcript file")
-            with txt.open(encoding="utf-8", errors="replace") as fh:
-                raw = fh.read(65536)  # bounded; clean caps further
-            return clean_transcript(raw, audio)
 
 
 # -- TTS voices: atomic voice+language pairing ----------------------
@@ -1410,62 +1215,29 @@ def sentence_chunks(text: str) -> Iterable[str]:
             for p in parts if p.strip()][:100]
 
 
-def resolve_whisper_binary(models_dir) -> Optional[str]:
-    """Downloaded whisper-cli first, then PATH. None if absent.
-
-    The binary ships via the consent download manifest
-    (whisper_cpp_binary, pinned sha256) into
-    models/whisper.cpp/Release/whisper-cli.exe on Windows;
-    a system whisper-cli on PATH is the fallback."""
-    if not isinstance(models_dir, (str, Path)):
-        return shutil.which("whisper-cli") or \
-            shutil.which("whisper-cli.exe")
-    models_dir = Path(models_dir)
-    for cand in (models_dir / "whisper.cpp" / "Release" / "whisper-cli.exe",
-                 models_dir / "whisper.cpp" / "Release" / "whisper-cli",
-                 models_dir / "Release" / "whisper-cli.exe",
-                 models_dir / "whisper-cli.exe",
-                 models_dir / "whisper-cli"):
-        if cand.is_file():
-            return str(cand)
-    return shutil.which("whisper-cli") or shutil.which("whisper-cli.exe")
-
 def build_voice_components(profile, models_dir, *,
                            stt_runner=None, specs=None) -> dict:
     """Wire real components from downloaded model files.
 
     Missing files/deps are reported per component, never faked;
     pipeline gets only components that can actually load lazily.
-    STT file = auto tier for these specs when present, else the
-    fastest installed tier (never silently the 50s full model
-    when a quantized tier is on disk)."""
+    TinyASR is the only STT engine: a missing shim/pack or a
+    legacy saved engine choice yields no STT component plus a
+    visible ``stt_notice``, never a silent swap to another
+    engine (there is none)."""
     try:
         models_dir = Path(models_dir)
     except (TypeError, ValueError) as exc:
         raise ValueError("models_dir must be a path") from exc
     specs = specs if isinstance(specs, dict) else detect_specs()
-    override = (os.environ.get("JARVIS_STT_TIER", "")
-                or getattr(profile, "stt_tier", "") or "")
-    chosen = choose_stt_tier(specs, override=override,
-                             language=getattr(profile, "language", ""))
-    installed_tiers = [t for t in STT_TIERS
-                       if (models_dir / t["filename"]).is_file()]
-    active = next((t for t in installed_tiers
-                   if t["tier"] == chosen["tier"]),
-                  installed_tiers[0] if installed_tiers else chosen)
     files = {
         "wake": models_dir / "hey_jarvis.onnx",
         "vad": models_dir / "silero_vad.onnx",
-        "stt": models_dir / active["filename"],
         "tts_model": models_dir / "kokoro-v1.0.onnx",
         "tts_voices": models_dir / "voices-v1.0.bin",
     }
     status = {k: ("installed" if v.is_file() else "missing")
               for k, v in files.items()}
-    for t in STT_TIERS:
-        status["stt_" + t["tier"]] = (
-            "installed" if (models_dir / t["filename"]).is_file()
-            else "missing")
     from friday.voice.smart_turn import build_turn_detector
     turn = build_turn_detector(models_dir)
     status["smart_turn"] = "installed" if turn else "missing"
@@ -1478,19 +1250,41 @@ def build_voice_components(profile, models_dir, *,
         # report NaN/inf/unclamped values the TTS would not use.
         return _finite_clamp(_settings.get(key, default),
                              lo, hi, default)
-    binary = resolve_whisper_binary(models_dir)
-    status["stt_binary"] = "installed" if binary else "missing"
+    from friday.voice.tinyasr import (
+        TinyAsrSTT, legacy_stt_engine_notice, tinyasr_status)
+    # A legacy engine choice that reached here unmigrated (env
+    # override or a directly-built profile) is refused visibly:
+    # STT stays off until the setting names the one engine.
+    notice = legacy_stt_engine_notice(
+        os.environ.get("JARVIS_STT_ENGINE", ""))
+    if not notice and "voice.stt_engine" in _settings:
+        notice = legacy_stt_engine_notice(
+            _settings.get("voice.stt_engine"))
+    tiny_status = tinyasr_status(models_dir)
+    for key, value in tiny_status.items():
+        if key != "ready":
+            status["tinyasr_" + key] = value
+    stt = TinyAsrSTT(models_dir, runner=stt_runner,
+                     threads=stt_threads(specs)) \
+        if tiny_status["ready"] and not notice else None
+    if not notice and stt is None:
+        missing = [k for k, v in tiny_status.items()
+                   if k != "ready" and v != "installed"]
+        notice = ("TinyASR speech recognition is not ready "
+                  "(missing: " + ", ".join(missing) + "); run "
+                  "onboarding voice setup and build "
+                  "native/tinyasr-shim. No fallback speech "
+                  "engine is available, so voice listening "
+                  "stays off.")
+    status["stt"] = "installed" if stt is not None else "missing"
+    status["stt_engine"] = "tinyasr" if stt is not None \
+        else "missing"
     components = {
         "wake": LiveKitWakeDetector(str(files["wake"]))
         if files["wake"].is_file() else None,
         "vad": SileroVAD(str(files["vad"]))
         if files["vad"].is_file() else None,
-        "stt": WhisperCppSTT(str(files["stt"]),
-                             binary=binary or "whisper-cli",
-                             runner=stt_runner,
-                             threads=stt_threads(specs),
-                             tier=active["tier"])
-        if files["stt"].is_file() and binary else None,
+        "stt": stt,
         "tts": KokoroTTS(
             getattr(profile, "language", "en"),
             str(files["tts_model"]), str(files["tts_voices"]),
@@ -1502,10 +1296,7 @@ def build_voice_components(profile, models_dir, *,
     }
     components["turn"] = turn
     return {"components": components, "files": status,
-            "pins": dict(PINS), "stt_binary": binary,
-            "stt_tier": active["tier"],
-            "stt_tier_wanted": chosen["tier"],
-            "stt_tier_reason": chosen.get("reason", ""),
+            "pins": dict(PINS),
             "stt_threads": stt_threads(specs), "specs": dict(specs),
             "tts_settings": (components["tts"].settings_view()
                              if components.get("tts") else
@@ -1516,4 +1307,8 @@ def build_voice_components(profile, models_dir, *,
                               "speed": _setting_float("voice.speed", 0.95, 0.5, 2.0),
                               "volume": _setting_float("voice.volume", 1.0, 0.0, 1.0),
                               "catalog": [dict(v) for v in VOICE_CATALOG]}),
-            "ready": all(v for k, v in components.items() if k != "turn") and bool(binary)}
+            "stt_engine": status["stt_engine"],
+            "stt_engine_wanted": "tinyasr",
+            "stt_notice": notice,
+            "ready": all(v for k, v in components.items()
+                         if k != "turn")}

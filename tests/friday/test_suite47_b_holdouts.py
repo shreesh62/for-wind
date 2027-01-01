@@ -95,11 +95,24 @@ def test_symlink_missing_and_directory_trails(tmp_path):
     assert missing.entries() == []
     folder = tmp_path / "folder.jsonl"
     folder.mkdir()
-    assert AuditTrail(folder).verify() is False
-    assert AuditTrail(folder).entries() == [
-        {"event": "corrupt_line"}]
-    with pytest.raises(ValueError):
-        AuditTrail(folder).record("one")
+    (folder / "keep.txt").write_text("keep", encoding="utf-8")
+    # Directory trail (suite57-a, prod20 semantics):
+    # quarantined preserved exactly once with a visible
+    # recovery notice; the fresh empty chain verifies
+    # and accepts appends instead of wedging forever.
+    trail = AuditTrail(folder)
+    assert "not a regular file" in trail.recovered
+    assert trail.verify() is True
+    assert trail.entries() == []
+    kept = list(tmp_path.glob("folder.jsonl.corrupt-*"))
+    assert len(kept) == 1 and kept[0].is_dir()
+    assert (kept[0] / "keep.txt").read_text(
+        encoding="utf-8") == "keep"
+    trail.record("one")
+    assert trail.verify() is True
+    assert [e["event"] for e in trail.entries()] == ["one"]
+    assert len(list(tmp_path.glob(
+        "folder.jsonl.corrupt-*"))) == 1
     real = tmp_path / "real.jsonl"
     AuditTrail(real).record("one")
     link = tmp_path / "link.jsonl"

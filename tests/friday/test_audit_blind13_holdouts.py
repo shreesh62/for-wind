@@ -442,6 +442,7 @@ _LEGIT_REMAINDER = {
     ('friday/voice/preview.py', 'Exception', True, True): 3,
     ('friday/voice/smart_turn.py', 'Exception', True, False): 1,
     ('friday/voice/streaming.py', 'Exception', True, False): 4,
+    ('friday/voice/tinyasr.py', 'OSError', False, True): 2,  # tinyasr merge: pack-cleanup unlink + shim kill, both best-effort with fail-closed verdict carried elsewhere
     ('friday/windows/chrome.py', 'Exception', True, False): 1,
     ('friday/windows/chrome.py', 'Exception', True, True): 1,
     ('friday/windows/operator.py', 'Exception', True, False): 3,

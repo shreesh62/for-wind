@@ -89,6 +89,24 @@ def migrate_settings(
                 "background.dedicated_chrome_enabled removed "
                 "(use the Chrome profile selector); no opt-in "
                 "was recorded")
+    if "voice.stt_engine" in migrated:
+        _engine = migrated["voice.stt_engine"]
+        if not (isinstance(_engine, str)
+                and _engine.strip().lower() == "tinyasr"):
+            # TinyASR is the only STT engine now. A saved
+            # legacy choice migrates visibly (note surfaces
+            # in the settings view), never silently: the
+            # previous engine is gone, not a fallback. The
+            # saved value is caller data; never echo it.
+            migrated["voice.stt_engine"] = "tinyasr"
+            notes.append(
+                "voice.stt_engine migrated to tinyasr: "
+                "TinyASR is now the only speech recognition "
+                "engine, so the previous saved engine choice "
+                "was removed and no fallback engine will "
+                "be used")
+        else:
+            migrated["voice.stt_engine"] = "tinyasr"
     if "onboarding.voice_models_consented" in migrated:
         migrated.pop("onboarding.voice_models_consented")
         notes.append(
@@ -371,6 +389,10 @@ def core_registry() -> SettingsRegistry:
                     "(af_heart English/Hinglish, hf_alpha Hindi)"),
         SettingSpec("voice.volume", "float", 1.0,
                     "Assistant voice volume", minimum=0.0, maximum=1.0),
+        SettingSpec("voice.stt_engine", "choice", "tinyasr",
+                    "Speech recognition engine: TinyASR only "
+                    "(no fallback engine)",
+                    choices=["tinyasr"]),
         SettingSpec("apps.file_manager", "str", "",
                     "Preferred file manager app for folder tasks; "
                     "empty = operating system default"),

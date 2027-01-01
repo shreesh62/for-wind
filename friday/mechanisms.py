@@ -611,6 +611,7 @@ class TaskLedger:
             self.state_dir_recovered = ensure_state_dir(
                 self.path.parent)
             self._recover_wrong_type()
+            self._normalize_encoding()
         except Exception as exc:  # noqa: BLE001
             self.recovered = (
                 "task ledger folder/file is not usable "
@@ -665,7 +666,7 @@ class TaskLedger:
                 f"quarantined to {dest.name} (contents "
                 "preserved) and restarted empty")
             anchor = chain_anchor_path(self.path)
-            if anchor.is_symlink() or anchor.exists():
+            if os.path.lexists(anchor):
                 kept = quarantine_move(
                     anchor, allow_symlink=True)
                 if kept is not None:
@@ -682,8 +683,37 @@ class TaskLedger:
                     f"{adest.name} (contents preserved) "
                     "and rewritten on the next append")
         if notes:
-            self.recovered = "; ".join(notes)
+            # Accumulate, never overwrite (suite57-a): a
+            # second mid-run recovery must not erase the
+            # first recovery's notice before a caller or
+            # the panel degraded surface has seen it.
+            _note = "; ".join(notes)
+            if _note not in self.recovered:
+                self.recovered = (
+                    f"{self.recovered}; {_note}"
+                    if self.recovered else _note)
             self._chain_cache = None
+
+    def _normalize_encoding(self) -> None:
+        """BOM/UTF-16 ledger (Windows editor restore) is
+        valid state, not a corrupt tail (prod21-a):
+        rewrite as UTF-8 exactly once, visibly, so the
+        chain verifies and appends extend it."""
+        from friday.atomic_io import normalize_state_text_file
+        if normalize_state_text_file(self.path):
+            note = ("task ledger was saved in a non-UTF-8 "
+                    "encoding; converted to UTF-8 with its "
+                    "entries preserved")
+            self.recovered = (
+                f"{self.recovered}; {note}"
+                if self.recovered else note)
+            self._chain_cache = None
+        from friday.atomic_io import chain_health_note
+        note = chain_health_note(self.path, "task ledger")
+        if note and note not in self.recovered:
+            self.recovered = (
+                f"{self.recovered}; {note}"
+                if self.recovered else note)
 
     def _recover_torn_tail(self) -> str:
         """Recover a crash-torn final line; return append prefix.
@@ -740,7 +770,20 @@ class TaskLedger:
         # fails no longer raw and a FIFO cannot hang
         # the append open forever.
         self._recover_wrong_type()
-        if self.path.is_symlink() or (
+        self._normalize_encoding()
+        # Parity with AuditTrail (run64): a directory /
+        # junction / broken link still standing after
+        # recovery is a typed refusal, never a raw
+        # PermissionError from appending to a folder
+        # (Windows) and never an append through a
+        # junction, which is_symlink() does not see.
+        if os.path.lexists(self.path) \
+                and not self.path.is_file():
+            raise ValueError(
+                "task ledger path is not a file; refusing "
+                "to append to a corrupt ledger")
+        from friday.atomic_io import is_link_like
+        if is_link_like(self.path) or (
                 self.path.exists() and self.path.is_file()
                 and self.path.stat().st_nlink > 1):
             raise ValueError(
@@ -912,11 +955,24 @@ class TaskLedger:
 
     def entries(self, limit: int = 50) -> List[dict]:
         self._ensure_own_lock()
-        if not self.path.is_file():
+        if not os.path.lexists(self.path):
             return []
+        from friday.atomic_io import is_link_like
+        if not self.path.is_file() or is_link_like(self.path) \
+                or self.path.stat().st_nlink > 1:
+            # Present but wrong-type/linked (folder,
+            # junction, broken link swapped in mid-run):
+            # a corrupt marker, never a silent empty
+            # history (AuditTrail parity, run64).
+            return [{"event": "corrupt_line",
+                     "status": "corrupt"}]
         from friday.atomic_io import interprocess_lock
-        with interprocess_lock(self.path):
-            return self._entries_locked(limit)
+        try:
+            with interprocess_lock(self.path):
+                return self._entries_locked(limit)
+        except OSError:
+            return [{"event": "corrupt_line",
+                     "status": "corrupt"}]
 
     def _entries_locked(self, limit: int = 50) -> List[dict]:
         from friday.bounded_io import tail_lines
@@ -945,10 +1001,20 @@ class TaskLedger:
 
     def verify(self) -> bool:
         self._ensure_own_lock()
-        if self.path.is_file() and not self.path.is_symlink():
+        from friday.atomic_io import is_link_like
+        if self.path.is_file() and not is_link_like(self.path):
             from friday.atomic_io import interprocess_lock
-            with interprocess_lock(self.path):
-                return self._verify_locked()
+            try:
+                with interprocess_lock(self.path):
+                    return self._verify_locked()
+            except OSError:
+                # Lock refusal (hardlinked ledger, planted
+                # sidecar, contention) is the verdict:
+                # False honestly, never a raw OSError to
+                # predicate callers and never an unlocked
+                # check that could say True (AuditTrail
+                # parity, run64).
+                return False
         return self._verify_locked()
 
     def _verify_locked(self) -> bool:
@@ -957,11 +1023,16 @@ class TaskLedger:
         from friday.bounded_io import iter_lines_capped
         prev = ""
         from friday.atomic_io import read_chain_anchor
-        if not self.path.exists() and not self.path.is_symlink():
+        if not os.path.lexists(self.path):
             # A missing ledger with a surviving head anchor
             # was deleted/truncated away, not never written.
+            # lexists, not exists/is_symlink: a broken
+            # junction is present evidence, not absence
+            # (run64 Windows semantics).
             return read_chain_anchor(self.path) is None
-        if not self.path.is_file() or self.path.is_symlink():
+        from friday.atomic_io import is_link_like
+        if not self.path.is_file() or is_link_like(self.path) \
+                or self.path.stat().st_nlink > 1:
             # A directory/broken link is not an empty ledger.
             return False
         anchor = read_chain_anchor(self.path)

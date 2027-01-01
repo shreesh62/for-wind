@@ -17,9 +17,10 @@ import pytest
 
 from friday.profile.model import Profile
 from friday.voice.interfaces import (
-    KokoroTTS, WhisperCppSTT, build_voice_components,
+    KokoroTTS, build_voice_components,
     clean_spoken_text, clean_transcript, normalize_pcm,
     resample_pcm16, resolve_voice, sentence_chunks)
+from friday.voice.tinyasr import tinyasr_language
 from friday.voice.loop import VoiceLoop
 from friday.voice.pipeline import (
     COOLDOWN_FRAMES, MAX_FRAMES, OrbState, VoicePipeline)
@@ -328,13 +329,13 @@ def test_kokoro_internal_typeerror_not_masked():
         "hello")) == 3200
 
 
-# -- STT language / tiers / transcript guard --------------------------
+# -- STT language routing / transcript guard --------------------------
 @pytest.mark.parametrize("lang,code", [
     ("en", "en"), ("en-US", "en"), ("hi", "hi"), ("Hindi", "hi"),
     ("hi-IN", "hi"), ("mr", "mr"), ("Marathi", "mr"),
-    ("hinglish", "auto"), ("xx", "en")])
+    ("hinglish", "hi"), ("xx", "en")])
 def test_stt_language_mapping(lang, code):
-    assert WhisperCppSTT.stt_language(lang) == code
+    assert tinyasr_language(lang) == code
 
 
 def test_repetition_loop_transcript_dropped():
@@ -346,8 +347,7 @@ def test_repetition_loop_transcript_dropped():
 
 def test_build_components_corrupt_settings_and_voices_gate(tmp_path):
     for name in ("hey_jarvis.onnx", "silero_vad.onnx",
-                 "ggml-base-q5_1.bin", "kokoro-v1.0.onnx",
-                 "whisper-cli"):
+                 "kokoro-v1.0.onnx"):
         (tmp_path / name).write_bytes(b"x")
     profile = Profile(language="hinglish", settings={
         "voice.speed": "fast", "voice.volume": None})

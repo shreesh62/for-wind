@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import re
 import time
 from pathlib import Path
@@ -1107,9 +1108,8 @@ def doctor_report(*, bind_host: str = "127.0.0.1",
                 "audit_chain", "warn",
                 "Doctor was given a corrupt repair-history "
                 "path, so it could not verify the history."))
-    if _audit_path_obj is not None and (
-            _audit_path_obj.exists()
-            or _audit_path_obj.is_symlink()):
+    if _audit_path_obj is not None and \
+            os.path.lexists(_audit_path_obj):
         from friday.hardening.core import verify_audit_chain
         audit = verify_audit_chain(_audit_path_obj)
         checks.append(_check(

@@ -74,8 +74,8 @@ secrets in Windows Credential Manager. Layout and build order in
 ## Voice model onboarding (`friday/onboarding/`)
 
 One voice path: LiveKit `hey_jarvis` wake (Apache-2.0), Silero VAD
-(MIT), whisper.cpp STT (MIT; faster-whisper is only an optional
-fallback adapter), Kokoro TTS (Apache-2.0). Voice is off by
+(MIT), TinyASR STT (Apache-2.0; the only engine, no fallback),
+Kokoro TTS (Apache-2.0). Voice is off by
 default; the Voice listening toggle is the explicit opt-in. Models
 download once, only after explicit consent, with disk-space check,
 resume, size cap, and checksum verification when a verified hash

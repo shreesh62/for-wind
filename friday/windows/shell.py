@@ -651,9 +651,34 @@ def validate_launch_target(target: str, *,
         raise SurfaceUnavailable(
             f"refusing launch target with metacharacters: {_shown_target(target)!r}")
     low = target.lower()
-    if target.startswith("\\\\") or target.startswith("//"):
+    if re.match(r"^[\\/]{2}", target):
+        # Mixed-slash UNC (\/server/share) is the UNC
+        # spelling Windows normalises, exactly like
+        # \\server\share (prod21-d).
         raise SurfaceUnavailable(
             f"refusing UNC launch target: {_shown_target(target)!r}")
+    if re.match(
+            r"^[\\/](?:device|globalroot|\?\?)[\\/]",
+            low) or target.startswith("\\"):
+        # NT namespace / root-relative spellings
+        # (\Device\..., \notes.txt) name a device or
+        # the current drive's root, not the relative
+        # document the caller spelled (prod21-d);
+        # a drive-letter path is judged below.
+        raise SurfaceUnavailable(
+            "refusing device/root-relative launch "
+            f"target: {_shown_target(target)!r}")
+    if re.search(r"%[A-Za-z_][A-Za-z0-9_]*%", target) \
+            or target.startswith(("~/", "~\\")) \
+            or re.match(r"^\$[A-Za-z_]", target):
+        # Environment/home expansion spellings
+        # (%TEMP%\x, ~/x, $HOME/x) are expanded by
+        # some ShellExecute handlers and not others,
+        # so the launched object is not the spelled
+        # one (prod21-d); callers expand first.
+        raise SurfaceUnavailable(
+            "refusing unexpanded launch target: "
+            f"{_shown_target(target)!r}")
     if low.startswith(("http://", "https://")):
         from friday.human.surfaces import ssrf_refusal
         refusal = ssrf_refusal(target)
@@ -693,6 +718,29 @@ def validate_launch_target(target: str, *,
         part for part in re.split(r"[/\\]+", target)
         if part and part != "."
         and not re.fullmatch(r"[A-Za-z]:", part)]
+    for _part in _components:
+        # Reserved device components (prod21-d):
+        # CON/NUL/AUX/PRN/COM1-9/LPT1-9/CONIN$/
+        # CONOUT$/CLOCK$, with any extension and in
+        # any position, open the device on Windows,
+        # not a document of that name; a component
+        # ending in a dot/space is stripped by
+        # Windows to a different component than the
+        # one spelled (notes.\file.txt, notes \x).
+        _stem = _part.split(".", 1)[0].strip().upper()
+        if _stem in (
+                "CON", "PRN", "AUX", "NUL", "CONIN$",
+                "CONOUT$", "CLOCK$") or re.fullmatch(
+                r"(?:COM|LPT)[1-9]", _stem):
+            raise SurfaceUnavailable(
+                "refusing reserved-device launch "
+                f"target: {_shown_target(target)!r}")
+        if _part != _part.rstrip(". ") and \
+                _part.rstrip(". "):
+            raise SurfaceUnavailable(
+                "refusing launch target with trailing "
+                "dot/space component: "
+                f"{_shown_target(target)!r}")
     _short_positions = [
         index for index, part in enumerate(_components)
         if re.fullmatch(r"[^.~]{1,6}~\d+(\..*)?", part)]

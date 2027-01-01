@@ -10,6 +10,7 @@ returning empty.  Voice stays off; nothing leaves the VM.
 from __future__ import annotations
 
 import json
+import os
 from types import SimpleNamespace
 
 import pytest
@@ -50,12 +51,28 @@ def client_for(panel):
 
 
 def break_inbox(panel):
-    """A directory where the inbox file belongs: every persist
-    fails with a real OSError, no mocking of the code under test."""
+    """A directory where the inbox file belongs (with a
+    keep file inside): prod20 quarantine recovery moves
+    it aside preserved and re-persists from memory."""
     path = panel._inbox_path()
     if path.is_file():
         path.unlink()
     path.mkdir(exist_ok=True)
+    (path / "keep.txt").write_text("keep", encoding="utf-8")
+    return path
+
+
+def hardlink_inbox(panel, tmp_path):
+    """A genuinely unpersistable inbox: hardlinked to a
+    victim file, so writing would alias the victim and
+    every persist must fail closed."""
+    path = panel._inbox_path()
+    victim = tmp_path / "victim.json"
+    victim.write_text("victim-bytes", encoding="utf-8")
+    if path.is_file():
+        path.unlink()
+    os.link(victim, path)
+    return victim
 
 
 # ---------------------------------------------------------- helpers
@@ -73,29 +90,51 @@ def test_typed_detail_never_erases():
 # ---------------------------------------------------------- inbox
 
 def test_persist_inbox_failure_is_visible(tmp_path):
+    # Directory inbox: quarantined preserved exactly
+    # once, visible notice, memory re-persisted
+    # (suite57-a, prod20 semantics).
     panel = make_panel(tmp_path)
-    break_inbox(panel)
+    path = break_inbox(panel)
+    assert panel.persist_inbox() is True
+    assert panel._inbox_persist_error == ""
+    assert path.is_file() and not path.is_symlink()
+    kept = list(path.parent.glob(
+        "approvals-tasks.json.corrupt-*"))
+    assert len(kept) == 1
+    assert (kept[0] / "keep.txt").read_text(
+        encoding="utf-8") == "keep"
+    notices = panel._degraded_notices_view()
+    assert any(
+        "inbox was not a regular file" in n
+        and "quarantined" in n
+        and "re-persisted from memory" in n
+        for n in notices), notices
+    assert panel.persist_inbox() is True
+    assert len(list(path.parent.glob(
+        "approvals-tasks.json.corrupt-*"))) == 1
+    # Genuinely unpersistable (hardlink): failure stays
+    # visible and the victim is never written.
+    panel = make_panel(tmp_path / "hard")
+    victim = hardlink_inbox(panel, tmp_path)
     assert panel.persist_inbox() is False
-    # Directory-as-file: IsADirectoryError on POSIX,
-    # PermissionError (WinError 5) on Windows.
-    assert panel._inbox_persist_error.startswith(
-        ("IsADirectoryError:", "PermissionError:"))
+    assert panel._inbox_persist_error.startswith("OSError:")
+    assert "hardlinked" in panel._inbox_persist_error
     notices = panel._degraded_notices_view()
     assert len(notices) == 1
-    assert notices[0].startswith((
-        "approvals/tasks inbox could not be saved "
-        "(IsADirectoryError:",
-        "approvals/tasks inbox could not be saved "
-        "(PermissionError:"))
+    assert notices[0].startswith(
+        "approvals/tasks inbox could not be saved (OSError:")
     assert notices[0].endswith(
         "decisions and tasks are held in memory only and "
         "would not survive a restart")
+    assert victim.read_text(encoding="utf-8") == "victim-bytes"
 
 
 def test_create_approval_reports_unpersisted(tmp_path):
+    # Directory inbox recovers: approval persisted, the
+    # quarantine notice is visible, contents preserved.
     panel = make_panel(tmp_path)
     panel.profile.set_level("browser", AutonomyLevel.ASK)
-    break_inbox(panel)
+    path = break_inbox(panel)
     with client_for(panel) as c:
         r = c.post("/api/panel/approvals", json={
             "toggle": "browser", "action": "open example"})
@@ -110,42 +149,106 @@ def test_create_approval_reports_unpersisted(tmp_path):
         "notify": False,
         "reason": "browser is set to ask first",
         "toggle": "browser", "rule_id": ""}
+    assert body["persisted"] is True
+    disk = json.loads(path.read_text(encoding="utf-8"))
+    assert [a["id"] for a in disk["approvals"]] == [
+        body["approval"]["id"]]
+    kept = list(path.parent.glob(
+        "approvals-tasks.json.corrupt-*"))
+    assert len(kept) == 1
+    assert (kept[0] / "keep.txt").read_text(
+        encoding="utf-8") == "keep"
+    assert any("inbox was not a regular file" in n
+               for n in panel._degraded_notices_view())
+    # Genuinely unpersistable (hardlink): reported
+    # unpersisted, victim untouched.
+    panel = make_panel(tmp_path / "hard")
+    panel.profile.set_level("browser", AutonomyLevel.ASK)
+    victim = hardlink_inbox(panel, tmp_path)
+    with client_for(panel) as c:
+        r = c.post("/api/panel/approvals", json={
+            "toggle": "browser", "action": "open example"})
+    assert r.status_code == 200
+    body = r.json()
+    assert body["approval"]["status"] == "pending"
     assert body["persisted"] is False
     assert body["ok"] is False
-    assert body["detail"].startswith((
+    assert body["detail"].startswith(
         "approval is held in memory only; saving it failed "
-        "(IsADirectoryError:",
-        "approval is held in memory only; saving it failed "
-        "(PermissionError:"))
+        "(OSError:")
     assert body["detail"].endswith(
         "and it would be lost on restart")
+    assert victim.read_text(encoding="utf-8") == "victim-bytes"
+
+
+def _terminal_stub(panel, ran):
+    panel.terminal = SimpleNamespace(
+        run=lambda *a, **k: ran.append(a) or SimpleNamespace(
+            ok=True,
+            classification=SimpleNamespace(level="safe"),
+            to_dict=lambda: {"ok": True}))
+
+
+def _coding_approval(panel, approval_id):
+    action = "terminal:echo hello"
+    approval = Approval(
+        approval_id, "coding", action, "echo hello", None,
+        binding=exact_approval_binding(
+            action, None, "echo hello", toggle="coding"))
+    panel._add_approval(approval)
+    return approval
 
 
 def test_approval_decision_not_executed_when_unpersistable(tmp_path):
+    # Directory inbox recovers before the decision is
+    # persisted, so execution is exactly-once and the
+    # decided state is on disk (no resurrection).
     panel = make_panel(tmp_path)
     ran = []
-    panel.terminal = SimpleNamespace(
-        run=lambda *a, **k: ran.append(a))
-    action = "terminal:echo hello"
-    approval = Approval(
-        "ap1", "coding", action, "echo hello", None,
-        binding=exact_approval_binding(action, None, "echo hello",
-                                       toggle="coding"))
-    panel._add_approval(approval)
-    break_inbox(panel)
+    _terminal_stub(panel, ran)
+    approval = _coding_approval(panel, "ap1")
+    path = break_inbox(panel)
+    out = _decide_approval(
+        panel, SimpleNamespace(bridge=None), "ap1", "once")
+    assert out["terminal_result"] == {"ok": True}
+    assert len(ran) == 1
+    assert approval.status == "approved"
+    disk = json.loads(path.read_text(encoding="utf-8"))
+    assert [(a["id"], a["status"])
+            for a in disk["approvals"]] == [
+                ("ap1", "approved")]
+    kept = list(path.parent.glob(
+        "approvals-tasks.json.corrupt-*"))
+    assert len(kept) == 1
+    assert (kept[0] / "keep.txt").read_text(
+        encoding="utf-8") == "keep"
+    assert any("inbox was not a regular file" in n
+               for n in panel._degraded_notices_view())
+    with pytest.raises(HTTPException) as caught:
+        _decide_approval(
+            panel, SimpleNamespace(bridge=None), "ap1", "once")
+    assert caught.value.status_code == 404
+    assert len(ran) == 1  # exactly once
+    # Genuinely unpersistable (hardlink): fail closed,
+    # no execution, no resurrection, victim untouched.
+    panel = make_panel(tmp_path / "hard")
+    ran = []
+    _terminal_stub(panel, ran)
+    approval = _coding_approval(panel, "ap1")
+    victim = hardlink_inbox(panel, tmp_path)
     with pytest.raises(HTTPException) as caught:
         _decide_approval(panel, SimpleNamespace(bridge=None),
                          "ap1", "once")
     assert caught.value.status_code == 503
-    assert caught.value.detail.startswith((
-        "approval decision could not be saved (IsADirectoryError: ",
-        "approval decision could not be saved (PermissionError: "))
+    assert caught.value.detail.startswith(
+        "approval decision could not be saved (OSError: ")
     assert "; action not executed, ask again " in \
         caught.value.detail
     assert caught.value.detail.endswith(
         "once storage is fixed")
-    assert ran == []  # fail closed: no execution, no resurrection
-    assert approval.status == "approved"  # no re-decide this boot
+    assert ran == []  # fail closed: no execution
+    assert approval.status == "approved"  # no re-decide
+    assert victim.read_text(encoding="utf-8") == "victim-bytes"
 
 
 def test_always_rule_rolled_back_when_save_fails(tmp_path,

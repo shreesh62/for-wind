@@ -2174,8 +2174,14 @@ class PanelState:
         # old saved values never break load or silently do
         # nothing. Notes surface in the settings view.
         from friday.profile.registry import migrate_settings
-        _migrated, self.settings_migration_notes = \
-            migrate_settings(self.profile.settings or {})
+        _migrated, _notes = migrate_settings(
+            self.profile.settings or {})
+        # Notes from profile load (already-migrated settings)
+        # plus any from this pass, deduped, stay visible.
+        self.settings_migration_notes = list(dict.fromkeys(
+            list(getattr(self.profile,
+                         "settings_migration_notes", []) or [])
+            + _notes))
         self.profile.settings = _migrated
         self.gate = ProfileGate(self.profile)
         self.broker = broker or CredentialBroker(self.profile)
@@ -3915,6 +3921,12 @@ class PanelState:
             now = time.time()
             loaded_approvals = {}
             loaded_tasks = {}
+            # Exact duplicate rows (restore/merge artefact)
+            # merge; a conflicting reuse of an id still
+            # fails the whole load closed (prod21-a).
+            _seen_approval_rows = {}
+            _seen_task_rows = {}
+            _deduped_rows = 0
 
             def _text(value, limit):
                 return value[:limit] if isinstance(value, str) \
@@ -3938,7 +3950,12 @@ class PanelState:
                     raise KeyError(
                         "approval id/toggle/action missing")
                 if approval_id in loaded_approvals:
+                    if _seen_approval_rows.get(
+                            approval_id) == item:
+                        _deduped_rows += 1
+                        continue
                     raise ValueError("duplicate approval id")
+                _seen_approval_rows[approval_id] = item
                 amount = item.get("amount")
                 if amount is not None:
                     amount = _finite_number(amount, default=None)
@@ -3980,7 +3997,11 @@ class PanelState:
                 if not task_id or goal is None:
                     raise KeyError("task id/goal missing")
                 if task_id in loaded_tasks:
+                    if _seen_task_rows.get(task_id) == item:
+                        _deduped_rows += 1
+                        continue
                     raise ValueError("duplicate task id")
+                _seen_task_rows[task_id] = item
                 status = item.get("status", "queued")
                 if status not in (
                         "queued", "running", "waiting_approval",
@@ -4150,6 +4171,10 @@ class PanelState:
                 self.tasks.update(loaded_tasks)
                 self._prune_inbox_locked()
             self._inbox_quarantine_failed = False
+            if _deduped_rows:
+                self.degraded_notices.append(
+                    "approvals/tasks inbox had duplicate "
+                    "rows; exact duplicates were merged")
         except Exception as exc:
             # Quarantine, never wipe: starting empty in memory
             # is recoverable, but the next persist used to
@@ -4507,22 +4532,17 @@ class PanelState:
         ``voice_components["ready"]`` is built from is_file()
         checks, so a truncated/corrupt model (interrupted
         copy, disk error) counted as ready.  Stat-only state
-        (exact sizes) for every non-STT default plus any one
-        installed STT tier (an explicitly downloaded larger
-        tier counts) is the honest setup/autostart gate."""
+        (exact sizes) for every default model, both TinyASR
+        packs included, is the honest setup/autostart gate;
+        the shim itself is gated by component readiness."""
         from friday.onboarding import (
-            MANIFEST, ModelDownloader, default_download_specs)
+            ModelDownloader, default_download_specs)
         downloader = ModelDownloader(self.profile_dir / "models")
         defaults = default_download_specs(
             language=getattr(self.profile, "language", ""))
-        for spec in defaults:
-            if spec.role == "stt":
-                continue
-            if downloader.state(spec)["status"] != "installed":
-                return False
-        return any(
+        return all(
             downloader.state(spec)["status"] == "installed"
-            for spec in MANIFEST if spec.role == "stt")
+            for spec in defaults)
 
     def download_model_states(self, *, verify: bool = False) -> list:
         """On-disk state of the default voice-model set.
@@ -10792,8 +10812,10 @@ def build_router(ctx, auth) -> APIRouter:
                                      or {}).items()},
                     "files": built.get("files", {}),
                     "pins": built.get("pins", {}),
-                    "stt_tier": built.get("stt_tier"),
-                    "stt_tier_wanted": built.get("stt_tier_wanted"),
+                    "stt_engine": built.get("stt_engine"),
+                    "stt_engine_wanted": built.get(
+                        "stt_engine_wanted"),
+                    "stt_notice": built.get("stt_notice", ""),
                     "stt_threads": built.get("stt_threads"),
                     "ready": built.get("ready") is True},
             "tts": built.get("tts_settings") or {},
@@ -10810,8 +10832,8 @@ def build_router(ctx, auth) -> APIRouter:
     def _download_specs(model_id: str):
         from friday.onboarding import (MANIFEST,
                                        default_download_specs)
-        # Download-all = default set (auto STT tier only, not
-        # the full model); explicit model_id can fetch any tier.
+        # Download-all = default set (both TinyASR packs);
+        # explicit model_id can fetch any single model.
         specs = ([s for s in MANIFEST if s.id == model_id]
                  if model_id else default_download_specs(
                      language=getattr(panel.profile,

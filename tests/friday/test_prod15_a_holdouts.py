@@ -398,7 +398,17 @@ def _fork_record(record, verify_tasks):
         os._exit(0)
     os.close(write_fd)
     import select
-    ready, _, _ = select.select([read_fd], [], [], 10)
+    # poll, not select (suite57): after thousands of shard
+    # tests the pipe fd can sit at/above FD_SETSIZE (1024),
+    # where select() raises ValueError before the child is
+    # even judged. poll has no fd ceiling; the 10s bound and
+    # the exact outcome assertion are unchanged.
+    if hasattr(select, "poll"):
+        poller = select.poll()
+        poller.register(read_fd, select.POLLIN)
+        ready = poller.poll(10000)
+    else:
+        ready, _, _ = select.select([read_fd], [], [], 10)
     outcome = os.read(read_fd, 64) if ready else b"hung"
     if not ready:
         os.kill(pid, 9)

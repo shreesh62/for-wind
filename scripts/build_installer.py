@@ -742,6 +742,16 @@ _FORBIDDEN_SHIPPED_SUFFIXES = (
     # stores are runtime state or unprovable
     # payload exactly like the families above.
     ".dicom", ".dcm", ".hl7", ".fhir", ".ofx", ".qif", ".qbo", ".tally", ".jwt", ".bearer", ".oauth", ".saml", ".oidc", ".wifi", ".vpn", ".wg", ".ledger", ".journal", ".deed", ".will",
+    # prod21-d store/data families: database-engine
+    # table/index, SQLCE, dump/redis persistence,
+    # trace/JFR recording and identity/health/
+    # financial spellings under a suffixed name are
+    # runtime state or unprovable payload exactly
+    # like the families above.  .sql/.csv stay
+    # content-scanned payload.
+    ".frm", ".ibd", ".sdf", ".pgdump", ".rdb",
+    ".aof", ".trace", ".jfr",
+    ".ancestry", ".asset", ".liability", ".equities", ".ancestries", ".lineage", ".genealogy", ".bloodline", ".faith", ".denomination", ".sect", ".affiliation", ".handicap", ".impairment", ".covid", ".dengue", ".malaria", ".typhoid", ".jaundice", ".anemia", ".heartbeat", ".spo2", ".genetic", ".chromosome", ".symptom", ".transplant", ".vaccination", ".antibody", ".antigen", ".hormone", ".testosterone", ".estrogen", ".cortisol", ".networth", ".assets", ".liabilities", ".equity", ".creditscore", ".cibil", ".collateral", ".guarantor", ".providentfund", ".endowment", ".copay", ".compensation", ".royalty", ".honorarium", ".oci", ".itin", ".udyam", ".fssai", ".surveynumber", ".plotnumber", ".flatnumber", ".vehiclenumber", ".macaddress", ".deviceid", ".voiceprint", ".signature",
 )
 _FORBIDDEN_SHIPPED_TOP_DIRS = {"memory", "kernel-memory",
                                "profiles", "daemon",
@@ -889,7 +899,11 @@ _FORBIDDEN_SHIPPED_TOP_DIRS = {"memory", "kernel-memory",
                                # contents whatever each
                                # file is named, like
                                # .config above.
-                               ".heroku", ".render", ".digitalocean", ".linode", ".vultr", ".hetzner", ".scaleway", ".cloudflare", ".fastly", ".akamai", ".sentry", ".datadog", ".newrelic", ".splunk", ".elastic", ".grafana", ".prometheus", ".loggly", ".papertrail", ".rollbar", ".bugsnag", ".honeybadger", ".airbrake", ".launchdarkly", ".optimizely", ".amplitude", ".mixpanel", ".segment", ".heap", ".fullstory", ".hotjar", ".logrocket", ".posthog", ".intercom", ".zendesk", ".freshdesk", ".hubspot", ".salesforce", ".marketo", ".stripe", ".adyen", ".checkout", ".braintree", ".square", ".razorpay", ".cashfree", ".payu", ".twilio", ".sendgrid", ".mailgun", ".postmark", ".sparkpost", ".mandrill", ".plivo", ".vonage", ".messagebird", ".sinch", ".bandwidth", ".telnyx", ".authy", ".okta", ".auth0", ".clerk", ".stytch", ".workos", ".descope", ".cognito", ".pass", ".gopass", ".bw", ".keepassxc", ".1password", ".lastpass", ".dashlane", ".nordpass", ".proton", ".signal", ".telegram", ".whatsapp", ".discord", ".slack", ".zoom", ".teams", ".webex", ".chrome", ".firefox", ".brave", ".opera", ".edge", ".safari", ".vivaldi", ".arc", ".i2p", ".matrix", ".element", ".session", ".threema", ".wire"}
+                               ".heroku", ".render", ".digitalocean", ".linode", ".vultr", ".hetzner", ".scaleway", ".cloudflare", ".fastly", ".akamai", ".sentry", ".datadog", ".newrelic", ".splunk", ".elastic", ".grafana", ".prometheus", ".loggly", ".papertrail", ".rollbar", ".bugsnag", ".honeybadger", ".airbrake", ".launchdarkly", ".optimizely", ".amplitude", ".mixpanel", ".segment", ".heap", ".fullstory", ".hotjar", ".logrocket", ".posthog", ".intercom", ".zendesk", ".freshdesk", ".hubspot", ".salesforce", ".marketo", ".stripe", ".adyen", ".checkout", ".braintree", ".square", ".razorpay", ".cashfree", ".payu", ".twilio", ".sendgrid", ".mailgun", ".postmark", ".sparkpost", ".mandrill", ".plivo", ".vonage", ".messagebird", ".sinch", ".bandwidth", ".telnyx", ".authy", ".okta", ".auth0", ".clerk", ".stytch", ".workos", ".descope", ".cognito", ".pass", ".gopass", ".bw", ".keepassxc", ".1password", ".lastpass", ".dashlane", ".nordpass", ".proton", ".signal", ".telegram", ".whatsapp", ".discord", ".slack", ".zoom", ".teams", ".webex", ".chrome", ".firefox", ".brave", ".opera", ".edge", ".safari", ".vivaldi", ".arc", ".i2p", ".matrix", ".element", ".session", ".threema", ".wire",
+                               # prod21-d identity/health/
+                               # financial state dirs, like
+                               # the tool-state dirs above.
+                               ".ancestry", ".lineage", ".genealogy", ".bloodline", ".faith", ".denomination", ".sect", ".affiliation", ".handicap", ".impairment", ".covid", ".dengue", ".malaria", ".typhoid", ".jaundice", ".anemia", ".heartbeat", ".spo2", ".genetic", ".chromosome", ".symptom", ".transplant", ".vaccination", ".antibody", ".antigen", ".hormone", ".testosterone", ".estrogen", ".cortisol", ".networth", ".assets", ".asset", ".liabilities", ".liability", ".equity", ".equities", ".creditscore", ".cibil", ".collateral", ".guarantor", ".providentfund", ".endowment", ".copay", ".compensation", ".royalty", ".honorarium", ".oci", ".itin", ".udyam", ".fssai", ".surveynumber", ".plotnumber", ".flatnumber", ".vehiclenumber", ".macaddress", ".deviceid", ".voiceprint", ".signature"}
 # Text payloads whose CONTENTS are secret-scanned (below).
 # Code payloads get only the bare high-confidence key-shape
 # scan: panel.html / pattern tables legitimately contain
@@ -1004,7 +1018,7 @@ def _forbidden_shipped(rel_parts) -> bool:
         # Digit-spelled stems name the same store
         # (prod16-d): vault2/token2/oauth2.txt ship
         # exactly like vault/token/oauth.txt.
-        if stem not in ("wg0", "wg1"):
+        if stem not in ("wg0", "wg1", "spo2"):
             stem = stem.rstrip("0123456789") or stem
         if stem in (
                 "passcode", "iban", "ssn", "hmac",
@@ -1106,7 +1120,9 @@ def _forbidden_shipped(rel_parts) -> bool:
                 # prod20-d identity/health/financial
                 # stems state the person by stem
                 # exactly like salary/passport above.
-                "tribe", "clan", "subcaste", "mothertongue", "nativelanguage", "retina", "iris", "handwriting", "permit", "admission", "enrollment", "residency", "domicile", "qualification", "marks", "grade", "thyroid", "hypertension", "epilepsy", "migraine", "arthritis", "hepatitis", "tuberculosis", "chronic", "rehab", "counselling", "counseling", "pharmacy", "surgeon", "clinic", "xray", "ultrasound", "ecg", "sugar", "kidney", "liver", "lung", "dental", "vision", "hearing", "wheelchair", "spectacles", "contraceptive", "fever", "disease", "illness", "disorder", "infection", "wage", "incentive", "remittance", "forex", "mutualfund", "shares", "trading", "portfolio", "capitalgains", "taxreturn", "refund", "cashback", "passbook", "installment", "instalment", "deposit", "brokerage", "stampduty", "khata", "outstanding", "dues", "neft", "rtgs", "imps", "bloodgroup", "maritalstatus", "emergencycontact", "nextofkin", "creditcard", "debitcard", "bankaccount", "medicalrecord", "insurancepolicy", "salaryamount", "accountnumber", "voterid", "employeeid", "hallticket", "birthdate", "creditlimit") \
+                "tribe", "clan", "subcaste", "mothertongue", "nativelanguage", "retina", "iris", "handwriting", "permit", "admission", "enrollment", "residency", "domicile", "qualification", "marks", "grade", "thyroid", "hypertension", "epilepsy", "migraine", "arthritis", "hepatitis", "tuberculosis", "chronic", "rehab", "counselling", "counseling", "pharmacy", "surgeon", "clinic", "xray", "ultrasound", "ecg", "sugar", "kidney", "liver", "lung", "dental", "vision", "hearing", "wheelchair", "spectacles", "contraceptive", "fever", "disease", "illness", "disorder", "infection", "wage", "incentive", "remittance", "forex", "mutualfund", "shares", "trading", "portfolio", "capitalgains", "taxreturn", "refund", "cashback", "passbook", "installment", "instalment", "deposit", "brokerage", "stampduty", "khata", "outstanding", "dues", "neft", "rtgs", "imps", "bloodgroup", "maritalstatus", "emergencycontact", "nextofkin", "creditcard", "debitcard", "bankaccount", "medicalrecord", "insurancepolicy", "salaryamount", "accountnumber", "voterid", "employeeid", "hallticket", "birthdate", "creditlimit",
+                # prod21-d identity/health/financial stems.
+                "ancestry", "asset", "liability", "equities", "ancestries", "lineage", "genealogy", "bloodline", "faith", "denomination", "sect", "affiliation", "handicap", "impairment", "covid", "dengue", "malaria", "typhoid", "jaundice", "anemia", "heartbeat", "spo2", "genetic", "chromosome", "symptom", "transplant", "vaccination", "antibody", "antigen", "hormone", "testosterone", "estrogen", "cortisol", "networth", "assets", "liabilities", "equity", "creditscore", "cibil", "collateral", "guarantor", "providentfund", "endowment", "copay", "compensation", "royalty", "honorarium", "oci", "itin", "udyam", "fssai", "surveynumber", "plotnumber", "flatnumber", "vehiclenumber", "macaddress", "deviceid", "voiceprint", "signature") \
                 and _suffix not in (
                     "py", "js", "ts", "html", "htm",
                     "c", "h", "cpp", "java", "rs", "go") \
@@ -1561,9 +1577,34 @@ _MEDIA_METADATA_SUFFIXES = (
     ".m4v", ".f4v", ".glb")
 
 
+def _window_has_secret(window, _depth=0):
+    """Prose scan of a decompressed window, plus a
+    bounded nested scan (prod21-d): a gzip inside a
+    gzip (or bz2/xz/zip magic inside the output)
+    stated its secret one layer past the prose scan,
+    which cannot read compressed bytes.  Only a
+    window carrying a compressed/archive magic pays
+    the nested scan, depth-capped like archive
+    entries; clean pixel/sample output carries none
+    and ships."""
+    if _prose_has_secret(window):
+        return True
+    if _depth >= 2:
+        return False
+    if any(magic in window for magic in (
+            b"\x1f\x8b\x08", b"BZh", b"\xfd7zXZ\x00",
+            b"PK\x03\x04", b"7z\xbc\xaf\x27\x1c",
+            b"Rar!\x1a\x07", b"\x28\xb5\x2f\xfd")):
+        return _embedded_compressed_has_secret(
+            window, _depth=_depth + 1)
+    return False
+
+
 def _zlib_windows_has_secret(chunks, cap,
                              fail_closed_over_cap=False,
-                             _budget=None, _wbits=15):
+                             _budget=None, _wbits=15,
+                             _depth=0,
+                             _fail_closed_incomplete=False):
     """Prose scan of a zlib stream fed in pieces.
 
     Decompressed output is judged in overlapping
@@ -1609,7 +1650,7 @@ def _zlib_windows_has_secret(chunks, cap,
                     return _done(fail_closed_over_cap)
                 window += piece
                 if len(window) >= 262144 + 8192:
-                    if _prose_has_secret(window):
+                    if _window_has_secret(window, _depth):
                         return _done(True)
                     window = window[262144:]
                 piece = decompressor.decompress(
@@ -1626,11 +1667,23 @@ def _zlib_windows_has_secret(chunks, cap,
         # A corrupt/truncated stream still states
         # whatever its decompressed prefix stated
         # (prod17-d): judge the partial window instead
-        # of discarding it with the error.
+        # of discarding it with the error.  A stream
+        # whose own magic header validated (gzip,
+        # prod21-d) and then corrupts/truncates is
+        # unprovable compressed metadata, failing
+        # closed like the no-reader families; a bare
+        # zlib header is too common in entropy data
+        # for that verdict and keeps the prefix rule.
+        if _fail_closed_incomplete:
+            return _done(True)
         return _done(bool(window)
-                     and _prose_has_secret(window))
+                     and _window_has_secret(
+                         window, _depth))
+    if _fail_closed_incomplete \
+            and not decompressor.eof:
+        return _done(True)
     return _done(bool(window)
-                 and _prose_has_secret(window))
+                 and _window_has_secret(window, _depth))
 
 
 def _plain_windows_has_secret(chunks, cap):
@@ -1652,7 +1705,8 @@ def _plain_windows_has_secret(chunks, cap):
     return bool(window) and _prose_has_secret(window)
 
 
-def _embedded_zlib_has_secret(raw: bytes) -> bool:
+def _embedded_zlib_has_secret(raw: bytes,
+                              _depth=0) -> bool:
     """Zlib/gzip stream embedded in a media payload.
 
     Compressed metadata next families (prod17-d): a
@@ -1685,7 +1739,7 @@ def _embedded_zlib_has_secret(raw: bytes) -> bool:
             continue
         attempts += 1
         if _zlib_windows_has_secret(
-                [view[at:]], 4_000_000):
+                [view[at:]], 4_000_000, _depth=_depth):
             return True
     pos = 0
     while attempts < 2048:
@@ -1693,15 +1747,26 @@ def _embedded_zlib_has_secret(raw: bytes) -> bool:
         if at < 0:
             break
         pos = at + 1
+        # A validated gzip header (reserved flag bits
+        # clear) whose stream then truncates/corrupts
+        # is unprovable (prod21-d); an unvalidated
+        # magic coincidence in entropy data keeps the
+        # prefix rule.
+        _validated = at + 3 < len(raw) \
+            and not raw[at + 3] & 0xE0
         attempts += 1
         if _zlib_windows_has_secret(
-                [view[at:]], 4_000_000, _wbits=31):
+                [view[at:]], 4_000_000, _wbits=31,
+                _depth=_depth,
+                _fail_closed_incomplete=_validated):
             return True
     return False
 
 
 def _stream_windows_has_secret(decompressor, chunks,
-                               cap) -> bool:
+                               cap, _depth=0,
+                               _fail_closed_incomplete=False
+                               ) -> bool:
     """Prose scan of a bz2/xz stream in bounded
     windows, like the zlib lane (prod18-d)."""
     window = b""
@@ -1718,20 +1783,36 @@ def _stream_windows_has_secret(decompressor, chunks,
                     return False
                 window += piece
                 if len(window) >= 262144 + 8192:
-                    if _prose_has_secret(window):
+                    if _window_has_secret(window, _depth):
                         return True
                     window = window[262144:]
-                if getattr(decompressor, "needs_input",
-                           True):
+                if getattr(decompressor, "eof", False) \
+                        or getattr(
+                            decompressor,
+                            "needs_input", True):
+                    # At EOF needs_input is False but a
+                    # further decompress raises EOFError
+                    # (bz2): the stream ended cleanly
+                    # with trailer bytes in unused_data,
+                    # it did not truncate (prod21-d).
                     break
                 piece = decompressor.decompress(
                     b"", 262144 + 8192)
     except Exception:  # noqa: BLE001 - corrupt: prefix
-        return bool(window) and _prose_has_secret(window)
-    return bool(window) and _prose_has_secret(window)
+        if _fail_closed_incomplete and not getattr(
+                decompressor, "eof", False):
+            return True
+        return bool(window) and _window_has_secret(
+            window, _depth)
+    if _fail_closed_incomplete \
+            and not getattr(decompressor, "eof", False):
+        return True
+    return bool(window) and _window_has_secret(
+        window, _depth)
 
 
-def _embedded_compressed_has_secret(raw: bytes) -> bool:
+def _embedded_compressed_has_secret(raw: bytes,
+                                    _depth=0) -> bool:
     """Compressed metadata next formats (prod18-d).
 
     A bz2/xz stream embedded in a media payload
@@ -1744,7 +1825,7 @@ def _embedded_compressed_has_secret(raw: bytes) -> bool:
     like the unscannable archive families.  Brotli,
     raw deflate and LZMA-alone are judged by the
     no-magic lane below (prod19-d)."""
-    if _embedded_zlib_has_secret(raw):
+    if _embedded_zlib_has_secret(raw, _depth=_depth):
         return True
     if b"\x28\xb5\x2f\xfd" in raw or \
             b"\x04\x22\x4d\x18" in raw:
@@ -1761,9 +1842,16 @@ def _embedded_compressed_has_secret(raw: bytes) -> bool:
             continue
         attempts += 1
         import bz2
+        # The bz2 block magic (pi digits) after the
+        # header validates the stream (prod21-d): a
+        # validated stream that truncates/corrupts
+        # is unprovable, exactly like gzip above.
+        _validated = raw[at + 4:at + 10] == \
+            b"\x31\x41\x59\x26\x53\x59"
         if _stream_windows_has_secret(
                 bz2.BZ2Decompressor(),
-                [view[at:]], 4_000_000):
+                [view[at:]], 4_000_000, _depth=_depth,
+                _fail_closed_incomplete=_validated):
             return True
     pos = 0
     while attempts < 2048:
@@ -1773,12 +1861,20 @@ def _embedded_compressed_has_secret(raw: bytes) -> bool:
         pos = at + 1
         attempts += 1
         import lzma
+        # The xz stream-flags CRC validates the
+        # header (prod21-d), like bz2/gzip above.
+        import binascii
+        _validated = at + 12 <= len(raw) and \
+            binascii.crc32(raw[at + 6:at + 8]) \
+            & 0xFFFFFFFF == int.from_bytes(
+                raw[at + 8:at + 12], "little")
         if _stream_windows_has_secret(
                 lzma.LZMADecompressor(
                     format=lzma.FORMAT_XZ),
-                [view[at:]], 4_000_000):
+                [view[at:]], 4_000_000, _depth=_depth,
+                _fail_closed_incomplete=_validated):
             return True
-    return _embedded_nomagic_has_secret(raw)
+    return _embedded_nomagic_has_secret(raw, _depth=_depth)
 
 
 def _woff2_has_secret(raw: bytes) -> bool:
@@ -1928,7 +2024,8 @@ _LZMA_ALONE_HEADER = re.compile(
     rb"(?:\xff{8}|[\x00-\xff]{4}\x00{4}))")
 
 
-def _embedded_nomagic_has_secret(raw: bytes) -> bool:
+def _embedded_nomagic_has_secret(raw: bytes,
+                                 _depth=0) -> bool:
     """Brotli/raw-deflate/LZMA-alone embedded in
     media (prod19-d), the prod18-d residuals.
 
@@ -1962,11 +2059,61 @@ def _embedded_nomagic_has_secret(raw: bytes) -> bool:
             b"**ACE**", b"StuffIt",
             b"(This file must be converted with BinHex",
             b"PAR2\x00PKT", b"zPQ", b"RZIP", b"LRZI",
-            b"LZH0")):
+            b"LZH0",
+            # prod21-d embedded container/store/
+            # executable magics with no stdlib reader
+            # (ar/rpm/xar/sqlite/cpio/squashfs/WIM/
+            # OLE/CRX/disk-image/lzfse/wasm/ELF/
+            # Mach-O/CHM/dex/Unity/Blender/PSD/
+            # parquet/HDF5/NumPy/bplist/regf/GGUF/
+            # Arrow/MATLAB/RData/MOBI/SWF-font
+            # families), tar/ISO/DMG signatures at
+            # their container offsets: a polyglot
+            # payload inside media is unprovable
+            # exactly like 7z above.  The magics are
+            # distinctive headers, not bare words;
+            # clean entropy media carries none.
+            b"!<arch>\n", b"\xed\xab\xee\xdb",
+            b"xar!", b"SQLite format 3\x00",
+            b"070701", b"070702", b"070707",
+            b"hsqs", b"sqsh", b"MSWIM\x00\x00\x00",
+            b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1",
+            b"Cr24", b"KDMV", b"conectix",
+            b"vhdxfile", b"QFI\xfb", b"bvx-",
+            b"\x00asm", b"\x7fELF",
+            b"\xfe\xed\xfa\xce", b"\xfe\xed\xfa\xcf",
+            b"\xce\xfa\xed\xfe", b"\xcf\xfa\xed\xfe",
+            b"\xca\xfe\xba\xbe", b"\xca\xfe\xba\xbf",
+            b"ITSF", b"dex\n", b"UnityFS", b"BLENDER",
+            b"8BPS", b"PAR1", b"\x89HDF\r\n\x1a\n",
+            b"\x93NUMPY", b"bplist", b"regf", b"!BDN",
+            b"ElfFile\x00", b"GGUF", b"ggml",
+            b"ARROW1", b"MATLAB", b"RDX2", b"RDX3",
+            b"ITOLITLS", b"AT&TFORM", b"gimp xcf",
+            b"%!PS-AdobeFont", b"ustar\x0000",
+            b"ustar  \x00", b"\x01CD001\x01",
+            b"koly\x00\x00\x00\x04\x00\x00\x02\x00")):
         return True  # archive magic: unprovable
     if re.search(rb"\x60\xea(?:[\x1e-\xff]\x00|"
                  rb"[\x00-\xff][\x01-\x0a])", raw):
         return True  # ARJ header: unprovable
+    # Embedded PE (prod21-d): an MZ whose e_lfanew
+    # points at a PE signature is a polyglot
+    # executable inside media, unprovable exactly
+    # like ELF/Mach-O above; a bare MZ coincidence
+    # in entropy data has no such pointer/signature
+    # pair and stays clean.
+    _pos = 0
+    for _ in range(2048):
+        _at = raw.find(b"MZ", _pos)
+        if _at < 0 or _at + 64 > len(raw):
+            break
+        _pos = _at + 1
+        _pe = int.from_bytes(
+            raw[_at + 0x3C:_at + 0x40], "little")
+        if 64 <= _pe <= 4096 and raw[
+                _at + _pe:_at + _pe + 4] == b"PE\x00\x00":
+            return True
     view = memoryview(raw)
     attempts = 0
     for match in _LZMA_ALONE_HEADER.finditer(raw):
@@ -1987,7 +2134,7 @@ def _embedded_nomagic_has_secret(raw: bytes) -> bool:
     for start in _nomagic_candidate_starts(raw):
         if _zlib_windows_has_secret(
                 [view[start:start + 1048576]],
-                4_000_000, _wbits=-15):
+                4_000_000, _wbits=-15, _depth=_depth):
             return True
         if _brotli_stream_has_secret(raw, start):
             return True
@@ -2742,6 +2889,93 @@ def _media_metadata_has_secret(raw: bytes) -> bool:
         "\n".join(runs).encode("utf-8", errors="ignore"))
 
 
+
+def _wasm_leb128(raw: bytes, pos: int):
+    """Unsigned LEB128 at ``pos`` -> (value, next) or
+    (None, pos) when truncated/overlong (prod21-d)."""
+    value = 0
+    for shift in range(0, 35, 7):
+        if pos >= len(raw):
+            return None, pos
+        byte = raw[pos]
+        pos += 1
+        value |= (byte & 0x7F) << shift
+        if not byte & 0x80:
+            return value, pos
+    return None, pos
+
+
+def _wasm_has_secret(raw: bytes) -> bool:
+    """WebAssembly payload judged by its sections
+    (prod21-d): the binary-magic exemption let a
+    secret ride in a custom section or appended past
+    the last section of an otherwise valid module.
+    Custom (id 0) and data (id 11) section payloads
+    are metadata/string data, prose- and embedded-
+    compressed-judged exactly like media metadata;
+    a section header/size that does not parse inside
+    the payload (including appended trailing bytes)
+    is unprovable and fails closed.  A clean module
+    -- including the zero-padded fixtures -- parses
+    section by section and ships."""
+    if len(raw) < 8 or not raw.startswith(b"\x00asm"):
+        return True
+    pos = 8
+    while pos < len(raw):
+        section = raw[pos]
+        size, pos = _wasm_leb128(raw, pos + 1)
+        if size is None or pos + size > len(raw):
+            return True
+        payload = raw[pos:pos + size]
+        if section in (0, 11) and (
+                _prose_has_secret(payload)
+                or _embedded_compressed_has_secret(
+                    payload)):
+            return True
+        pos += size
+    return False
+
+
+def _wasm_file_has_secret(path) -> bool:
+    """Streamed section walk for an oversized module
+    (prod21-d), bounded memory like the media lane:
+    custom/data payloads are read bounded and judged,
+    other sections are skipped by seeking, and a
+    header/size running past EOF fails closed."""
+    try:
+        total = path.stat().st_size
+        with path.open("rb") as fh:
+            if fh.read(8)[:4] != b"\x00asm":
+                return True
+            pos = 8
+            while pos < total:
+                head = fh.read(6)
+                if not head:
+                    return True
+                section = head[0]
+                size, used = _wasm_leb128(head, 1)
+                if size is None:
+                    return True
+                pos += used
+                if pos + size > total:
+                    return True
+                if section in (0, 11):
+                    if size > 16_000_000:
+                        return True
+                    fh.seek(pos)
+                    payload = fh.read(size)
+                    if len(payload) < size or \
+                            _prose_has_secret(payload) or \
+                            _embedded_compressed_has_secret(
+                                payload):
+                        return True
+                pos += size
+                fh.seek(pos)
+    except OSError:
+        return True
+    return False
+
+
 def _renamed_magic_kind(head: bytes, suffix: str):
     """Container family by magic, whatever the name.
 
@@ -2942,7 +3176,7 @@ def _entry_has_secret(name: str, raw: bytes,
         return _prose_has_secret(raw)
     if suffix in (".exe", ".dll", ".pyd", ".node",
                   ".com", ".scr", ".sys", ".ocx",
-                  ".cpl") and raw[:2] == b"MZ":
+                  ".cpl", ".so") and raw[:2] == b"MZ":
         # PE overlay (prod18-d): appended bytes past
         # the last section are not the label data
         # the binary exemption exists for.
@@ -2964,6 +3198,23 @@ def _entry_has_secret(name: str, raw: bytes,
         # is bounded and label-framed, so clean binary
         # data still ships.
         return _media_metadata_has_secret(raw)
+    if suffix == ".wasm":
+        # Section-judged module, or a compressed
+        # payload renamed .wasm (prod21-d).
+        return _wasm_has_secret(raw) \
+            if raw.startswith(b"\x00asm") else \
+            _embedded_compressed_has_secret(raw)
+    if suffix not in _CODE_SUFFIXES \
+            and suffix not in _BINARY_SUFFIXES:
+        # Plain compressed payload under an unknown
+        # suffix (prod21-d): a bare zlib stream named
+        # .dat is not textual and carried no archive
+        # magic, so its secret shipped unscanned;
+        # judged by the embedded-compressed lane
+        # exactly like media metadata.  Binary/code
+        # suffixes keep their own lanes above (their
+        # own magics are in the embedded list).
+        return _embedded_compressed_has_secret(raw)
     return False
 
 
@@ -3245,7 +3496,7 @@ def _content_has_secret(path: Path) -> bool:
                               ".pyd", ".node",
                               ".com", ".scr",
                               ".sys", ".ocx",
-                              ".cpl") \
+                              ".cpl", ".so") \
                         and head[:2] == b"MZ":
                     return _pe_overlay_file_has_secret(
                         path)
@@ -3258,6 +3509,22 @@ def _content_has_secret(path: Path) -> bool:
                         b"\xca\xfe\xba\xbf")):
                     return _exec_overlay_file_has_secret(
                         path)
+                if suffix == ".wasm" and head.startswith(
+                        b"\x00asm"):
+                    return _wasm_file_has_secret(path)
+                if suffix not in _CODE_SUFFIXES \
+                        and suffix not in _BINARY_SUFFIXES \
+                        and len(head) > 1 and (
+                            head[:1] == b"\x78"
+                            and (head[0] * 256 + head[1])
+                            % 31 == 0
+                            or head.startswith((
+                                b"\x1f\x8b", b"BZh",
+                                b"\xfd7zXZ\x00"))):
+                    # Oversized plain compressed payload
+                    # under an unknown suffix (prod21-d):
+                    # streamed window scan, like media.
+                    return _media_file_has_secret(path)
                 return suffix not in _CODE_SUFFIXES \
                     and (suffix not in _BINARY_SUFFIXES
                          or not _binary_magic_ok(
@@ -3288,7 +3555,7 @@ def _content_has_secret(path: Path) -> bool:
             return _media_metadata_has_secret(raw)
         if suffix in (".exe", ".dll", ".pyd",
                       ".node", ".com", ".scr",
-                      ".sys", ".ocx", ".cpl") \
+                      ".sys", ".ocx", ".cpl", ".so") \
                 and raw[:2] == b"MZ":
             return _pe_overlay_bytes_has_secret(raw)
         if suffix in (".so", ".dylib", ".o", ".node") \
@@ -3299,6 +3566,16 @@ def _content_has_secret(path: Path) -> bool:
                     b"\xca\xfe\xba\xbe",
                     b"\xca\xfe\xba\xbf")):
             return _exec_overlay_bytes_has_secret(raw)
+        if suffix == ".wasm":
+            return _wasm_has_secret(raw) \
+                if raw.startswith(b"\x00asm") else \
+                _embedded_compressed_has_secret(raw)
+        if suffix not in _CODE_SUFFIXES \
+                and suffix not in _BINARY_SUFFIXES:
+            # Plain compressed payload under an
+            # unknown suffix (prod21-d), as in the
+            # archive-entry lane.
+            return _embedded_compressed_has_secret(raw)
         return False
     if _bare_key_in_bytes(path):
         return True

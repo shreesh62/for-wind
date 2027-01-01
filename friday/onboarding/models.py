@@ -1,7 +1,8 @@
 """Voice model download-onboarding.
 
-One voice path: LiveKit hey_jarvis wake, Silero VAD, whisper.cpp
-STT auto-tier, Kokoro-onnx TTS, optional Smart Turn. Models
+One voice path: LiveKit hey_jarvis wake, Silero VAD, TinyASR
+STT (the only engine; en + hi/mr packs), Kokoro-onnx TTS,
+optional Smart Turn. Models
 download once, only with explicit user consent, into the
 profile/shared Models folder.
 
@@ -43,8 +44,8 @@ def _windows_reserved(part: str) -> bool:
 
 
 _CHUNK = 256 * 1024
-_HF_REV = "5359861c739e955e79d9a303bcbc70fb988958b1"
 _SILERO_COMMIT = "63d4a2a7bfce8cd9bb39ed8fa0afcb5236d73e01"
+_TINYASR_HF_REV = "688bb321efd4609a4ff1378647faba0a6ce4e48e"
 
 
 @dataclass(frozen=True)
@@ -62,7 +63,6 @@ class ModelSpec:
     note: str = ""
     extract_to: str = ""
     required_member: str = ""
-    tier: str = ""
     exact_bytes: Optional[int] = None
 
     def to_dict(self) -> dict:
@@ -96,8 +96,7 @@ class ModelSpec:
                 "note": _text(self.note, 1000),
                 "extract_to": _text(self.extract_to, 500),
                 "required_member": _text(
-                    self.required_member, 500),
-                "tier": _text(self.tier, 64)}
+                    self.required_member, 500)}
 
 
 def _spec(**kw) -> ModelSpec:
@@ -123,49 +122,24 @@ MANIFEST: List[ModelSpec] = [
           sha256="f6f4407b41e05e277e7f5cfd9b9ae957b1dfe763c6076a934734c0b448e09b31",
           source="github.com/snakers4/silero-vad v6.3 commit",
           note="sha256+size verified by real download 2026-12-20"),
-    _spec(id="whisper_cpp_base_q5_1", role="stt",
-          filename="ggml-base-q5_1.bin",
-          url="https://huggingface.co/ggerganov/whisper.cpp/"
-              f"resolve/{_HF_REV}/ggml-base-q5_1.bin",
-          licence="MIT", exact_bytes=59707625,
-          sha256="422f1ae452ade6f30a004d7e5c6a43195e4433bc370bf23fac9cc591f01a8898", tier="base-q5_1",
-          source="huggingface.co/ggerganov/whisper.cpp pinned rev",
-          note="fastest CPU tier; verified 2026-12-20"),
-    _spec(id="whisper_cpp_small_q5_1", role="stt",
-          filename="ggml-small-q5_1.bin",
-          url="https://huggingface.co/ggerganov/whisper.cpp/"
-              f"resolve/{_HF_REV}/ggml-small-q5_1.bin",
-          licence="MIT", exact_bytes=190085487,
-          sha256="ae85e4a935d7a567bd102fe55afc16bb595bdb618e11b2fc7591bc08120411bb", tier="small-q5_1",
-          source="huggingface.co/ggerganov/whisper.cpp pinned rev",
-          note="fast CPU tier; verified 2026-12-20"),
-    _spec(id="whisper_cpp_large_v3_turbo_q5_0", role="stt",
-          filename="ggml-large-v3-turbo-q5_0.bin",
-          url="https://huggingface.co/ggerganov/whisper.cpp/"
-              f"resolve/{_HF_REV}/ggml-large-v3-turbo-q5_0.bin",
-          licence="MIT", exact_bytes=574041195,
-          sha256="394221709cd5ad1f40c46e6031ca61bce88931e6e088c188294c6d5a55ffa7e2", tier="large-v3-turbo-q5_0",
-          source="huggingface.co/ggerganov/whisper.cpp pinned rev",
-          note="balanced quantized tier; verified 2026-12-20"),
-    _spec(id="whisper_cpp_large_v3_turbo", role="stt",
-          filename="ggml-large-v3-turbo.bin",
-          url="https://huggingface.co/ggerganov/whisper.cpp/"
-              f"resolve/{_HF_REV}/ggml-large-v3-turbo.bin",
-          licence="MIT", exact_bytes=1624555275,
-          sha256="1fc70f774d38eb169993ac391eea357ef47c88757ef72ee5943879b7e8e2bc69", tier="large-v3-turbo",
-          source="huggingface.co/ggerganov/whisper.cpp pinned rev",
-          note="full quality, explicit choice only; never "
-               "auto-downloaded; verified 2026-12-20"),
-    _spec(id="whisper_cpp_binary", role="stt_binary",
-          filename="whisper-bin-x64.zip",
-          url="https://github.com/ggml-org/whisper.cpp/releases/"
-              "download/b5907/whisper-bin-x64.zip",
-          licence="MIT", exact_bytes=9168428,
-          sha256="ecca07b277d943e9b9f4712856a144b857271a6b333104e511e1988e80db582b",
-          source="github.com/ggml-org/whisper.cpp release b5907",
-          note="Windows x64 CPU binary; verified 2026-12-20",
-          extract_to="whisper.cpp",
-          required_member="whisper.cpp/Release/whisper-cli.exe"),
+    _spec(id="tinyasr_en_ru_uk", role="stt_pack",
+          filename="en-ru-uk.tzf.gz",
+          url="https://huggingface.co/TelegramMessenger/TinyASR/"
+              f"resolve/{_TINYASR_HF_REV}/models/en-ru-uk.tzf.gz",
+          licence="Apache-2.0", exact_bytes=33400935,
+          sha256="5215d4e6c90b9c119f1267862d83833ba5b6ea9c28c5df4ebefe4265e26f2f53",
+          source="huggingface.co/TelegramMessenger/TinyASR pinned rev",
+          note="TinyASR English pack INT4; only STT engine, "
+               "verified 2027-01-01"),
+    _spec(id="tinyasr_hi_mr_ur", role="stt_pack",
+          filename="hi-mr-ur.tzf.gz",
+          url="https://huggingface.co/TelegramMessenger/TinyASR/"
+              f"resolve/{_TINYASR_HF_REV}/models/hi-mr-ur.tzf.gz",
+          licence="Apache-2.0", exact_bytes=31845582,
+          sha256="e3e961db0dfb0fc7508b70015280a1e7aae97d5a458840ca08b7d475e59a94ed",
+          source="huggingface.co/TelegramMessenger/TinyASR pinned rev",
+          note="TinyASR Hindi/Marathi/Urdu pack INT4; Hinglish "
+               "routes here, verified 2027-01-01"),
     _spec(id="kokoro_82m", role="tts", filename="kokoro-v1.0.onnx",
           url="https://github.com/thewh1teagle/kokoro-onnx/"
               "releases/download/model-files-v1.0/kokoro-v1.0.onnx",
@@ -196,11 +170,10 @@ MANIFEST: List[ModelSpec] = [
 
 
 def default_download_specs(specs=None, language: str = "") -> List[ModelSpec]:
-    from friday.voice.interfaces import choose_stt_tier
-    tier = choose_stt_tier(specs, language=language)["tier"]
-    return [m for m in MANIFEST
-            if m.role != "turn"
-            and (m.role != "stt" or m.tier == tier)]
+    # One STT engine, both language packs: the default set is
+    # everything except optional Smart Turn, whatever the
+    # specs/language (kept in the signature for callers).
+    return [m for m in MANIFEST if m.role != "turn"]
 
 
 def manifest_view(specs=None, language: str = "") -> dict:
@@ -293,14 +266,14 @@ def _spec_error(spec) -> str:
     # gate, not the only one).
     _host = _parsed.hostname.lower()
     _labels = _host.split(".")
-    if spec.role not in ("wake", "vad", "stt", "stt_binary",
-                         "tts", "turn"):
+    if spec.role not in ("wake", "vad", "binary",
+                         "stt_pack", "tts", "turn"):
         return "model spec role malformed"
     if spec.licence not in ("Apache-2.0", "MIT",
                             "BSD-2-Clause", "BSD-3-Clause"):
         return "model spec licence is not a shipped licence"
     if not spec.filename.casefold().endswith(
-            (".onnx", ".bin", ".zip")):
+            (".onnx", ".bin", ".zip", ".tzf.gz")):
         return "model spec filename is not a model artifact"
     if _parsed.path.rsplit("/", 1)[-1] != spec.filename:
         return "model spec url does not name the filename"
@@ -310,11 +283,9 @@ def _spec_error(spec) -> str:
                            "refs", "branches", "snapshot")
            for seg in _parsed.path.split("/")):
         return "model spec url is a mutable ref, not pinned"
-    # Source/note/tier are consent identity too: invisible
-    # text spoofs the origin a reviewer reads, and a tier
-    # on a non-STT spec (or an unknown tier) is a different
-    # download than the manifest describes.
-    for _field in ("source", "note", "tier"):
+    # Source/note are consent identity too: invisible text
+    # spoofs the origin a reviewer reads.
+    for _field in ("source", "note"):
         _value = getattr(spec, _field, "")
         if not isinstance(_value, str) or len(_value) > 2000 \
                 or any(ord(c) < 0x20 or ord(c) == 0x7f
@@ -324,11 +295,6 @@ def _spec_error(spec) -> str:
         if any(_ud.category(c) == "Cf" or c in "\u034f\u180e"
                for c in _value):
             return f"model spec {_field} malformed"
-    _tier = getattr(spec, "tier", "")
-    if _tier and (spec.role != "stt" or _tier not in (
-            "base-q5_1", "small-q5_1", "large-v3-turbo-q5_0",
-            "large-v3-turbo")):
-        return "model spec tier malformed"
     if _host in ("metadata.google.com", "metadata.google",
                  "instance-data") or _host.endswith(
             (".nip.io", ".sslip.io", ".xip.io")):
@@ -413,13 +379,13 @@ def _spec_error(spec) -> str:
     # Archive/role binding: an extract destination with no
     # required member installs whatever the zip held, a zip
     # with no extract is a dead download, and only the
-    # stt_binary role may carry an executable archive.
+    # binary role may carry an executable archive.
     _is_zip = spec.filename.casefold().endswith(".zip")
     if bool(extract_to) != bool(required):
         return "model spec extract/required member mismatch"
     if _is_zip != bool(extract_to):
         return "model spec archive/extract mismatch"
-    if spec.role == "stt_binary" and not _is_zip:
+    if spec.role == "binary" and not _is_zip:
         return "model spec role/archive mismatch"
     for value in (getattr(spec, "approx_bytes", None),
                   getattr(spec, "exact_bytes", None)):
@@ -977,8 +943,7 @@ class ModelDownloader:
             return DownloadResult(
                 "disk_full",
                 f"need ~{needed // 1_000_000}MB free, have "
-                f"{free // 1_000_000}MB; free space or pick the "
-                "smaller STT tier")
+                f"{free // 1_000_000}MB; free space, then retry")
         try:
             dest.parent.mkdir(parents=True, exist_ok=True)
         except OSError as exc:

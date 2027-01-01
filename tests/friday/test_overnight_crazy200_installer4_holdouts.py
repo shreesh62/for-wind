@@ -858,10 +858,10 @@ def _spec(data=b"x", **kw):
     {"url": "https://models.invalid/m.bin?"},
     {"filename": "m.bin.part"},
     {"filename": "m.bin.part.bad"},
-    {"extract_to": "whisper.cpp.staging",
-     "required_member": "whisper.cpp.staging/Release/x.exe"},
-    {"extract_to": "whisper.cpp.rollback-x",
-     "required_member": "whisper.cpp.rollback-x/Release/x.exe"},
+    {"extract_to": "tool-bin.staging",
+     "required_member": "tool-bin.staging/Release/x.exe"},
+    {"extract_to": "tool-bin.rollback-x",
+     "required_member": "tool-bin.rollback-x/Release/x.exe"},
     {"id": "m\u200b"},
     {"id": "m x"},
     {"approx_bytes": 1, "exact_bytes": 1000000},
@@ -909,13 +909,13 @@ def test_model_archive_member_marker_not_installed(tmp_path):
     from friday.onboarding.models import ModelDownloader
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w") as zf:
-        zf.writestr("Release/whisper-cli.exe", b"EXE")
+        zf.writestr("Release/tool-cli.exe", b"EXE")
         zf.writestr(".jarvis-staging", b"evil")
     data = buf.getvalue()
     spec = _spec(data, filename="w.zip",
                  url="https://models.invalid/w.zip",
-                 extract_to="whisper.cpp",
-                 required_member="whisper.cpp/Release/whisper-cli.exe")
+                 extract_to="tool-bin",
+                 required_member="tool-bin/Release/tool-cli.exe")
     dl = ModelDownloader(
         tmp_path,
         opener=lambda u, h: (
@@ -923,7 +923,7 @@ def test_model_archive_member_marker_not_installed(tmp_path):
         free_space=lambda p: 10 ** 12)
     out = dl.download(spec, consent=True)
     assert out.status == "installed", out
-    assert not (tmp_path / "whisper.cpp/.jarvis-staging").exists()
+    assert not (tmp_path / "tool-bin/.jarvis-staging").exists()
 
 
 # --- NSIS install/upgrade/uninstall honesty (static) -------------

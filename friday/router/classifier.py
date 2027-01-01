@@ -153,6 +153,14 @@ _ACTION_VERBS: Set[str] = {
     # classified JARVIS while "stop the video" was FRIDAY;
     # dakhav is the bare stem of dakhva above).
     "thambav", "thambva", "thamb", "roko", "rok", "dakhav",
+    # Take/keep imperatives (prod21-c probe: "photo ghya" /
+    # "फोटो लो" / "reminder theva" / "रिमाइंडर रखो" classified
+    # JARVIS while "screenshot ghya" was FRIDAY only on the
+    # English noun; take a photo/backup and keep/set a
+    # reminder are the same action class in both scripts.
+    # Gerundive how-to tails (ghyaycha/thevaycha) are
+    # distinct tokens and still route JARVIS below.)
+    "ghya", "ghe", "lo", "theva", "thev", "rakho", "rakh",
     # Bare-stem imperatives (prod18-c probe: "video band
     # kar" / "folder banav" classified JARVIS while the
     # polite twins "band karo" / "banva" were FRIDAY; the
@@ -166,6 +174,8 @@ _ACTION_VERBS: Set[str] = {
     "बढ़ाओ", "वाढवा", "बजा", "बजाओ", "वाजव", "वाजवा",
     "लाव", "लावा", "हटव", "हटवा", "काढा",
     "थांबव", "थांबवा", "रोको", "दाखव",
+    # Take/keep Devanagari twins of the prod21-c class above.
+    "घ्या", "घे", "लो", "ठेवा", "ठेव", "रखो", "रख",
     # Bare Devanagari stems, same class as above
     # (prod18-c: "आवाज वाढव" / "क्रोम बंद कर" / "फोल्डर बनव"
     # / "ईमेल पाठव" / "गुगलवर शोध" were JARVIS while

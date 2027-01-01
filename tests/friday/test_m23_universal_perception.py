@@ -8,7 +8,7 @@ sensors (no live GUI/UIA/OCR/screen calls):
   - Property 12: fusion is deterministic/pure over identical sensor inputs.
 """
 
-from hypothesis import given, settings
+from hypothesis import given, settings, HealthCheck
 from hypothesis import strategies as st
 
 from friday.perception.active_window import observe_active_window
@@ -21,6 +21,20 @@ from friday.perception.types import (
     WindowInfo,
 )
 
+
+# Hypothesis wall-clock guards are disabled for every property
+# test in this file: HealthCheck.too_slow and the per-example
+# deadline measure generation/execution wall time, which under
+# parallel shard CPU load reflects machine contention, not
+# correctness (suite57: deadline 325ms vs 200ms with a 1.42ms
+# rerun; too_slow after 2-4 inputs in 1.2-1.4s under 8-shard
+# load; same pattern as test_m20/test_m22). max_examples,
+# strategy ranges/sizes and every assertion are unchanged, so
+# property coverage is identical.
+_WALL_CLOCK = dict(
+    deadline=None,
+    suppress_health_check=[HealthCheck.too_slow],
+)
 
 def _bbox() -> BoundingBox:
     return BoundingBox(x=1, y=2, width=3, height=4)
@@ -86,7 +100,7 @@ def _make_sensors(title, proc, n_ui, n_ocr, phash):
     return desktop, ocr_engine, screen
 
 
-@settings(max_examples=100)
+@settings(max_examples=100, **_WALL_CLOCK)
 @given(
     title=st.text(max_size=20),
     proc=st.text(max_size=20),
@@ -128,7 +142,7 @@ def test_p1_universal_fused_worldstate(title, proc, n_ui, n_ocr, phash):
             int(SourcePriority.PIXEL)) == (80, 50, 30, 10)
 
 
-@settings(max_examples=100)
+@settings(max_examples=100, **_WALL_CLOCK)
 @given(
     title=st.text(max_size=20),
     proc=st.text(max_size=20),
@@ -151,7 +165,7 @@ def test_p12_fusion_is_deterministic(title, proc, n_ui, n_ocr, phash):
     assert sig1 == sig2
 
 
-@settings(max_examples=100)
+@settings(max_examples=100, **_WALL_CLOCK)
 @given(
     n_ui=st.integers(min_value=0, max_value=5),
     n_ocr=st.integers(min_value=0, max_value=5),
@@ -180,7 +194,7 @@ def test_p2_nonempty_worldstate_without_cdp(n_ui, n_ocr, phash):
     assert ws.screenshot_hash == phash
 
 
-@settings(max_examples=100)
+@settings(max_examples=100, **_WALL_CLOCK)
 @given(word=st.text(alphabet="abcdefghijklmnopqrstuvwxyz", min_size=3, max_size=8))
 def test_p3_source_agnostic_reasoning(word):
     # Feature: m23-browser-generic-desktop-environment, Property 3:

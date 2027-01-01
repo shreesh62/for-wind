@@ -25,6 +25,20 @@ from friday.memory.retrieval_router import RetrievalRouter
 from friday.cognition.state import CognitiveStateManager
 
 
+# Hypothesis wall-clock guards are disabled for every property
+# test in this file: HealthCheck.too_slow and the per-example
+# deadline measure generation/execution wall time, which under
+# parallel shard CPU load reflects machine contention, not
+# correctness (suite57: deadline 325ms vs 200ms with a 1.42ms
+# rerun; too_slow after 2-4 inputs in 1.2-1.4s under 8-shard
+# load; same pattern as test_m20/test_m22). max_examples,
+# strategy ranges/sizes and every assertion are unchanged, so
+# property coverage is identical.
+_WALL_CLOCK = dict(
+    deadline=None,
+    suppress_health_check=[HealthCheck.too_slow],
+)
+
 # ---------------------------------------------------------------------------
 # Fixtures
 # ---------------------------------------------------------------------------
@@ -117,7 +131,7 @@ _source_types = st.sampled_from(["explicit", "repeated", "inferred", "unknown"])
 # Feature: m25-learned-choice, Property 1
 # ---------------------------------------------------------------------------
 
-@settings(max_examples=100)
+@settings(max_examples=100, **_WALL_CLOCK)
 @given(
     decision_id=_nonempty_str,
     goal_context=st.text(max_size=30),
@@ -155,7 +169,7 @@ def test_property_1_decision_point_round_trip(
     assert 0.0 <= dp.risk <= 1.0
 
 
-@settings(max_examples=100)
+@settings(max_examples=100, **_WALL_CLOCK)
 @given(options=st.just(()))
 def test_property_1_empty_options_raises(options):
     """Property 1: Construction with empty options raises ValueError.
@@ -164,7 +178,7 @@ def test_property_1_empty_options_raises(options):
         DecisionPoint(decision_id="test", options=options)
 
 
-@settings(max_examples=100)
+@settings(max_examples=100, **_WALL_CLOCK)
 @given(decision_id=st.just(""))
 def test_property_1_empty_decision_id_raises(decision_id):
     """Property 1: Construction with empty decision_id raises ValueError.
@@ -178,7 +192,8 @@ def test_property_1_empty_decision_id_raises(decision_id):
 # Feature: m25-learned-choice, Property 2
 # ---------------------------------------------------------------------------
 
-@settings(max_examples=100, deadline=None, suppress_health_check=[HealthCheck.function_scoped_fixture])
+@settings(max_examples=100, deadline=None, suppress_health_check=[HealthCheck.function_scoped_fixture,
+                                 HealthCheck.too_slow])
 @given(
     high_conf=st.floats(min_value=0.8, max_value=1.0, allow_nan=False),
     low_conf=st.floats(min_value=0.0, max_value=0.3, allow_nan=False),
@@ -226,7 +241,8 @@ def test_property_2_precedence_hierarchy(high_conf, low_conf, tmp_path):
 # Feature: m25-learned-choice, Property 3
 # ---------------------------------------------------------------------------
 
-@settings(max_examples=100, deadline=None, suppress_health_check=[HealthCheck.function_scoped_fixture])
+@settings(max_examples=100, deadline=None, suppress_health_check=[HealthCheck.function_scoped_fixture,
+                                 HealthCheck.too_slow])
 @given(
     goal=_nonempty_str,
     env=_nonempty_str,
@@ -283,7 +299,7 @@ def test_property_3_contextual_scope_gating(goal, env, cat, tmp_path):
 # Feature: m25-learned-choice, Property 5
 # ---------------------------------------------------------------------------
 
-@settings(max_examples=100)
+@settings(max_examples=100, **_WALL_CLOCK)
 @given(
     risk=st.floats(min_value=0.0, max_value=1.0, allow_nan=False),
     reversible=st.booleans(),
@@ -322,7 +338,7 @@ _secret_prefixes = st.sampled_from([
 ])
 
 
-@settings(max_examples=100)
+@settings(max_examples=100, **_WALL_CLOCK)
 @given(
     prefix=_secret_prefixes,
     suffix=st.text(min_size=5, max_size=30, alphabet="abcdefghijklmnop0123456789"),
@@ -334,7 +350,7 @@ def test_property_6_secret_rejection(prefix, suffix):
     assert contains_secret_material(value) is True
 
 
-@settings(max_examples=100)
+@settings(max_examples=100, **_WALL_CLOCK)
 @given(vault_ref=st.text(min_size=1, max_size=30, alphabet="abcdef/"))
 def test_property_6_vault_refs_allowed(vault_ref):
     """Property 6: vault:// references are explicitly allowed.
@@ -348,7 +364,7 @@ def test_property_6_vault_refs_allowed(vault_ref):
 # Feature: m25-learned-choice, Property 7
 # ---------------------------------------------------------------------------
 
-@settings(max_examples=100)
+@settings(max_examples=100, **_WALL_CLOCK)
 @given(
     decision_id=_nonempty_str,
     confidence=st.floats(min_value=0.0, max_value=1.0, allow_nan=False),
@@ -384,7 +400,8 @@ def test_property_7_event_serialization(decision_id, confidence):
 # Feature: m25-learned-choice, Property 8
 # ---------------------------------------------------------------------------
 
-@settings(max_examples=100, suppress_health_check=[HealthCheck.function_scoped_fixture])
+@settings(max_examples=100, deadline=None, suppress_health_check=[HealthCheck.function_scoped_fixture,
+                                 HealthCheck.too_slow])
 @given(
     decision_id=_nonempty_str,
     risk=st.floats(min_value=0.0, max_value=1.0, allow_nan=False),
@@ -418,7 +435,7 @@ def test_property_8_pipeline_idempotence(decision_id, risk, reversible, tmp_path
 # Feature: m25-learned-choice, Property 9
 # ---------------------------------------------------------------------------
 
-@settings(max_examples=100)
+@settings(max_examples=100, **_WALL_CLOCK)
 @given(
     payload=st.one_of(
         st.none(),
@@ -468,7 +485,8 @@ def test_property_9_none_event_no_raise():
 # ---------------------------------------------------------------------------
 
 @settings(max_examples=100, deadline=None,
-          suppress_health_check=[HealthCheck.function_scoped_fixture])
+          suppress_health_check=[HealthCheck.function_scoped_fixture,
+                                 HealthCheck.too_slow])
 @given(decision_id=_nonempty_str)
 def test_property_10_provenance_completeness(decision_id, tmp_path):
     """Property 10: explain() returns complete provenance after a preference is stored.

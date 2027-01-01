@@ -406,7 +406,9 @@ def _code_loading_var(upper: str) -> bool:
                      # prod20-d bare identity/health/
                      # financial names.
                      "TRIBE", "CLAN", "SUBCASTE", "MOTHERTONGUE", "NATIVELANGUAGE", "RETINA", "IRIS", "HANDWRITING", "PERMIT", "ADMISSION", "ENROLLMENT", "RESIDENCY", "DOMICILE", "QUALIFICATION", "MARKS", "GRADE", "THYROID", "HYPERTENSION", "EPILEPSY", "MIGRAINE", "ARTHRITIS", "HEPATITIS", "TUBERCULOSIS", "CHRONIC", "REHAB", "COUNSELLING", "COUNSELING", "PHARMACY", "SURGEON", "CLINIC", "XRAY", "ULTRASOUND", "ECG", "SUGAR", "KIDNEY", "LIVER", "LUNG", "DENTAL", "VISION", "HEARING", "WHEELCHAIR", "SPECTACLES", "CONTRACEPTIVE", "FEVER", "DISEASE", "ILLNESS", "DISORDER", "INFECTION", "WAGE", "INCENTIVE", "REMITTANCE", "FOREX", "MUTUALFUND", "SHARES", "TRADING", "PORTFOLIO", "CAPITALGAINS", "TAXRETURN", "INVOICE", "BILLING", "PAYMENT", "REFUND", "CASHBACK", "TRANSACTION", "PASSBOOK", "INSTALLMENT", "INSTALMENT", "DEPOSIT", "BROKERAGE", "STAMPDUTY", "KHATA", "OUTSTANDING", "DUES", "NEFT", "RTGS", "IMPS", "BLOODGROUP", "MARITALSTATUS", "EMERGENCYCONTACT", "NEXTOFKIN", "CREDITCARD", "DEBITCARD", "RATIONCARD", "BANKACCOUNT", "SAVINGSACCOUNT", "CURRENTACCOUNT", "LOANACCOUNT", "DEMATACCOUNT", "MEDICALRECORD", "HEALTHRECORD", "PATIENTRECORD", "CRIMINALRECORD", "EMPLOYMENTRECORD", "INSURANCEPOLICY", "HEALTHPOLICY", "LIFEPOLICY", "MOTORPOLICY", "SALARYAMOUNT", "INCOMEAMOUNT", "LOANAMOUNT", "RENTAMOUNT", "PREMIUMAMOUNT", "RESPIRATORYRATE", "OXYGENLEVEL", "SUGARLEVEL", "CHOLESTEROLLEVEL", "ACCOUNTNUMBER", "CARDNUMBER", "PASSPORTNUMBER", "LICENCENUMBER", "LICENSENUMBER", "POLICYNUMBER", "CLAIMNUMBER", "VOTERID", "EMPLOYEEID", "STUDENTID", "HALLTICKET", "SEATNUMBER", "BIRTHDATE", "DEATHDATE", "WEDDINGDATE", "ANNIVERSARYDATE", "JOININGDATE", "RETIREMENTDATE", "ADMISSIONDATE", "CREDITLIMIT", "FAMILYNAME", "FATHERNAME", "MOTHERNAME", "SPOUSENAME", "CHILDNAME", "GUARDIANNAME",
-                     "LESSHISTFILE"):
+                     # prod21-d bare identity/health/financial names.
+                     "ANCESTRY", "ASSET", "LIABILITY", "EQUITIES", "ANCESTRIES", "LINEAGE", "GENEALOGY", "BLOODLINE", "FAITH", "DENOMINATION", "SECT", "AFFILIATION", "HANDICAP", "IMPAIRMENT", "COVID", "DENGUE", "MALARIA", "TYPHOID", "JAUNDICE", "ANEMIA", "HEARTBEAT", "SPO2", "GENETIC", "CHROMOSOME", "SYMPTOM", "TRANSPLANT", "VACCINATION", "ANTIBODY", "ANTIGEN", "HORMONE", "TESTOSTERONE", "ESTROGEN", "CORTISOL", "NETWORTH", "ASSETS", "LIABILITIES", "EQUITY", "CREDITSCORE", "CIBIL", "COLLATERAL", "GUARANTOR", "PROVIDENTFUND", "ENDOWMENT", "COPAY", "COMPENSATION", "ROYALTY", "HONORARIUM", "OCI", "ITIN", "UDYAM", "FSSAI", "SURVEYNUMBER", "PLOTNUMBER", "FLATNUMBER", "VEHICLENUMBER", "MACADDRESS", "DEVICEID", "VOICEPRINT", "SIGNATURE",
+                     "FPATH", "VERCEL", "NETLIFY", "DYNO", "LESSHISTFILE"):
             return True
     if upper == "VIRTUAL_ENV":
         return False
@@ -476,7 +478,7 @@ def _code_loading_var(upper: str) -> bool:
                 "DISTRICT", "STREET", "VILLAGE", "TOWN",
                 "BUILDING", "TEAM", "WORKSPACE",
                 "DEPARTMENT", "DIVISION", "UNIT",
-                "SECTION", "BENEFICIARY", "EMPLOYER",
+                "SECTION", "POD", "BENEFICIARY", "EMPLOYER",
                 "PET", "NOMINEE",
                 # prod19-d restricted name stems.
                 "DAUGHTER", "SON",
@@ -524,7 +526,8 @@ def _code_loading_var(upper: str) -> bool:
                 "DEPENDENT", "HOUSEHOLD",
                 # prod20-d restricted number stems.
                 "ADMISSION", "ENROLLMENT",
-                "PERMIT"):
+                "PERMIT", "SURVEY", "PLOT",
+                "FLAT", "VEHICLE", "MAC", "DEVICE"):
             return True
         if _tail == "ADDRESS" and _stem in (
                 "EMAIL", "HOME", "IP", "MAC", "WALLET",
@@ -574,7 +577,11 @@ def _code_loading_var(upper: str) -> bool:
          "CIRCLECI_", "TRAVIS_", "APPVEYOR_",
          "BUILDKITE_", "DRONE_", "WOODPECKER_",
          "GITEA_", "FORGEJO_", "ARGOCD_",
-         "TEKTON_", "CONSUL_")) or upper.endswith(
+         "TEKTON_", "CONSUL_",
+         # prod21-d CI/service-context prefix families.
+         "GITHUB_", "GITLAB_", "TEAMCITY_",
+         "BITBUCKET_", "CODEBUILD_", "VERCEL_",
+         "NETLIFY_", "FLY_", "HEROKU_")) or upper.endswith(
         # Proxy family and secret-named variables
         # (prod7-d): extra_keep naming one must not hand a
         # helper the daemon's credentials or network path;
@@ -832,7 +839,20 @@ def _code_loading_var(upper: str) -> bool:
          # families above; toolchain homes and the
          # GUI XDG locators stay.
          "_TRIBE", "_CLAN", "_SUBCASTE", "_MOTHERTONGUE", "_NATIVELANGUAGE", "_RETINA", "_IRIS", "_HANDWRITING", "_PERMIT", "_ADMISSION", "_ENROLLMENT", "_RESIDENCY", "_DOMICILE", "_QUALIFICATION", "_MARKS", "_GRADE", "_THYROID", "_HYPERTENSION", "_EPILEPSY", "_MIGRAINE", "_ARTHRITIS", "_HEPATITIS", "_TUBERCULOSIS", "_CHRONIC", "_REHAB", "_COUNSELLING", "_COUNSELING", "_PHARMACY", "_SURGEON", "_CLINIC", "_XRAY", "_ULTRASOUND", "_ECG", "_SUGAR", "_KIDNEY", "_LIVER", "_LUNG", "_DENTAL", "_VISION", "_HEARING", "_WHEELCHAIR", "_SPECTACLES", "_CONTRACEPTIVE", "_FEVER", "_DISEASE", "_ILLNESS", "_DISORDER", "_INFECTION", "_WAGE", "_INCENTIVE", "_REMITTANCE", "_FOREX", "_MUTUALFUND", "_SHARES", "_TRADING", "_PORTFOLIO", "_CAPITALGAINS", "_TAXRETURN", "_INVOICE", "_REFUND", "_CASHBACK", "_TRANSACTION", "_PASSBOOK", "_INSTALLMENT", "_INSTALMENT", "_DEPOSIT", "_BROKERAGE", "_STAMPDUTY", "_KHATA", "_OUTSTANDING", "_DUES", "_NEFT", "_RTGS", "_IMPS", "_BLOODGROUP", "_MARITALSTATUS", "_EMERGENCYCONTACT", "_NEXTOFKIN", "_CREDITCARD", "_DEBITCARD", "_RATIONCARD", "_BANKACCOUNT", "_SAVINGSACCOUNT", "_CURRENTACCOUNT", "_LOANACCOUNT", "_DEMATACCOUNT", "_MEDICALRECORD", "_HEALTHRECORD", "_PATIENTRECORD", "_CRIMINALRECORD", "_EMPLOYMENTRECORD", "_INSURANCEPOLICY", "_HEALTHPOLICY", "_LIFEPOLICY", "_MOTORPOLICY", "_SALARYAMOUNT", "_INCOMEAMOUNT", "_LOANAMOUNT", "_RENTAMOUNT", "_PREMIUMAMOUNT", "_RESPIRATORYRATE", "_OXYGENLEVEL", "_SUGARLEVEL", "_CHOLESTEROLLEVEL", "_ACCOUNTNUMBER", "_CARDNUMBER", "_PASSPORTNUMBER", "_LICENCENUMBER", "_LICENSENUMBER", "_POLICYNUMBER", "_CLAIMNUMBER", "_VOTERID", "_EMPLOYEEID", "_STUDENTID", "_HALLTICKET", "_SEATNUMBER", "_BIRTHDATE", "_DEATHDATE", "_WEDDINGDATE", "_ANNIVERSARYDATE", "_JOININGDATE", "_RETIREMENTDATE", "_ADMISSIONDATE", "_CREDITLIMIT", "_FAMILYNAME", "_FATHERNAME", "_MOTHERNAME", "_SPOUSENAME", "_CHILDNAME", "_GUARDIANNAME",
-         "_CACHE_DIR", "_DATA_DIR", "_STATE_DIR", "_CONFIG_DIR", "_LOG_DIR", "_TMP_DIR", "_RUNTIME_DIR", "_PROFILE_DIR", "_USER_DATA_DIR", "_SESSION_DIR", "_CREDENTIAL_DIR", "_SECRET_DIR", "_TOKEN_DIR", "_KEY_DIR", "_CERT_DIR", "_VAULT_DIR", "_WALLET_DIR", "_SSH_DIR", "_GPG_HOME", "_GNUPG_HOME", "_PASSWORD_STORE", "_KEYCHAIN", "_HISTFILE", "_HISTORY_FILE"))
+         "_CACHE_DIR", "_DATA_DIR", "_STATE_DIR", "_CONFIG_DIR", "_LOG_DIR", "_TMP_DIR", "_RUNTIME_DIR", "_PROFILE_DIR", "_USER_DATA_DIR", "_SESSION_DIR", "_CREDENTIAL_DIR", "_SECRET_DIR", "_TOKEN_DIR", "_KEY_DIR", "_CERT_DIR", "_VAULT_DIR", "_WALLET_DIR", "_SSH_DIR", "_GPG_HOME", "_GNUPG_HOME", "_PASSWORD_STORE", "_KEYCHAIN", "_HISTFILE", "_HISTORY_FILE",
+         # prod21-d identity/health/financial suffix
+         # families and install/project/repo/build/
+         # output/artifact/download/upload/backup/
+         # archive/media/document/desktop dir and
+         # prefix/root locators exactly like above;
+         # toolchain homes stay keepable.
+         "_ANCESTRY", "_ASSET", "_LIABILITY", "_EQUITIES", "_ANCESTRIES", "_LINEAGE", "_GENEALOGY", "_BLOODLINE", "_FAITH", "_DENOMINATION", "_SECT", "_AFFILIATION", "_HANDICAP", "_IMPAIRMENT", "_COVID", "_DENGUE", "_MALARIA", "_TYPHOID", "_JAUNDICE", "_ANEMIA", "_HEARTBEAT", "_SPO2", "_GENETIC", "_CHROMOSOME", "_SYMPTOM", "_TRANSPLANT", "_VACCINATION", "_ANTIBODY", "_ANTIGEN", "_HORMONE", "_TESTOSTERONE", "_ESTROGEN", "_CORTISOL", "_NETWORTH", "_ASSETS", "_LIABILITIES", "_EQUITY", "_CREDITSCORE", "_CIBIL", "_COLLATERAL", "_GUARANTOR", "_PROVIDENTFUND", "_ENDOWMENT", "_COPAY", "_COMPENSATION", "_ROYALTY", "_HONORARIUM", "_OCI", "_ITIN", "_UDYAM", "_FSSAI", "_SURVEYNUMBER", "_PLOTNUMBER", "_FLATNUMBER", "_VEHICLENUMBER", "_MACADDRESS", "_DEVICEID", "_VOICEPRINT", "_SIGNATURE",
+         "_INSTALL_DIR", "_BASE_DIR", "_PROJECT_DIR",
+         "_REPO_DIR", "_BUILD_DIR", "_OUTPUT_DIR",
+         "_ARTIFACT_DIR", "_DOWNLOAD_DIR",
+         "_UPLOAD_DIR", "_BACKUP_DIR", "_ARCHIVE_DIR",
+         "_MEDIA_DIR", "_DOCUMENT_DIR",
+         "_DESKTOP_DIR", "_PREFIX", "_ROOT"))
 
 
 # Only real executable extensions may ride PATHEXT into a
@@ -1545,7 +1565,8 @@ def _in_cwd_tree(dir_key, cwd_key) -> bool:
         cwd_key.rstrip("/") + "/")
 
 
-def _file_realpath_in_cwd(candidate, cwd_key) -> bool:
+def _file_realpath_in_cwd(candidate, cwd_key,
+                          cwd_path=None) -> bool:
     """True when ``candidate`` is a reparse/symlink whose
     real file lives in cwd (prod12-d): a PATH/which hit
     spelled in a trusted directory but linking to the
@@ -1553,6 +1574,13 @@ def _file_realpath_in_cwd(candidate, cwd_key) -> bool:
     exactly like a junction-spelled directory."""
     if not cwd_key:
         return False
+    # cwd_key is a comparison key (casefolded under Windows
+    # semantics), never a filesystem path: on a case-sensitive
+    # host it names a directory that does not exist, the cwd
+    # scan then read as truncated/unprovable and every clean
+    # candidate refused (suite57).  Filesystem probes use the
+    # real cwd spelling; identity comparisons keep the key.
+    cwd_fs = cwd_path or cwd_key
     # An explicitly spelled candidate inside the cwd
     # tree is intentional PATH config (prod3 pin: a
     # realbin/tools descendant wins over the cwd
@@ -1588,7 +1616,7 @@ def _file_realpath_in_cwd(candidate, cwd_key) -> bool:
     if base:
         try:
             same_name = os.path.samefile(
-                candidate, os.path.join(cwd_key, base))
+                candidate, os.path.join(cwd_fs, base))
         except OSError:
             # No same-named cwd twin (or it vanished):
             # the inode judgement below still applies.
@@ -1608,7 +1636,7 @@ def _file_realpath_in_cwd(candidate, cwd_key) -> bool:
     # either side, bounded content identity against the
     # same cwd file set decides, never trust.
     inodes, paths, truncated, unidentified = \
-        _cwd_files(cwd_key)
+        _cwd_files(cwd_fs)
     if stat.st_ino:
         if (stat.st_dev, stat.st_ino) in inodes:
             return True
@@ -1631,7 +1659,7 @@ def _file_realpath_in_cwd(candidate, cwd_key) -> bool:
             # past that bound it refuses, never trusts
             # the partial set or the link count.
             return _cwd_identity_search(
-                cwd_key, (stat.st_dev, stat.st_ino),
+                cwd_fs, (stat.st_dev, stat.st_ino),
                 stat.st_size, stat.st_mtime_ns,
                 candidate)
         # Identified cwd files are proven distinct by
@@ -1646,7 +1674,7 @@ def _file_realpath_in_cwd(candidate, cwd_key) -> bool:
         # the larger bound exactly like the identified
         # case above.
         return _cwd_identity_search(
-            cwd_key, None, stat.st_size,
+            cwd_fs, None, stat.st_size,
             stat.st_mtime_ns, candidate)
     # No inode to compare (and samefile compares
     # inodes, so it cannot help): a cwd file with the
@@ -1687,7 +1715,7 @@ _CWD_INODE_CACHE: Dict[str, tuple] = {}
 _CWD_IDENTITY_CACHE: Dict[tuple, tuple] = {}
 
 
-def _cwd_identity_search(cwd_key, identity, size,
+def _cwd_identity_search(cwd_fs, identity, size,
                          mtime_ns, candidate) -> bool:
     """True when the candidate's other name is in cwd,
     or the search itself truncates (prod19-d).
@@ -1706,7 +1734,7 @@ def _cwd_identity_search(cwd_key, identity, size,
     cached on every scanned directory's mtime, like
     the inode set, so repeated resolution in the
     same huge cwd does not re-walk it."""
-    cache_key = (cwd_key, identity, size, mtime_ns)
+    cache_key = (cwd_fs, identity, size, mtime_ns)
     cached = _CWD_IDENTITY_CACHE.get(cache_key)
     if cached is not None:
         try:
@@ -1729,7 +1757,7 @@ def _cwd_identity_search(cwd_key, identity, size,
     # files; the entry/depth bounds still refuse
     # past proof.
     visited_dirs = set()
-    stack = [(cwd_key, 0)]
+    stack = [(cwd_fs, 0)]
     while stack:
         directory, depth = stack.pop()
         try:
@@ -1821,7 +1849,7 @@ def _cwd_identity_search(cwd_key, identity, size,
     return verdict
 
 
-def _cwd_files(cwd_key: str):
+def _cwd_files(cwd_fs: str):
     # Cache keyed on every scanned directory's mtime
     # (prod17-d): keying on the cwd root alone served a
     # stale inode set after a file was planted in a
@@ -1832,7 +1860,7 @@ def _cwd_files(cwd_key: str):
     # directory-mtime tuple is exact for the scanned
     # tree; validation stats directories only, never
     # re-lists files.
-    cached = _CWD_INODE_CACHE.get(cwd_key)
+    cached = _CWD_INODE_CACHE.get(cwd_fs)
     if cached is not None:
         try:
             cache_fresh = all(
@@ -1866,7 +1894,7 @@ def _cwd_files(cwd_key: str):
     # instead of trusting the partial inode set.
     seen_entries = 0
     visited_dirs = set()
-    stack = [(cwd_key, 0)]
+    stack = [(cwd_fs, 0)]
     while stack and seen_entries < 20000:
         directory, depth = stack.pop()
         try:
@@ -1952,7 +1980,7 @@ def _cwd_files(cwd_key: str):
               truncated, tuple(unidentified))
     if len(_CWD_INODE_CACHE) > 64:
         _CWD_INODE_CACHE.clear()
-    _CWD_INODE_CACHE[cwd_key] = (
+    _CWD_INODE_CACHE[cwd_fs] = (
         tuple(dir_mtimes), result)
     return result
 
@@ -2106,8 +2134,10 @@ def resolve_executable(name, env=None) -> Optional[str]:
     else:
         spellings = [name]
     try:
-        cwd = _path_key(os.path.realpath(os.getcwd()))
+        cwd_path = os.path.realpath(os.getcwd())
+        cwd = _path_key(cwd_path)
     except OSError:
+        cwd_path = ""
         cwd = ""
     for entry in path_value.split(os.pathsep):
         if _has_forbidden_space(entry):
@@ -2145,7 +2175,7 @@ def resolve_executable(name, env=None) -> Optional[str]:
             for spelling in spellings:
                 candidate = os.path.join(fs_entry, spelling)
                 if os.path.isfile(candidate) and not \
-                        _file_realpath_in_cwd(candidate, cwd) and (
+                        _file_realpath_in_cwd(candidate, cwd, cwd_path) and (
                         os.name == "nt"
                         or os.access(candidate, os.X_OK)):
                     if os.name != "nt":
@@ -2155,7 +2185,7 @@ def resolve_executable(name, env=None) -> Optional[str]:
                         spelled = os.path.join(fs_entry, variant)
                         if os.path.isfile(spelled) and not \
                                 _file_realpath_in_cwd(
-                                    spelled, cwd):
+                                    spelled, cwd, cwd_path):
                             return os.path.join(
                                 display_entry, variant)
                     return os.path.join(display_entry, spelling)
@@ -2181,7 +2211,7 @@ def resolve_executable(name, env=None) -> Optional[str]:
                         spelled = os.path.join(fs_entry, variant)
                         if os.path.isfile(spelled) and not \
                                 _file_realpath_in_cwd(
-                                    spelled, cwd):
+                                    spelled, cwd, cwd_path):
                             return os.path.join(
                                 display_entry, variant)
     return None
@@ -2287,8 +2317,9 @@ def acceptable_which_hit(found, wanted) -> Optional[str]:
             return None
     except OSError:
         return None
+    _cwd_real = os.path.realpath(cwd)
     if _file_realpath_in_cwd(
-            found, _path_key(os.path.realpath(cwd))):
+            found, _path_key(_cwd_real), _cwd_real):
         return None  # symlink/reparse to the cwd shadow
     # On-disk case where listable: on Windows ``isfile``
     # already accepts the case variant, on a case-sensitive
@@ -2498,7 +2529,10 @@ def _spawn_argv(program: str, rest: Sequence[str], *,
                 comspec = value.strip(" ").strip('"') \
                     .strip(" ")
                 break
-        if not (_is_absolute_path(comspec) and comspec.replace(
+        if not (_is_absolute_path(comspec)
+                and not comspec.startswith(
+                    ("\\\\", "//", "\\/", "/\\"))
+                and comspec.replace(
                 "\\", "/").rsplit("/", 1)[-1].lower()
                 == "cmd.exe"):
             system_root = ""
@@ -2511,7 +2545,8 @@ def _spawn_argv(program: str, rest: Sequence[str], *,
             candidate = os.path.join(
                 system_root, "System32", "cmd.exe") \
                 if system_root and _is_absolute_path(
-                    system_root) else ""
+                    system_root) and not system_root.startswith(
+                    ("\\\\", "//", "\\/", "/\\")) else ""
             # No isfile gate: a missing cmd.exe is Popen's
             # honest spawn failure, and the spelling is the
             # validated part (scrubbed_env already dropped a

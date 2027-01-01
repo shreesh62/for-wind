@@ -539,14 +539,19 @@ _POLLUTED_TEXT_RE = re.compile(
     # aakhri-wala-radd forms typed the superseded
     # reading beside the marker. Marker must precede
     # a repeated imperative; trailing dictation stays.
-    r"(?:no\s+){2}no|forget\s+i\s+said\s+that|"
+    # prod21-b: no-no, Devanagari do-minute-ruko and
+    # pichhla-wala-radd corrections typed beside the
+    # superseded reading.
+    r"(?:no\s+){1,2}no|forget\s+i\s+said\s+that|"
     r"(?:delete|undo|cancel|erase|scratch)\s+"
     r"(?:the|that)\s+last\s+bit|hold\s+it|"
     r"(?:pause|stop)\s+a\s+bit|"
     r"(?:give\s+me|just|wait)\s+a\s+minute|"
     r"ruk\s+jao\s+zara|"
     r"एक\s+मिनट\s+रुको|"
-    r"आखिरी\s+वाला\s+रद्द\s+करो)\s+"
+    r"(?:दो|तीन)\s+मिनट\s+रुको|"
+    r"आखिरी\s+वाला\s+रद्द\s+करो|"
+    r"पिछला\s+वाला\s+रद्द\s+करो)\s+"
     r"(?:type|open|click|search|write|kholo|ughad)\b|"
     # Alternative imperatives (prod9-b): "open chrome or
     # search cats" decomposed into both branches and acted
@@ -1009,6 +1014,20 @@ _IDENTITY_CONTENT_RE = re.compile(
     r"pin\s+code|"
     r"(?:खाता|ग्राहक|कर्मचारी|परवाना)\s+"
     r"(?:नंबर|क्रमांक|आयडी|आईडी)|"
+    # prod21-b: partner/seller/buyer/agent/staff/team/
+    # project/ticket/transaction/payment id, booking/
+    # order reference, reference/tracking/invoice/
+    # receipt/order/booking number, branch/customer
+    # code and Devanagari tracking/order referents
+    # typed literally; longer dictation stays.
+    r"(?:partner|seller|buyer|agent|staff|team|"
+    r"project|ticket|transaction|payment|tracking)\s+id|"
+    r"(?:booking|order)\s+reference|"
+    r"(?:reference|tracking|invoice|receipt|order|"
+    r"booking)\s+number|"
+    r"(?:branch|customer)\s+code|"
+    r"(?:ट्रॅकिंग|ऑर्डर|बुकिंग|इनवॉइस)\s+"
+    r"(?:नंबर|क्रमांक)|"
     r"account(?:\s+number)?|details)$", re.IGNORECASE)
 # "write hello in notepad" / "notepad mein hello likho":
 # the locative names the surface. A plan that only types
@@ -1608,7 +1627,10 @@ def _polluted_step_reason(goal: str, steps,
                     # prod17-b possessive-generic ring.
                     r"konachya\s+hi|kunachya\s+hi|"
                     r"itaranchya|konachya|kunachya|"
-                    r"itaranchi|dusrya\s+(?:cha|chi|che))\s+"
+                    r"itaranchi|dusrya\s+(?:cha|chi|che)|"
+                    # prod21-b possessive-wala ring.
+                    r"itarancha|janacha|janachi|"
+                    r"sarvacha|sarvachi)\s+"
                     # prod20-b: possessive + wala/wali +
                     # generic ("uska wala file", "tyacha
                     # wala file") is the same identityless
@@ -1730,6 +1752,8 @@ def _polluted_step_reason(goal: str, steps,
                     r"andar|bahar|khal|kontyahi|"
                     r"kuthlyahi|kahi\s+pan|"
                     r"kahi\s+tari|jo\s+bhi|"
+                    # prod21-b: corner/kinare/madhe wala.
+                    r"corner|kinare|madhe|"
                     r"khalche|varchya|khalchya)\s+"
                     # prod15-b: wala/wali before the generic
                     # noun ("saamne wali file") is the same

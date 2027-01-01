@@ -172,7 +172,8 @@ def _run_concurrent_scripts(tmp_path, code, count=4):
         [sys.executable, "-c", code, str(tmp_path)],
         cwd=root, env=env,
         stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-        text=True) for _ in range(count)]
+        encoding="utf-8", errors="replace")
+        for _ in range(count)]
     for proc in procs:
         _out, err = proc.communicate(timeout=60)
         assert proc.returncode == 0, err

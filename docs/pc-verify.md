@@ -42,8 +42,8 @@ self-message) and the owner explicitly enables voice.
 ## Voice
 - [ ] Download voice models with consent; pin hashes after first
       verified download.
-- [ ] LiveKit hey_jarvis wake, Silero endpointing, whisper.cpp
-      large-v3-turbo transcription, Kokoro playback, barge-in.
+- [ ] LiveKit hey_jarvis wake, Silero endpointing, TinyASR
+      transcription (en + hi/mr packs), Kokoro playback, barge-in.
 - [ ] Sounddevice loop on the real microphone and speakers.
 
 ## Models and escalation

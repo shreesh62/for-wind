@@ -107,7 +107,7 @@ DEFAULT_PRESET = "balanced"
 CURRENT_SCHEMA_VERSION = 1
 
 
-def _migrated_settings(raw: Any) -> Dict[str, Any]:
+def _migrated_settings(raw: Any) -> "tuple[Dict[str, Any], list]":
     # Local import: registry imports nothing from model, but keep
     # the dependency one-way and lazy regardless.
     from friday.profile.registry import migrate_settings
@@ -117,7 +117,7 @@ def _migrated_settings(raw: Any) -> Dict[str, Any]:
         # Silently treating a corrupt settings value as "no
         # settings" resets every preference without a trace.
         raise ValueError("profile settings must be an object")
-    migrated, _notes = migrate_settings(dict(raw))
+    migrated, notes = migrate_settings(dict(raw))
     # One corrupt number (TOML nan/inf, a >64-bit int from an
     # import) must not brick every future save: validate()
     # rejects the whole profile, so a single bad setting made
@@ -150,7 +150,7 @@ def _migrated_settings(raw: Any) -> Dict[str, Any]:
         return value, True
 
     cleaned, _keep = _clean(migrated)
-    return cleaned if isinstance(cleaned, dict) else {}
+    return (cleaned if isinstance(cleaned, dict) else {}), notes
 _SLUG_RE = re.compile(r"[^a-z0-9]+")
 
 
@@ -462,6 +462,11 @@ class Profile:
     settings: Dict[str, Any] = field(default_factory=dict)
     standing_rules: List[StandingRule] = field(default_factory=list)
     schema_version: int = 1
+    # Load-time settings migration notes, for the panel's
+    # visible settings view. Never serialised: once saved, the
+    # migrated settings themselves are the record.
+    settings_migration_notes: List[str] = field(
+        default_factory=list, repr=False, compare=False)
 
     # -- toggles ---------------------------------------------------------
     def _preset(self) -> Dict[str, AutonomyLevel]:
@@ -636,6 +641,8 @@ class Profile:
         if not isinstance(raw_rules, list):
             raise ValueError("profile standing_rules must be a list")
         rules = [StandingRule.from_dict(r) for r in raw_rules]
+        _settings, _notes = _migrated_settings(
+            d.get("settings", {}))
         rule_ids = [r.id for r in rules]
         if len(set(rule_ids)) != len(rule_ids):
             raise ValueError("duplicate standing rule id")
@@ -652,9 +659,10 @@ class Profile:
                                  "language", "en"),
             autonomy_preset=preset,
             toggle_levels=toggles,
-            settings=_migrated_settings(d.get("settings", {})),
+            settings=_settings,
             standing_rules=rules,
             schema_version=schema_version,
+            settings_migration_notes=_notes,
         )
 
     def validate(self) -> List[str]:

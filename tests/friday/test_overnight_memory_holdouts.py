@@ -180,7 +180,7 @@ def test_speed_target_requires_successful_stage(monkeypatch):
                  "bench_operator_dm", "bench_snapshot",
                  "bench_terminal", "bench_memory"):
         monkeypatch.setattr(speed, name, lambda reps: {})
-    monkeypatch.setattr(speed, "bench_stt_tiers", lambda: {})
+    monkeypatch.setattr(speed, "bench_stt_gate", lambda: {})
     monkeypatch.setattr(speed, "bench_panel", lambda reps: {
         "panel_profile_api": {"p50_ms": 1.0, "p95_ms": 1.0,
                               "n": 5, "status": 500}})

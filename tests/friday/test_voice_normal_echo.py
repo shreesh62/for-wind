@@ -135,9 +135,11 @@ def test_clean_spoken_caps_long():
 
 def test_build_components_settings_persistence(tmp_path):
     for name in ("hey_jarvis.onnx", "silero_vad.onnx",
-                 "ggml-base-q5_1.bin", "kokoro-v1.0.onnx",
-                 "voices-v1.0.bin", "whisper-cli"):
+                 "kokoro-v1.0.onnx", "voices-v1.0.bin",
+                 "en-ru-uk.tzf.gz", "hi-mr-ur.tzf.gz"):
         (tmp_path / name).write_bytes(b"x")
+    (tmp_path / "tinyasr").mkdir()
+    (tmp_path / "tinyasr" / "tinyasr-shim").write_bytes(b"x")
     prof = Profile(language="hinglish", settings={
         "voice.voice": "am_michael", "voice.speed": 1.1,
         "voice.volume": 0.7})

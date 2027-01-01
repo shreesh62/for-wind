@@ -454,35 +454,35 @@ def _archive(root, members):
     data = buf.getvalue()
     spec = _spec(data, filename="w.zip",
                  url="https://models.invalid/w.zip",
-                 extract_to="whisper.cpp",
-                 required_member="whisper.cpp/Release/whisper-cli.exe")
+                 extract_to="tool-bin",
+                 required_member="tool-bin/Release/tool-cli.exe")
     return _downloader(root, data).download(spec, consent=True)
 
 
 @pytest.mark.parametrize("members", [
-    [("Release/whisper-cli.exe", b"EXE"),
+    [("Release/tool-cli.exe", b"EXE"),
      ("Release/caf\u00e9.dll", b"1"),
      ("Release/cafe\u0301.dll", b"2")],          # NFC/NFD dup
-    [("Release/whisper-cli.exe", b"EXE"),
+    [("Release/tool-cli.exe", b"EXE"),
      ("Release/" + "a" * 300 + ".dll", b"1")],   # long component
-    [("Release/whisper-cli.exe", b"EXE"),
+    [("Release/tool-cli.exe", b"EXE"),
      ("Release/com0.txt", b"1")],
-    [("Release/whisper-cli.exe", b"EXE"),
+    [("Release/tool-cli.exe", b"EXE"),
      ("Release/lpt0.txt", b"1")],
-    [("Release/whisper-cli.exe", b"EXE"),
+    [("Release/tool-cli.exe", b"EXE"),
      ("Release/CONIN$.txt", b"1")],
-    [("Release/whisper-cli.exe", b"EXE"),
+    [("Release/tool-cli.exe", b"EXE"),
      ("Release/com\u00b9.txt", b"1")],           # superscript
 ])
 def test_archive_alias_members_refused(tmp_path, members):
     out = _archive(tmp_path, members)
     assert out.status == "error", out
-    assert not (tmp_path / "whisper.cpp").exists()
+    assert not (tmp_path / "tool-bin").exists()
 
 
 @pytest.mark.parametrize("kind", ["file", "link"])
 def test_archive_staging_wrong_shape_refused(tmp_path, kind):
-    staging = tmp_path / "whisper.cpp.staging"
+    staging = tmp_path / "tool-bin.staging"
     if kind == "file":
         staging.write_text("mine", encoding="utf-8")
     else:
@@ -491,7 +491,7 @@ def test_archive_staging_wrong_shape_refused(tmp_path, kind):
         (outside / "keep.txt").write_text("k", encoding="utf-8")
         staging.symlink_to(outside, target_is_directory=True)
     out = _archive(tmp_path,
-                   [("Release/whisper-cli.exe", b"EXE")])
+                   [("Release/tool-cli.exe", b"EXE")])
     assert out.status == "error"
     assert "staging" in out.detail
     if kind == "file":

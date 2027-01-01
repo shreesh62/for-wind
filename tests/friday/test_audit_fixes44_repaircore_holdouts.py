@@ -403,9 +403,20 @@ def test_audit_duplicate_keys_and_symlink_refused(tmp_path):
     target = tmp_path / "outside.jsonl"
     link = tmp_path / "link.jsonl"
     link.symlink_to(target)
-    with pytest.raises((ValueError, OSError)):
-        AuditTrail(link).record("attempt")
+    # Broken link (suite57-a, prod20 quarantine semantics):
+    # never followed -- the target is not created -- and
+    # the link itself is preserved in quarantine with a
+    # visible recovery notice while a fresh trail starts.
+    linked = AuditTrail(link)
+    assert "not a regular file" in linked.recovered
+    assert "quarantined" in linked.recovered
+    linked.record("attempt")
     assert not target.exists()
+    assert link.is_file() and not link.is_symlink()
+    assert linked.verify() is True
+    kept = [q for q in tmp_path.glob("link.jsonl.corrupt-*")]
+    assert len(kept) == 1 and kept[0].is_symlink()
+    assert Path(os.readlink(kept[0])) == target
 
 
 def test_audit_huge_field_key_bounded(tmp_path):
@@ -418,13 +429,38 @@ def test_audit_huge_field_key_bounded(tmp_path):
 
 def test_task_ledger_verify_directory_and_symlink(tmp_path):
     from friday.mechanisms import TaskLedger
-    assert TaskLedger(tmp_path).verify() is False
+    # Directory where the ledger belongs (suite57-a,
+    # prod20 quarantine semantics): contents preserved
+    # aside exactly once, visible notice, fresh chain --
+    # not a silent empty verify.
+    folder = tmp_path / "folder.jsonl"
+    folder.mkdir()
+    (folder / "keep.txt").write_text("keep", encoding="utf-8")
+    ledger = TaskLedger(folder)
+    assert "not a regular file" in ledger.recovered
+    assert ledger.verify() is True
+    kept = list(tmp_path.glob("folder.jsonl.corrupt-*"))
+    assert len(kept) == 1
+    assert (kept[0] / "keep.txt").read_text(
+        encoding="utf-8") == "keep"
+    ledger.record("t", "done")
+    assert ledger.verify() is True
+    assert len(list(tmp_path.glob(
+        "folder.jsonl.corrupt-*"))) == 1
+    # Broken symlink: never followed, target not created,
+    # link preserved in quarantine, notice visible.
     target = tmp_path / "outside.jsonl"
     link = tmp_path / "ledger.jsonl"
     link.symlink_to(target)
-    with pytest.raises((ValueError, OSError)):
-        TaskLedger(link).record("t", "done")
+    linked = TaskLedger(link)
+    assert "not a regular file" in linked.recovered
+    linked.record("t", "done")
     assert not target.exists()
+    assert link.is_file() and not link.is_symlink()
+    assert linked.verify() is True
+    kept = list(tmp_path.glob("ledger.jsonl.corrupt-*"))
+    assert len(kept) == 1 and kept[0].is_symlink()
+    assert Path(os.readlink(kept[0])) == target
 
 
 def test_approval_binding_collisions_and_surrogates():

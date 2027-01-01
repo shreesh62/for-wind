@@ -1,5 +1,5 @@
 """Gemini merge wiring: DM confirm flow, token-stream brain ->
-speaker, Smart Turn pin, Hinglish ASR tier. Fixtures only."""
+speaker, Smart Turn pin, TinyASR-only STT. Fixtures only."""
 from __future__ import annotations
 
 import sys
@@ -13,7 +13,7 @@ from friday.conversation.engine import ConversationEngine
 from friday.onboarding import MANIFEST, default_download_specs
 from friday.profile import Profile, ProfileGate
 from friday.router.adapter import parse_sse_lines
-from friday.voice.interfaces import choose_stt_tier
+from friday.voice.tinyasr import tinyasr_language
 from friday.voice.pipeline import VoicePipeline
 from friday.voice.smart_turn import SmartTurnDetector, log_mel
 
@@ -185,7 +185,7 @@ def test_smart_turn_manifest_pin_optional():
     defaults = [m.id for m in default_download_specs(
         {"cpus": 8, "ram_gb": 16}, language="hinglish")]
     assert "smart_turn_v3_2" not in defaults  # optional only
-    assert "whisper_cpp_small_q5_1" in defaults
+    assert {"tinyasr_en_ru_uk", "tinyasr_hi_mr_ur"} <= set(defaults)
 
 
 def test_smart_turn_mel_shape_and_fallback():
@@ -195,12 +195,7 @@ def test_smart_turn_mel_shape_and_fallback():
     assert detector(b"\x00\x00" * 16000) is True  # never wedges
 
 
-def test_asr_tier_hinglish_quality_english_latency():
-    specs = {"cpus": 8, "ram_gb": 15.3}
-    assert choose_stt_tier(specs, language="hinglish")["tier"] \
-        == "small-q5_1"
-    assert choose_stt_tier(specs, language="en")["tier"] \
-        == "base-q5_1"
-    assert choose_stt_tier(
-        specs, language="hinglish",
-        override="base-q5_1")["tier"] == "base-q5_1"
+def test_asr_language_routing_hinglish_hi_english_en():
+    assert tinyasr_language("hinglish") == "hi"
+    assert tinyasr_language("en") == "en"
+    assert tinyasr_language("mr") == "mr"

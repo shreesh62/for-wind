@@ -79,9 +79,9 @@ stores everything into the profile. Approvals granted with "always"
 become standing rules, so Jarvis asks less over time.
 
 Voice (`friday/voice/`): wake word (LiveKit `hey_jarvis`) -> Silero
-VAD -> whisper.cpp final decode (language forced from profile;
-faster-whisper is only an optional fallback adapter, not a pinned
-dependency) -> Kokoro TTS (Piper is dropped, GPL), half-duplex
+VAD -> TinyASR final decode (the only STT engine, language
+routed from profile; no fallback engine) -> Kokoro TTS
+(Piper is dropped, GPL), half-duplex
 with barge-in. All
 lazy-loaded, off unless the Voice listening toggle is on
 (voice is off by default and last in the verification

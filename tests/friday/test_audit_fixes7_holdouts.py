@@ -81,16 +81,15 @@ def test_competence_node_cap():
 
 def test_voice_nan_threshold_volume_speed_ctx():
     from friday.voice.interfaces import (
-        KokoroTTS, LiveKitWakeDetector, SileroVAD, WhisperCppSTT,
+        KokoroTTS, LiveKitWakeDetector, SileroVAD,
         normalize_pcm, stt_threads)
     assert LiveKitWakeDetector(threshold=NAN).threshold == 0.5
     assert SileroVAD(threshold=INF).threshold == 0.5
     tts = KokoroTTS(speed=NAN, volume=NAN)
     # Corrupt NaN volume falls back to silence, never full volume.
     assert tts.speed == 0.95 and tts.volume == 0.0
-    assert WhisperCppSTT.audio_ctx(NAN) == 1500
-    assert WhisperCppSTT.audio_ctx(INF) == 1500
     assert stt_threads({"cpus": INF}) == 4
+    assert stt_threads({"cpus": NAN}) == 4
     # NaN volume falls back, does not crash; samples sanitised.
     assert normalize_pcm([0.5, NAN], volume=NAN)
 

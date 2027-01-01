@@ -363,13 +363,13 @@ def _spec(**over):
             "beta/m.onnx"},
     {"url": "https://huggingface.co/a/b/resolve/"
             "refs/heads/x/m.onnx"},
-    {"extract_to": "whisper.cpp"},
+    {"extract_to": "tool-bin"},
     {"filename": "m.zip",
      "url": "https://github.com/a/b/releases/download/v1/m.zip"},
-    {"role": "stt_binary"},
+    {"role": "binary"},
     {"source": "evil\u202e"},
     {"note": "ok\u2064"},
-    {"tier": "evil"},
+    {"role": "stt"},  # removed role: no such engine
 ])
 def test_model_spec_identity_round6(over):
     from friday.onboarding.models import _spec_error

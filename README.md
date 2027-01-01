@@ -122,13 +122,10 @@ listening toggle (that opt-in is persisted per profile;
 text commands work fully without it.
 
 LiveKit WakeWord 2.1.2, Silero VAD v6.3 ONNX (64-sample context +
-512 window, probability-hysteresis endpointing), whisper.cpp v1.9.6
-(Windows binary b5907, pinned sha256, consent download in voice
-setup) with STT tier auto-picked by specs (quantized
-base-q5_1 / small-q5_1 /
-large-v3-turbo-q5_0 pinned-hash tiers on CPU; full large-v3-turbo
-is an explicit quality choice, ~50s/utterance on a
-low-power laptop CPU),
+512 window, probability-hysteresis endpointing), TinyASR as the
+only speech recognition engine (en + hi/mr INT4 packs, pinned
+sha256, consent download in voice setup; no fallback engine, so
+a missing shim/pack keeps voice off with a visible notice),
 silence gated before decoding, and Kokoro-82M via
 kokoro-onnx 0.6.1 file loader, through a sounddevice loop. Piper
 (GPL), pvporcupine and edge-tts are dropped. Models download in

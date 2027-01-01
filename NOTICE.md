@@ -204,12 +204,12 @@ never enter the shipped installer or runtime requirements.
 |---|---|---|
 | LiveKit WakeWord `hey_jarvis` | Apache-2.0 | v2.2.0 release asset, exact size + sha256 `8b554c50…62843`, verified 2026-12-20 |
 | Silero VAD | MIT | v6.3 commit `63d4a2a7`, exact size + sha256 `f6f4407b…09b31`, verified 2026-12-20 |
-| whisper.cpp binary + GGML weights | MIT | binary b5907 and HF revision `5359861c` tiers incl. large-turbo full; exact sizes + sha256 in onboarding manifest, verified 2026-12-20 |
+| TinyASR packs (en-ru-uk, hi-mr-ur) + shim source | Apache-2.0 | dkaraush/tinyasr commit `82df8aaa`, exact sizes + sha256 in onboarding manifest, verified 2027-01-01; shim built by installer/CI, never bundled |
 | Kokoro-82M + voices | Apache-2.0 | kokoro-onnx `model-files-v1.0`, exact sizes + sha256 in manifest, verified 2026-12-20 |
 | Smart Turn v3.2 CPU | BSD-2-Clause | pinned revision + sha256, not in default set |
 | Embedding/reranker models (EmbeddingGemma2/Qwen3 family) | per-model terms | not downloaded by default; check before any bundling |
 
-All 10 onboarding manifest downloads are pinned and hash-verified;
+All onboarding manifest downloads are pinned and hash-verified;
 the manifest is the exact size/hash record.
 
 ## Build / shell

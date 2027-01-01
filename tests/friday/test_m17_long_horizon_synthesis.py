@@ -14,12 +14,26 @@ from __future__ import annotations
 
 from typing import List
 
-from hypothesis import given, settings
+from hypothesis import given, settings, HealthCheck
 from hypothesis import strategies as st
 
 from friday.planner.operator_planner import OperatorPlanner
 from friday.tools.registry import build_default_registry, ToolCapability
 
+
+# Hypothesis wall-clock guards are disabled for every property
+# test in this file: HealthCheck.too_slow and the per-example
+# deadline measure generation/execution wall time, which under
+# parallel shard CPU load reflects machine contention, not
+# correctness (suite57: deadline 325ms vs 200ms with a 1.42ms
+# rerun; too_slow after 2-4 inputs in 1.2-1.4s under 8-shard
+# load; same pattern as test_m20/test_m22). max_examples,
+# strategy ranges/sizes and every assertion are unchanged, so
+# property coverage is identical.
+_WALL_CLOCK = dict(
+    deadline=None,
+    suppress_health_check=[HealthCheck.too_slow],
+)
 
 GATHER_CAPS = (ToolCapability.SEARCH_WEB, ToolCapability.EXTRACT_WEB_CONTENT)
 
@@ -74,7 +88,7 @@ legacy_content = st.sampled_from(LEGACY_CONTENT)
 # Property 1: Gather + save forces an ordered synthesis step
 # --------------------------------------------------------------------------
 # Feature: m17-long-horizon-synthesis, Property 1: Gather + save forces an ordered synthesis step
-@settings(max_examples=100)
+@settings(max_examples=100, **_WALL_CLOCK)
 @given(gather=gather_phrases, topic=topics, save=save_phrases)
 def test_p1_gather_plus_save_forces_ordered_synthesis(gather, topic, save):
     """Validates: Requirements 1.1, 1.2"""
@@ -91,7 +105,7 @@ def test_p1_gather_plus_save_forces_ordered_synthesis(gather, topic, save):
 # Property 2: Synthesis verbs classify as needing content
 # --------------------------------------------------------------------------
 # Feature: m17-long-horizon-synthesis, Property 2: Synthesis verbs classify as needing content
-@settings(max_examples=100)
+@settings(max_examples=100, **_WALL_CLOCK)
 @given(verb=synthesis_verbs, topic=topics)
 def test_p2_synthesis_verbs_need_content(verb, topic):
     """Validates: Requirements 2.1"""
@@ -104,7 +118,7 @@ def test_p2_synthesis_verbs_need_content(verb, topic):
 # Property 3: Legacy content keywords still classify as needing content
 # --------------------------------------------------------------------------
 # Feature: m17-long-horizon-synthesis, Property 3: Legacy content keywords still classify as needing content
-@settings(max_examples=100)
+@settings(max_examples=100, **_WALL_CLOCK)
 @given(kw=legacy_content, topic=topics)
 def test_p3_legacy_content_keywords_need_content(kw, topic):
     """Validates: Requirements 2.2"""
@@ -136,7 +150,7 @@ no_synthesis_goals = st.one_of(
 
 
 # Feature: m17-long-horizon-synthesis, Property 4: No spurious synthesis without triggers
-@settings(max_examples=100)
+@settings(max_examples=100, **_WALL_CLOCK)
 @given(goal=no_synthesis_goals)
 def test_p4_no_spurious_synthesis(goal):
     """Validates: Requirements 1.3, 1.4, 2.3"""
@@ -156,7 +170,7 @@ any_goal = st.one_of(
 
 
 # Feature: m17-long-horizon-synthesis, Property 7: Planning decision is deterministic and pure
-@settings(max_examples=100)
+@settings(max_examples=100, **_WALL_CLOCK)
 @given(goal=any_goal)
 def test_p7_deterministic_and_pure(goal):
     """Validates: Requirements 6.1, 6.4"""

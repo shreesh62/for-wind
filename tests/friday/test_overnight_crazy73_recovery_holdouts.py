@@ -298,11 +298,23 @@ def test_symlinked_inbox_not_imported(tmp_path):
         pytest.skip("symlinks unavailable")
     panel = _restart(tmp_path)
     assert "x" not in panel.tasks
-    assert any("inbox unreadable" in n
-               for n in panel.degraded_notices)
-    # Outside file untouched by load or the next persist.
+    # Visible notice (suite57-a): the linked inbox is
+    # quarantined preserved, never imported/followed.
+    assert any("inbox was not a regular file" in n
+               and "quarantined" in n
+               for n in panel.degraded_notices), \
+        panel.degraded_notices
+    kept = list(path.parent.glob(
+        "approvals-tasks.json.corrupt-*"))
+    assert len(kept) == 1 and kept[0].is_symlink()
+    assert Path(os.readlink(kept[0])) == outside
+    # Outside file untouched by load or the next persist,
+    # and recovery happens exactly once.
     assert panel.persist_inbox() is True
     assert "foreign" in outside.read_text(encoding="utf-8")
+    assert path.is_file() and not path.is_symlink()
+    assert len(list(path.parent.glob(
+        "approvals-tasks.json.corrupt-*"))) == 1
 
 
 # ---------------------------------------------------- scheduler

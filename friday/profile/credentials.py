@@ -554,7 +554,8 @@ class CredentialBroker:
         smuggle unbounded/secret-shaped labels, or plant
         NaN/inf lockout state."""
         import json
-        from friday.bounded_io import read_bytes_capped
+        from friday.bounded_io import (
+            decode_state_text, read_bytes_capped)
         raw = read_bytes_capped(path, 1024 * 1024)
 
         def _reject_duplicates(pairs):
@@ -566,7 +567,7 @@ class CredentialBroker:
                 obj[key] = value
             return obj
         data = json.loads(
-            raw.decode("utf-8"),
+            decode_state_text(raw),
             object_pairs_hook=_reject_duplicates)
         items = data.get("handles", data) \
             if isinstance(data, dict) else data
@@ -592,8 +593,19 @@ class CredentialBroker:
                         "credential handle field invalid")
                 fields[name] = value
             if not fields["id"] or not fields["service"] \
-                    or not fields["username"] \
-                    or fields["id"] in handles:
+                    or not fields["username"]:
+                raise ValueError("credential handle invalid")
+            if fields["id"] in handles:
+                # An exact duplicate row (restore/merge
+                # artefact) must not orphan every handle;
+                # a conflicting reuse of the id is crafted
+                # state and still fails closed (prod21-a).
+                existing = handles[fields["id"]]
+                if all(getattr(existing, k) == v
+                       for k, v in fields.items()):
+                    self._index_deduped = getattr(
+                        self, "_index_deduped", 0) + 1
+                    continue
                 raise ValueError("credential handle invalid")
             if fields["kind"] not in ("password", "api_key"):
                 raise ValueError("credential kind invalid")
@@ -731,6 +743,22 @@ class CredentialBroker:
             if self._handles:
                 self._save_index_safe()
             return
+        if self._index_path.is_symlink() or (
+                self._index_path.exists()
+                and not self._index_path.is_file()):
+            # Recovery moved nothing yet a wrong-type entry
+            # still stands there (suite57): never parse
+            # through a link or read a folder/FIFO as an
+            # index -- that reported a foreign file's
+            # JSONDecodeError instead of the real shape.
+            self._index_baseline = ({}, {})
+            self._index_sig = self._sig_of(self._index_path)
+            self.last_error = (
+                "credential index is not a regular file "
+                "and could not be quarantined; handles may "
+                "not persist")
+            log.warning("%s", self.last_error)
+            return
         if not self._index_path.is_file():
             self._index_baseline = ({}, {})
             self._index_sig = None
@@ -743,6 +771,10 @@ class CredentialBroker:
             self._index_sig = self._sig_of(self._index_path)
             self._handles.update(handles)
             self._attempts.update(attempts)
+            if getattr(self, "_index_deduped", 0):
+                self.last_error = (
+                    "credential index had duplicate handle "
+                    "rows; exact duplicates were merged")
         except Exception as exc:  # noqa: BLE001
             # Corrupt index != no credentials. Type only: the
             # exception text can carry index content.
@@ -795,6 +827,19 @@ class CredentialBroker:
                     self._index_baseline = ({}, {})
                     self._index_sig = None
                     self._save_index_safe()
+                    return
+                if path.is_symlink() or (
+                        path.exists() and not path.is_file()):
+                    # Wrong-type entry still standing after
+                    # recovery moved nothing (suite57):
+                    # keep memory, never parse through it
+                    # or read it as a peer deleting handles.
+                    self.last_error = (
+                        "credential index is not a regular "
+                        "file and could not be quarantined; "
+                        "handles kept in memory")
+                    log.warning("%s", self.last_error)
+                    self._index_sig = self._sig_of(path)
                     return
                 if not path.is_file():
                     self._handles = {}

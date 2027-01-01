@@ -11,7 +11,8 @@ import time
 import pytest
 
 from friday.profile import Profile
-from friday.voice.interfaces import KokoroTTS, LiveKitWakeDetector, SileroVAD, WhisperCppSTT, audio_stats, build_voice_components, choose_stt_tier, clean_transcript, is_silence, normalize_pcm, resample_pcm16, sentence_chunks, stt_threads, verbalize_for_speech
+from friday.voice.interfaces import KokoroTTS, LiveKitWakeDetector, SileroVAD, audio_stats, build_voice_components, clean_transcript, is_silence, normalize_pcm, resample_pcm16, sentence_chunks, stt_threads, verbalize_for_speech
+from friday.voice.tinyasr import TinyAsrSTT
 from friday.voice.loop import VoiceLoop
 from friday.voice.pipeline import OrbState, VoicePipeline
 from friday.voice.smart_turn import SmartTurnDetector, log_mel
@@ -494,27 +495,24 @@ def test_audio_stats_bad_input_and_silence():
     assert "\x1b" not in out and len(out) <= 2000
 
 
-def test_whisper_runner_bad_output_never_fabricated(tmp_path):
-    model = tmp_path / "m.bin"
-    model.write_bytes(b"x")
+def test_stt_runner_bad_output_never_fabricated(tmp_path):
     loud = b"\xff\x7f" * 8000
     for out in [None, b"hello", 123, ["hi"], {"t": "hi"}]:
-        stt = WhisperCppSTT(str(model), runner=lambda c, o=out: o)
+        stt = TinyAsrSTT(tmp_path, shim="/bin/true",
+                         runner=lambda c, o=out: o)
         with pytest.raises(Exception):
             stt.transcribe(loud)
 
 
-def test_whisper_threads_and_audio_bounds(tmp_path):
-    model = tmp_path / "m.bin"
-    model.write_bytes(b"x")
+def test_stt_threads_and_audio_bounds(tmp_path):
     for threads in [10 ** 9, -5, True, "4", float("nan")]:
-        stt = WhisperCppSTT(str(model), threads=threads,
-                            runner=lambda c: "hi")
-        cmd = stt.command("x.wav", "en")
-        assert 1 <= int(cmd[cmd.index("-t") + 1]) <= 16
+        stt = TinyAsrSTT(tmp_path, shim="/bin/true",
+                         threads=threads,
+                         runner=lambda c: "hi")
+        assert 1 <= stt.threads <= 16
     calls = []
-    stt = WhisperCppSTT(str(model),
-                        runner=lambda c: calls.append(c) or "hi")
+    stt = TinyAsrSTT(tmp_path, shim="/bin/true",
+                     runner=lambda c: calls.append(c) or "hi")
     with pytest.raises(Exception):
         stt.transcribe(b"\xff\x7f" * 16000 * 60)  # 60s > cap
     assert calls == []
@@ -548,10 +546,7 @@ def test_resample_and_normalize_bounds():
         normalize_pcm([0.5] * 100, volume=1.0)
 
 
-def test_choose_tier_and_threads_corrupt_specs():
-    assert choose_stt_tier({"cpus": 4}, override=["x"])["tier"]
-    assert choose_stt_tier({"cpus": True, "ram_gb": True},
-                           language=123)["tier"]
+def test_threads_corrupt_specs():
     assert 2 <= stt_threads({"cpus": True}) <= 8
     assert stt_threads({"cpus": "8"}) >= 2
 

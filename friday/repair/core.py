@@ -3864,6 +3864,7 @@ class AuditTrail:
         self.recovered = ""
         try:
             self._recover_wrong_type()
+            self._normalize_encoding()
         except Exception as exc:  # noqa: BLE001
             self.recovered = (
                 "audit trail file is not usable "
@@ -3886,7 +3887,7 @@ class AuditTrail:
                 f"quarantined to {dest.name} (contents "
                 "preserved) and restarted empty")
             anchor = chain_anchor_path(self.path)
-            if anchor.is_symlink() or anchor.exists():
+            if os.path.lexists(anchor):
                 kept = quarantine_move(
                     anchor, allow_symlink=True)
                 if kept is not None:
@@ -3903,8 +3904,35 @@ class AuditTrail:
                     f"{adest.name} (contents preserved) "
                     "and rewritten on the next append")
         if notes:
-            self.recovered = "; ".join(notes)
+            # Accumulate, never overwrite (suite57-a): a
+            # second mid-run recovery must not erase the
+            # first recovery's notice before a caller or
+            # the panel degraded surface has seen it.
+            _note = "; ".join(notes)
+            if _note not in self.recovered:
+                self.recovered = (
+                    f"{self.recovered}; {_note}"
+                    if self.recovered else _note)
             self._chain_cache = None
+
+    def _normalize_encoding(self) -> None:
+        """BOM/UTF-16 trail (Windows editor restore) is
+        valid state, not a corrupt tail (prod21-a)."""
+        from friday.atomic_io import normalize_state_text_file
+        if normalize_state_text_file(self.path):
+            note = ("audit trail was saved in a non-UTF-8 "
+                    "encoding; converted to UTF-8 with its "
+                    "entries preserved")
+            self.recovered = (
+                f"{self.recovered}; {note}"
+                if self.recovered else note)
+            self._chain_cache = None
+        from friday.atomic_io import chain_health_note
+        note = chain_health_note(self.path, "audit trail")
+        if note and note not in self.recovered:
+            self.recovered = (
+                f"{self.recovered}; {note}"
+                if self.recovered else note)
 
     def _ensure_own_lock(self) -> None:
         # Fork-inherited trail (prod15-a): the lock
@@ -3918,7 +3946,7 @@ class AuditTrail:
             self._chain_cache = None
 
     def _last_hash(self) -> str:
-        if not self.path.exists():
+        if not os.path.lexists(self.path):
             return "genesis"
         if not self.path.is_file():
             # A directory (or other non-file) where the
@@ -4031,11 +4059,14 @@ class AuditTrail:
     def record(self, event: str, **fields: Any) -> dict:
         self._ensure_own_lock()
         self._recover_wrong_type()
-        if self.path.exists() and not self.path.is_file():
+        self._normalize_encoding()
+        if os.path.lexists(self.path) \
+                and not self.path.is_file():
             raise ValueError(
                 "audit trail path is not a file; refusing "
                 "to append to a corrupt trail")
-        if self.path.is_symlink() or (
+        from friday.atomic_io import is_link_like
+        if is_link_like(self.path) or (
                 self.path.exists()
                 and self.path.is_file()
                 and self.path.stat().st_nlink > 1):
@@ -4172,8 +4203,9 @@ class AuditTrail:
     def entries(self, limit: int = 5000) -> List[dict]:
         self._ensure_own_lock()
         with self._lock:
+            from friday.atomic_io import is_link_like
             if self.path.is_file() \
-                    and not self.path.is_symlink():
+                    and not is_link_like(self.path):
                 from friday.atomic_io import interprocess_lock
                 try:
                     with interprocess_lock(self.path):
@@ -4193,9 +4225,10 @@ class AuditTrail:
 
     def _entries_locked(self, limit: int = 5000) -> List[dict]:
         """Newest ``limit`` entries, tail-read (bounded bytes)."""
-        if not self.path.exists() and not self.path.is_symlink():
+        if not os.path.lexists(self.path):
             return []
-        if not self.path.is_file() or self.path.is_symlink() \
+        from friday.atomic_io import is_link_like
+        if not self.path.is_file() or is_link_like(self.path) \
                 or self.path.stat().st_nlink > 1:
             # A linked trail is someone else's history;
             # record/verify already refuse to trust it.
@@ -4224,8 +4257,9 @@ class AuditTrail:
     def verify(self) -> bool:
         self._ensure_own_lock()
         with self._lock:
+            from friday.atomic_io import is_link_like
             if self.path.is_file() \
-                    and not self.path.is_symlink():
+                    and not is_link_like(self.path):
                 from friday.atomic_io import interprocess_lock
                 try:
                     with interprocess_lock(self.path):
@@ -4248,9 +4282,10 @@ class AuditTrail:
         from friday.bounded_io import iter_lines_capped
         prev = "genesis"
         from friday.atomic_io import read_chain_anchor
-        if not self.path.exists() and not self.path.is_symlink():
+        if not os.path.lexists(self.path):
             return read_chain_anchor(self.path) is None
-        if not self.path.is_file() or self.path.is_symlink() \
+        from friday.atomic_io import is_link_like
+        if not self.path.is_file() or is_link_like(self.path) \
                 or self.path.stat().st_nlink > 1:
             return False
         anchor = read_chain_anchor(self.path)
@@ -4503,6 +4538,10 @@ class RepairPipeline:
             if k in ("after_copy", "before_promote_file")
             and callable(v)} if type(hooks) is dict else {}
         self.audit = AuditTrail(self.work / "repair-audit.jsonl")
+        # Audit recovery notice already reported in an
+        # outcome detail (suite57-a): reported once, not
+        # repeated on every later repair.
+        self._audit_recovery_reported = ""
         self._lock = threading.Lock()
 
     # -- helpers ------------------------------------------------------
@@ -5529,6 +5568,29 @@ class RepairPipeline:
 
     # -- main ---------------------------------------------------------
     def repair(self, error_text: str, proposal: PatchProposal) -> RepairOutcome:
+        """Run one repair; surface audit recovery visibly.
+
+        A wrong-type audit trail/anchor quarantined at
+        construction or mid-run (prod20-a) restarts the
+        chain empty, so a promoted outcome must say so in
+        its detail exactly once (suite57-a) -- the
+        quarantine preserves the bytes, but a silent
+        restart-empty chain presented as an ordinary
+        promotion would hide the lost history."""
+        outcome = self._repair_once(error_text, proposal)
+        audit = getattr(self, "audit", None)
+        recovered = getattr(audit, "recovered", "")
+        if isinstance(recovered, str) and recovered and \
+                recovered != getattr(
+                    self, "_audit_recovery_reported", ""):
+            self._audit_recovery_reported = recovered
+            if recovered not in outcome.detail:
+                outcome.detail = (
+                    f"{outcome.detail}; note: {recovered}"
+                    if outcome.detail else recovered)
+        return outcome
+
+    def _repair_once(self, error_text: str, proposal: PatchProposal) -> RepairOutcome:
         # Freeze the proposal: approval and test proof bind to
         # these exact bytes. A runner/approve callback (or the
         # caller) mutating the object mid-flight must not swap

@@ -1,4 +1,4 @@
-"""Voice: LiveKit wake, Silero VAD, whisper.cpp STT, Kokoro TTS.
+"""Voice: LiveKit wake, Silero VAD, TinyASR STT (only engine), Kokoro TTS.
 
 Dec 2026 pins; Piper (GPL) / pvporcupine / edge-tts dropped,
 Chatterbox demoted. Sounddevice loop feeds the pipeline."""
@@ -18,19 +18,19 @@ _LAZY = {
     "VoicePipeline": "friday.voice.pipeline",
     "VoiceLoop": "friday.voice.loop",
     "PINS": "friday.voice.interfaces",
-    "STT_TIERS": "friday.voice.interfaces",
     "WakeDetector": "friday.voice.interfaces",
     "VoiceActivityDetector": "friday.voice.interfaces",
     "SpeechToText": "friday.voice.interfaces",
     "TextToSpeech": "friday.voice.interfaces",
     "LiveKitWakeDetector": "friday.voice.interfaces",
     "SileroVAD": "friday.voice.interfaces",
-    "WhisperCppSTT": "friday.voice.interfaces",
+    "TinyAsrSTT": "friday.voice.tinyasr",
+    "legacy_stt_engine_notice": "friday.voice.tinyasr",
+    "tinyasr_language": "friday.voice.tinyasr",
     "KokoroTTS": "friday.voice.interfaces",
     "VoiceDependencyError": "friday.voice.interfaces",
     "build_voice_components": "friday.voice.interfaces",
     "audio_stats": "friday.voice.interfaces",
-    "choose_stt_tier": "friday.voice.interfaces",
     "clean_transcript": "friday.voice.interfaces",
     "detect_specs": "friday.voice.interfaces",
     "is_silence": "friday.voice.interfaces",
@@ -40,14 +40,15 @@ _LAZY = {
     "verbalize_for_speech": "friday.voice.interfaces",
     "resolve_voice": "friday.voice.interfaces",
 }
-_SUBMODULES = {"interfaces", "loop", "pipeline"}
+_SUBMODULES = {"interfaces", "loop", "pipeline", "tinyasr"}
 
 __all__ = [
-    "OrbState", "VoicePipeline", "VoiceLoop", "PINS", "STT_TIERS",
+    "OrbState", "VoicePipeline", "VoiceLoop", "PINS",
     "WakeDetector", "VoiceActivityDetector", "SpeechToText",
-    "TextToSpeech", "LiveKitWakeDetector", "SileroVAD", "WhisperCppSTT",
+    "TextToSpeech", "LiveKitWakeDetector", "SileroVAD",
+    "TinyAsrSTT", "legacy_stt_engine_notice", "tinyasr_language",
     "KokoroTTS", "VoiceDependencyError", "build_voice_components",
-    "audio_stats", "choose_stt_tier", "clean_transcript", "detect_specs",
+    "audio_stats", "clean_transcript", "detect_specs",
     "is_silence", "stt_threads", "VOICE_CATALOG", "clean_spoken_text",
     "verbalize_for_speech", "resolve_voice",
 ]

@@ -10,6 +10,7 @@ quota guards.
 from __future__ import annotations
 
 import math
+import os
 import re
 import time
 from dataclasses import dataclass
@@ -177,21 +178,48 @@ def offline_drill(*, local_model: bool, queue_available: bool,
 def verify_audit_chain(path: Path) -> dict:
     """Verify a hash-chained JSONL audit trail (repair format)."""
     from friday.repair import AuditTrail
-    if Path(path).is_symlink() or (
-            Path(path).exists() and Path(path).is_file()
-            and Path(path).stat().st_nlink > 1):
-        # A linked audit trail verifies someone else's file.
-        return {"ok": False, "entries": 0,
-                "detail": "audit trail is linked; refusing "
-                          "to trust linked history"}
+    import stat as _stat
+    from friday.atomic_io import is_link_like
+    _path = Path(path)
     try:
-        trail = AuditTrail(Path(path))
+        _st = _path.lstat()
+    except FileNotFoundError:
+        _st = None
+    except OSError:
+        _st = False
+    if _st is False or (_st is not None and (
+            is_link_like(_path, _st)
+            or not _stat.S_ISREG(_st.st_mode)
+            or _st.st_nlink > 1)):
+        # A linked audit trail verifies someone else's
+        # file; a folder/junction/broken link standing
+        # where the trail belongs is damaged history,
+        # not an intact empty chain.  Judging here --
+        # before AuditTrail construction -- also keeps
+        # a verify call from quarantining the evidence
+        # and reporting the restarted-empty chain intact
+        # (run64 audit directory/symlink class).
+        return {"ok": False, "entries": 0,
+                "detail": "audit trail is linked or not a "
+                          "regular file; refusing to trust "
+                          "or silently restart it"}
+    try:
+        trail = AuditTrail(_path)
         # Exact streamed count: entries() is a 5000-tail, so
         # reporting its length understated long histories.
         from friday.bounded_io import iter_lines_capped
-        count = sum(1 for line in iter_lines_capped(Path(path))
-                    if line.strip()) if Path(path).exists() else 0
-        ok = trail.verify() is True
+        count = sum(1 for line in iter_lines_capped(_path)
+                    if line.strip()) if _path.exists() else 0
+        # A pure encoding conversion preserved every
+        # entry and stays intact; any other recovery
+        # note (quarantined anchor, corrupt tail, linked)
+        # means the history as found was not intact.
+        _notes = [n for n in trail.recovered.split("; ")
+                  if n and "converted to UTF-8" not in n]
+        ok = trail.verify() is True and not _notes
+        if _notes:
+            return {"ok": False, "entries": min(count, 10 ** 9),
+                    "detail": "; ".join(_notes)}
     except Exception as exc:  # noqa: BLE001 - unknown is not intact
         return {"ok": False, "entries": 0,
                 "detail": f"audit chain could not be verified "
@@ -682,7 +710,8 @@ def _stripped_profile_toml(folder: Path):
         from friday.bounded_io import read_bytes_capped
         from friday.profile.store import _strip_secrets, dumps_toml
         raw = read_bytes_capped(target, 1024 * 1024)
-        data = tomllib.loads(raw.decode("utf-8-sig"))
+        from friday.bounded_io import decode_state_text
+        data = tomllib.loads(decode_state_text(raw))
         identity = data.get("identity")
         name = (identity or {}).get("user_name") \
             if isinstance(identity, dict) else None
@@ -1386,7 +1415,7 @@ class HardeningController:
             # trail yet": exists() follows it to nothing and
             # reported a clean empty history.
             "audit": verify_audit_chain(audit_path)
-            if audit_path.exists() or audit_path.is_symlink() else
+            if os.path.lexists(audit_path) else
             {"ok": True, "entries": 0, "detail": "no audit trail yet"},
             # Disabled wins over a stale earlier result.
             "offline_drill": copy.deepcopy(

@@ -120,7 +120,7 @@ below is from the round-9 inventory.
 | `friday.safety.frozen_gates.postcheck_extractor` | retire | no production caller; frozen_gates live paths remain |
 | `friday.safety.frozen_gates.validate_53` | retire | no production caller; frozen_gates live paths remain. Validator remnants (AuthorizedEntry/ForbiddenEntry/match_entity/Slots/versions/reason codes) removed chaos round2; live surface is classify_v13 + scope_from_goal |
 | `friday.safety.web_fetch.resolved_ssrf_refusal` | retire | no production caller; literal_ssrf_refusal live |
-| `friday.voice.interfaces.FasterWhisperSTT` | retire | no production caller; WhisperCppSTT + STT tiers live (voice off/last) |
+| `friday.voice.interfaces.FasterWhisperSTT` | retire (historical) | no production caller; superseded, TinyASR is the sole STT engine (voice off/last) |
 | `friday.windows.audio.FakeAudioBackend` | retire | test double shipped in production; AudioAdapter live |
 | `friday.windows.capture.CaptureAdapter` | retire | no production caller; Frame/capture backends live (default_capture_backends cascaded) |
 | `friday.windows.real_backends.Pywin32Clipboard` | retire | only dead windows/input called it; live clipboard paths remain |

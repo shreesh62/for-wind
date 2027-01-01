@@ -1142,6 +1142,14 @@ _UNEXPECTED_PHRASES = (
         # prod20-b: Devanagari service-unavailable
         # wall shape typed behind.
         "सेवा उपलब्ध नाही",
+        # prod21-b: app-maintenance/upgrade/outage/
+        # unavailable and Devanagari temporary-close/
+        # maintenance-tomorrow walls typed behind.
+        "app maintenance", "maintenance tomorrow",
+        "scheduled upgrade", "service interruption",
+        "temporary outage", "system unavailable",
+        "portal unavailable", "सेवा तात्पुरती बंद",
+        "देखभाल उद्या",
         "site is down", "temporarily unavailable",
         "payment failed", "transaction failed",
         "payment declined", "card declined",
@@ -1647,6 +1655,12 @@ def unexpected_screen(text, *, title="", goal="",
                 # prod20-b: save/get/pro amount prompt
                 # beside a dismiss.
                 r"save|get|pro|"
+                # prod21-b: discount/deal/EMI/Indic
+                # amount prompt beside a dismiss.
+                r"discount|deal|combo|bundle|elite|"
+                r"vip|exclusive|special|sale|emi|"
+                r"credit|wallet|super|mega|points|"
+                r"coins|bachat|labh|jama|"
                 r"offer|confirm payment)\b"
                 r"[^?\n]{0,24}[\u20b9$\u20ac\u00a3]\s*\d", hay)
                 or _re_core.search(
@@ -1720,6 +1734,19 @@ def unexpected_screen(text, *, title="", goal="",
                     r"\bdelete workspace\b|"
                     r"\bcancel booking\b|"
                     r"\bverify kyc\b|"
+                    # prod21-b: close-store/revoke-
+                    # sessions/foreclose-loan/purge-
+                    # queue/archive-workspace/disable-
+                    # MFA/end-sale/modify-flight prompts
+                    # beside a dismiss.
+                    r"\bclose store\b|"
+                    r"\brevoke sessions\b|"
+                    r"\bforeclose loan\b|"
+                    r"\bpurge queue\b|"
+                    r"\barchive workspace\b|"
+                    r"\bdisable mfa\b|"
+                    r"\bend sale\b|"
+                    r"\bmodify flight\b|"
                     r"\badd money\b", hay)) \
                 and _re_core.search(
                     r"\b(?:dismiss|not now|no thanks)\b",
@@ -1876,12 +1903,28 @@ def unexpected_screen(text, *, title="", goal="",
             "access your files", "use cookies",
             "track across apps", "allow tracking",
             "नोटिफिकेशन परवानगी", "कॅमेरा परवानगी",
-            "cookies vaparto", "cookies vaprat")) \
+            "cookies vaparto", "cookies vaprat",
+            # prod21-b: bluetooth/microphone/camera/
+            # background-sync/calendar/contacts-import/
+            # personalise/ad-tracking/precise-location
+            # and Devanagari bluetooth/contacts/
+            # calendar consent walls typed behind.
+            "allow bluetooth", "enable bluetooth",
+            "access microphone", "use your camera",
+            "allow background sync", "sync calendar",
+            "import contacts", "personalize your feed",
+            "personalise your feed",
+            "allow ad tracking", "use precise location",
+            "ब्लूटूथ परवानगी", "संपर्क परवानगी",
+            "कॅलेंडर सिंक")) \
             and any(w in hay for w in (
                 "accept", "reject", "decline", "allow",
                 # prod20-b: Enable/Turn-on/Sync are the
                 # consent verb on those walls.
                 "enable", "turn on", "sync",
+                # prod21-b: Import/Personalize are the
+                # consent verb on those walls.
+                "import", "personalize", "personalise",
                 # prod18-b: a Share/Cancel contacts
                 # consent wall carries no accept/allow
                 # control; Share is its consent verb.

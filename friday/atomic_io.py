@@ -28,6 +28,7 @@ host. Two general defences, neither test-specific:
 from __future__ import annotations
 
 import errno
+import logging
 import os
 import random
 import sys
@@ -36,6 +37,8 @@ import threading
 import time
 from pathlib import Path
 from typing import Optional, Union
+
+logger = logging.getLogger(__name__)
 
 # Seams so tests can simulate a Windows host (sharing violations
 # on replace) on any platform without patching stdlib globals.
@@ -258,7 +261,7 @@ def quarantine_copy(path, max_bytes: int = 16777216):
         dest = recover_wrong_type_state_file(path)
         if dest is not None:
             return dest
-        if path.is_symlink() or not path.is_file() \
+        if is_link_like(path) or not path.is_file() \
                 or path.stat().st_nlink > 1:
             return None
         from friday.bounded_io import read_bytes_capped
@@ -424,7 +427,7 @@ def _write_atomic(path: Union[str, Path], data: bytes,
         except OSError:
             return  # absent: first save creates it
         import stat as _stat
-        if _stat.S_ISLNK(st.st_mode):
+        if is_link_like(path, st):
             raise OSError(
                 f"{path.name} is a symlink; refusing to "
                 "replace the link instead of its target")
@@ -496,6 +499,21 @@ def _write_atomic(path: Union[str, Path], data: bytes,
 # two inodes, which is exactly the race it exists to prevent.
 _IPC_LOCKS_GUARD = threading.Lock()
 _IPC_LOCKS: dict = {}  # key -> [thread_id, count, fd, cached]
+# Progress generations for in-process waiters (suite57):
+# key -> [generation, waiter_count]. A waiter's timeout
+# bounds one wedged hold, not a queue that keeps
+# completing: 240 serialised profile saves under shard
+# load queued a waiter past 30s while every holder
+# finished and released, and the waiter failed with a
+# stale-snapshot TimeoutError despite never having read
+# a snapshot. Each final release bumps the generation;
+# a waiter that sees it move re-arms its deadline. A
+# holder that never releases moves nothing, so deadlock
+# still times out exactly as before. Entries exist only
+# while waiters are registered (or until the next final
+# release after the last waiter claims), so the map
+# cannot grow with every path ever locked.
+_IPC_PROGRESS: dict = {}
 # Open sidecar fds kept between acquisitions (run49-fix-c):
 # every panel command takes this lock for the pending
 # clarify save, and the old enter paid is_symlink + mkdir
@@ -541,6 +559,7 @@ def _reset_ipc_after_fork() -> None:
     sidecar fd and arbitrates honestly."""
     global _IPC_LOCKS_GUARD, _IPC_PID
     _IPC_LOCKS.clear()
+    _IPC_PROGRESS.clear()
     _IPC_FDS.clear()
     _IPC_LOCKS_GUARD = threading.Lock()
     _IPC_PID = os.getpid()
@@ -548,6 +567,18 @@ def _reset_ipc_after_fork() -> None:
 
 if hasattr(os, "register_at_fork"):
     os.register_at_fork(after_in_child=_reset_ipc_after_fork)
+
+
+def _ipc_note_progress_locked(key) -> None:
+    """Record one completed hold; caller holds the guard
+    and has just removed the registry entry. Waiters see
+    the generation move and re-arm their deadline."""
+    entry = _IPC_PROGRESS.get(key)
+    if entry is None:
+        return
+    entry[0] += 1
+    if entry[1] <= 0:
+        del _IPC_PROGRESS[key]
 
 
 def _ipc_lock_path(path: Path) -> Path:
@@ -574,6 +605,33 @@ _NONLINK_REPARSE_TAGS = frozenset({
     0x9000C01A, 0x9000D01A, 0x9000E01A, 0x9000F01A,
     0x80000013, 0x80000017, 0x80000018,
 })
+
+
+def is_link_like(path, result=None) -> bool:
+    """True for a symlink or a redirect reparse point.
+
+    Windows junctions and other redirect reparse leaves
+    are not symlinks to ``Path.is_symlink()`` (a junction
+    lstats as a directory), so every "refuse to follow /
+    append through / trust a link" check that keyed on
+    is_symlink alone silently followed the junction
+    (run64 audit symlink/directory class).  Non-redirect
+    reparse tags (cloud placeholder, dedup, WOF/WCI) name
+    the object itself and are not links.  Absent or
+    unstatable paths are not link-like: presence/type
+    checks judge those separately."""
+    import stat as _stat
+    if result is None:
+        try:
+            result = os.lstat(str(path))
+        except OSError:
+            return False
+    if _stat.S_ISLNK(getattr(result, "st_mode", 0)):
+        return True
+    attrs = getattr(result, "st_file_attributes", 0) or 0
+    return bool(attrs & 0x400) and (
+        getattr(result, "st_reparse_tag", 0) or 0) not in \
+        _NONLINK_REPARSE_TAGS
 
 
 def _ipc_leaf_refusal(lock_path, result=None):
@@ -636,7 +694,7 @@ def _ipc_leaf_recoverable(lock_path) -> bool:
         result = os.lstat(str(lock_path))
     except OSError:
         return False
-    if _stat.S_ISLNK(result.st_mode):
+    if is_link_like(lock_path, result):
         try:
             target = os.stat(str(lock_path))
         except OSError:
@@ -703,6 +761,15 @@ def _ipc_recover_leaf(lock_path, deadline=None) -> bool:
             f"{lock_path.name}.corrupt-{int(time.time())}-"
             f"{_uuid.uuid4().hex[:8]}")
         os.rename(lock_path, dest)
+        # Visible notice (suite57-a): the lock has no
+        # caller-facing notice channel, so a quarantined
+        # wrong-type leaf must not be silent -- the
+        # quarantine artifact plus this warning are the
+        # evidence; name only, never the full path.
+        logger.warning(
+            "lock leaf %s was not a regular file; "
+            "quarantined to %s (contents preserved)",
+            lock_path.name, dest.name)
         return True
     except OSError:
         return False
@@ -889,7 +956,11 @@ class interprocess_lock:
     (a matcher/callback storing back into the same file must
     not self-deadlock); other threads/processes wait up to
     ``timeout_s`` and then fail honestly with TimeoutError
-    instead of writing from a stale snapshot."""
+    instead of writing from a stale snapshot. In-process,
+    the timeout bounds one wedged hold: a queue of holds
+    that keep completing re-arms a waiter's deadline on
+    each release (suite57), while a holder that never
+    releases still times out."""
 
     def __init__(self, path: Union[str, Path], *,
                  timeout_s: float = 30.0) -> None:
@@ -960,10 +1031,28 @@ class interprocess_lock:
         # Claim the in-process slot first: with a cached
         # shared fd, flock alone cannot serialise threads
         # of this process (same open file description).
+        # The deadline bounds one wedged hold, not a queue
+        # that keeps completing (suite57): each final
+        # release bumps the progress generation, and a
+        # waiter that sees it move re-arms. A holder that
+        # never releases moves nothing and still times out.
+        waiting = False
+        seen_generation = None
+
+        def _unregister_waiter() -> None:
+            # Caller holds _IPC_LOCKS_GUARD.
+            nonlocal waiting
+            if waiting:
+                waiting = False
+                progress = _IPC_PROGRESS.get(self._key)
+                if progress is not None and progress[1] > 0:
+                    progress[1] -= 1
+
         while True:
             with _IPC_LOCKS_GUARD:
                 held = _IPC_LOCKS.get(self._key)
                 if held is not None and held[0] == ident:
+                    _unregister_waiter()
                     held[1] += 1
                     self._nested = True
                     self._depth = 1
@@ -971,9 +1060,37 @@ class interprocess_lock:
                     self._owner_ident = ident
                     return self
                 if held is None:
+                    _unregister_waiter()
                     _IPC_LOCKS[self._key] = [ident, 1, None, False]
                     break
+                progress = _IPC_PROGRESS.setdefault(
+                    self._key, [0, 0])
+                if not waiting:
+                    waiting = True
+                    progress[1] += 1
+                    seen_generation = progress[0]
+                elif progress[0] != seen_generation:
+                    seen_generation = progress[0]
+                    deadline = time.monotonic() + self._timeout
+                    retry_sleep = _RetrySleep(
+                        deadline, self._timeout)
+                    delay = 0.005
             if not retry_sleep.wait(delay):
+                with _IPC_LOCKS_GUARD:
+                    progress = _IPC_PROGRESS.get(self._key)
+                    if progress is not None and waiting and \
+                            progress[0] != seen_generation:
+                        # A hold completed during the last
+                        # sleep: that is progress, not a
+                        # wedged holder. Re-arm and retry.
+                        seen_generation = progress[0]
+                        deadline = time.monotonic() \
+                            + self._timeout
+                        retry_sleep = _RetrySleep(
+                            deadline, self._timeout)
+                        delay = 0.005
+                        continue
+                    _unregister_waiter()
                 raise TimeoutError(
                     f"state lock for {self._path.name} held "
                     f"by another process for over "
@@ -987,6 +1104,7 @@ class interprocess_lock:
                 held = _IPC_LOCKS.get(self._key)
                 if held is not None and held[0] == ident:
                     del _IPC_LOCKS[self._key]
+                    _ipc_note_progress_locked(self._key)
             raise
         self._fd = fd
         self._nested = False
@@ -1172,6 +1290,7 @@ class interprocess_lock:
                 return False
             if held is not None:
                 del _IPC_LOCKS[self._key]
+                _ipc_note_progress_locked(self._key)
                 if fd is None:
                     fd = held[2]
                     cached = held[3] if len(held) > 3 \
@@ -1187,8 +1306,29 @@ class interprocess_lock:
 _QUARANTINE_UNSET = object()
 
 
+def _lstat_identity(path, st=None):
+    """Identity of the directory entry itself, not of
+    whatever a link points at: (dev, ino, mode, size,
+    mtime_ns, link target or None). Wrong-type recovery
+    moves the entry, so this -- not the target's content
+    signature -- is what a swap must preserve to be the
+    same blocker (suite57)."""
+    if st is None:
+        st = Path(path).lstat()
+    import stat as _stat
+    target = None
+    if is_link_like(path, st):
+        try:
+            target = os.readlink(path)
+        except OSError:
+            target = ""
+    return (st.st_dev, st.st_ino, st.st_mode, st.st_size,
+            st.st_mtime_ns, target)
+
+
 def quarantine_move(path, expected_signature=_QUARANTINE_UNSET,
-                    *, allow_symlink: bool = False):
+                    *, allow_symlink: bool = False,
+                    expected_identity=None):
     """Move a corrupt state file aside; return dest or None.
 
     ``expected_signature`` is the file_signature captured
@@ -1213,8 +1353,16 @@ def quarantine_move(path, expected_signature=_QUARANTINE_UNSET,
     is for callers that refuse to read through a link at
     all (panel inbox, pending clarify: a symlinked file
     is foreign state, moving the link aside is the
-    recovery and the target stands untouched). A genuine
-    move failure also raises; callers keep their
+    recovery and the target stands untouched).
+    ``expected_identity`` is the _lstat_identity of the
+    entry itself, for wrong-type recovery: judging a
+    link/dir/FIFO by file_signature judged its target's
+    content (or nothing), and a transient digest failure
+    under fd pressure made two captures of the same
+    blocker compare different, so recovery silently
+    returned None and the caller parsed through the link
+    (suite57 credentials linkfile). A genuine move
+    failure also raises; callers keep their
     quarantine-failed honesty for that case only."""
     path = Path(path)
     with interprocess_lock(path):
@@ -1223,7 +1371,7 @@ def quarantine_move(path, expected_signature=_QUARANTINE_UNSET,
         except FileNotFoundError:
             return None
         import stat as _stat
-        if _stat.S_ISLNK(st.st_mode) and not allow_symlink:
+        if is_link_like(path, st) and not allow_symlink:
             raise OSError(
                 f"{path.name} is a symlink; refusing to "
                 "quarantine the link instead of its target")
@@ -1231,7 +1379,10 @@ def quarantine_move(path, expected_signature=_QUARANTINE_UNSET,
             raise OSError(
                 f"{path.name} is hardlinked; refusing to "
                 "quarantine one alias of a state file")
-        if expected_signature is not _QUARANTINE_UNSET \
+        if expected_identity is not None:
+            if _lstat_identity(path, st) != expected_identity:
+                return None
+        elif expected_signature is not _QUARANTINE_UNSET \
                 and file_signature(path) != expected_signature:
             return None
         import uuid as _uuid
@@ -1391,7 +1542,7 @@ def recover_wrong_type_state_file(
             st = path.lstat()
         except OSError:
             return False  # absent / parent unusable
-        if _stat.S_ISLNK(st.st_mode):
+        if is_link_like(path, st):
             if recover_symlink_to_file:
                 return True
             try:
@@ -1403,15 +1554,29 @@ def recover_wrong_type_state_file(
 
     if not _needs_recovery():
         return None
-    with interprocess_lock(path):
-        if not _needs_recovery():
-            return None
-        # Signature captured inside the lock: a fresh
-        # regular file swapped in by a non-cooperating
-        # writer between the re-judge and the move has a
-        # different signature and is never moved.
-        return quarantine_move(
-            path, file_signature(path), allow_symlink=True)
+    # Bounded re-judge (suite57): the entry identity is
+    # captured inside the lock, so a fresh regular file
+    # swapped in by a non-cooperating writer between the
+    # re-judge and the move has a different identity and
+    # is never moved -- but the old code then returned
+    # None with a wrong-type entry possibly still
+    # standing there, and callers parsed through it.
+    # Re-judge what stands there now instead; only an
+    # absent/regular entry returns None.
+    for _attempt in range(3):
+        with interprocess_lock(path):
+            if not _needs_recovery():
+                return None
+            try:
+                identity = _lstat_identity(path)
+            except OSError:
+                continue
+            dest = quarantine_move(
+                path, allow_symlink=True,
+                expected_identity=identity)
+            if dest is not None:
+                return dest
+    return None
 
 
 # -- hash-chain head anchor ------------------------------------------
@@ -1429,6 +1594,53 @@ def recover_wrong_type_state_file(
 # files together is outside this threat model (no external
 # trust root); the anchor catches the realistic partial
 # loss/restore shapes.
+def normalize_state_text_file(path, max_bytes=67108864):
+    """Rewrite a BOM/UTF-16/32 state file as UTF-8 in place.
+
+    Append-only JSONL chains (task ledger, audit trail)
+    cannot merely decode on read: the next UTF-8 append
+    would concatenate onto UTF-16 bytes and corrupt the
+    chain it meant to extend, and a UTF-8 BOM poisoned
+    the first entry's hash check. A profile restored via
+    a Windows editor therefore bricked every append with
+    "tail is corrupt" while boot said nothing (prod21-a).
+    The decoded text is preserved exactly (only the
+    encoding changes), under the interprocess lock so
+    concurrent instances normalise exactly once; linked,
+    wrong-type, oversized or genuinely undecodable files
+    are left untouched for their existing fail-closed
+    paths. Returns True when the file was rewritten.
+    """
+    path = Path(path)
+    import stat as _stat
+    try:
+        st = path.lstat()
+    except OSError:
+        return False
+    if is_link_like(path, st) \
+            or not _stat.S_ISREG(st.st_mode) \
+            or st.st_nlink > 1 or st.st_size > max_bytes:
+        return False
+    with interprocess_lock(path):
+        try:
+            st = path.lstat()
+            if is_link_like(path, st) \
+                    or not _stat.S_ISREG(st.st_mode) \
+                    or st.st_nlink > 1 \
+                    or st.st_size > max_bytes:
+                return False
+            from friday.bounded_io import (
+                decode_state_text, read_bytes_capped)
+            raw = read_bytes_capped(path, max_bytes)
+            text = decode_state_text(raw)
+        except (OSError, ValueError):
+            return False
+        if raw == text.encode("utf-8"):
+            return False
+        write_text_atomic(path, text)
+        return True
+
+
 def chain_anchor_path(path) -> Path:
     path = Path(path)
     return path.with_name(path.name + ".head.json")
@@ -1453,8 +1665,9 @@ def read_chain_anchor(path):
         return None
     except OSError:
         return False
-    if not _stat.S_ISREG(st.st_mode) or st.st_nlink > 1 \
-            or st.st_size > 4096:
+    if is_link_like(anchor, st) \
+            or not _stat.S_ISREG(st.st_mode) \
+            or st.st_nlink > 1 or st.st_size > 4096:
         return False
     try:
         raw = anchor.read_bytes()
@@ -1466,7 +1679,8 @@ def read_chain_anchor(path):
         return False
     try:
         import json
-        data = json.loads(raw.decode("utf-8"))
+        from friday.bounded_io import decode_state_text
+        data = json.loads(decode_state_text(raw))
     except (ValueError, UnicodeDecodeError):
         return False
     if not isinstance(data, dict):
@@ -1495,6 +1709,50 @@ def _anchor_check(count: int, head: str) -> str:
     import hashlib
     return hashlib.sha256(
         f"{int(count)}:{head}".encode()).hexdigest()[:16]
+
+
+def chain_health_note(path, label):
+    """Cheap boot health note for a JSONL hash chain.
+
+    A truncated anchor / torn committed tail / zeroed
+    chain beside its anchor made verify() False and every
+    append refuse, yet boot surfaced nothing: the first
+    task silently lost its ledger record (prod21-a).
+    Full verify is O(chain) and stays a doctor action;
+    this checks only the anchor and the tail line.
+    Returns "" when nothing cheaply detectable is wrong.
+    """
+    path = Path(path)
+    anchor = read_chain_anchor(path)
+    if anchor is False:
+        return (f"{label} head anchor is corrupt; "
+                "appends refuse until storage is repaired")
+    try:
+        size = path.stat().st_size if path.is_file() else None
+    except OSError:
+        size = None
+    if anchor is not None and anchor[0] > 0 and not size:
+        return (f"{label} is empty beside its head anchor "
+                "(truncated or forked); appends refuse "
+                "until storage is repaired")
+    if size:
+        try:
+            from friday.bounded_io import tail_lines
+            lines = [ln for ln in tail_lines(path, 20)
+                     if ln.strip()]
+        except OSError:
+            lines = []
+        if lines:
+            import json
+            try:
+                tail = json.loads(lines[-1])
+            except ValueError:
+                tail = None
+            if not isinstance(tail, dict) \
+                    or not tail.get("hash"):
+                return (f"{label} tail is corrupt; appends "
+                        "refuse until storage is repaired")
+    return ""
 
 
 def write_chain_anchor(path, count: int, head: str) -> None:

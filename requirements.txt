@@ -25,7 +25,7 @@ livekit-wakeword==2.1.2
 onnxruntime==1.32.0
 kokoro-onnx==0.6.1
 comtypes==1.5; platform_system == "Windows"
-# whisper.cpp v1.9.6 is a release binary + GGML model,
-# downloaded in onboarding, not a pip pin.
+# TinyASR packs download in onboarding and its shim is built
+# by the installer/CI; neither is a pip pin.
 # llama.cpp v1.2 local server, loopback only.
 tzdata==2025.2; platform_system == "Windows"

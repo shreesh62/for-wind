@@ -1078,7 +1078,8 @@ class ConversationEngine:
                              None):
             return "unchanged"
         try:
-            external = json.loads(raw.decode("utf-8"))
+            from friday.bounded_io import decode_state_text
+            external = json.loads(decode_state_text(raw))
             if not isinstance(external, dict):
                 raise ValueError(
                     "pending file is not an object")
@@ -1285,7 +1286,8 @@ class ConversationEngine:
             import hashlib
             self._pending_file_hash = hashlib.sha256(
                 raw).hexdigest()
-            data = json.loads(raw.decode("utf-8"))
+            from friday.bounded_io import decode_state_text
+            data = json.loads(decode_state_text(raw))
             if not isinstance(data, dict):
                 raise ValueError("pending file is not an object")
             now = self.clock()

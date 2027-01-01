@@ -3,7 +3,7 @@
 Official pipecat-ai/smart-turn-v3 CPU ONNX (int8, mel input
 [1,80,800], logits out), pinned revision + sha256 in the
 onboarding manifest, consent download only, never in the default
-set. Whisper log-mel front-end reimplemented in numpy (no
+set. The model's log-mel front-end reimplemented in numpy (no
 transformers dependency): 16kHz, n_fft=400, hop=160, 80 Slaney
 mel bins, last 8s zero-padded at front. Returns True when the
 turn sounds complete; any failure returns True so endpointing
@@ -23,7 +23,7 @@ N_MELS = 80
 
 def _mel_filters():
     import numpy as np
-    # Slaney mel scale (librosa/whisper filters).
+    # Slaney mel scale (the model's filterbank contract).
     def hz_to_mel(f):
         f = np.asarray(f, dtype=np.float64)
         mel = 3.0 * f / 200.0
@@ -62,7 +62,7 @@ _FILTERS = None
 
 
 def log_mel(audio_int16: bytes):
-    """int16 PCM bytes -> float32 [80,800] whisper log-mel."""
+    """int16 PCM bytes -> float32 [80,800] Smart Turn log-mel."""
     import numpy as np
     global _FILTERS
     if _FILTERS is None:
@@ -79,14 +79,14 @@ def log_mel(audio_int16: bytes):
     samples = samples[-WINDOW:]
     if len(samples) < WINDOW:
         samples = np.pad(samples, (WINDOW - len(samples), 0))
-    # Center-pad reflect like whisper/torch stft(center=True).
+    # Center-pad reflect like torch stft(center=True).
     padded = np.pad(samples, N_FFT // 2, mode="reflect")
     frames = np.lib.stride_tricks.sliding_window_view(
         padded, N_FFT)[::HOP]
     window = np.hanning(N_FFT + 1)[:-1].astype(np.float32)
     spectrum = np.fft.rfft(frames * window, axis=1)
     power = (np.abs(spectrum) ** 2).T          # [201, 800]
-    mel = (_FILTERS @ power)[:, :800]  # whisper drops last frame
+    mel = (_FILTERS @ power)[:, :800]  # model drops last frame
     log = np.log10(np.maximum(mel, 1e-10))
     log = np.maximum(log, log.max() - 8.0)
     return ((log + 4.0) / 4.0).astype(np.float32)

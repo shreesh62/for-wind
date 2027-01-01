@@ -354,46 +354,46 @@ def _archive_run(root, members):
     data = buf.getvalue()
     spec = _spec(data, filename="w.zip",
                  url="https://models.invalid/w.zip",
-                 extract_to="whisper.cpp",
-                 required_member="whisper.cpp/Release/whisper-cli.exe")
+                 extract_to="tool-bin",
+                 required_member="tool-bin/Release/tool-cli.exe")
     out = _downloader(root, data).download(spec, consent=True)
     return out
 
 
 @pytest.mark.parametrize("members", [
-    [("Release/whisper-cli.exe", b"EXE1"),
-     ("RELEASE/WHISPER-CLI.EXE", b"EXE2")],          # case duplicate
-    [("Release/whisper-cli.exe", b"EXE"),
+    [("Release/tool-cli.exe", b"EXE1"),
+     ("RELEASE/TOOL-CLI.EXE", b"EXE2")],          # case duplicate
+    [("Release/tool-cli.exe", b"EXE"),
      ("Release/CON.exe", b"X")],                     # reserved name
-    [("Release/whisper-cli.exe", b"EXE"),
-     ("Release/whisper-cli.exe:ads", b"X")],         # NTFS ADS
-    [("Release/whisper-cli.exe", b"EXE"),
+    [("Release/tool-cli.exe", b"EXE"),
+     ("Release/tool-cli.exe:ads", b"X")],         # NTFS ADS
+    [("Release/tool-cli.exe", b"EXE"),
      ("Release./evil.exe", b"X")],                   # trailing dot
-    [("Release/whisper-cli.exe", b"EXE"),
+    [("Release/tool-cli.exe", b"EXE"),
      ("./Release/evil.exe", b"X")],                  # dot segment
-    [("Release/whisper-cli.exe", b"EXE"),
+    [("Release/tool-cli.exe", b"EXE"),
      ("Release//evil.exe", b"X")],                   # empty segment
-    [("Release/whisper-cli.exe", b"EXE"),
+    [("Release/tool-cli.exe", b"EXE"),
      ("Release/evil.exe ", b"X")],                   # trailing space
-    [("Release/whisper-cli.exe", b"EXE"),
+    [("Release/tool-cli.exe", b"EXE"),
      ("../evil.exe", b"X")],                         # zip-slip
 ])
 def test_archive_windows_member_shapes_refused(tmp_path, members):
     out = _archive_run(tmp_path, members)
     assert out.status == "error", out
-    assert not (tmp_path / "whisper.cpp").exists()
-    assert not (tmp_path / "whisper.cpp.staging").exists()
+    assert not (tmp_path / "tool-bin").exists()
+    assert not (tmp_path / "tool-bin.staging").exists()
     assert not (tmp_path.parent / "evil.exe").exists()
 
 
 def test_archive_good_installs_and_staging_cleaned(tmp_path):
     out = _archive_run(tmp_path, [
-        ("Release/whisper-cli.exe", b"EXE"),
-        ("Release/whisper.dll", b"DLL")])
+        ("Release/tool-cli.exe", b"EXE"),
+        ("Release/tool.dll", b"DLL")])
     assert out.status == "installed"
-    assert (tmp_path / "whisper.cpp/Release/whisper-cli.exe"
+    assert (tmp_path / "tool-bin/Release/tool-cli.exe"
             ).read_bytes() == b"EXE"
-    assert not (tmp_path / "whisper.cpp.staging").exists()
+    assert not (tmp_path / "tool-bin.staging").exists()
 
 
 def test_download_consent_and_hash_pins(tmp_path):

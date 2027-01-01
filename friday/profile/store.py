@@ -1052,10 +1052,11 @@ class ProfileStore:
                 "profile.toml is empty/truncated; refusing silent "
                 "identity reset (quarantine + restore needed)")
         try:
-            # utf-8-sig: a profile saved by a Windows editor
-            # with a BOM is not corrupt and must not be
-            # quarantined as if it were.
-            data = tomllib.loads(raw.decode("utf-8-sig"))
+            # BOM/UTF-16: a profile saved by a Windows
+            # editor is not corrupt and must not be
+            # quarantined as if it were (prod21-a).
+            from friday.bounded_io import decode_state_text
+            data = tomllib.loads(decode_state_text(raw))
         except Exception as exc:
             raise ValueError(f"profile.toml corrupt: {exc_note(exc)}") from exc
         identity = data.get("identity")
@@ -1272,7 +1273,8 @@ class ProfileStore:
             raise ValueError(
                 "imported profile exceeds 1 MiB; refusing") from exc
         try:
-            parsed = tomllib.loads(raw.decode("utf-8-sig"))
+            from friday.bounded_io import decode_state_text
+            parsed = tomllib.loads(decode_state_text(raw))
         except Exception as exc:
             raise ValueError(
                 f"imported profile is not valid TOML: "

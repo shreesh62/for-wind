@@ -250,7 +250,13 @@ def test_which_unc_and_device_spellings_refused(tmp_path):
 
 # -- lock leaf refusal -------------------------------------
 
-def test_lock_hardlink_fifo_dir_refused(tmp_path):
+def test_lock_hardlink_fifo_dir_refused(tmp_path, caplog):
+    # Hardlink leaf still refused (victim alias); dir/FIFO
+    # leaves are quarantined preserved exactly once with
+    # a visible warning and locking restored (suite57-a,
+    # prod20 semantics) -- never opened through.
+    import logging
+    import stat as _stat
     from friday.atomic_io import interprocess_lock
     victim = tmp_path / "victim.txt"
     victim.write_bytes(b"")
@@ -260,16 +266,35 @@ def test_lock_hardlink_fifo_dir_refused(tmp_path):
             pass
     assert victim.read_bytes() == b""
     (tmp_path / "dir.json.lock").mkdir()
-    with pytest.raises(OSError, match="refusing"):
+    (tmp_path / "dir.json.lock" / "keep").write_text(
+        "keep", encoding="utf-8")
+    with caplog.at_level(logging.WARNING,
+                         logger="friday.atomic_io"):
         with interprocess_lock(tmp_path / "dir.json",
                                timeout_s=2):
             pass
+    assert (tmp_path / "dir.json.lock").is_file()
+    kept = list(tmp_path.glob("dir.json.lock.corrupt-*"))
+    assert len(kept) == 1 and kept[0].is_dir()
+    assert (kept[0] / "keep").read_text(
+        encoding="utf-8") == "keep"
+    assert any("dir.json.lock" in r.getMessage()
+               and "quarantined" in r.getMessage()
+               for r in caplog.records), caplog.records
+    with interprocess_lock(tmp_path / "dir.json",
+                           timeout_s=2):
+        pass
+    assert len(list(tmp_path.glob(
+        "dir.json.lock.corrupt-*"))) == 1
     if hasattr(os, "mkfifo"):
         os.mkfifo(tmp_path / "fifo.json.lock")
-        with pytest.raises(OSError, match="refusing"):
-            with interprocess_lock(tmp_path / "fifo.json",
-                                   timeout_s=2):
-                pass
+        with interprocess_lock(tmp_path / "fifo.json",
+                               timeout_s=2):
+            pass
+        assert (tmp_path / "fifo.json.lock").is_file()
+        kept = list(tmp_path.glob("fifo.json.lock.corrupt-*"))
+        assert len(kept) == 1
+        assert _stat.S_ISFIFO(kept[0].lstat().st_mode)
     with interprocess_lock(tmp_path / "ok.json"):
         pass
     with interprocess_lock(tmp_path / "ok.json"):

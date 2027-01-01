@@ -191,11 +191,12 @@ def test_fastpath_no_surface_queued_not_fake(tmp_path):
 
 # ---------------------------------------------------------- voice
 def test_voice_dict_api_and_components():
-    from friday.voice import LiveKitWakeDetector, WhisperCppSTT
+    from friday.voice import LiveKitWakeDetector, TinyAsrSTT
     wake = LiveKitWakeDetector(model=type("M", (), {
         "predict": lambda s, f: {"hey_jarvis": 0.9}})())
     assert wake.detect(b"x")
-    stt = WhisperCppSTT(__file__, runner=lambda cmd: "open gmail")
+    stt = TinyAsrSTT(".", shim="/bin/true",
+                     runner=lambda req: "open gmail")
     import struct as _st
     speech = _st.pack("<16000h", *([6000] * 16000))
     assert stt.transcribe(speech) == "open gmail"

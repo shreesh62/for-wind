@@ -396,17 +396,41 @@ def test_duplicate_audit_line_blocks_round11(tmp_path):
 
 
 def test_audit_directory_blocks_round11(tmp_path):
+    # Directory audit (suite57-a, prod20 semantics): the
+    # blocker is quarantined preserved exactly once and
+    # the chain restarts empty, but the promoted outcome
+    # must visibly say so -- never a silent restart.
     src = make_tree(tmp_path)
-    (tmp_path / "work" / "repair-audit.jsonl").mkdir(parents=True)
+    audit_dir = tmp_path / "work" / "repair-audit.jsonl"
+    audit_dir.mkdir(parents=True)
+    (audit_dir / "keep.txt").write_text("keep",
+                                        encoding="utf-8")
     ran = []
-    out = pipe(
+    pipeline = pipe(
         tmp_path, src,
         test_runner=lambda c, t: (
             ran.append(True), TestResult(5, 0))[1],
-    ).repair(TB, FIX)
-    assert out.status != "promoted", out
-    assert ran == []
-    assert calc(src) == ORIGINAL
+    )
+    out = pipeline.repair(TB, FIX)
+    assert out.status == "promoted", out
+    assert ran == [True]
+    assert calc(src) == FIXED
+    assert "audit trail was not a regular file" in out.detail
+    assert "quarantined" in out.detail
+    assert "restarted empty" in out.detail
+    kept = list((tmp_path / "work").glob(
+        "repair-audit.jsonl.corrupt-*"))
+    assert len(kept) == 1 and kept[0].is_dir()
+    assert (kept[0] / "keep.txt").read_text(
+        encoding="utf-8") == "keep"
+    assert pipeline.audit.verify() is True
+    # Reported once: a later repair on the fresh chain
+    # does not repeat the recovery note or re-quarantine.
+    out2 = pipeline.repair(
+        TB, PatchProposal({"friday/calc.py": ORIGINAL}))
+    assert "restarted empty" not in out2.detail, out2
+    assert len(list((tmp_path / "work").glob(
+        "repair-audit.jsonl.corrupt-*"))) == 1
 
 
 @pytest.mark.parametrize("content", ["", "\n\n\n"])
