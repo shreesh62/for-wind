@@ -2112,6 +2112,9 @@ _NEG_BRIDGE = {"to", "be", "been", "yet", "still", "fully",
                # / "unable to revoke token" / "unable
                # to transfer repository" false-oked.
                "surrender", "revoke", "transfer",
+               # prod18-b: "unable to block card"
+               # false-oked.
+               "block",
                "decline", "hold", "lock",
                # suite49: keep/close/discard are the same
                # dialog-answer verb class as delete/remove.
@@ -2490,6 +2493,9 @@ def _expect_scan(haystack: str, expect: str):
                                 # false-oked.
                                 "transferred", "surrendered",
                                 "opened",
+                                # prod18-b: account/card
+                                # not-completed false-oked.
+                                "closed", "blocked",
                                 "dropped") \
                             and "not" not in _exp_tokens:
                         # Negated completion after the noun
@@ -2635,6 +2641,11 @@ def _expect_scan(haystack: str, expect: str):
                         # zali nahi", "token revoke zala
                         # nahi").
                         "उघडले", "उघडला", "उघडली",
+                        # prod18-b: account-close/card-
+                        # block participles ("खाते बंद
+                        # झाले नाही", "कार्ड ब्लॉक झाले
+                        # नाही").
+                        "बंद", "ब्लॉक",
                         "band", "revoke", "surrender",
                         "transfer",
                         "exit",
@@ -5501,7 +5512,19 @@ class HumanOperator:
                             r"send\s+to|message\s+to|"
                             r"chat\s+with|"
                             r"conversation\s+with|"
-                            r"reply\s+to|to\s+-)"
+                            r"reply\s+to|to\s+-|"
+                            # prod18-b: receiver/sending-to/
+                            # messaging/dm-to/whatsapp-to/
+                            # email-to/forward-to/share-with/
+                            # group/chat/conversation headers
+                            # typed into beside an exact
+                            # text header; longer forms
+                            # precede their bare heads.
+                            r"receiver|sending\s+to|"
+                            r"messaging|dm\s+to|"
+                            r"whatsapp\s+to|email\s+to|"
+                            r"forward\s+to|share\s+with|"
+                            r"group|chat|conversation)"
                             r"(?:\s*:\s*|\s+)"
                             r"([A-Z][\w.'-]*"
                             r"(?:[ \t]+[A-Z][\w.'-]*){0,2})"
@@ -5512,7 +5535,16 @@ class HumanOperator:
                                 "send to", "message to",
                                 "chat with",
                                 "conversation with",
-                                "reply to", "to -"):
+                                "reply to", "to -",
+                                # prod18-b alias headers
+                                # normalise to the To pair
+                                # so an exact repeat dedups.
+                                "receiver", "sending to",
+                                "messaging", "dm to",
+                                "whatsapp to", "email to",
+                                "forward to", "share with",
+                                "group", "chat",
+                                "conversation"):
                             _norm = "to"
                         _pair = (_norm, " ".join(
                             _val.split()).rstrip("."))

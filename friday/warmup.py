@@ -232,6 +232,22 @@ class foreground_lease:
         return False
 
 
+def _compile_yield(
+        sleep: Callable[[float], None] = time.sleep) -> None:
+    """re_gate pacing hook: warmup yields mid-shape.
+
+    Called on compile/gate cache misses. Only the warmup
+    thread sleeps, only while a foreground lease is live,
+    and bounded per call so a leaked lease (itself capped
+    by _FOREGROUND_LEASE_MAX_S) cannot park warmup."""
+    if not getattr(_in_warmup, "active", False):
+        return
+    deadline = time.monotonic() + _FOREGROUND_LEASE_MAX_S + 5.0
+    while time.monotonic() < _foreground_lease_until \
+            and time.monotonic() < deadline:
+        sleep(0.01)
+
+
 def _yield_to_foreground(
         sleep: Callable[[float], None]) -> None:
     deadline = time.monotonic() + _FOREGROUND_MAX_YIELD_S
@@ -266,6 +282,14 @@ def warm_deterministic_lanes(
     """
     _in_warmup.active = True
     try:
+        # Mid-shape compile yield (prod18-c): registering
+        # is pacing only; a re_gate import failure must not
+        # fail warmup.
+        try:
+            from friday.re_gate import set_compile_yield_hook
+            set_compile_yield_hook(_compile_yield)
+        except Exception:  # noqa: BLE001 - pacing only
+            pass
         return _warm_deterministic_lanes(sleep)
     finally:
         _in_warmup.active = False

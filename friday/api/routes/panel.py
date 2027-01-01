@@ -1893,6 +1893,10 @@ class PanelState:
     """One profile, one gate, one broker, one inbox. Injected in tests
     with a temp profile root; in production loads/creates the profile."""
 
+    # Serialises lazy lock creation for __init__-less doubles
+    # only; real instances initialise every lock in __init__.
+    _lazy_lock_guard = threading.Lock()
+
     def __init__(self, profile: Optional[Profile] = None,
                  store: Optional[ProfileStore] = None,
                  broker: Optional[CredentialBroker] = None,
@@ -2197,6 +2201,15 @@ class PanelState:
         # (from the pre-first base) silently drops the first
         # update while both report success.
         self._profile_lock = threading.RLock()
+        # Concurrent identical profile restores are one
+        # double-submit (crazy210): the single-flight
+        # registry must exist before the first request, not
+        # be lazily created by whichever concurrent callers
+        # arrive first -- two first callers each built their
+        # own registry/lock (or saw the dict before its
+        # lock) and both restored (run61 Windows).
+        self._restore_flights: Dict[tuple, dict] = {}
+        self._restore_flights_lock = threading.Lock()
         # Merge-on-save baselines (crazy210/230, prod3-a):
         # profile state as this instance last saw it on disk,
         # so a stale instance's whole-profile save keeps what
@@ -3445,17 +3458,6 @@ class PanelState:
             if key in disk and not isinstance(disk[key], list):
                 raise ValueError(f"inbox {key} is not a list")
         return disk
-
-    def _merge_disk_inbox_locked(self, data: dict) -> None:
-        """Fold on-disk inbox state into ``data`` in place.
-
-        Caller holds _inbox_lock and the persist locks.
-        Kept as read+merge for direct callers; persist
-        reads first (outside _inbox_lock) and merges the
-        parsed disk state under the lock.
-        """
-        self._merge_parsed_disk_inbox_locked(
-            data, self._read_disk_inbox())
 
     def _merge_parsed_disk_inbox_locked(
             self, data: dict, disk) -> None:
@@ -5730,7 +5732,13 @@ class PanelState:
     def _profile_mutation_lock(self):
         lock = getattr(self, "_profile_lock", None)
         if lock is None:  # panel double without __init__
-            lock = self._profile_lock = threading.RLock()
+            # Two concurrent first callers must share one
+            # lock, not each mint their own (run61 class).
+            with PanelState._lazy_lock_guard:
+                lock = getattr(self, "_profile_lock", None)
+                if lock is None:
+                    lock = self._profile_lock = \
+                        threading.RLock()
         return lock
 
     def apply_profile_update(self, candidate) -> None:
@@ -7823,6 +7831,11 @@ def build_router(ctx, auth) -> APIRouter:
     router = APIRouter(prefix="/api/panel", tags=["panel"])
     panel: PanelState = ctx.panel
     panel._ctx = ctx
+    # Guards lazy creation of the restore single-flight
+    # registry for __init__-less panel doubles (run61):
+    # created here, single-threaded, so concurrent first
+    # restores can never mint competing registries.
+    _restore_registry_lock = threading.Lock()
 
     def _profile_mutation(fn):
         """Serialise profile read-modify-write routes.
@@ -10398,11 +10411,23 @@ def build_router(ctx, auth) -> APIRouter:
         import hashlib as _hashlib
         _key = (_hashlib.sha256(raw).hexdigest(),
                 req.on_collision, str(panel.store.root))
-        _flights = getattr(panel, "_restore_flights", None)
-        if _flights is None:
-            _flights = panel._restore_flights = {}
-            panel._restore_flights_lock = threading.Lock()
-        with panel._restore_flights_lock:
+        # Registry + lock are initialised in PanelState
+        # __init__; the guarded fallback covers doubles.
+        # Either way both are fetched/created atomically:
+        # no caller may see the dict before its lock, or
+        # mint a second registry (run61 Windows race).
+        with _restore_registry_lock:
+            _flights = getattr(
+                panel, "_restore_flights", None)
+            if _flights is None:
+                _flights = panel._restore_flights = {}
+            _flights_lock = getattr(
+                panel, "_restore_flights_lock", None)
+            if _flights_lock is None:
+                _flights_lock = \
+                    panel._restore_flights_lock = \
+                    threading.Lock()
+        with _flights_lock:
             _flight = _flights.get(_key)
             _leader = _flight is None
             if _leader:
@@ -10443,7 +10468,7 @@ def build_router(ctx, auth) -> APIRouter:
             _flight["error"] = exc
             raise
         finally:
-            with panel._restore_flights_lock:
+            with _flights_lock:
                 _flights.pop(_key, None)
             _flight["event"].set()
 

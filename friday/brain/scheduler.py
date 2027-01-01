@@ -809,7 +809,9 @@ class Scheduler:
                               ("ends_at","REAL"),
                               ("max_runs","INTEGER"),
                               ("runs_done","INTEGER DEFAULT 0"),
-                              ("attempt_key","TEXT")):
+                              ("attempt_key","TEXT"),
+                              ("discard_claim_until","REAL"),
+                              ("discard_attempt_key","TEXT")):
                 if col not in cols:
                     conn.execute(
                         f"ALTER TABLE jobs ADD COLUMN {col} {decl}")
@@ -932,24 +934,6 @@ class Scheduler:
         claim_until = row[0] if row else None
         return self._lease_expiry(claim_until)
 
-    def _standing_lease(self, job_id: str):
-        """Raw claim lease standing on the row, or None.
-
-        Unlike _live_lease this reports expired and
-        implausible-future leases too: those are the
-        hard-kill evidence _run_due_locked resolves as
-        landed-unknown instead of refiring."""
-        with self._lock:
-            row = self._conn.execute(
-                "SELECT claim_until FROM jobs WHERE id=?",
-                (job_id,)).fetchone()
-        value = row[0] if row else None
-        if isinstance(value, (int, float)) \
-                and not isinstance(value, bool) \
-                and _is_finite_number(value):
-            return float(value)
-        return None
-
     @staticmethod
     def _occurrence_key(job: Job) -> str:
         pending = getattr(job, "_pending_watch_state", None)
@@ -979,6 +963,41 @@ class Scheduler:
             self._conn.commit()
             return cur.rowcount > 0
 
+    def _attempt_state(self, job_id: str):
+        """Raw attempt-journal state on the row.
+
+        (claim_until, attempt_key, claim_corrupt,
+        attempt_present, discard_claim, discard_key).
+        claim_until/attempt_key are the usable typed
+        values; the flags remember present-but-corrupt
+        journal halves (non-numeric claim, non-text
+        attempt key) so they resolve visibly instead of
+        reading as "never started" and refiring a side
+        effect that may already have landed (prod18-a).
+        The discard pair is a started attempt a mutation
+        discarded while its lease was still live: its
+        outcome may still record, so the unknown notice
+        waits for lease expiry (sweep) or completion
+        (which clears it) instead of firing immediately
+        beside the completion notice."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT claim_until, attempt_key, "
+                "discard_claim_until, discard_attempt_key "
+                "FROM jobs WHERE id=?", (job_id,)).fetchone()
+        if not row:
+            return None, None, False, False, None, None
+        claim_ok = isinstance(row[0], (int, float)) \
+            and not isinstance(row[0], bool) \
+            and _is_finite_number(row[0])
+        attempt_key = row[1] if isinstance(
+            row[1], str) and row[1] else None
+        return (float(row[0]) if claim_ok else None,
+                attempt_key,
+                row[0] is not None and not claim_ok,
+                row[1] is not None and row[1] != "",
+                row[2], row[3])
+
     def _attempt_evidence(self, job_id: str):
         """(standing claim_until, attempt_key) on the row.
 
@@ -987,42 +1006,140 @@ class Scheduler:
         that clears one half or orphans the other by
         shifting the occurrence lets the next tick refire
         a side effect that may already have landed."""
-        with self._lock:
-            row = self._conn.execute(
-                "SELECT claim_until, attempt_key FROM jobs "
-                "WHERE id=?", (job_id,)).fetchone()
-        if not row:
-            return None, None
-        claim_until = row[0] if (
-            isinstance(row[0], (int, float))
-            and not isinstance(row[0], bool)
-            and _is_finite_number(row[0])) else None
-        attempt_key = row[1] if isinstance(
-            row[1], str) and row[1] else None
-        return (float(claim_until)
-                if claim_until is not None else None,
-                attempt_key)
+        claim_until, attempt_key = \
+            self._attempt_state(job_id)[:2]
+        return claim_until, attempt_key
+
+    @staticmethod
+    def _lease_unknown(claim_until, claim_corrupt,
+                       now: float) -> bool:
+        """Lease expired, implausible-future, or corrupt:
+        no live run can still be guarded by it."""
+        if claim_corrupt:
+            return True
+        return claim_until is not None and not (
+            now <= claim_until <= now + 86400)
 
     def _attempt_unknown_evidence(
             self, job: Job, claim_until, attempt_key,
-            now: float) -> bool:
-        if claim_until is None \
-                or now <= claim_until <= now + 86400:
+            now: float, claim_corrupt: bool = False,
+            attempt_present: bool = False,
+            orphan_counts: bool = False) -> bool:
+        if not self._lease_unknown(
+                claim_until, claim_corrupt, now):
             return False
-        # Only a started attempt on this exact occurrence
-        # is landed-unknown evidence. A tokenless/
-        # unstarted expired or far-future lease is the
-        # corrupt/skewed/never-ran row prod4-a/prod9-a
-        # unblock by takeover-and-run; treating it as
-        # an attempt would lose a job that never ran.
-        return attempt_key == self._occurrence_key(job)
+        # A started attempt on this exact occurrence is
+        # landed-unknown evidence. A tokenless/unstarted
+        # expired or far-future lease is the corrupt/
+        # skewed/never-ran row prod4-a/prod9-a unblock by
+        # takeover-and-run; treating it as an attempt
+        # would lose a job that never ran. A present but
+        # unreadable attempt key cannot prove it belongs
+        # to a different occurrence, so it counts too;
+        # a readable key for a superseded occurrence is
+        # an orphan: the new occurrence may run, with
+        # the prior unknown outcome surfaced (tick), or
+        # counts here when the caller is discarding the
+        # occurrence anyway (orphan_counts).
+        if attempt_key == self._occurrence_key(job):
+            return True
+        if attempt_present and attempt_key is None:
+            return True
+        return orphan_counts and attempt_present
 
     def _prior_attempt_unknown(self, job: Job,
-                               now: float) -> bool:
-        claim_until, attempt_key = self._attempt_evidence(
-            job.id)
+                               now: float,
+                               orphan_counts: bool = False
+                               ) -> bool:
+        (claim_until, attempt_key, claim_corrupt,
+         attempt_present) = self._attempt_state(job.id)[:4]
         return self._attempt_unknown_evidence(
-            job, claim_until, attempt_key, now)
+            job, claim_until, attempt_key, now,
+            claim_corrupt=claim_corrupt,
+            attempt_present=attempt_present,
+            orphan_counts=orphan_counts)
+
+    def _started_attempt(self, job: Job, claim_until,
+                         attempt_key,
+                         claim_corrupt: bool = False
+                         ) -> bool:
+        """Runner started this occurrence and no outcome
+        has recorded yet (live lease included)."""
+        return (claim_until is not None or claim_corrupt) \
+            and attempt_key == self._occurrence_key(job)
+
+    def _discard_started_attempt(
+            self, job_before: Job, claim_until,
+            attempt_key, claim_corrupt: bool,
+            now: float) -> bool:
+        """A mutation is discarding a started attempt.
+
+        Caller holds the write transaction and has made
+        its main update; returns True when the caller
+        must notify outcome-unknown after commit. A
+        lease already unknown notifies now (prod17-a).
+        A still-live lease may yet record its outcome:
+        stash the evidence on the row instead, so death
+        before the outcome surfaces it at lease expiry
+        (sweep) and completion clears it silently beside
+        its own notice (prod18-a: cancel/skip/reschedule
+        during the run then hard kill erased it)."""
+        if not self._started_attempt(
+                job_before, claim_until, attempt_key,
+                claim_corrupt):
+            return False
+        if self._lease_unknown(
+                claim_until, claim_corrupt, now):
+            return True
+        stash_claim, _stash_key = \
+            self._attempt_state(job_before.id)[4:]
+        with self._lock:
+            self._conn.execute(
+                "UPDATE jobs SET discard_claim_until=?, "
+                "discard_attempt_key=? WHERE id=?",
+                (claim_until, attempt_key, job_before.id))
+        # An earlier discarded attempt still pending:
+        # its notice flushes now rather than being
+        # overwritten by this newer stash.
+        return stash_claim is not None
+
+    def _sweep_discarded_attempts(self, now: float) -> None:
+        """Surface discarded started attempts whose lease
+        expired without an outcome recording, exactly
+        once across instances (guarded clear wins)."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT id, goal, discard_claim_until, "
+                "discard_attempt_key, claim_until "
+                "FROM jobs WHERE "
+                "discard_claim_until IS NOT NULL "
+                "LIMIT 100").fetchall()
+        for (job_id, goal, stash_claim, stash_key,
+             claim_until) in rows:
+            # The stash snapshots the lease at discard
+            # time; the run's heartbeat may have renewed
+            # the standing lease since, so a live standing
+            # lease also means the outcome may still
+            # record and the notice must wait.
+            if self._lease_expiry(stash_claim, now) \
+                    is not None or \
+                    self._lease_expiry(claim_until, now) \
+                    is not None:
+                continue
+            with self._lock:
+                cur = self._conn.execute(
+                    "UPDATE jobs SET "
+                    "discard_claim_until=NULL, "
+                    "discard_attempt_key=NULL WHERE id=? "
+                    "AND discard_claim_until IS ? "
+                    "AND discard_attempt_key IS ?",
+                    (job_id, stash_claim, stash_key))
+                self._conn.commit()
+            if cur.rowcount:
+                from types import SimpleNamespace
+                self._notify_unknown_attempt_discarded(
+                    SimpleNamespace(
+                        goal=self._row_text(goal, 4000)))
 
     def _notify_unknown_attempt_discarded(
             self, job: Job) -> None:
@@ -1068,14 +1185,17 @@ class Scheduler:
         with self._lock:
             count = self._conn.execute(
                 "SELECT COUNT(*) FROM jobs WHERE status NOT IN "
-                "('active','paused')").fetchone()[0]
+                "('active','paused') AND "
+                "discard_claim_until IS NULL").fetchone()[0]
             if int(count or 0) <= _MAX_TERMINAL_JOBS:
                 return 0
             cur = self._conn.execute(
                 "DELETE FROM jobs WHERE status NOT IN "
-                "('active','paused') AND id NOT IN "
+                "('active','paused') AND "
+                "discard_claim_until IS NULL AND id NOT IN "
                 "(SELECT id FROM jobs WHERE status NOT IN "
-                "('active','paused') ORDER BY "
+                "('active','paused') AND "
+                "discard_claim_until IS NULL ORDER BY "
                 "(typeof(coalesce(last_run, created_at)) "
                 "IN ('integer','real')) DESC, "
                 "coalesce(last_run, created_at) DESC, "
@@ -1297,16 +1417,14 @@ class Scheduler:
             if job is None or job.status not in (
                     "active", "paused"):
                 return None
-            claim_until, attempt_key = \
-                self._attempt_evidence(job_id)
+            (claim_until, attempt_key, claim_corrupt) = \
+                self._attempt_state(job_id)[:3]
             live_lease = self._lease_expiry(claim_until)
             # Judged on the pre-edit occurrence: a goal-only
             # edit is the same occurrence, so its unknown
             # attempt evidence must survive whole; a schedule
-            # edit creates a new occurrence and discards the
-            # evidence only visibly (below).
-            unknown_before = self._attempt_unknown_evidence(
-                job, claim_until, attempt_key, self._now())
+            # edit creates a new occurrence and discards a
+            # started attempt only visibly (below).
             import copy as _copy
             job_before = _copy.copy(job)
             schedule_fields = ("kind", "run_at",
@@ -1368,10 +1486,17 @@ class Scheduler:
                     is not None:
                 raise ValueError(
                     "edit would duplicate another active job")
-            if schedule_changed and unknown_before:
-                # New occurrence, unknown old outcome:
-                # discard the evidence only with a notice.
-                write_lease, write_attempt = None, None
+            started_before = schedule_changed and \
+                self._started_attempt(
+                    job_before, claim_until, attempt_key,
+                    claim_corrupt)
+            if started_before:
+                # New occurrence over a started attempt:
+                # evidence moves to the discard stash (or
+                # an immediate notice); the live lease
+                # stays so the new occurrence cannot fire
+                # beside the still-running old attempt.
+                write_lease, write_attempt = live_lease, None
             elif schedule_changed:
                 write_lease, write_attempt = \
                     live_lease, attempt_key
@@ -1400,10 +1525,15 @@ class Scheduler:
                  getattr(job, "ends_at", None),
                  getattr(job, "max_runs", None),
                  write_lease, write_attempt, job.id))
+            notify_discarded = cur.rowcount and \
+                started_before and \
+                self._discard_started_attempt(
+                    job_before, claim_until, attempt_key,
+                    claim_corrupt, self._now())
             self._conn.commit()
             if cur.rowcount == 0:
                 return None
-            if schedule_changed and unknown_before:
+            if notify_discarded:
                 self._notify_unknown_attempt_discarded(
                     job_before)
             return job
@@ -1517,13 +1647,13 @@ class Scheduler:
                 return None
             _validate_job_fields(job)
             _validate_kind_requirements(job)
-            claim_until, attempt_key = \
-                self._attempt_evidence(job_id)
+            (claim_until, attempt_key, claim_corrupt) = \
+                self._attempt_state(job_id)[:3]
             live_lease = self._lease_expiry(claim_until)
-            unknown_before = self._attempt_unknown_evidence(
-                job, claim_until, attempt_key, self._now())
             import copy as _copy
             job_before = _copy.copy(job)
+            started_before = self._started_attempt(
+                job, claim_until, attempt_key, claim_corrupt)
             tz = getattr(job, "tz_name", "") or self.timezone_name
             now = self._now()
             # Skip advances past now: an overdue job skipped
@@ -1569,8 +1699,8 @@ class Scheduler:
                         >= job.max_runs)):
                 job.status, job.next_run = "done", None
             job.retry_count, job.retry_after = 0, None
-            if unknown_before:
-                write_lease, write_attempt = None, None
+            if started_before:
+                write_lease, write_attempt = live_lease, None
             else:
                 write_lease, write_attempt = \
                     live_lease, attempt_key
@@ -1581,8 +1711,13 @@ class Scheduler:
                 "WHERE id=? AND status='active'",
                 (job.next_run, job.status, write_lease,
                  write_attempt, job.id))
+            notify_discarded = cur.rowcount and \
+                started_before and \
+                self._discard_started_attempt(
+                    job_before, claim_until, attempt_key,
+                    claim_corrupt, now)
             self._conn.commit()
-            if cur.rowcount and unknown_before:
+            if notify_discarded:
                 self._notify_unknown_attempt_discarded(
                     job_before)
             return job if cur.rowcount else None
@@ -1765,21 +1900,26 @@ class Scheduler:
             return False
         with self._write_txn():
             job = self.get(job_id)
-            claim_until, attempt_key = \
-                self._attempt_evidence(job_id)
-            unknown_before = bool(job) and \
-                self._attempt_unknown_evidence(
+            (claim_until, attempt_key, claim_corrupt) = \
+                self._attempt_state(job_id)[:3]
+            started_before = bool(job) and \
+                self._started_attempt(
                     job, claim_until, attempt_key,
-                    self._now())
+                    claim_corrupt)
             cur = self._conn.execute(
                 "UPDATE jobs SET status='cancelled',"
                 " claim_token=NULL, claim_until=NULL,"
                 " attempt_key=NULL, paused_at=NULL"
                 " WHERE id=? AND status IN "
                 "('active','paused')", (job_id,))
+            notify_discarded = cur.rowcount > 0 and \
+                started_before and \
+                self._discard_started_attempt(
+                    job, claim_until, attempt_key,
+                    claim_corrupt, self._now())
             self._conn.commit()
             if cur.rowcount > 0:
-                if unknown_before:
+                if notify_discarded:
                     self._notify_unknown_attempt_discarded(
                         job)
                 self._prune_terminal()
@@ -1834,12 +1974,13 @@ class Scheduler:
                     or job.next_run is None:
                 return None
             now = self._now()
-            claim_until, attempt_key = \
-                self._attempt_evidence(job_id)
-            unknown_before = self._attempt_unknown_evidence(
-                job, claim_until, attempt_key, now)
+            (claim_until, attempt_key, claim_corrupt) = \
+                self._attempt_state(job_id)[:3]
             import copy as _copy
             job_before = _copy.copy(job)
+            started_before = self._started_attempt(
+                job_before, claim_until, attempt_key,
+                claim_corrupt)
             old_key = self._occurrence_key(job)
             span = max(0.0, now - job.paused_at) \
                 if job.paused_at else 0.0
@@ -1871,8 +2012,13 @@ class Scheduler:
                     "claim_until=NULL,attempt_key=NULL "
                     "WHERE id=? AND status='paused'",
                     (now, job.id))
+                notify_discarded = cur.rowcount and \
+                    started_before and \
+                    self._discard_started_attempt(
+                        job_before, claim_until, attempt_key,
+                        claim_corrupt, now)
                 self._conn.commit()
-                if cur.rowcount and unknown_before:
+                if notify_discarded:
                     self._notify_unknown_attempt_discarded(
                         job_before)
                 if cur.rowcount:
@@ -2286,6 +2432,7 @@ class Scheduler:
                          self.timezone_name)
 
     def _run_due_locked(self, now: float) -> List[dict]:
+        self._sweep_discarded_attempts(now)
         results: List[dict] = []
         seen_identities = set()
         handled = 0
@@ -2320,7 +2467,7 @@ class Scheduler:
                 self._validate_runnable(job)
             except ValueError as exc:
                 _unknown = self._prior_attempt_unknown(
-                    job, now)
+                    job, now, orphan_counts=True)
                 if not self._claim(job, now):
                     results.append(
                         {"job": job.id,
@@ -2345,7 +2492,7 @@ class Scheduler:
                 # Bound already passed (legacy/edit race):
                 # end honestly, never fire past the bound.
                 _unknown = self._prior_attempt_unknown(
-                    job, now)
+                    job, now, orphan_counts=True)
                 if not self._claim(job, now):
                     results.append(
                         {"job": job.id,
@@ -2457,7 +2604,8 @@ class Scheduler:
                 # dedupe, or by another process): the identical
                 # job already handled this tick, so this copy
                 # advances without executing a second time.
-                _unknown = self._prior_attempt_unknown(job, now)
+                _unknown = self._prior_attempt_unknown(
+                    job, now, orphan_counts=True)
                 if not self._claim(job, now):
                     results.append(
                         {"job": job.id, "goal": _safe_text(job.goal, 500),
@@ -2496,8 +2644,20 @@ class Scheduler:
             # left; a claim that died before the runner
             # started loses this occurrence visibly
             # instead of risking a duplicate send/action.
-            _landed_unknown = self._prior_attempt_unknown(
-                job, now)
+            (claim_until, attempt_key, claim_corrupt,
+             attempt_present) = \
+                self._attempt_state(job.id)[:4]
+            _landed_unknown = \
+                self._attempt_unknown_evidence(
+                    job, claim_until, attempt_key, now,
+                    claim_corrupt=claim_corrupt,
+                    attempt_present=attempt_present)
+            _orphan_unknown = not _landed_unknown and \
+                attempt_present and attempt_key is not None \
+                and attempt_key != \
+                self._occurrence_key(job) and \
+                self._lease_unknown(
+                    claim_until, claim_corrupt, now)
             if not self._claim(job, now):
                 results.append({"job": job.id, "goal": _safe_text(job.goal, 500),
                                 "status": "claimed_elsewhere"})
@@ -2507,6 +2667,12 @@ class Scheduler:
                 results.append(self._landed_unknown_result(
                     job, now, trigger))
                 continue
+            if _orphan_unknown:
+                # Journal for a superseded occurrence
+                # (legacy reschedule, watcher changed
+                # again): this occurrence runs, the prior
+                # unknown outcome is surfaced first.
+                self._notify_unknown_attempt_discarded(job)
             results.append(self._run_one(job, now, trigger))
         self._prune_terminal()
         if deferred:
@@ -2569,7 +2735,8 @@ class Scheduler:
             try:
                 with self._lock:
                     self._conn.execute(
-                        "UPDATE jobs SET claim_until=NULL "
+                        "UPDATE jobs SET claim_until=NULL, "
+                        "attempt_key=NULL "
                         "WHERE id=? AND claim_token IS NULL "
                         "AND claim_until=?",
                         (job.id, float(_owned_until)))
@@ -2578,6 +2745,29 @@ class Scheduler:
                 log.exception(
                     "scheduler superseded lease release failed")
         if executed:
+            # Outcome recorded: a discard stash from this
+            # run (cancel/skip/reschedule during it) is
+            # resolved by this notice, never swept later
+            # as outcome-unknown. Guarded to this run's
+            # lease so a newer discarded attempt stands.
+            if isinstance(_owned_until, (int, float)) and \
+                    not isinstance(_owned_until, bool):
+                try:
+                    with self._lock:
+                        self._conn.execute(
+                            "UPDATE jobs SET "
+                            "discard_claim_until=NULL, "
+                            "discard_attempt_key=NULL "
+                            "WHERE id=? AND "
+                            "discard_claim_until IS NOT NULL "
+                            "AND typeof(discard_claim_until) "
+                            "IN ('integer','real') AND "
+                            "discard_claim_until<=?",
+                            (job.id, float(_owned_until)))
+                        self._conn.commit()
+                except Exception:
+                    log.exception(
+                        "scheduler discard stash clear failed")
             try:
                 with self._lock:
                     row = self._conn.execute(

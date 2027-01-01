@@ -238,9 +238,13 @@ class ToastLane:
         # (dedupe covers overflow too, across restarts:
         # the hashes persist with the queue; cleaned/
         # redacted text only is hashed). Bounded: past
-        # the cap a repeat may count again rather than
-        # growing without limit.
+        # the cap the count saturates instead of
+        # growing -- a repeat of a beyond-cap notice
+        # must not inflate the summary without bound,
+        # and distinct beyond-cap notices make the
+        # summary an honest "at least" (prod18-a).
         self._deferred_overflow_keys: set = set()
+        self._deferred_overflow_saturated = False
         # Durable held queue (restart persistence). Only a
         # real path counts; anything else is in-memory only
         # and says so via persistence_error staying empty
@@ -325,7 +329,8 @@ class ToastLane:
     _MAX_OVERFLOW_KEYS = 512
 
     def _parse_queue(self):
-        """(entries, overflow, overflow_keys) from disk;
+        """(entries, overflow, overflow_keys, saturated)
+        from disk;
         raises on corrupt.
         A missing file is an empty queue (external clear /
         first boot), never a reason to resurrect memory."""
@@ -335,7 +340,7 @@ class ToastLane:
             raise OSError("deferred toast queue is a "
                           "symlink; refusing to read it")
         if not path.is_file():
-            return [], 0, set()
+            return [], 0, set(), False
         from friday.bounded_io import read_text_capped
         import json as _json
         data = _json.loads(read_text_capped(path, 262144))
@@ -350,7 +355,6 @@ class ToastLane:
             raise ValueError("deferred toast overflow")
         raw_keys = data.get("overflow_keys", [])
         if not isinstance(raw_keys, list) \
-                or len(raw_keys) > self._MAX_OVERFLOW_KEYS \
                 or any(not isinstance(k, str)
                        or len(k) != 64
                        or any(c not in "0123456789abcdef"
@@ -358,7 +362,22 @@ class ToastLane:
                        for k in raw_keys):
             raise ValueError(
                 "deferred toast overflow keys")
+        # Over-cap key lists / counts (a newer build, a
+        # restored or hand-edited queue) saturate rather
+        # than quarantining the whole held queue: the
+        # entries still surface, the summary says
+        # "at least".
+        saturated = data.get(
+            "overflow_saturated") is True
+        if len(raw_keys) > self._MAX_OVERFLOW_KEYS:
+            raw_keys = raw_keys[:self._MAX_OVERFLOW_KEYS]
+            saturated = True
+        if overflow > self._MAX_OVERFLOW_KEYS:
+            overflow = self._MAX_OVERFLOW_KEYS
+            saturated = True
         overflow_keys = set(raw_keys) if overflow else set()
+        if not overflow:
+            saturated = False
         entries = []
         for item in data["entries"][:self.max_deferred]:
             if not (isinstance(item, list)
@@ -392,11 +411,14 @@ class ToastLane:
             key = self._entry_key(entry)
             if key in overflow_keys:
                 continue
-            overflow += 1
             if len(overflow_keys) \
-                    < self._MAX_OVERFLOW_KEYS:
+                    < self._MAX_OVERFLOW_KEYS and \
+                    overflow < self._MAX_OVERFLOW_KEYS:
+                overflow += 1
                 overflow_keys.add(key)
-        return entries, overflow, overflow_keys
+            else:
+                saturated = True
+        return entries, overflow, overflow_keys, saturated
 
     def _quarantine_queue(self, exc, expected_sig) -> str:
         """Move a corrupt queue aside, visibly; caller holds
@@ -417,6 +439,7 @@ class ToastLane:
             self._deferred = []
             self._deferred_overflow = 0
             self._deferred_overflow_keys = set()
+            self._deferred_overflow_saturated = False
             self._queue_dirty = False
             self._queue_quarantine_failed = True
             self.persistence_error = (
@@ -432,6 +455,7 @@ class ToastLane:
         self._deferred = []
         self._deferred_overflow = 0
         self._deferred_overflow_keys = set()
+        self._deferred_overflow_saturated = False
         self._queue_dirty = False
         self.persistence_error = (
             "deferred toast queue was corrupt "
@@ -445,8 +469,8 @@ class ToastLane:
         for _attempt in range(3):
             sig = self._queue_sig()
             try:
-                entries, overflow, overflow_keys = \
-                    self._parse_queue()
+                (entries, overflow, overflow_keys,
+                 saturated) = self._parse_queue()
             except FileNotFoundError:
                 self._queue_signature = self._queue_sig()
                 return
@@ -463,6 +487,7 @@ class ToastLane:
             self._deferred = entries
             self._deferred_overflow = overflow
             self._deferred_overflow_keys = overflow_keys
+            self._deferred_overflow_saturated = saturated
             self._queue_signature = self._queue_sig()
             return
         self._queue_signature = self._queue_sig()
@@ -484,10 +509,11 @@ class ToastLane:
         for _attempt in range(3):
             sig = self._queue_sig()
             try:
-                entries, overflow, overflow_keys = \
-                    self._parse_queue()
+                (entries, overflow, overflow_keys,
+                 saturated) = self._parse_queue()
             except FileNotFoundError:
                 entries, overflow, overflow_keys = [], 0, set()
+                saturated = False
             except Exception as exc:  # noqa: BLE001
                 if self._quarantine_queue(exc, sig) \
                         != "changed":
@@ -510,23 +536,37 @@ class ToastLane:
             excess_entries = merged[self.max_deferred:]
             merged = merged[:self.max_deferred]
             excess = 0
+            merged_saturated = saturated or \
+                self._deferred_overflow_saturated
             for entry in excess_entries:
                 key = self._entry_key(entry)
                 if key in keys:
                     continue
-                excess += 1
                 if len(keys) < self._MAX_OVERFLOW_KEYS:
+                    excess += 1
                     keys.add(key)
+                else:
+                    merged_saturated = True
             overflow = max(overflow,
                            self._deferred_overflow) + excess
+            if overflow > self._MAX_OVERFLOW_KEYS:
+                overflow = self._MAX_OVERFLOW_KEYS
+                merged_saturated = True
+            if len(keys) > self._MAX_OVERFLOW_KEYS:
+                keys = set(sorted(keys)
+                           [:self._MAX_OVERFLOW_KEYS])
+                merged_saturated = True
             self._deferred = merged
             self._deferred_overflow = overflow
             self._deferred_overflow_keys = \
                 keys if overflow else set()
+            self._deferred_overflow_saturated = \
+                merged_saturated and bool(overflow)
         else:
             self._deferred = entries
             self._deferred_overflow = overflow
             self._deferred_overflow_keys = overflow_keys
+            self._deferred_overflow_saturated = saturated
         self._queue_signature = self._queue_sig()
 
     def _persist_queue_locked(self) -> None:
@@ -555,7 +595,9 @@ class ToastLane:
                                 for e in self._deferred],
                     "overflow": self._deferred_overflow,
                     "overflow_keys": sorted(
-                        self._deferred_overflow_keys)}),
+                        self._deferred_overflow_keys),
+                    "overflow_saturated":
+                        self._deferred_overflow_saturated}),
                 mode=0o600)
             self.persistence_error = ""
             self._queue_dirty = False
@@ -592,8 +634,8 @@ class ToastLane:
         if self.queue_path is None:
             return False
         try:
-            durable_entries, durable_overflow, _keys = \
-                self._parse_queue()
+            (durable_entries, durable_overflow,
+             _keys, _saturated) = self._parse_queue()
         except ValueError:
             # Corrupt queue bytes are quarantined on load,
             # never re-shown as toasts.
@@ -734,11 +776,20 @@ class ToastLane:
                         + self._deferred_overflow
                     note = "already queued"
                 elif len(self._deferred) >= self.max_deferred:
-                    self._deferred_overflow += 1
                     if len(self._deferred_overflow_keys) \
+                            < self._MAX_OVERFLOW_KEYS and \
+                            self._deferred_overflow \
                             < self._MAX_OVERFLOW_KEYS:
+                        self._deferred_overflow += 1
                         self._deferred_overflow_keys.add(
                             self._entry_key(entry))
+                    else:
+                        # Past the dedupe cap: saturate.
+                        # Counting again would let repeats
+                        # of one beyond-cap notice inflate
+                        # the summary without bound.
+                        self._deferred_overflow_saturated = \
+                            True
                     depth = len(self._deferred) \
                         + self._deferred_overflow
                     note = "queue full; coalesced into summary"
@@ -831,9 +882,13 @@ class ToastLane:
                             self._deferred_overflow
                         held_keys = \
                             self._deferred_overflow_keys
+                        held_saturated = \
+                            self._deferred_overflow_saturated
                         self._deferred = []
                         self._deferred_overflow = 0
                         self._deferred_overflow_keys = set()
+                        self._deferred_overflow_saturated = \
+                            False
                         self._persist_queue_locked()
                         if self.queue_path is not None \
                                 and self._queue_dirty \
@@ -856,6 +911,8 @@ class ToastLane:
                                 held_overflow
                             self._deferred_overflow_keys = \
                                 held_keys
+                            self._deferred_overflow_saturated \
+                                = held_saturated
                             dropped = False
                 except Exception as exc:  # noqa: BLE001
                     # Lock contention: queue stands held,
@@ -892,9 +949,12 @@ class ToastLane:
                     overflow = self._deferred_overflow
                     overflow_keys = \
                         self._deferred_overflow_keys
+                    overflow_saturated = \
+                        self._deferred_overflow_saturated
                     self._deferred = []
                     self._deferred_overflow = 0
                     self._deferred_overflow_keys = set()
+                    self._deferred_overflow_saturated = False
                     # Claim durably before attempting: a crash
                     # mid-flush must not re-show claimed toasts
                     # after restart (attempted once; inbox keeps
@@ -920,6 +980,8 @@ class ToastLane:
                         self._deferred_overflow = overflow
                         self._deferred_overflow_keys = \
                             overflow_keys
+                        self._deferred_overflow_saturated = \
+                            overflow_saturated
                         return [self._finish(ToastResult(
                             "deferred",
                             "held toasts could not be "
@@ -954,7 +1016,7 @@ class ToastLane:
             if not self._enabled():
                 self._requeue_claimed(
                     entries[index:], overflow,
-                    overflow_keys)
+                    overflow_keys, overflow_saturated)
                 results.append(self._finish(ToastResult(
                     "disabled",
                     "OS toast toggle off or unreadable; "
@@ -966,7 +1028,7 @@ class ToastLane:
             if reason is not None:
                 self._requeue_claimed(
                     entries[index:], overflow,
-                    overflow_keys)
+                    overflow_keys, overflow_saturated)
                 results.append(self._finish(ToastResult(
                     "deferred",
                     f"{reason}; remaining held toast(s) "
@@ -980,7 +1042,7 @@ class ToastLane:
                 # exactly once instead of surfacing.
                 self._requeue_claimed(
                     entries[index:], overflow,
-                    overflow_keys)
+                    overflow_keys, overflow_saturated)
                 results.append(result)
                 return results
             results.append(result)
@@ -990,8 +1052,9 @@ class ToastLane:
             # last entry must hold it too (prod12-a: it
             # surfaced behind the fresh pause).
             if not self._enabled():
-                self._requeue_claimed([], overflow,
-                                      overflow_keys)
+                self._requeue_claimed(
+                    [], overflow, overflow_keys,
+                    overflow_saturated)
                 results.append(self._finish(ToastResult(
                     "disabled",
                     "OS toast toggle off or unreadable; "
@@ -1001,8 +1064,9 @@ class ToastLane:
                 return results
             reason = self._hold_reason()
             if reason is not None:
-                self._requeue_claimed([], overflow,
-                                      overflow_keys)
+                self._requeue_claimed(
+                    [], overflow, overflow_keys,
+                    overflow_saturated)
                 results.append(self._finish(ToastResult(
                     "deferred",
                     f"{reason}; held-toast summary "
@@ -1010,16 +1074,21 @@ class ToastLane:
                 return results
             result = self._send_now(
                 "More JARVIS notices",
-                f"{overflow} more notice(s) were held while "
-                "paused/quiet; see the panel inbox")
+                (f"at least {overflow} more notice(s) "
+                 if overflow_saturated else
+                 f"{overflow} more notice(s) ")
+                + "were held while paused/quiet; "
+                "see the panel inbox")
             if result.status in ("disabled", "deferred"):
-                self._requeue_claimed([], overflow,
-                                      overflow_keys)
+                self._requeue_claimed(
+                    [], overflow, overflow_keys,
+                    overflow_saturated)
             results.append(result)
         return results
 
     def _requeue_claimed(self, remaining, overflow,
-                         overflow_keys=()) -> None:
+                         overflow_keys=(),
+                         overflow_saturated=False) -> None:
         """Put claimed-but-unattempted toasts back at the
         front of the held queue, merging whatever a peer
         queued during the flush, and persist. Overflow
@@ -1038,17 +1107,32 @@ class ToastLane:
             excess_entries = merged[self.max_deferred:]
             self._deferred = merged[:self.max_deferred]
             excess = 0
+            saturated = overflow_saturated or \
+                self._deferred_overflow_saturated
             for entry in excess_entries:
                 key = self._entry_key(entry)
                 if key in keys:
                     continue
-                excess += 1
                 if len(keys) < self._MAX_OVERFLOW_KEYS:
+                    excess += 1
                     keys.add(key)
+                else:
+                    saturated = True
             self._deferred_overflow += \
                 max(0, overflow - overlap) + excess
+            if self._deferred_overflow \
+                    > self._MAX_OVERFLOW_KEYS:
+                self._deferred_overflow = \
+                    self._MAX_OVERFLOW_KEYS
+                saturated = True
+            if len(keys) > self._MAX_OVERFLOW_KEYS:
+                keys = set(sorted(keys)
+                           [:self._MAX_OVERFLOW_KEYS])
+                saturated = True
             self._deferred_overflow_keys = \
                 keys if self._deferred_overflow else set()
+            self._deferred_overflow_saturated = \
+                saturated and bool(self._deferred_overflow)
         with self._lock:
             try:
                 with self._queue_lock():

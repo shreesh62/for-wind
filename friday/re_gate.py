@@ -112,6 +112,30 @@ def _hay_entry(string):
 # the real pattern inventory and bounded the same way.
 _COMPILED: dict = {}
 
+# Optional pacing hook, registered by friday.warmup: called
+# on a compile/gate-derivation cache miss so background
+# warmup can yield mid-shape while a foreground command
+# holds its lease (prod18-c: yields only between shapes
+# left single 1.8-2.5s compile shapes competing with the
+# first goal for the GIL, so a racing first goal was no
+# faster than cold). The hook decides whether to sleep;
+# foreground callers must never sleep in it.
+_compile_yield_hook = None
+
+
+def set_compile_yield_hook(hook) -> None:
+    global _compile_yield_hook
+    _compile_yield_hook = hook if callable(hook) else None
+
+
+def _yield_before_compile() -> None:
+    hook = _compile_yield_hook
+    if hook is not None:
+        try:
+            hook()
+        except Exception:  # noqa: BLE001 - pacing only
+            pass
+
 
 def _compiled(pattern, flags):
     # Hit path is the hot one (~160k calls per 64 safety-gate
@@ -126,6 +150,12 @@ def _compiled(pattern, flags):
     try:
         return _COMPILED[key]
     except KeyError:
+        _yield_before_compile()
+        # The foreground command may have compiled this
+        # pattern while warmup yielded; reuse it.
+        cached = _COMPILED.get(key)
+        if cached is not None:
+            return cached
         compiled = _re.compile(pattern, flags)
         if len(_COMPILED) >= _MAX_CACHE:
             _COMPILED.clear()
@@ -1159,6 +1189,9 @@ def _checker(pattern, flags):
     key = (pattern, flags)
     checker = _CACHE.get(key, False)
     if checker is False:
+        _yield_before_compile()
+        checker = _CACHE.get(key, False)
+    if checker is False:
         gate, icase, span = _derive(pattern, flags)
         if gate is None and span is None:
             checker = None
@@ -1280,6 +1313,8 @@ class GatedRe:
         return getattr(self._mod, name)
 
     def search(self, pattern, string, flags=0):
+        if _compile_yield_hook is not None:
+            _yield_before_compile()
         if len(string) > _LONG and type(string) is str \
                 and type(pattern) is str:
             checker = _checker(pattern, flags)
@@ -1311,6 +1346,8 @@ class GatedRe:
         return self._mod.search(pattern, string, flags)
 
     def match(self, pattern, string, flags=0):
+        if _compile_yield_hook is not None:
+            _yield_before_compile()
         # Gate check inlined (same verdict as _gate_open):
         # short text, the overwhelmingly common case, pays
         # one len() instead of a helper call.
@@ -1334,6 +1371,8 @@ class GatedRe:
         return self._mod.match(pattern, string, flags)
 
     def fullmatch(self, pattern, string, flags=0):
+        if _compile_yield_hook is not None:
+            _yield_before_compile()
         # Gate check inlined (same verdict as _gate_open):
         # short text, the overwhelmingly common case, pays
         # one len() instead of a helper call.

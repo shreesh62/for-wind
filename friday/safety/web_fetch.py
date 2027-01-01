@@ -306,7 +306,43 @@ _SENSITIVE_HEADER_TOKENS = frozenset({
     "asana", "monday", "clickup", "zoom", "teams",
     "webex", "dropbox", "box", "drive", "onedrive",
     "icloud", "samsung", "xiaomi", "huawei",
-    "lenovo", "dell", "hp", "intel", "amd"})
+    "lenovo", "dell", "hp", "intel", "amd",
+    # prod18-d identity/health/financial and next
+    # service-principal header names ride cross-origin
+    # exactly like the rings above; request/trace/
+    # version/platform/cache names stay.
+    "wages", "pension", "vat", "spouse", "guardian",
+    "sibling", "occupation", "employment",
+    "ethnicity", "race", "pronouns", "bmi", "glucose",
+    "vaccine", "hospital", "deductible", "mortgage",
+    "debt", "bankruptcy", "fico", "routing", "degree",
+    "gpa", "vin", "epf", "pran", "vpa", "cif",
+    "citizenship", "father", "mother", "children",
+    "partner", "pregnancy", "hiv", "dosage", "lease",
+    "allowance", "stipend", "tuition", "fees",
+    "balance", "savings", "investment", "dividend",
+    "payslip", "folio", "demat", "swift", "micr",
+    "gst", "tan", "cin", "esic", "nps", "ppf", "emi",
+    "ctc", "hra", "braintree", "adyen", "postmark",
+    "digitalocean", "splunk", "signal", "vault",
+    "consul", "kubernetes", "docker", "terraform",
+    "ansible", "jenkins", "circleci", "travis",
+    "vault", "keybase", "bitwarden", "lastpass",
+    "keepass", "dashlane", "authy", "duo", "yubikey",
+    "plaid", "coinbase", "binance", "kraken",
+    "metamask", "ledger", "trezor", "revolut",
+    "wise", "venmo", "cashapp", "zelle", "klarna",
+    "affirm", "afterpay", "checkout", "worldpay",
+    "authorize", "cybersource", "square", "toast",
+    "clover", "lightspeed", "shopify", "bigcommerce",
+    "squarespace", "wix", "wordpress", "webflow",
+    "framer", "figma", "canva", "miro", "airtable",
+    "monday", "clickup", "basecamp", "trello",
+    "todoist", "evernote", "dropbox", "box", "drive",
+    "onedrive", "icloud", "backblaze", "wasabi",
+    "linode", "vultr", "hetzner", "ovh", "alibaba",
+    "oracle", "ibm", "sap", "servicenow", "workday",
+    "netsuite", "dynamics", "peoplesoft", "successfactors"})
 
 # Sensitive tokens whose digits are part of the name
 # (spo2/form16/2fa): glued spellings (XSpo2, X-Form-16)
@@ -399,9 +435,36 @@ def _is_sensitive_header(name: str) -> bool:
                         "payment", "card", "bank",
                         "district", "street"):
                 return True
-    return bool(tokens & _SENSITIVE_HEADER_TOKENS) or any(
-        t.startswith(("cookie", "auth")) for t in tokens) or any(
-        marker in compact for marker in (
+    if tokens & _SENSITIVE_HEADER_TOKENS or any(
+            t.startswith(("cookie", "auth"))
+            for t in tokens):
+        return True
+    # Compact marker with a word boundary (prod18-d):
+    # a bare substring stripped X-Slackware,
+    # X-Discordant, X-Striper, X-Secretary and
+    # X-Tokenizer, whose marker is only the head of
+    # an ordinary word.  A marker occurrence counts
+    # when what follows it is the end, digits, or a
+    # restricted tail (id/key/token/secret/reset/
+    # number/name/code/value/...), or what precedes
+    # it (past the x- prefix) is itself a sensitive
+    # stem -- XPasswordReset/XSlackId/XUserPassword
+    # still strip, the ordinary-word heads stay.
+    _marker_tails = (
+        "id", "key", "token", "secret", "reset",
+        "number", "name", "code", "value", "hash",
+        "salt", "otp", "pin", "auth", "login",
+        "account", "user", "session", "cookie",
+        "password", "passwd", "credential", "data",
+        "info", "details", "record", "profile",
+        "status", "type", "method", "provider",
+        "issuer", "endpoint", "url", "uri", "dsn",
+        "handle", "address", "date", "group",
+        "limit", "question", "certificate",
+        "licence", "license", "card", "backup",
+        "recovery", "verification", "challenge",
+        "s", "es")
+    for marker in ((
             "apikey", "accesskey", "privatekey", "authtoken",
             "accesstoken", "sessionid", "csrftoken",
             "onetimecode", "onetimepassword",
@@ -484,8 +547,51 @@ def _is_sensitive_header(name: str) -> bool:
             "onedrive", "icloud", "samsung",
             "xiaomi", "huawei", "lenovo", "okta",
             "clerk", "linear", "asana", "monday",
-            "zoom", "webex", "teams")
-            + _DIGIT_SENSITIVE_TOKENS)
+            "zoom", "webex", "teams",
+            # prod18-d compact identity/service
+            # spellings (distinctive nouns only: short
+            # vat/bmi/gpa/vin/cif/gst/tan/cin/emi/ctc/
+            # hra stay token-judged, so taxonomy and
+            # kin stay).
+            "wages", "pension", "spouse", "guardian",
+            "sibling", "occupation", "employment",
+            "ethnicity", "pronouns", "glucose",
+            "vaccine", "hospital", "deductible",
+            "mortgage", "bankruptcy", "citizenship",
+            "children", "partner", "pregnancy",
+            "dosage", "allowance", "stipend",
+            "tuition", "balance", "savings",
+            "investment", "dividend", "payslip",
+            "braintree", "postmark", "digitalocean",
+            "splunk", "adyen", "bitwarden",
+            "lastpass", "keepass", "dashlane",
+            "yubikey", "plaid", "coinbase",
+            "binance", "kraken", "metamask",
+            "revolut", "venmo", "cashapp", "klarna",
+            "affirm", "afterpay", "worldpay",
+            "cybersource", "servicenow", "workday",
+            "netsuite", "backblaze", "hetzner")
+            + _DIGIT_SENSITIVE_TOKENS):
+        _at = compact.find(marker)
+        while _at >= 0:
+            _after = compact[_at + len(marker):]
+            _before = compact[:_at]
+            if _before.startswith("x"):
+                _before = _before[1:]
+            if not _after or _after[0].isdigit() \
+                    or _after.startswith(_marker_tails) \
+                    or _before in (
+                        "user", "client", "account",
+                        "customer", "login", "auth",
+                        "security", "access", "home",
+                        "work", "emergency", "payment",
+                        "card", "bank") \
+                    or _before in _SENSITIVE_HEADER_TOKENS \
+                    or _before.endswith(tuple(
+                        _SENSITIVE_HEADER_TOKENS)):
+                return True
+            _at = compact.find(marker, _at + 1)
+    return False
 
 
 class FetchError(RuntimeError):

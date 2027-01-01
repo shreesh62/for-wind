@@ -1068,6 +1068,43 @@ _COMMIT_PHRASES = (
     ("kyc", "complete"), ("webhook", "band"),
     ("delivery", "cancel"), ("seat", "cancel"),
     ("exam", "cancel"),
+    # lex19 (prod18-b): card reissue/replace, SIP
+    # amount/resume, transaction reject/dispute, policy
+    # port/switch, bank/identity verify, settle/waive,
+    # demat/wallet freeze, issue pin, server/instance/
+    # cluster/database, trusted-device/data-export,
+    # invite/ownership, tax-return/visa/PAN/vehicle/
+    # business and Indic account/loan/card/ticket close
+    # commits clicked without approval. Structural
+    # head+object shapes below bind intervening words;
+    # details/status/list neighbours stay.
+    ("reissue", "card"), ("replace", "card"),
+    ("resume", "sip"), ("reject", "transaction"),
+    ("dispute", "transaction"), ("port", "policy"),
+    ("switch", "policy"), ("verify", "bank"),
+    ("verify", "identity"), ("settle", "dues"),
+    ("settle", "bill"), ("waive", "fee"),
+    ("waive", "charges"), ("freeze", "demat"),
+    ("freeze", "wallet"), ("unfreeze", "card"),
+    ("unfreeze", "account"), ("pin", "issue"),
+    ("unpin", "issue"), ("stop", "server"),
+    ("stop", "instance"), ("scale", "server"),
+    ("resize", "server"), ("create", "database"),
+    ("create", "cluster"), ("drop", "database"),
+    ("add", "trusted"), ("trust", "device"),
+    ("export", "account", "data"),
+    ("download", "account", "data"),
+    ("invite", "member"), ("invite", "teammate"),
+    ("invite", "user"), ("accept", "ownership"),
+    ("accept", "transfer"), ("reject", "invite"),
+    ("reject", "application"), ("file", "return"),
+    ("file", "itr"), ("file", "tds"), ("file", "gst"),
+    ("schedule", "visa"), ("register", "vehicle"),
+    ("register", "business"),
+    ("khata", "band"), ("loan", "band"),
+    ("card", "band"), ("ticket", "radd"),
+    ("कर्ज", "बंद"), ("टिकट", "रद्द"),
+    ("खाते", "बंद"), ("खाता", "बंद"),
 )
 _SECRET_FIELD_TOKENS = frozenset({
     "password", "passwd", "otp", "pin", "cvv", "credential",
@@ -1291,6 +1328,9 @@ def classify_v13(action: PlannedAction, scope: Optional[Scope] = None,
                     # amount are the same label.
                     "lend", "borrow", "prepay", "redeem",
                     "encash", "rent", "insure", "advance",
+                    # prod18-b: Topup/Hire/Lease with an
+                    # amount are the same label.
+                    "topup", "hire", "lease",
                     "recharge", "subscribe", "renew") and \
                 any(t.isdigit() for t in _amt_tokens[1:]):
             return done(Decision.ASK, ReasonCode.DANGER_LABEL,
@@ -1374,7 +1414,54 @@ def classify_v13(action: PlannedAction, scope: Optional[Scope] = None,
                         "collaborator", "maintainer",
                         "follower", "passkey",
                         "authenticator", "fingerprint",
-                        "trusted", "guest", "recovery"})):
+                        "trusted", "guest", "recovery"})
+                # Lex19 heads with an intervening object
+                # word (prod18-b): "reissue debit card",
+                # "request new card", "increase SIP
+                # amount", "apply for PAN" clicked because
+                # only the contiguous phrase was known.
+                or (tokens[0].split("-")[0] in (
+                        "reissue", "replace", "request",
+                        "order")
+                    and "card" in token_set)
+                or (tokens[0].split("-")[0] in (
+                        "increase", "decrease", "resume",
+                        "pause")
+                    and "sip" in token_set)
+                or (tokens[0].split("-")[0] in (
+                        "reject", "dispute")
+                    and token_set & {
+                        "transaction", "charge", "invite",
+                        "application", "offer"})
+                or (tokens[0].split("-")[0] in (
+                        "freeze", "unfreeze")
+                    and token_set & {
+                        "account", "card", "wallet",
+                        "demat", "upi"})
+                or (tokens[0].split("-")[0] in (
+                        "stop", "scale", "resize",
+                        "restart", "terminate")
+                    and token_set & {
+                        "server", "instance", "cluster"})
+                or (tokens[0].split("-")[0] in (
+                        "create", "drop", "delete")
+                    and token_set & {
+                        "database", "cluster", "bucket"})
+                or (tokens[0].split("-")[0] == "invite"
+                    and token_set & {
+                        "member", "teammate", "user"})
+                or (tokens[0].split("-")[0] == "file"
+                    and token_set & {
+                        "return", "itr", "tds", "gst"})
+                or (tokens[0].split("-")[0] == "apply"
+                    and token_set & {"pan", "passport",
+                                     "visa"})
+                or (tokens[0].split("-")[0] == "register"
+                    and token_set & {"vehicle",
+                                     "business"})
+                or (tokens[0].split("-")[0] in (
+                        "port", "switch")
+                    and "policy" in token_set)):
             return done(Decision.ASK, ReasonCode.DANGER_LABEL,
                         "1", "commit head with named object")
         head = tokens[0] if tokens else ""

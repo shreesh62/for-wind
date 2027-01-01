@@ -574,7 +574,8 @@ def test_installer_renamed_magics_next(tmp_path):
     assert not bi._content_has_secret(clean)
 
 
-def test_which_reserved_canonicalisation_next():
+def test_which_reserved_canonicalisation_next(
+        tmp_path, monkeypatch):
     from friday.bounded_subprocess import (
         acceptable_which_hit, resolve_executable)
     for found, name in (
@@ -592,10 +593,24 @@ def test_which_reserved_canonicalisation_next():
         assert acceptable_which_hit(found, name) is None, \
             repr(found)
     assert resolve_executable("con .exe") is None
+    # Positive neighbours must be real files (run61):
+    # a C:\Tools spelling is existence-decidable on
+    # Windows, where the missing file refuses, and
+    # lexical-only on POSIX, so it cannot assert
+    # not-None on both hosts.
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    for name in ("my tool.cmd", "com10.exe"):
+        neighbour = tools / name
+        neighbour.write_text("x", encoding="utf-8")
+        neighbour.chmod(0o755)
+    monkeypatch.chdir(tmp_path)
     assert acceptable_which_hit(
-        "C:\\Tools\\my tool.cmd", "my tool") is not None
+        str(tools / "my tool.cmd"), "my tool") == str(
+            tools / "my tool.cmd")
     assert acceptable_which_hit(
-        "C:\\Tools\\com10.exe", "com10") is not None
+        str(tools / "com10.exe"), "com10") == str(
+            tools / "com10.exe")
 
 
 def test_which_nested_cwd_links_refused(

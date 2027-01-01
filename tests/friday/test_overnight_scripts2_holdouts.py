@@ -159,7 +159,8 @@ def test_probe_desktop_browser_refuses_non_chrome(monkeypatch):
         monkeypatch.setattr(sys, "argv", argv)
         assert probe.main() == 2, argv
     src = (SCRIPTS / "kernel_validation"
-           / "probe_desktop_browser_live.py").read_text()
+           / "probe_desktop_browser_live.py").read_text(
+        encoding="utf-8")
     assert "launch_app" not in src
     assert "force_dedicated" not in src
 

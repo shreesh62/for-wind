@@ -80,7 +80,7 @@ def _fds():
 
 def _rss_mb():
     try:
-        for line in open("/proc/self/status"):
+        for line in open("/proc/self/status", encoding="utf-8"):
             if line.startswith("VmRSS"):
                 return int(line.split()[1]) / 1024
     except OSError:

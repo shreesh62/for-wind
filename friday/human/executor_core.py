@@ -1127,6 +1127,10 @@ _UNEXPECTED_PHRASES = (
         # prod17-b: system-maintenance wall shape
         # typed behind.
         "system maintenance",
+        # prod18-b: server-upgrade wall shapes typed
+        # behind.
+        "upgrading our servers", "we're upgrading",
+        "we are upgrading our servers",
         "site is down", "temporarily unavailable",
         "payment failed", "transaction failed",
         "payment declined", "card declined",
@@ -1680,6 +1684,11 @@ def unexpected_screen(text, *, title="", goal="",
                     r"\bremove collaborator\b|"
                     r"\bbook appointment\b|"
                     r"\bdisable upi\b|"
+                    # prod18-b: subscription-cancel/
+                    # money-transfer prompts beside a
+                    # dismiss.
+                    r"\bcancel subscription\b|"
+                    r"\btransfer money\b|"
                     r"\badd money\b", hay)) \
                 and _re_core.search(
                     r"\b(?:dismiss|not now|no thanks)\b",
@@ -1798,9 +1807,26 @@ def unexpected_screen(text, *, title="", goal="",
             "sell my personal data",
             "कॉल इतिहास", "पार्श्वभूमी स्थान",
             "background location allow",
+            # prod18-b: contacts-access/data-for-ads/
+            # personalised-advertising and Devanagari
+            # microphone/camera/contacts consent walls
+            # typed behind.
+            "allow contacts access",
+            "access your contacts",
+            "share contacts",
+            "use your data for ads",
+            "use your data for advertising",
+            "personalised advertising",
+            "personalized advertising",
+            "मायक्रोफोन", "कॅमेरा वापरा",
+            "संपर्क शेअर",
             "cookies vaparto", "cookies vaprat")) \
             and any(w in hay for w in (
                 "accept", "reject", "decline", "allow",
+                # prod18-b: a Share/Cancel contacts
+                # consent wall carries no accept/allow
+                # control; Share is its consent verb.
+                "share",
                 "स्वीकारा", "नकारा")) \
             and not _step_answers_dialog(
                 "cookie_consent", _target) \

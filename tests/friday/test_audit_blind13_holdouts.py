@@ -256,8 +256,9 @@ _LEGIT_REMAINDER = {
     ('friday/brain/planner.py', 'Exception', True, True): 1,  # prod14-c warmup pacing note only
     ('friday/brain/providers.py', 'Exception', True, False): 2,  # suite48 whole-goal scan retired tail handler
     ('friday/brain/providers.py', 'TypeError', False, True): 1,
-    ('friday/brain/scheduler.py', 'Exception', True, False): 5,  # prod6 superseded lease release, logged
+    ('friday/brain/scheduler.py', 'Exception', True, False): 6,  # prod6 superseded lease release + prod18 discard-stash clear, logged
     ('friday/bounded_subprocess.py', 'subprocess.TimeoutExpired', False, True): 1,
+    ('friday/bounded_subprocess.py', 'OSError', False, True): 1,  # run61-a cwd identity os.stat fallback; unidentified -> content judgement, fail-closed
     ('friday/bridge.py', 'Exception', True, False): 15,
     ('friday/browser_unknown.py', 'Exception', True, False): 3,
     ('friday/capabilities/verification_wall.py', 'Exception', True, False): 1,
@@ -490,6 +491,8 @@ _LEGIT_REMAINDER = {
     ('friday/memory_import/store.py', 'Exception', True, False): 1,
     ('friday/profile/model.py', 'Exception', True, False): 1,
     ('friday/re_gate.py', 'Exception', True, False): 8,
+    ('friday/re_gate.py', 'Exception', True, True): 1,  # prod18-c compile-yield pacing hook only
+    ('friday/warmup.py', 'Exception', True, True): 1,  # prod18-c hook registration pacing only
     ('friday/repair/core.py', 'OSError', False, True): 4,
     ('friday/repair/core.py', 'ValueError', False, True): 1,
     ('friday/shell/validate.py', 'ValueError', False, True): 1,

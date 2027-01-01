@@ -1884,12 +1884,45 @@ class GoalExecutor:
                 return ("File creation failed: created "
                         f"{_got}, not the requested {_want} "
                         "(outcome unverified)")
+
+            def _prefer_caller_spelling(_path, _evidence):
+                # The evidence spelling is resolved/expanded
+                # (run61): on Windows the configured root may
+                # carry an 8.3/case/symlink spelling
+                # (RUNNER~1 under TEMP) that resolve() and
+                # home expansion rewrite, so created_files
+                # named a different string than the landing
+                # under the configured root even though the
+                # evidence file existed and reconstruction
+                # never ran. The size-verified reconstructed
+                # landing keeps the configured spelling; adopt
+                # it whenever it is provably the same file
+                # (or the evidence spelling names nothing).
+                # Otherwise one separator spelling via
+                # normpath (forward slashes become the host
+                # separator on Windows, untouched on POSIX
+                # where backslash is a filename character).
+                _recon = _reconstructed_landing(_evidence)
+                if _recon is not None and _recon != _path:
+                    if self._file_size(_path) < 0:
+                        return _recon
+                    try:
+                        if _os.path.samefile(_path, _recon):
+                            return _recon
+                    except OSError:
+                        if _os.path.normcase(
+                                _os.path.normpath(_path)) == \
+                                _os.path.normcase(
+                                    _os.path.normpath(_recon)):
+                            return _recon
+                if isinstance(_path, str) and _path and \
+                        self._file_size(_path) >= 0:
+                    return _os.path.normpath(_path)
+                return _path
+
+            _real_path = _prefer_caller_spelling(
+                _real_path, _raw)
             size = self._file_size(_real_path)
-            if size < 0:
-                _recon = _reconstructed_landing(_raw)
-                if _recon is not None:
-                    _real_path = _recon
-                    size = self._file_size(_real_path)
             if size < 0:
                 # Bounded read-back retry (suite11): a
                 # just-written file can be momentarily
@@ -1930,14 +1963,14 @@ class GoalExecutor:
                 # ./ segments, Windows case) are the
                 # same file, not a different landing.
                 _path2 = _evidence_real_path(_path2, _raw2)
-                if not isinstance(_path2, str) or \
-                        self._file_size(_path2) < 0:
-                    # Same lossy evidence spelling as the
-                    # first write (suite49): rebuild the
-                    # landing from the requested name.
-                    _recon2 = _reconstructed_landing(_raw2)
-                    if _recon2 is not None:
-                        _path2 = _recon2
+                if isinstance(_path2, str) and _path2:
+                    # Same caller-spelling preference as
+                    # the first write (run61), including
+                    # the lossy-evidence rebuild (suite49).
+                    _path2 = _prefer_caller_spelling(
+                        _path2, _raw2)
+                else:
+                    _path2 = _reconstructed_landing(_raw2)
 
                 def _same_landing(_a, _b):
                     if not isinstance(_a, str) \

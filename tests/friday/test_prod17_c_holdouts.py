@@ -170,7 +170,8 @@ def test_repair_exact_patch_replay(tmp_path):
     (pkg / "cart.py").write_text(
         "def total_with_tax(subtotal, tax_rate):\n"
         "    if tax_rate < 0:\n        tax_rate = 0\n"
-        "    return subtotal - subtotal * tax_rate\n")
+        "    return subtotal - subtotal * tax_rate\n",
+        encoding="utf-8")
     diff = (
         "--- a/pkg/cart.py\n+++ b/pkg/cart.py\n"
         "@@ -1,4 +1,4 @@\n"

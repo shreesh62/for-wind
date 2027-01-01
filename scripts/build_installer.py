@@ -711,6 +711,14 @@ _FORBIDDEN_SHIPPED_SUFFIXES = (
     ".hdf5", ".h5", ".mat", ".safetensors", ".gguf",
     ".onnx", ".pt", ".pth", ".ckpt", ".tflite",
     ".mlmodel", ".dill",
+    # prod18-d store/data/model families: credential
+    # config under a suffixed name (a.kubeconfig,
+    # a.npmrc), dBase tables, TensorRT/CoreML model
+    # packages are runtime state or unprovable
+    # payload exactly like the families above.
+    ".kubeconfig", ".dockercfg", ".netrc", ".npmrc",
+    ".pypirc", ".dbf", ".engine", ".mlpackage",
+    ".coreml",
 )
 _FORBIDDEN_SHIPPED_TOP_DIRS = {"memory", "kernel-memory",
                                "profiles", "daemon",
@@ -818,7 +826,22 @@ _FORBIDDEN_SHIPPED_TOP_DIRS = {"memory", "kernel-memory",
                                ".ethereum", ".solana",
                                ".metamask", ".snowflake",
                                ".dbt", ".airbyte",
-                               ".dagster", ".prefect"}
+                               ".dagster", ".prefect",
+                               # prod18-d credential/tool
+                               # state and build/cache
+                               # dirs ship their contents
+                               # whatever each file is
+                               # named, like .config above;
+                               # the undotted spellings
+                               # (node_modules/venv/logs)
+                               # are the same pollution.
+                               ".oci", ".openshift",
+                               ".composer", "node_modules",
+                               "venv", "__pycache__",
+                               "htmlcov", ".nyc_output",
+                               "coverage", "logs", "log",
+                               "tmp",
+                               "temp"}
 # Text payloads whose CONTENTS are secret-scanned (below).
 # Code payloads get only the bare high-confidence key-shape
 # scan: panel.html / pattern tables legitimately contain
@@ -1004,7 +1027,28 @@ def _forbidden_shipped(rel_parts) -> bool:
                 "nominee", "whatsapp", "telegram",
                 "instagram", "linkedin", "facebook",
                 "branch", "micr", "credit-limit",
-                "debit-card", "security-question") \
+                "debit-card", "security-question",
+                # prod18-d identity/health/financial
+                # stems state the person by stem
+                # exactly like salary/passport above.
+                "wages", "vat", "spouse", "guardian",
+                "sibling", "occupation", "disability",
+                "ethnicity", "bmi", "cholesterol",
+                "glucose", "vaccine", "hospital",
+                "premium", "mortgage", "debt",
+                "bankruptcy", "credit-score", "fico",
+                "payslip", "degree", "gpa", "latitude",
+                "longitude", "vin", "license-plate",
+                "epf", "pran", "vpa", "cif", "visa",
+                "citizenship", "father", "mother",
+                "children", "partner", "therapy",
+                "pregnancy", "hiv", "dosage", "lease",
+                "rent", "allowance", "stipend",
+                "scholarship", "tuition", "balance",
+                "savings", "investment", "dividend",
+                "bank-routing", "folio", "demat",
+                "swift", "gst", "tan", "cin", "esic",
+                "nps", "ppf", "emi", "ctc", "hra") \
                 and _suffix not in (
                     "py", "js", "ts", "html", "htm",
                     "c", "h", "cpp", "java", "rs", "go") \
@@ -1276,6 +1320,9 @@ _BINARY_SUFFIXES = (
     ".asf", ".wmv", ".wma", ".flv", ".mpg", ".mpeg",
     ".rm", ".ts", ".m2ts", ".vob", ".3gp", ".3g2",
     ".m4v", ".f4v",
+    # prod18-d: glTF binary scenes carry JSON/texture
+    # metadata exactly like mp4 boxes.
+    ".glb",
 )
 
 # Magic bytes a real payload of each binary family
@@ -1314,6 +1361,7 @@ _BINARY_MAGIC = {
     ".mid": (b"MThd",), ".midi": (b"MThd",),
     ".a": (b"!<arch>\n",), ".lib": (b"!<arch>\n",),
     ".wasm": (b"\x00asm",),
+    ".glb": (b"glTF",),
 }
 
 
@@ -1452,7 +1500,7 @@ _MEDIA_METADATA_SUFFIXES = (
     ".dds", ".ktx", ".aiff", ".au", ".amr", ".voc",
     ".asf", ".wmv", ".wma", ".flv", ".mpg", ".mpeg",
     ".rm", ".ts", ".m2ts", ".vob", ".3gp", ".3g2",
-    ".m4v", ".f4v")
+    ".m4v", ".f4v", ".glb")
 
 
 def _zlib_windows_has_secret(chunks, cap,
@@ -1591,6 +1639,246 @@ def _embedded_zlib_has_secret(raw: bytes) -> bool:
         if _zlib_windows_has_secret(
                 [view[at:]], 4_000_000, _wbits=31):
             return True
+    return False
+
+
+def _stream_windows_has_secret(decompressor, chunks,
+                               cap) -> bool:
+    """Prose scan of a bz2/xz stream in bounded
+    windows, like the zlib lane (prod18-d)."""
+    window = b""
+    total = 0
+    try:
+        for chunk in chunks:
+            if not chunk:
+                continue
+            piece = decompressor.decompress(
+                chunk, 262144 + 8192)
+            while piece:
+                total += len(piece)
+                if total > cap:
+                    return False
+                window += piece
+                if len(window) >= 262144 + 8192:
+                    if _prose_has_secret(window):
+                        return True
+                    window = window[262144:]
+                if getattr(decompressor, "needs_input",
+                           True):
+                    break
+                piece = decompressor.decompress(
+                    b"", 262144 + 8192)
+    except Exception:  # noqa: BLE001 - corrupt: prefix
+        return bool(window) and _prose_has_secret(window)
+    return bool(window) and _prose_has_secret(window)
+
+
+def _embedded_compressed_has_secret(raw: bytes) -> bool:
+    """Compressed metadata next formats (prod18-d).
+
+    A bz2/xz stream embedded in a media payload
+    shipped under the zlib/gzip lane, which cannot
+    read either; both have stdlib readers and magic
+    headers, so they are judged exactly like zlib.
+    A zstd/lz4 frame embedded in media has no
+    stdlib reader on the build Python and is
+    unprovable compressed metadata, failing closed
+    like the unscannable archive families.  Raw
+    deflate and brotli carry no magic to find
+    embedded; the woff2 lane below owns the one
+    container that names its brotli stream."""
+    if _embedded_zlib_has_secret(raw):
+        return True
+    if b"\x28\xb5\x2f\xfd" in raw or \
+            b"\x04\x22\x4d\x18" in raw:
+        return True  # zstd/lz4 frame: unprovable
+    attempts = 0
+    view = memoryview(raw)
+    pos = 0
+    while attempts < 2048:
+        at = raw.find(b"BZh", pos)
+        if at < 0 or at + 3 >= len(raw):
+            break
+        pos = at + 1
+        if raw[at + 3:at + 4] not in b"123456789":
+            continue
+        attempts += 1
+        import bz2
+        if _stream_windows_has_secret(
+                bz2.BZ2Decompressor(),
+                [view[at:]], 4_000_000):
+            return True
+    pos = 0
+    while attempts < 2048:
+        at = raw.find(b"\xfd7zXZ\x00", pos)
+        if at < 0:
+            break
+        pos = at + 1
+        attempts += 1
+        import lzma
+        if _stream_windows_has_secret(
+                lzma.LZMADecompressor(
+                    format=lzma.FORMAT_XZ),
+                [view[at:]], 4_000_000):
+            return True
+    return False
+
+
+def _woff2_has_secret(raw: bytes) -> bool:
+    """WOFF2 brotli font stream (prod18-d): the name
+    table rides brotli-compressed after the 48-byte
+    header, invisible to the printable-run scan.
+    Judged when a brotli reader is importable in
+    the build environment; without one the stream
+    is a residual, not a silent pass claimed here."""
+    if not raw.startswith(b"wOF2") or len(raw) <= 48:
+        return False
+    # A renamed magic with no WOFF2 header behind it
+    # (declared length is not the payload length) is
+    # judged by the media runs, not failed closed
+    # for a brotli stream it never claimed.
+    if int.from_bytes(raw[8:12], "big") != len(raw):
+        return False
+    try:
+        import brotli
+    except Exception:  # noqa: BLE001 - residual
+        return False
+    try:
+        # Bounded output: a font stream decompressing
+        # past the metadata cap is unprovable.
+        out = brotli.decompress(raw[48:])
+    except Exception:  # noqa: BLE001 - corrupt stream
+        return True
+    if len(out) > 16_000_000:
+        return True
+    return _prose_has_secret(out)
+
+
+def _pe_overlay_range(head: bytes, total: int):
+    """(start, cert_start, cert_end) overlay bounds
+    for a PE image, or None when it does not parse.
+
+    The overlay is every byte past the last section's
+    raw data (prod18-d): an appended secret or
+    compressed blob there shipped under the binary
+    exemption, which exists for the label data
+    inside sections.  The Authenticode certificate
+    table is the one legitimate overlay resident
+    and is excluded by its directory entry."""
+    try:
+        if len(head) < 0x40 or head[:2] != b"MZ":
+            return None
+        pe_at = int.from_bytes(head[0x3C:0x40],
+                               "little")
+        if pe_at <= 0 or pe_at + 24 > len(head) \
+                or head[pe_at:pe_at + 4] != b"PE\x00\x00":
+            return None
+        coff = pe_at + 4
+        sections = int.from_bytes(
+            head[coff + 2:coff + 4], "little")
+        opt_size = int.from_bytes(
+            head[coff + 16:coff + 18], "little")
+        opt = coff + 20
+        if sections > 96 or opt + opt_size > len(head):
+            return None
+        magic = int.from_bytes(head[opt:opt + 2],
+                               "little")
+        if magic == 0x20B:  # PE32+
+            dirs_at, num_dirs_at = opt + 112, opt + 108
+        elif magic == 0x10B:  # PE32
+            dirs_at, num_dirs_at = opt + 96, opt + 92
+        else:
+            return None
+        cert_start = cert_end = None
+        if opt_size >= (dirs_at - opt) + 8 * 5:
+            num_dirs = int.from_bytes(
+                head[num_dirs_at:num_dirs_at + 4],
+                "little")
+            if num_dirs > 4:
+                entry = dirs_at + 8 * 4
+                cert_start = int.from_bytes(
+                    head[entry:entry + 4], "little")
+                cert_size = int.from_bytes(
+                    head[entry + 4:entry + 8], "little")
+                if cert_start and cert_size:
+                    cert_end = cert_start + cert_size
+                else:
+                    cert_start = cert_end = None
+        table = opt + opt_size
+        end = table + 40 * sections
+        if end > len(head):
+            return None
+        overlay = end
+        for i in range(sections):
+            entry = table + 40 * i
+            raw_size = int.from_bytes(
+                head[entry + 16:entry + 20], "little")
+            raw_at = int.from_bytes(
+                head[entry + 20:entry + 24], "little")
+            if raw_size and raw_at:
+                overlay = max(overlay,
+                              raw_at + raw_size)
+        if overlay >= total:
+            return (total, cert_start, cert_end)
+        return (overlay, cert_start, cert_end)
+    except (ValueError, IndexError, OverflowError):
+        return None
+
+
+def _pe_overlay_bytes_has_secret(raw: bytes) -> bool:
+    bounds = _pe_overlay_range(raw[:1048576],
+                               len(raw))
+    if bounds is None:
+        return False
+    start, cert_start, cert_end = bounds
+    pieces = []
+    if cert_start is not None and \
+            start <= cert_start < len(raw):
+        pieces.append(raw[start:cert_start])
+        if cert_end and cert_end < len(raw):
+            pieces.append(raw[cert_end:])
+    else:
+        pieces.append(raw[start:])
+    return any(
+        piece and _media_metadata_has_secret(piece)
+        for piece in pieces)
+
+
+def _pe_overlay_file_has_secret(path) -> bool:
+    """Streamed PE overlay scan (prod18-d), bounded
+    memory however large the shipped binary."""
+    try:
+        size = path.stat().st_size
+        with path.open("rb") as fh:
+            head = fh.read(1048576)
+            bounds = _pe_overlay_range(head, size)
+            if bounds is None:
+                return False
+            start, cert_start, cert_end = bounds
+            regions = [(start, size)]
+            if cert_start is not None and \
+                    start <= cert_start < size:
+                regions = [(start, cert_start)]
+                if cert_end and cert_end < size:
+                    regions.append((cert_end, size))
+            for region_start, region_end in regions:
+                if region_end <= region_start:
+                    continue
+                fh.seek(region_start)
+                left = region_end - region_start
+                overlap = b""
+                while left > 0:
+                    chunk = fh.read(min(left, 1048576))
+                    if not chunk:
+                        break
+                    left -= len(chunk)
+                    window = overlap + chunk
+                    if _media_metadata_has_secret(
+                            window):
+                        return True
+                    overlap = window[-65536:]
+    except OSError:
+        return True
     return False
 
 
@@ -1913,7 +2201,9 @@ def _pdf_file_metadata_has_secret(fh) -> bool:
 def _media_metadata_has_secret(raw: bytes) -> bool:
     if _compressed_metadata_has_secret(raw):
         return True
-    if _embedded_zlib_has_secret(raw):
+    if _embedded_compressed_has_secret(raw):
+        return True
+    if _woff2_has_secret(raw):
         return True
     # Every window, not head+tail (prod14-d): metadata
     # in the middle of a large media payload shipped
@@ -2051,7 +2341,9 @@ def _renamed_magic_kind(head: bytes, suffix: str):
             # prod17-d media magic: PostScript/EPS is
             # judged by its metadata runs like PDF
             # above (the font spelling stays closed).
-            b"%!PS-Adobe")) \
+            b"%!PS-Adobe",
+            # prod18-d media magic: glTF binary.
+            b"glTF")) \
             or (len(head) > 12 and head[:4] == b"RIFF"
                 and head[8:12] in (b"WAVE", b"WEBP", b"AVI ",
                                    b"ACON")) \
@@ -2145,6 +2437,13 @@ def _entry_has_secret(name: str, raw: bytes,
             and any(_looks_textual(text)
                     for text in _decoded_texts(raw)):
         return _prose_has_secret(raw)
+    if suffix in (".exe", ".dll", ".pyd", ".node",
+                  ".com", ".scr", ".sys", ".ocx",
+                  ".cpl") and raw[:2] == b"MZ":
+        # PE overlay (prod18-d): appended bytes past
+        # the last section are not the label data
+        # the binary exemption exists for.
+        return _pe_overlay_bytes_has_secret(raw)
     if suffix in _MEDIA_METADATA_SUFFIXES:
         # Metadata scan needs no magic (prod13-d): an
         # .eot (no stable magic) or renamed media
@@ -2430,6 +2729,14 @@ def _content_has_secret(path: Path) -> bool:
                 # Oversized text-like payload is unprovable
                 # past the scan bound, like an oversized
                 # .txt (prod7-d).
+                if suffix in (".exe", ".dll",
+                              ".pyd", ".node",
+                              ".com", ".scr",
+                              ".sys", ".ocx",
+                              ".cpl") \
+                        and head[:2] == b"MZ":
+                    return _pe_overlay_file_has_secret(
+                        path)
                 return suffix not in _CODE_SUFFIXES \
                     and (suffix not in _BINARY_SUFFIXES
                          or not _binary_magic_ok(
@@ -2458,6 +2765,11 @@ def _content_has_secret(path: Path) -> bool:
             return _prose_has_secret(raw)
         if suffix in _MEDIA_METADATA_SUFFIXES:
             return _media_metadata_has_secret(raw)
+        if suffix in (".exe", ".dll", ".pyd",
+                      ".node", ".com", ".scr",
+                      ".sys", ".ocx", ".cpl") \
+                and raw[:2] == b"MZ":
+            return _pe_overlay_bytes_has_secret(raw)
         return False
     if _bare_key_in_bytes(path):
         return True

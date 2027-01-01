@@ -310,6 +310,9 @@ _PRONOUN_TARGETS = frozenset((
     "javalcha", "javalchi", "pichhla", "pichhli",
     "davya bajucha", "davya bajuchi",
     "ujvya bajucha", "ujvya bajuchi",
+    # prod18-b: Devanagari ही transliterates to the
+    # bare demonstrative target "hi".
+    "hi",
     "हा", "हे", "ती", "तो", "ते", "यह", "वह"))
 # Instruction words that must never be typed/searched as
 # content: a correction ("no wait"), a trailing "instead",
@@ -485,7 +488,20 @@ _POLLUTED_TEXT_RE = re.compile(
     r"one\s+moment|punha\s+suru\s+kara|"
     r"parat\s+suru\s+kara|"
     r"फिर\s+से\s+शुरू\s+करो|दोबारा\s+शुरू\s+करो|"
-    r"पुन्हा\s+सुरू\s+करा)\s+"
+    r"पुन्हा\s+सुरू\s+करा|"
+    # prod18-b: wait/give-me-a-moment, one-sec-please,
+    # pause/stop-a-second, scratch/forget-all-that,
+    # cancel/undo-everything and Devanagari hold-on
+    # forms typed the superseded reading beside the
+    # marker. Marker must precede a repeated
+    # imperative; trailing dictation stays.
+    r"wait\s+a\s+moment|give\s+me\s+a\s+moment|"
+    r"one\s+sec\s+please|pause\s+a\s+second|"
+    r"stop\s+a\s+second|scratch\s+all\s+that|"
+    r"forget\s+all\s+that|cancel\s+everything|"
+    r"undo\s+everything|wo\s+wala\s+nahi|"
+    r"he\s+wala\s+nako|"
+    r"एक\s+सेकंड\s+रुको|थोड़ी\s+देर\s+रुको)\s+"
     r"(?:type|open|click|search|write|kholo|ughad)\b|"
     # Alternative imperatives (prod9-b): "open chrome or
     # search cats" decomposed into both branches and acted
@@ -920,6 +936,15 @@ _IDENTITY_CONTENT_RE = re.compile(
     r"(?:passport|account|phone|mobile|"
     r"bank\s+account)\s+no|"
     r"फोन\s+नंबर|ईमेल\s+आयडी|"
+    # prod18-b: wifi password/pin/key, registration
+    # number/no, user/login id, login name, PAN/GST
+    # no. and Marathi PAN number/kramank referents
+    # typed literally; longer dictation carrying a
+    # value stays.
+    r"wifi\s+(?:password|pin|key)|"
+    r"registration\s+(?:number|no)|"
+    r"user\s+id|login\s+(?:id|name)|"
+    r"(?:pan|gst)\s+no|पॅन\s+(?:नंबर|क्रमांक)|"
     r"account(?:\s+number)?|details)$", re.IGNORECASE)
 # "write hello in notepad" / "notepad mein hello likho":
 # the locative names the surface. A plan that only types
@@ -1602,6 +1627,20 @@ def _polluted_step_reason(goal: str, steps,
                     r"davya\s+bajucha|davya\s+bajuchi|"
                     r"ujvya\s+bajucha|ujvya\s+bajuchi|"
                     r"next|previous|"
+                    # prod18-b: mage/pudhe/var/khali/
+                    # davikade/ujvikade/samor/bajula and
+                    # uss/is-taraf wala demonstratives,
+                    # plus indefinite koi-bhi/konachi-pan/
+                    # konachihi/kuthlihi and hi-generic
+                    # targets opened as apps; which
+                    # surface they point at is on screen.
+                    r"mage|pudhe|var|khali|davikade|"
+                    r"ujvikade|samor|bajula|"
+                    r"uss\s+taraf|is\s+taraf|"
+                    r"koi\s+bhi|koi\s+si|"
+                    r"konachi\s+pan|konachihi|"
+                    r"kunachihi|kuthlihi|"
+                    r"kuthli\s+pan|hi|"
                     r"khalche|varchya|khalchya)\s+"
                     # prod15-b: wala/wali before the generic
                     # noun ("saamne wali file") is the same
@@ -3477,7 +3516,12 @@ class GoalPlanner:
                 "तीन", "म्हणून", "नये", "लागू", "ब्रेव्ह",
                 "ब्राउज़र", "क्रोम", "फायरफॉक्स", "के", "का",
                 "की", "को", "से", "पर", "है", "हैं", "नहीं",
-                "लिए", "चाहिए", "तरीके", "उपाय"}
+                "लिए", "चाहिए", "तरीके", "उपाय",
+                # Purpose auxiliaries, Devanagari twins of
+                # yeu/lagu/naye above (prod18-c live: the
+                # replacement query ended "ताक आंबट होऊ"
+                # because होऊ was not grammar here).
+                "होऊ", "राहू", "येऊ", "होईल", "राहील"}
             # Devanagari block tokens: a letter class
             # splits combining marks off their base letter.
             _goal_dev_words = [
@@ -3520,7 +3564,11 @@ class GoalPlanner:
                 "teen", "three", "तीन", "तरीके", "उपाय"}
             _edge_tail = {
                 "naye", "नये", "नयेत", "म्हणून",
-                "mhanun"}
+                "mhanun",
+                # Purpose auxiliaries before the negation
+                # (prod18-c: "... होऊ नये" stripped नये and
+                # left the dangling होऊ as the query tail).
+                "होऊ", "राहू", "येऊ", "hou", "rahu", "yeu"}
             _summary_words = {"summary", "saraansh",
                               "सारांश"}
             _summary_purpose = bool(re.search(
@@ -3562,6 +3610,15 @@ class GoalPlanner:
                     _last = _tokens[-1].lower().strip(".,")
                     _prev = _tokens[-2].lower().strip(".,")
                     if _last in _method and _prev in _count:
+                        del _tokens[-2:]
+                    elif _last in _method \
+                            and _prev in _edge_tail:
+                        # Purpose filler before the method
+                        # word (prod18-c live Marathi-roman
+                        # query "chappal olsar naye upay"):
+                        # both are grammar, not topic. A
+                        # topic word before the method word
+                        # still keeps it (prod15 pin).
                         del _tokens[-2:]
                     elif any(
                             len(_last) >= 4 and (

@@ -153,6 +153,11 @@ _ACTION_VERBS: Set[str] = {
     # classified JARVIS while "stop the video" was FRIDAY;
     # dakhav is the bare stem of dakhva above).
     "thambav", "thambva", "thamb", "roko", "rok", "dakhav",
+    # Bare-stem imperatives (prod18-c probe: "video band
+    # kar" / "folder banav" classified JARVIS while the
+    # polite twins "band karo" / "banva" were FRIDAY; the
+    # bare stem is the same command in both scripts).
+    "band", "kar", "banav",
     # Devanagari imperatives (Hindi + Marathi)
     "खोलो", "खोलें", "उघडा", "उघड", "खोजो", "शोधा", "सहेजो",
     "जतन", "भेजो", "पाठवा", "लिहा", "लिखो", "बनाओ", "बनवा",
@@ -161,6 +166,11 @@ _ACTION_VERBS: Set[str] = {
     "बढ़ाओ", "वाढवा", "बजा", "बजाओ", "वाजव", "वाजवा",
     "लाव", "लावा", "हटव", "हटवा", "काढा",
     "थांबव", "थांबवा", "रोको", "दाखव",
+    # Bare Devanagari stems, same class as above
+    # (prod18-c: "आवाज वाढव" / "क्रोम बंद कर" / "फोल्डर बनव"
+    # / "ईमेल पाठव" / "गुगलवर शोध" were JARVIS while
+    # वाढवा/बनवा/पाठवा/शोधा were FRIDAY).
+    "वाढव", "बंद", "कर", "बनव", "पाठव", "शोध", "डिलीट",
 }
 
 # Indic conjunctions/sequencers: multi-step only beside an
@@ -287,11 +297,36 @@ class RequestClassifier:
         # still routes FRIDAY via the action tail.
         _ordered = re.findall(
             r"[a-z0-9]+|[\u0900-\u097f]+", text_lower)
-        _how_to = bool(words & _INDIC_QUESTION_WORDS) and not (
-            (words & _ACTION_VERBS) - {
-                "kami", "kara", "karo", "ghatao", "badhao",
-                "vadha", "vadhav", "कमी", "करा", "करो",
-                "घटाओ", "बढ़ाओ", "वाढवा", "वाढव"}) and (
+        # An action verb inside the how-to clause itself is
+        # part of the question (prod18-c: "file delete
+        # kashi karaychi" routed FRIDAY on delete while the
+        # "?" twin was JARVIS); only an imperative in a
+        # separate clause beside it ("gana lava, awaz kami
+        # kasa karaycha") is a live command.
+        _qpos = next(
+            (i for i, w in enumerate(_ordered)
+             if w in _INDIC_QUESTION_WORDS), None)
+        _beside = False
+        if _qpos:
+            _prefix = _ordered[:_qpos]
+            _seps = [i for i, w in enumerate(_prefix)
+                     if w in ("ani", "aur", "and",
+                              "आणि", "और")]
+            if _seps and any(
+                    w in _ACTION_VERBS
+                    for w in _prefix[:_seps[0]]):
+                _beside = True
+            _head = re.split(r"[,;]", text_lower, maxsplit=1)
+            if len(_head) > 1 and not (
+                    set(re.findall(
+                        r"[a-z0-9]+|[\u0900-\u097f]+",
+                        _head[0])) & _INDIC_QUESTION_WORDS) \
+                    and set(re.findall(
+                        r"[a-z0-9]+|[\u0900-\u097f]+",
+                        _head[0])) & _ACTION_VERBS:
+                _beside = True
+        _how_to = bool(words & _INDIC_QUESTION_WORDS) \
+            and not _beside and (
             (_ordered and _ordered[-1] in (
                 "karaycha", "karayche", "karaychi",
                 "करायचा", "करायचे", "करायची"))

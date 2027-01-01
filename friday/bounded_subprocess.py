@@ -279,6 +279,15 @@ _CODE_LOADING_VARS = frozenset({
     # lanes name them deliberately (GUI_ENV_KEEP).
     "PHP_INI_SCAN_DIR", "PHP_INI_PATH", "PHPRC",
     "PASSWORD_STORE_DIR", "VAGRANT_HOME",
+    # prod18-d locators: a Kerberos keytab path hands
+    # over the key store, SSH_TTY names the session
+    # terminal, and OTEL exporter headers carry the
+    # bearer credential in header form.
+    "KRB5_KTNAME", "SSH_TTY",
+    "OTEL_EXPORTER_OTLP_HEADERS",
+    "OTEL_EXPORTER_OTLP_TRACES_HEADERS",
+    "OTEL_EXPORTER_OTLP_METRICS_HEADERS",
+    "OTEL_EXPORTER_OTLP_LOGS_HEADERS",
 })
 
 
@@ -381,7 +390,10 @@ def _code_loading_var(upper: str) -> bool:
                      "MEDICATION", "BENEFICIARY",
                      "MAIDEN", "PET", "EMPLOYER",
                      "SUPPLIER", "BIC", "TIN", "EIN",
-                     "NOMINEE"):
+                     "NOMINEE",
+                     # prod18-d bare identity/health/
+                     # financial names.
+                     "WAGES", "PENSION", "VAT", "SPOUSE", "GUARDIAN", "SIBLING", "OCCUPATION", "EMPLOYMENT", "DISABILITY", "ETHNICITY", "RACE", "PRONOUNS", "BMI", "CHOLESTEROL", "GLUCOSE", "VACCINE", "HOSPITAL", "PREMIUM", "DEDUCTIBLE", "MORTGAGE", "DEBT", "BANKRUPTCY", "FICO", "DEGREE", "GPA", "VIN", "EPF", "PRAN", "VPA", "CIF", "VISA", "CITIZENSHIP", "FATHER", "MOTHER", "CHILDREN", "PARTNER", "THERAPY", "PREGNANCY", "HIV", "DOSAGE", "LEASE", "RENT", "ALLOWANCE", "STIPEND", "SCHOLARSHIP", "TUITION", "FEES", "BALANCE", "SAVINGS", "INVESTMENT", "DIVIDEND", "PAYSLIP", "FOLIO", "DEMAT", "SWIFT", "MICR", "GST", "TAN", "CIN", "ESIC", "NPS", "PPF", "EMI", "CTC", "HRA", "LATITUDE", "LONGITUDE"):
             return True
     if upper == "VIRTUAL_ENV":
         return False
@@ -514,7 +526,11 @@ def _code_loading_var(upper: str) -> bool:
          # registry/config/script-shell wholesale, and a
          # TF_VAR_* value is a stated variable that is
          # routinely the credential itself.
-         "NPM_CONFIG_", "PIP_", "TF_VAR_")) or upper.endswith(
+         "NPM_CONFIG_", "PIP_", "TF_VAR_",
+         # prod18-d: GSSAPI mechanism/config locators
+         # name code and credential state a child
+         # loads exactly like KRB5_CONFIG above.
+         "GSSAPI_")) or upper.endswith(
         # Proxy family and secret-named variables
         # (prod7-d): extra_keep naming one must not hand a
         # helper the daemon's credentials or network path;
@@ -744,7 +760,16 @@ def _code_loading_var(upper: str) -> bool:
          "_SERVERS",
          "_BROKERS", "_SEEDS", "_NODES", "_PEERS",
          "_HOSTS", "_URIS", "_URLS", "_ENDPOINTS",
-         "_CONN", "_JDBC", "_ODBC"))
+         "_CONN", "_JDBC", "_ODBC",
+         # prod18-d identity/health/financial suffix
+         # families, header-carried credentials, and
+         # config/home-dir/ktname locators exactly
+         # like the families above; toolchain homes
+         # (CARGO_HOME/JAVA_HOME/NUGET_PACKAGES) and
+         # request/trace ids stay keepable.
+         "_WAGES", "_PENSION", "_VAT", "_SPOUSE", "_GUARDIAN", "_SIBLING", "_OCCUPATION", "_EMPLOYMENT", "_DISABILITY", "_ETHNICITY", "_RACE", "_PRONOUNS", "_BMI", "_CHOLESTEROL", "_GLUCOSE", "_VACCINE", "_HOSPITAL", "_PREMIUM", "_DEDUCTIBLE", "_MORTGAGE", "_DEBT", "_BANKRUPTCY", "_FICO", "_DEGREE", "_GPA", "_VIN", "_EPF", "_PRAN", "_VPA", "_CIF", "_VISA", "_CITIZENSHIP", "_FATHER", "_MOTHER", "_CHILDREN", "_PARTNER", "_THERAPY", "_PREGNANCY", "_HIV", "_DOSAGE", "_LEASE", "_RENT", "_ALLOWANCE", "_STIPEND", "_SCHOLARSHIP", "_TUITION", "_FEES", "_BALANCE", "_SAVINGS", "_INVESTMENT", "_DIVIDEND", "_PAYSLIP", "_FOLIO", "_DEMAT", "_SWIFT", "_MICR", "_GST", "_TAN", "_CIN", "_ESIC", "_NPS", "_PPF", "_EMI", "_CTC", "_HRA", "_LATITUDE", "_LONGITUDE",
+         "_HEADERS", "_CONF", "_HOME_DIR",
+         "_KTNAME", "_SCORE", "_SLIP"))
 
 
 # Only real executable extensions may ride PATHEXT into a
@@ -1511,17 +1536,34 @@ def _file_realpath_in_cwd(candidate, cwd_key) -> bool:
         stat = os.stat(candidate)
     except OSError:
         return False
-    # No st_nlink gate (run59): Windows stat does not
-    # reliably report the hardlink count, so a trusted
-    # name hardlinked to the planted cwd file read as
-    # singly-linked and walked past.  Inode identity
+    # No st_nlink gate (run59): a host that does not
+    # report the hardlink count reads a trusted name
+    # hardlinked to the planted cwd file as
+    # singly-linked, and it walked past.  Inode identity
     # against the bounded, cached cwd set decides on
-    # every host; a zero inode (a host that cannot
-    # report one) falls back to samefile against the
-    # same bounded cwd file set, never to trust.
-    inodes, paths = _cwd_files(cwd_key)
+    # every host; where identity is unreportable on
+    # either side, bounded content identity against the
+    # same cwd file set decides, never trust.
+    inodes, paths, truncated, unidentified = \
+        _cwd_files(cwd_key)
     if stat.st_ino:
-        return (stat.st_dev, stat.st_ino) in inodes
+        if (stat.st_dev, stat.st_ino) in inodes:
+            return True
+        # Truncated scan (prod18-d): the planted file
+        # may sit past the entry bound, so a
+        # multiply-linked candidate the partial set
+        # cannot clear is the shadow until proven
+        # otherwise; a singly-linked candidate has
+        # no second name in cwd on a host that
+        # reports link counts, and clean tools in a
+        # huge cwd still resolve.
+        if truncated and getattr(
+                stat, "st_nlink", 1) > 1:
+            return True
+        # Identified cwd files are proven distinct by
+        # inode; only files whose identity no stat could
+        # report still need the content judgement below.
+        paths = unidentified
     # No inode to compare (and samefile compares
     # inodes, so it cannot help): a cwd file with the
     # candidate's exact size, mtime and bounded
@@ -1586,13 +1628,23 @@ def _cwd_files(cwd_key: str):
             return cached[1]
     inodes = set()
     paths = []
+    unidentified = []
     dir_mtimes = []
+    truncated = False
     # Recursive, bounded (prod16-d, depth prod17-d): a
     # trusted name hardlinked to a planted file in a
     # cwd subdirectory is the same shadow as the
     # top-level spelling, eight levels down exactly
     # like one.  Depth/entry bounds keep a huge cwd
     # from turning resolution into a tree walk.
+    # Depth 64 (prod18-d): a single chain thirteen
+    # levels down cost thirteen directory stats and
+    # resolved trusted under the old depth-12 bound;
+    # the entry bound, not depth, is the work bound.
+    # A scan the entry/depth bound truncates is
+    # reported as such, so a multiply-linked
+    # candidate the scan could not clear refuses
+    # instead of trusting the partial inode set.
     seen_entries = 0
     stack = [(cwd_key, 0)]
     while stack and seen_entries < 20000:
@@ -1608,28 +1660,52 @@ def _cwd_files(cwd_key: str):
                 for entry in entries:
                     seen_entries += 1
                     if seen_entries >= 20000:
+                        truncated = True
                         break
                     try:
                         if entry.is_dir(
                                 follow_symlinks=False):
-                            if depth < 12:
+                            if depth < 64:
                                 stack.append(
                                     (entry.path,
                                      depth + 1))
+                            else:
+                                truncated = True
                         elif entry.is_file(
                                 follow_symlinks=False):
                             stat = entry.stat(
                                 follow_symlinks=False)
+                            if not stat.st_ino:
+                                # Windows scandir entries
+                                # always report st_ino/
+                                # st_dev/st_nlink as zero
+                                # (documented DirEntry
+                                # semantics, run61: the
+                                # cwd inode set was empty
+                                # there and every trusted
+                                # hardlink to the plant
+                                # resolved); only os.stat
+                                # reports identity there.
+                                try:
+                                    stat = os.stat(
+                                        entry.path,
+                                        follow_symlinks=False)
+                                except OSError:
+                                    pass
                             paths.append(entry.path)
                             if stat.st_ino:
                                 inodes.add(
                                     (stat.st_dev,
                                      stat.st_ino))
+                            else:
+                                unidentified.append(
+                                    entry.path)
                     except OSError:
                         continue
         except OSError:
             continue
-    result = (frozenset(inodes), tuple(paths))
+    result = (frozenset(inodes), tuple(paths),
+              truncated, tuple(unidentified))
     if len(_CWD_INODE_CACHE) > 64:
         _CWD_INODE_CACHE.clear()
     _CWD_INODE_CACHE[cwd_key] = (

@@ -87,7 +87,16 @@ def _key_memo(kind: str, key, compute):
     result = compute(key)
     with _KEY_MEMO_LOCK:
         if len(_KEY_MEMO) >= 4096:
-            _KEY_MEMO.clear()
+            # Evict the oldest quarter, not all
+            # (prod18-d): secret/compound/identity
+            # judgements share this dict, so a paste
+            # of distinct keys cleared it repeatedly
+            # and recomputed every judgement after
+            # each clear -- dedupe that defeats
+            # itself on exactly the dense paste it
+            # exists for.
+            for _old in list(_KEY_MEMO)[:1024]:
+                del _KEY_MEMO[_old]
         _KEY_MEMO[cache_key] = result
     return result
 
@@ -112,7 +121,8 @@ def _token_memo(kind: str, token, compute):
     result = compute(token)
     with _KEY_MEMO_LOCK:
         if len(_TOKEN_MEMO) >= 4096:
-            _TOKEN_MEMO.clear()
+            for _old in list(_TOKEN_MEMO)[:1024]:
+                del _TOKEN_MEMO[_old]
         _TOKEN_MEMO[cache_key] = result
     return result
 
@@ -2429,6 +2439,27 @@ _CLI_GATE = ("mysql", "mariadb", "htpasswd", "useradd",
              "-account", "-card", "-record", "-group",
              "-status", "-question", "-limit",
              "-certificate", "-licence", "-license",
+             # prod18-d flag stems / CLI frames / stdin
+             # consumers below.
+             "-wages", "-pension", "-tax", "-vat", "-spouse", "-guardian", "-sibling", "-occupation", "-employment", "-disability", "-ethnicity", "-race", "-pronouns", "-bmi", "-cholesterol", "-glucose", "-vaccine", "-hospital", "-insurance", "-premium", "-deductible", "-mortgage", "-debt", "-bankruptcy", "-fico", "-routing", "-degree", "-gpa", "-vin", "-uan", "-epf", "-pran", "-vpa", "-cif", "-visa", "-citizenship", "-father", "-mother", "-children", "-partner", "-therapy", "-pregnancy", "-hiv", "-dosage", "-claim", "-lease", "-rent", "-bonus", "-allowance", "-stipend", "-scholarship", "-tuition", "-fees", "-balance", "-savings", "-investment", "-dividend", "-payslip", "-latitude", "-longitude", "-plate", "-pan", "-folio", "-demat", "-swift", "-micr", "-gst", "-tan", "-cin", "-esic", "-nps", "-ppf", "-emi", "-ctc", "-hra",
+             "-score", "-slip", "-policy", "-contact",
+             "-plate", "vault write", "twine",
+             "defaults write", "systemd-run",
+             "kubectl run", "sudo ", "ssh ",
+             "yarn config", "pnpm config",
+             "pip config", "poetry config",
+             "conda config", "git credential",
+             "bitbucket", "circleci", "travis",
+             "appveyor", "buildkite", "drone",
+             "argocd", "sops set", "strings",
+             "perl", "python", "node", "ruby",
+             "php", "| dd", "xargs", "tee",
+             "cat >", "curl -t", "upload-file",
+             "aws s3", "gsutil", "rcat",
+             "scp", "secret-tool", "mysql",
+             "psql", "ldapmodify", "smbclient",
+             "grpcurl", "split", "csplit",
+             "sponge", "/dev/stdin", "http ",
              "gh variable", "chamber write",
              "kubectl set env", "oc set env",
              "set-env", "config:set", "appsettings",
@@ -3407,7 +3438,11 @@ _CLI_TEXT_PATTERNS = (
       "-handle", "-url", "-profile", "-account",
       "-card", "-record", "-group", "-status",
       "-question", "-limit", "-certificate",
-      "-licence", "-license"),
+      "-licence", "-license",
+      # prod18-d flag stems (see _CLI_GATE).
+      "-wages", "-pension", "-tax", "-vat", "-spouse", "-guardian", "-sibling", "-occupation", "-employment", "-disability", "-ethnicity", "-race", "-pronouns", "-bmi", "-cholesterol", "-glucose", "-vaccine", "-hospital", "-insurance", "-premium", "-deductible", "-mortgage", "-debt", "-bankruptcy", "-fico", "-routing", "-degree", "-gpa", "-vin", "-uan", "-epf", "-pran", "-vpa", "-cif", "-visa", "-citizenship", "-father", "-mother", "-children", "-partner", "-therapy", "-pregnancy", "-hiv", "-dosage", "-claim", "-lease", "-rent", "-bonus", "-allowance", "-stipend", "-scholarship", "-tuition", "-fees", "-balance", "-savings", "-investment", "-dividend", "-payslip", "-latitude", "-longitude", "-plate", "-pan", "-folio", "-demat", "-swift", "-micr", "-gst", "-tan", "-cin", "-esic", "-nps", "-ppf", "-emi", "-ctc", "-hra",
+      "-score", "-slip", "-policy", "-contact",
+      "-plate"),
      # Single-dash long flags (-pass/-password/-token,
      # the Java/Windows spelling) and the access-key /
      # secret-key / private-token / subscription-key
@@ -3508,6 +3543,13 @@ _CLI_TEXT_PATTERNS = (
      r"medication|beneficiary|maiden|pet|employer|"
      r"supplier|bic|tin|ein|gstin|diagnosis|"
      r"prescription|nominee|"
+     # prod18-d flag families / compound tails.
+     r"wages|pension|tax|vat|spouse|guardian|sibling|occupation|employment|disability|ethnicity|race|pronouns|bmi|cholesterol|glucose|vaccine|hospital|insurance|premium|deductible|mortgage|debt|bankruptcy|fico|routing|degree|gpa|vin|uan|epf|pran|vpa|cif|visa|citizenship|father|mother|children|partner|therapy|pregnancy|hiv|dosage|claim|lease|rent|bonus|allowance|stipend|scholarship|tuition|fees|balance|savings|investment|dividend|payslip|latitude|longitude|plate|pan|folio|demat|swift|micr|gst|tan|cin|esic|nps|ppf|emi|ctc|hra|"
+     r"(?:[a-z][a-z0-9]*[-_])*(?:credit|fico|cibil)[-_]score(?:[-_](?:value|number|id))?|"
+     r"(?:[a-z][a-z0-9]*[-_])*(?:salary|pay|pension|wage|wages)[-_]slip|"
+     r"(?:[a-z][a-z0-9]*[-_])*(?:insurance|health|life|auto|motor|travel|home|medical)[-_]policy|"
+     r"(?:[a-z][a-z0-9]*[-_])*(?:emergency|next|family)[-_]contact|"
+     r"(?:[a-z][a-z0-9]*[-_])*(?:license|licence|vehicle)[-_]plate|"
      r"(?:[a-z][a-z0-9]*[-_])*(?:driving|driver)[-_]licen[cs]e|"
      r"(?:[a-z][a-z0-9]*[-_])*(?:ration|debit|credit|bank|gift)[-_]card|"
      r"(?:[a-z][a-z0-9]*[-_])*(?:marriage|birth|death|medical|caste|income|domicile)[-_]certificate|"
@@ -3562,7 +3604,8 @@ _CLI_TEXT_PATTERNS = (
      r"beneficiary|maiden|employer|supplier|"
      r"bic|tin|ein|gstin|diagnosis|prescription|"
      r"pet|nominee|city|state|country|pincode|age|"
-     r"gender|nationality|attendance|rating)|"
+     r"gender|nationality|attendance|rating|"
+     r"wages|pension|tax|vat|spouse|guardian|sibling|occupation|employment|disability|ethnicity|race|pronouns|bmi|cholesterol|glucose|vaccine|hospital|insurance|premium|deductible|mortgage|debt|bankruptcy|fico|routing|degree|gpa|vin|uan|epf|pran|vpa|cif|visa|citizenship|father|mother|children|partner|therapy|pregnancy|hiv|dosage|claim|lease|rent|bonus|allowance|stipend|scholarship|tuition|fees|balance|savings|investment|dividend|payslip|latitude|longitude|plate|pan)|"
      # Digit-suffixed flag spellings (prod16-d):
      # --token2/--oauth2/--client-id2 are the same flag
      # however numbered; a metadata tail after the
@@ -3778,7 +3821,84 @@ _CLI_TEXT_PATTERNS = (
      r"(?i)\becho\s++(?:-[a-z]+\s++)?"
      r"(?P<val>'[^'\n]{3,}'|\"[^\"\n]{3,}\"|[^\s|]{3,})"
      r"\s*+\|[^\n]*?\baz\s++devops\s++login\b"),
+    # Prod18-d CLI/env frames and stdin consumers:
+    # vault write / CI secret-set positionals state
+    # the value whatever innocuous key names it;
+    # systemd-run/kubectl-run/sudo/ssh env-prefix,
+    # defaults/reg/yarn/pnpm/pip/poetry/conda config
+    # and twine -p state a credential-shaped value
+    # under an innocuous key (plain values stay);
+    # secret-tool/mysql/psql/ldap/smbclient/grpcurl/
+    # aws-s3/gsutil/rclone/ssh/scp/curl-upload/httpie
+    # stdin consumers read the piped value whole, and
+    # strings/dd/xargs/tee/cat/split/sponge/
+    # interpreter transform pipes print or file it
+    # transformed (credential-shaped only, so an
+    # echoed hello to tee/cat stays usable), in
+    # pipe, here-string and heredoc forms.
+    (("vault write", "vault kv", "bitbucket", "circleci",
+      "travis", "appveyor", "buildkite", "drone",
+      "sops set"),
+     r"(?i)(?:\bvault\s++(?:write|kv\s++patch)\s++[^\s]{1,128}\s++[^\s=]{1,64}=|\bbitbucket\s++pipelines\s++variable\s++set\s++[^\s]+\s++|\bcircleci\s++context\s++store-secret\b[^;\n]{0,80}?\s[^\s]+\s++|\btravis\s++env\s++set\s++[^\s]+\s++|\bappveyor\s++environment\s++set\s++[^\s]+\s++|\bbuildkite-agent\s++secret\s++set\s++[^\s]+\s++|\bdrone\s++secret\s++add\b[^;\n]{0,80}?(?:--data(?:=|\s++)|\s[^\s]+\s++))(?P<val>'[^'\n]{3,}'|\"[^\"\n]{3,}\"|(?![-])[^\s;|&]{3,})"),
+    (("sops set",),
+     r"(?i)\bsops\s++set\s++[^\s]+\s++"
+     r"(?:'[^'\n]*'|\"[^\"]*\")\s++"
+     r"'\"(?P<val>[^\"\n]{3,})\"'"),
+    (("sops set",),
+     r"(?i)\bsops\s++set\s++[^\s]+\s++"
+     r"(?:'[^'\n]*'|\"[^\"]*\")\s++"
+     r"(?P<val>(?!'\")(?:'[^'\n]{3,}'|\"[^\"]{3,}\"|"
+     r"(?![-])[^\s;|&]{3,}))"),
+    (("systemd-run", "kubectl run", "sudo ", "ssh ",
+      "defaults write", "reg add", "yarn config",
+      "pnpm config", "pip config", "poetry config",
+      "conda config", "argocd", "twine"),
+     r"(?i)(?:\bsystemd-run\b[^;\n]{0,120}?--setenv(?:=|\s++)|\b(?:kubectl|oc)\s++(?:run|create|exec)\b[^;\n]{0,160}?\s--env(?:=|\s++)|\b(?:sudo|doas|ssh)\b[^;\n]{0,80}?\s|\bargocd\s++app\s++set\b[^;\n]{0,120}?\s-p\s++)['\"]?[A-Za-z_][\w.-]{0,63}=['\"]?(?P<val>'(?=[^'\n]*[A-Za-z])(?=[^'\n]*\d)(?=[^'\n]*[!@#$%^&*])[^'\n]{6,}'|\"(?=[^\"\n]*[A-Za-z])(?=[^\"\n]*\d)(?=[^\"\n]*[!@#$%^&*])[^\"\n]{6,}\"|(?=[^\s;|&'\"]*[A-Za-z])(?=[^\s;|&'\"]*\d)(?=[^\s;|&'\"]*[!@#$%^&*])[^\s;|&'\"]{6,})"),
+    (("defaults write", "reg add", "yarn config",
+      "pnpm config", "pip config", "poetry config",
+      "conda config", "twine"),
+     r"(?i)(?:\bdefaults\s++write\s++[^\s]+\s++[^\s]+\s++|\breg\s++add\b[^;\n]{0,160}?/d\s++|\b(?:yarn|pnpm|pip)\s++config\s++set\s++[^\s]+\s++|\bpoetry\s++config\s++[^\s]+\s++|\bconda\s++config\s++--(?:set|add)\s++[^\s]+\s++|\btwine\s++upload\b[^;\n]{0,80}?\s(?:-p|--password)(?:=|\s++))(?P<val>'(?=[^'\n]*[A-Za-z])(?=[^'\n]*\d)(?=[^'\n]*[!@#$%^&*])[^'\n]{6,}'|\"(?=[^\"\n]*[A-Za-z])(?=[^\"\n]*\d)(?=[^\"\n]*[!@#$%^&*])[^\"\n]{6,}\"|(?=[^\s;|&'\"]*[A-Za-z])(?=[^\s;|&'\"]*\d)(?=[^\s;|&'\"]*[!@#$%^&*])[^\s;|&'\"]{6,})"),
+    (("secret-tool", "mysql", "psql", "ldapmodify",
+      "smbclient", "grpcurl", "aws s3", "gsutil",
+      "rcat", "ssh", "scp", "curl -t",
+      "upload-file", "http ", "git credential"),
+     r"(?i)\becho\s++(?:-[a-z]+\s++)?(?P<val>'[^'\n]{3,}'|\"[^\"\n]{3,}\"|(?![-])[^\s;|&]{3,})\s*+\|[^;\n]{0,160}?(?:\bsecret-tool\s++store\b|\b(?:mysql|mariadb|psql|smbclient)\b|\bldap(?:add|modify|delete)\b|\bgrpcurl\b[^;\n|]{0,80}?-d\s*+@|\baws\s++s3\s++cp\s++-|\bgsutil\s++cp\s++-|\brclone\s++rcat\b|\bssh\b|\bscp\b[^;\n|]{0,80}?/dev/stdin|\bcurl\b[^;\n|]{0,80}?(?:-T|--upload-file)(?:=|\s++)@?-|\b(?:https?|xhs?)\b[^;\n|]{0,80}?\s@-|\bgit\s++credential\s++(?:approve|store|fill)\b)"),
+    (("strings", "| dd", "xargs", "tee", "cat",
+      "split", "csplit", "sponge", "/dev/stdin",
+      "python", "node", "ruby", "perl", "php"),
+     r"(?i)\becho\s++(?:-[a-z]+\s++)?(?P<val>'(?=[^'\n]*[A-Za-z])(?=[^'\n]*\d)(?=[^'\n]*[!@#$%^&*])[^'\n]{6,}'|\"(?=[^\"\n]*[A-Za-z])(?=[^\"\n]*\d)(?=[^\"\n]*[!@#$%^&*])[^\"\n]{6,}\"|(?=[^\s;|&'\"]*[A-Za-z])(?=[^\s;|&'\"]*\d)(?=[^\s;|&'\"]*[!@#$%^&*])[^\s;|&'\"]{6,})\s*+\|[^;\n]{0,160}?(?:\b(?:strings|dd|xargs|tee|split|csplit|sponge)\b|\bcat\b(?:\s*+>>?\s*+[^\s|]+)?|\b(?:install|cp|mv)\b[^;\n|]{0,80}?/dev/stdin|\b(?:python3?|node|ruby|perl|php)\b[^;\n|]{0,80}?\s-(?:c|e|r|pe|ne)\b)"),
+    (("secret-tool", "mysql", "psql", "ldapmodify",
+      "smbclient", "grpcurl", "aws s3", "gsutil",
+      "rcat", "ssh", "scp", "curl -t",
+      "upload-file", "http ", "git credential"),
+     r"(?i)\bprintf\s++(?:'[^'\n]*'|\"[^\"\n]*\"|%[a-z%](?:\\n)?\s++)?(?P<val>'[^'\n]{3,}'|\"[^\"\n]{3,}\"|(?![-])[^\s;|&]{3,})\s*+\|[^;\n]{0,160}?(?:\bsecret-tool\s++store\b|\b(?:mysql|mariadb|psql|smbclient)\b|\bldap(?:add|modify|delete)\b|\bgrpcurl\b[^;\n|]{0,80}?-d\s*+@|\baws\s++s3\s++cp\s++-|\bgsutil\s++cp\s++-|\brclone\s++rcat\b|\bssh\b|\bscp\b[^;\n|]{0,80}?/dev/stdin|\bcurl\b[^;\n|]{0,80}?(?:-T|--upload-file)(?:=|\s++)@?-|\b(?:https?|xhs?)\b[^;\n|]{0,80}?\s@-|\bgit\s++credential\s++(?:approve|store|fill)\b)"),
+    (("strings", "| dd", "xargs", "tee", "cat",
+      "split", "csplit", "sponge", "/dev/stdin",
+      "python", "node", "ruby", "perl", "php"),
+     r"(?i)\bprintf\s++(?:'[^'\n]*'|\"[^\"\n]*\"|%[a-z%](?:\\n)?\s++)?(?P<val>'(?=[^'\n]*[A-Za-z])(?=[^'\n]*\d)(?=[^'\n]*[!@#$%^&*])[^'\n]{6,}'|\"(?=[^\"\n]*[A-Za-z])(?=[^\"\n]*\d)(?=[^\"\n]*[!@#$%^&*])[^\"\n]{6,}\"|(?=[^\s;|&'\"]*[A-Za-z])(?=[^\s;|&'\"]*\d)(?=[^\s;|&'\"]*[!@#$%^&*])[^\s;|&'\"]{6,})\s*+\|[^;\n]{0,160}?(?:\b(?:strings|dd|xargs|tee|split|csplit|sponge)\b|\bcat\b(?:\s*+>>?\s*+[^\s|]+)?|\b(?:install|cp|mv)\b[^;\n|]{0,80}?/dev/stdin|\b(?:python3?|node|ruby|perl|php)\b[^;\n|]{0,80}?\s-(?:c|e|r|pe|ne)\b)"),
+    (("secret-tool", "mysql", "psql", "ldapmodify",
+      "smbclient", "grpcurl", "aws s3", "gsutil",
+      "rcat", "ssh", "scp", "curl -t",
+      "upload-file", "http ", "git credential"),
+     r"(?i)\bcat\s++<<<\s*+(?P<val>'[^'\n]{3,}'|\"[^\"\n]{3,}\"|(?![-])[^\s;|&]{3,})\s*+\|[^;\n]{0,160}?(?:\bsecret-tool\s++store\b|\b(?:mysql|mariadb|psql|smbclient)\b|\bldap(?:add|modify|delete)\b|\bgrpcurl\b[^;\n|]{0,80}?-d\s*+@|\baws\s++s3\s++cp\s++-|\bgsutil\s++cp\s++-|\brclone\s++rcat\b|\bssh\b|\bscp\b[^;\n|]{0,80}?/dev/stdin|\bcurl\b[^;\n|]{0,80}?(?:-T|--upload-file)(?:=|\s++)@?-|\b(?:https?|xhs?)\b[^;\n|]{0,80}?\s@-|\bgit\s++credential\s++(?:approve|store|fill)\b)"),
+    (("strings", "| dd", "xargs", "tee", "cat",
+      "split", "csplit", "sponge", "/dev/stdin",
+      "python", "node", "ruby", "perl", "php"),
+     r"(?i)\bcat\s++<<<\s*+(?P<val>'(?=[^'\n]*[A-Za-z])(?=[^'\n]*\d)(?=[^'\n]*[!@#$%^&*])[^'\n]{6,}'|\"(?=[^\"\n]*[A-Za-z])(?=[^\"\n]*\d)(?=[^\"\n]*[!@#$%^&*])[^\"\n]{6,}\"|(?=[^\s;|&'\"]*[A-Za-z])(?=[^\s;|&'\"]*\d)(?=[^\s;|&'\"]*[!@#$%^&*])[^\s;|&'\"]{6,})\s*+\|[^;\n]{0,160}?(?:\b(?:strings|dd|xargs|tee|split|csplit|sponge)\b|\bcat\b(?:\s*+>>?\s*+[^\s|]+)?|\b(?:install|cp|mv)\b[^;\n|]{0,80}?/dev/stdin|\b(?:python3?|node|ruby|perl|php)\b[^;\n|]{0,80}?\s-(?:c|e|r|pe|ne)\b)"),
+    (("<<<",),
+     r"(?i)(?:\bsecret-tool\s++store\b|\b(?:mysql|mariadb|psql|smbclient)\b|\bldap(?:add|modify|delete)\b|\bgrpcurl\b[^;\n|]{0,80}?-d\s*+@|\baws\s++s3\s++cp\s++-|\bgsutil\s++cp\s++-|\brclone\s++rcat\b|\bssh\b|\bscp\b[^;\n|]{0,80}?/dev/stdin|\bcurl\b[^;\n|]{0,80}?(?:-T|--upload-file)(?:=|\s++)@?-|\b(?:https?|xhs?)\b[^;\n|]{0,80}?\s@-|\bgit\s++credential\s++(?:approve|store|fill)\b)[^;\n|<]{0,80}?\s*+<<<\s*+(?P<val>'[^'\n]{3,}'|\"[^\"\n]{3,}\"|(?![-])[^\s;|&]{3,})"),
+    (("<<<",),
+     r"(?i)(?:\b(?:strings|dd|xargs|tee|split|csplit|sponge)\b|\bcat\b(?:\s*+>>?\s*+[^\s|]+)?|\b(?:install|cp|mv)\b[^;\n|]{0,80}?/dev/stdin|\b(?:python3?|node|ruby|perl|php)\b[^;\n|]{0,80}?\s-(?:c|e|r|pe|ne)\b)[^;\n|<]{0,80}?\s*+<<<\s*+(?P<val>'(?=[^'\n]*[A-Za-z])(?=[^'\n]*\d)(?=[^'\n]*[!@#$%^&*])[^'\n]{6,}'|\"(?=[^\"\n]*[A-Za-z])(?=[^\"\n]*\d)(?=[^\"\n]*[!@#$%^&*])[^\"\n]{6,}\"|(?=[^\s;|&'\"]*[A-Za-z])(?=[^\s;|&'\"]*\d)(?=[^\s;|&'\"]*[!@#$%^&*])[^\s;|&'\"]{6,})"),
+    (("<<",),
+     r"(?i)(?:\bsecret-tool\s++store\b|\b(?:mysql|mariadb|psql|smbclient)\b|\bldap(?:add|modify|delete)\b|\bgrpcurl\b[^;\n|]{0,80}?-d\s*+@|\baws\s++s3\s++cp\s++-|\bgsutil\s++cp\s++-|\brclone\s++rcat\b|\bssh\b|\bscp\b[^;\n|]{0,80}?/dev/stdin|\bcurl\b[^;\n|]{0,80}?(?:-T|--upload-file)(?:=|\s++)@?-|\b(?:https?|xhs?)\b[^;\n|]{0,80}?\s@-|\bgit\s++credential\s++(?:approve|store|fill)\b)[^;\n|<]{0,80}?\s*+<<-?(?![<])\s*+['\"]?(?P<tag>[A-Za-z_][\w-]*)['\"]?[^\n]{0,160}\n(?P<val>'[^'\n]{3,}'|\"[^\"\n]{3,}\"|(?![-])[^\s;|&]{3,})\n[ \t]*(?P=tag)\b"),
+    (("<<",),
+     r"(?i)\bcat\s++<<-?(?![<])\s*+['\"]?(?P<tag>[A-Za-z_][\w-]*)['\"]?[^\n]{0,80}?\|[^\n]{0,80}?(?:\bsecret-tool\s++store\b|\b(?:mysql|mariadb|psql|smbclient)\b|\bldap(?:add|modify|delete)\b|\bgrpcurl\b[^;\n|]{0,80}?-d\s*+@|\baws\s++s3\s++cp\s++-|\bgsutil\s++cp\s++-|\brclone\s++rcat\b|\bssh\b|\bscp\b[^;\n|]{0,80}?/dev/stdin|\bcurl\b[^;\n|]{0,80}?(?:-T|--upload-file)(?:=|\s++)@?-|\b(?:https?|xhs?)\b[^;\n|]{0,80}?\s@-|\bgit\s++credential\s++(?:approve|store|fill)\b)[^\n]{0,160}\n(?P<val>'[^'\n]{3,}'|\"[^\"\n]{3,}\"|(?![-])[^\s;|&]{3,})\n[ \t]*(?P=tag)\b"),
+    (("<<",),
+     r"(?i)(?:\b(?:strings|dd|xargs|tee|split|csplit|sponge)\b|\bcat\b(?:\s*+>>?\s*+[^\s|]+)?|\b(?:install|cp|mv)\b[^;\n|]{0,80}?/dev/stdin|\b(?:python3?|node|ruby|perl|php)\b[^;\n|]{0,80}?\s-(?:c|e|r|pe|ne)\b)[^;\n|<]{0,80}?\s*+<<-?(?![<])\s*+['\"]?(?P<tag>[A-Za-z_][\w-]*)['\"]?[^\n]{0,160}\n(?P<val>'(?=[^'\n]*[A-Za-z])(?=[^'\n]*\d)(?=[^'\n]*[!@#$%^&*])[^'\n]{6,}'|\"(?=[^\"\n]*[A-Za-z])(?=[^\"\n]*\d)(?=[^\"\n]*[!@#$%^&*])[^\"\n]{6,}\"|(?=[^\s;|&'\"]*[A-Za-z])(?=[^\s;|&'\"]*\d)(?=[^\s;|&'\"]*[!@#$%^&*])[^\s;|&'\"]{6,})\n[ \t]*(?P=tag)\b"),
+    (("<<",),
+     r"(?i)\bcat\s++<<-?(?![<])\s*+['\"]?(?P<tag>[A-Za-z_][\w-]*)['\"]?[^\n]{0,80}?\|[^\n]{0,80}?(?:\b(?:strings|dd|xargs|tee|split|csplit|sponge)\b|\bcat\b(?:\s*+>>?\s*+[^\s|]+)?|\b(?:install|cp|mv)\b[^;\n|]{0,80}?/dev/stdin|\b(?:python3?|node|ruby|perl|php)\b[^;\n|]{0,80}?\s-(?:c|e|r|pe|ne)\b)[^\n]{0,160}\n(?P<val>'(?=[^'\n]*[A-Za-z])(?=[^'\n]*\d)(?=[^'\n]*[!@#$%^&*])[^'\n]{6,}'|\"(?=[^\"\n]*[A-Za-z])(?=[^\"\n]*\d)(?=[^\"\n]*[!@#$%^&*])[^\"\n]{6,}\"|(?=[^\s;|&'\"]*[A-Za-z])(?=[^\s;|&'\"]*\d)(?=[^\s;|&'\"]*[!@#$%^&*])[^\s;|&'\"]{6,})\n[ \t]*(?P=tag)\b")
 )
+
 
 
 def _cli_match_tokens(text: str, matches):
@@ -5056,6 +5176,12 @@ _CAMEL_LOWER_RE = re.compile(r"(?<=[a-z0-9])(?=[A-Z])")
 _CAMEL_UPPER_RE = re.compile(r"(?<=[A-Z])(?=[A-Z][a-z])")
 _SEGMENT_SPLIT_RE = re.compile(r"[^a-z0-9]+")
 _CODE_SEGMENT_RE = re.compile(r"(?:pin|otp|cvv|cvc|sid|totp)\d*")
+# One alternation pass over the compact key (prod18-d):
+# a find() per label per candidate was ~50 substring
+# scans per distinct assignment key.
+_ASSIGN_LABEL_RE = re.compile(
+    "|".join(sorted(_ASSIGN_LABELS, key=len,
+                    reverse=True)))
 _KEY_CLEAN_RE = re.compile(r"[^a-z0-9_]")
 _UNDERSCORE_RUN_RE = re.compile(r"_+")
 _STEM_DIGITS_RE = re.compile(r"_?\d+$")
@@ -5091,13 +5217,25 @@ def _compound_secret_key_raw(key: str) -> bool:
         {"0": "o", "1": "i", "3": "e", "4": "a", "5": "s",
          "7": "t", "@": "a", "$": "s"}))
     for candidate in {compact, folded}:
-        for label in _ASSIGN_LABELS:
-            idx = candidate.find(label)
-            while idx >= 0:
-                tail = candidate[idx + len(label):]
-                if tail in _ASSIGN_TAILS or tail.isdigit():
-                    return True
-                idx = candidate.find(label, idx + 1)
+        for _m in _ASSIGN_LABEL_RE.finditer(candidate):
+            tail = candidate[_m.end():]
+            if tail in _ASSIGN_TAILS or tail.isdigit():
+                return True
+            # Overlapping labels (secretkey inside
+            # secretkeys): finditer resumes past the
+            # match, so a label starting inside this
+            # one is judged by the tail rule only
+            # when its own tail qualifies -- check
+            # the suffixes starting inside the match
+            # exactly as the per-label find did.
+            for _start in range(_m.start() + 1, _m.end()):
+                _sub = _ASSIGN_LABEL_RE.match(
+                    candidate, _start)
+                if _sub:
+                    _tail = candidate[_sub.end():]
+                    if _tail in _ASSIGN_TAILS \
+                            or _tail.isdigit():
+                        return True
     return False
 
 
@@ -5278,7 +5416,9 @@ _IDENTITY_BARE = frozenset((
     "income", "religion", "caste", "height", "weight",
     "allergy", "medication", "beneficiary", "maiden",
     "pet", "employer", "supplier", "bic", "tin", "ein",
-    "nominee"))
+    "nominee",
+    # prod18-d bare identity/health/financial stems.
+    "wages", "pension", "tax", "vat", "spouse", "guardian", "sibling", "occupation", "employment", "disability", "ethnicity", "race", "pronouns", "bmi", "cholesterol", "glucose", "vaccine", "hospital", "insurance", "premium", "deductible", "mortgage", "debt", "bankruptcy", "fico", "routing", "degree", "gpa", "vin", "uan", "epf", "pran", "vpa", "cif", "visa", "citizenship", "father", "mother", "children", "partner", "therapy", "pregnancy", "hiv", "dosage", "claim", "lease", "rent", "bonus", "allowance", "stipend", "scholarship", "tuition", "fees", "balance", "savings", "investment", "dividend", "payslip", "latitude", "longitude", "plate", "pan", "folio", "demat", "swift", "micr", "gst", "tan", "cin", "esic", "nps", "ppf", "emi", "ctc", "hra"))
 _IDENTITY_NOUNS = frozenset((
     "email", "phone", "mobile", "username", "aadhaar",
     "aadhar", "passport", "dob", "ifsc", "imei", "imsi",
@@ -5304,7 +5444,9 @@ _IDENTITY_NOUNS = frozenset((
     "income", "religion", "caste", "height", "weight",
     "allergy", "medication", "beneficiary", "maiden",
     "pet", "employer", "supplier", "bic", "tin", "ein",
-    "nominee"))
+    "nominee",
+    # prod18-d suffix families.
+    "wages", "pension", "tax", "vat", "spouse", "guardian", "sibling", "occupation", "employment", "disability", "ethnicity", "race", "pronouns", "bmi", "cholesterol", "glucose", "vaccine", "hospital", "insurance", "premium", "deductible", "mortgage", "debt", "bankruptcy", "fico", "routing", "degree", "gpa", "vin", "uan", "epf", "pran", "vpa", "cif", "visa", "citizenship", "father", "mother", "children", "partner", "therapy", "pregnancy", "hiv", "dosage", "claim", "lease", "rent", "bonus", "allowance", "stipend", "scholarship", "tuition", "fees", "balance", "savings", "investment", "dividend", "payslip", "latitude", "longitude", "plate", "pan", "folio", "demat", "swift", "micr", "gst", "tan", "cin", "esic", "nps", "ppf", "emi", "ctc", "hra"))
 _IDENTITY_ID_STEMS = frozenset((
     "client", "tenant", "subscription", "account", "user",
     "customer", "device", "employee", "student", "patient",
@@ -5476,6 +5618,26 @@ _IDENTITY_TAIL_STEMS = {
     "profile": frozenset(("facebook", "linkedin",
                           "instagram", "twitter",
                           "social", "user", "customer")),
+    # prod18-d compound tails: CREDIT_SCORE/
+    # SALARY_SLIP/INSURANCE_POLICY/RENT_AMOUNT state
+    # the financial fact; score/slip/policy/amount
+    # metadata stems (game-score, packing-slip,
+    # privacy-policy, total-amount) stay usable.
+    "score": frozenset(("credit", "fico", "cibil",
+                        "exam", "test")),
+    "slip": frozenset(("salary", "pay", "pension",
+                       "wage", "wages")),
+    "policy": frozenset(("insurance", "health", "life",
+                         "auto", "motor", "travel",
+                         "home", "medical")),
+    "amount": frozenset(("rent", "salary", "income",
+                         "loan", "premium", "tax",
+                         "bonus", "wages", "pension",
+                         "mortgage", "debt", "balance",
+                         "tuition", "stipend",
+                         "allowance", "dividend",
+                         "investment", "savings",
+                         "claim", "deductible")),
 }
 
 
@@ -5645,6 +5807,10 @@ def _assignment_spans(text: str):
     if ":" not in text and "=" not in text:
         return []
     spans = []
+    # Per-scan key verdicts (prod18-d): a repeated key
+    # in one paste is one judgement, judged locally
+    # without the shared memo's lock/digest per match.
+    _key_verdicts = {}
     for m in _ASSIGN_VALUE.finditer(text):
         key = m.group("key")
         if key.lower() in ("iban", "authorization",
@@ -5669,10 +5835,20 @@ def _assignment_spans(text: str):
                     "aws4-hmac-sha256", "hmac", "oauth",
                     "signature", "sigv4", "aws"):
                 continue
-        secret_key = _is_secret_key(key)
-        compound_key = _compound_secret_key(key)
-        if not (secret_key or compound_key
-                or _identity_assignment_key(key)):
+        _verdict = _key_verdicts.get(key)
+        if _verdict is None:
+            secret_key = _is_secret_key(key)
+            # Compound only decides when the secret
+            # judgement has not (prod18-d).
+            compound_key = False if secret_key else \
+                _compound_secret_key(key)
+            _verdict = (secret_key, compound_key,
+                        secret_key or compound_key
+                        or _identity_assignment_key(key))
+            if len(_key_verdicts) < 8192:
+                _key_verdicts[key] = _verdict
+        secret_key, compound_key, _any_key = _verdict
+        if not _any_key:
             continue
         if not secret_key and not compound_key \
                 and _cli_username_selector(text, m):
@@ -5709,8 +5885,7 @@ def _assignment_spans(text: str):
                 val = nxt.group(3)
         if _is_yaml_property(val):
             continue  # property with no value node after it
-        if not (_is_secret_key(key)
-                or _compound_secret_key(key)) and \
+        if not (secret_key or compound_key) and \
                 re.split(r"[-_.]", key.lower())[-1] == \
                 "provider" and val.isalpha():
             # A plain provider name
