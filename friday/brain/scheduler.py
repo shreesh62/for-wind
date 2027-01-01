@@ -754,7 +754,9 @@ class Scheduler:
             self.path = Path(profile_dir) / "brain.db"
         except (TypeError, ValueError) as exc:
             raise ValueError("profile_dir must be a path") from exc
-        self.path.parent.mkdir(parents=True, exist_ok=True)
+        from friday.atomic_io import ensure_state_dir
+        self.state_dir_recovered = ensure_state_dir(
+            self.path.parent)
         self.gate = gate
         self.runner = runner
         self.notify = notify or (lambda title, body: None)

@@ -112,6 +112,16 @@ _PLANNER_SHAPES = _ROUTE_SHAPES + (
     "karnyache teen upay shodha ani summary "
     "olepana-tips.md madhe jatan kara",
 )
+# The two research-and-save shapes compile the novel-goal
+# fall-through (heuristic + desktop lanes) that a first
+# real research goal otherwise pays inline. They run
+# early, right after the cheap plausible-first parse
+# shapes, instead of last (prod19-c race: warmup still in
+# parse/paste shapes when the first novel goal landed, so
+# it paid ~10s of compile itself under load). The later
+# planner loop skips them: warmed counts unchanged.
+_EARLY_PLANNER_SHAPES = _PLANNER_SHAPES[-2:]
+_EARLY_AFTER_PARSE = 14
 # OperatorPlanner shapes (deep-gaps-d): the operator lane's
 # first plan paid its own GoalParser/capability compile
 # (~120ms measured) even after GoalPlanner warmup; plan()
@@ -326,7 +336,22 @@ def _warm_deterministic_lanes(
                 failed.append(note)
 
     from friday.conversation.parser import parse
-    for shape in _PARSE_SHAPES:
+    for shape in _PARSE_SHAPES[:_EARLY_AFTER_PARSE]:
+        _run("parse", lambda shape=shape: parse(shape))
+    # Novel-goal fall-through early (see
+    # _EARLY_PLANNER_SHAPES): a first research goal must
+    # not wait behind paste-shape compiles for its lanes.
+    try:
+        from friday.brain.planner import GoalPlanner
+        _early_planner = GoalPlanner()
+        for shape in _EARLY_PLANNER_SHAPES:
+            _run("planner",
+                 lambda shape=shape:
+                 _early_planner.plan_sync(
+                     shape, timeout_s=10.0))
+    except Exception as exc:  # noqa: BLE001 - counted, typed
+        failed.append(f"planner:{type(exc).__name__}")
+    for shape in _PARSE_SHAPES[_EARLY_AFTER_PARSE:]:
         _run("parse", lambda shape=shape: parse(shape))
     try:
         from friday.profile.fastpath import FastPathRouter
@@ -400,6 +425,8 @@ def _warm_deterministic_lanes(
         from friday.brain.planner import GoalPlanner
         planner = GoalPlanner()
         for shape in _PLANNER_SHAPES:
+            if shape in _EARLY_PLANNER_SHAPES:
+                continue  # already warmed early above
             _run("planner",
                  lambda shape=shape: planner.plan_sync(
                      shape, timeout_s=10.0))

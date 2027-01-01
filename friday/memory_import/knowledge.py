@@ -59,7 +59,8 @@ def _safe_field(value, cap: int = 500) -> str:
 class PeopleKnowledge:
     def __init__(self, profile_dir: Path, self_name: str = "") -> None:
         self.dir = Path(profile_dir)
-        self.dir.mkdir(parents=True, exist_ok=True)
+        from friday.atomic_io import ensure_state_dir
+        self.state_dir_recovered = ensure_state_dir(self.dir)
         self.self_name = self_name
         self._lock = threading.Lock()
         from friday.sqlite_guard import open_resilient

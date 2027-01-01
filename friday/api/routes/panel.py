@@ -2290,7 +2290,55 @@ class PanelState:
                 "profile folder is a symlink outside the "
                 "profiles root; booted degraded with state "
                 f"in {profile_dir.name} instead")
+        # Profile folder (or the profiles root, or the
+        # recovered folder above) standing as a regular
+        # file/FIFO after a torn restore used to raw-
+        # crash boot at the first store mkdir with no
+        # degraded notice (prod19-a). Quarantine the
+        # blocker with its bytes preserved and recreate
+        # the folder; if even that fails, boot degraded
+        # in a recovered/temp folder instead of bricking.
+        from friday.atomic_io import ensure_state_dir
+        for _candidate in (
+                profile_dir,
+                self.store.root / "recovered-profile",
+                self.store.root / (
+                    "recovered-profile-"
+                    + uuid.uuid4().hex[:8])):
+            if _candidate.is_symlink():
+                continue
+            try:
+                _recovered = ensure_state_dir(_candidate)
+            except Exception as exc:  # noqa: BLE001
+                self.degraded_notices.append(
+                    "profile folder "
+                    f"{_candidate.name} was not usable "
+                    f"({_log_swallowed('profile folder', exc)}); "
+                    "trying a recovered folder instead")
+                continue
+            for _blocker, _dest in _recovered:
+                self.degraded_notices.append(
+                    f"{_blocker.name} was not a folder; "
+                    + (f"quarantined to {_dest.name} "
+                       "(bytes preserved) and recreated "
+                       "as a folder"
+                       if _dest is not None else
+                       "its other hardlink keeps the "
+                       "data, so this name was unlinked "
+                       "and recreated as a folder"))
+            profile_dir = _candidate
+            break
+        else:
+            import tempfile
+            profile_dir = Path(tempfile.mkdtemp(
+                prefix="jarvis-recovered-profile-"))
+            self.degraded_notices.append(
+                "no profile folder could be made usable; "
+                "booted degraded with state in a "
+                "temporary folder, so it will not "
+                "survive a restart")
         self.profile_dir = profile_dir
+        self._recover_wrong_type_state(profile_dir)
         # Durable kill: a restart must not silently un-kill;
         # only the explicit kill/reset route clears it.
         self.kill = KillSwitch(
@@ -2302,6 +2350,18 @@ class PanelState:
         self._pause_state_path = profile_dir / "pause.state"
         self._pause_persist_error = ""
         self._paused_value = self._pause_marker_present()
+        for _marker, _held in (
+                (profile_dir / "kill-switch.state",
+                 "killed"),
+                (self._pause_state_path, "paused")):
+            if _marker.exists() \
+                    and not _marker.is_file() \
+                    and not _marker.is_symlink():
+                self.degraded_notices.append(
+                    f"{_marker.name} is not a regular "
+                    f"file; staying {_held} (fail "
+                    "closed) until it is removed or "
+                    "repaired")
         if self.settings_migration_notes:
             try:
                 self.save()
@@ -2978,6 +3038,88 @@ class PanelState:
             name="jarvis-desktop-awareness-wake",
             daemon=True).start()
 
+    def _recover_wrong_type_state(self, profile_dir) -> None:
+        """State entries restored with the wrong type
+        (prod19-a): a directory/FIFO where a state file
+        belongs read as "absent" in store after store --
+        routines, credentials index, approvals inbox,
+        task ledger, quota DB, lock sidecars -- so boot
+        was silent and every later persist failed
+        against the wrong type, losing state on restart
+        with no degraded notice. Quarantine the blocker
+        aside (bytes/contents preserved) before any
+        store constructs, by file suffix rather than a
+        fixed name list a new store could fall off, and
+        recreate known state subfolders that stand as
+        files. Symlinks keep their existing per-store
+        contracts and are left alone here."""
+        from friday.atomic_io import (
+            ensure_state_dir, quarantine_move)
+        file_suffixes = (
+            ".json", ".jsonl", ".db", ".state", ".toml",
+            ".txt", ".log", ".lock", "-wal", "-shm")
+        dir_names = ("memory", "models", "repair",
+                     "repair-work")
+        for folder in (profile_dir, profile_dir / "memory",
+                       profile_dir / "repair"):
+            if folder.is_symlink() or not folder.is_dir():
+                continue
+            try:
+                entries = sorted(folder.iterdir())
+            except OSError:
+                continue
+            for entry in entries:
+                try:
+                    if entry.is_symlink():
+                        continue
+                    if folder == profile_dir and \
+                            entry.name in dir_names and \
+                            not entry.is_dir():
+                        recovered = ensure_state_dir(entry)
+                        for _blocker, _dest in recovered:
+                            self.degraded_notices.append(
+                                f"{_blocker.name} was not "
+                                "a folder; quarantined to "
+                                f"{_dest.name} (bytes "
+                                "preserved) and recreated "
+                                "as a folder"
+                                if _dest is not None else
+                                f"{_blocker.name} was not "
+                                "a folder; its other "
+                                "hardlink keeps the data, "
+                                "so this name was unlinked "
+                                "and recreated as a folder")
+                        continue
+                    if entry.is_file():
+                        continue
+                    if entry.name in (
+                            "kill-switch.state",
+                            "pause.state"):
+                        # Safety markers fail closed: a
+                        # wrong-type marker is evidence
+                        # of kill/pause, never swept away
+                        # into a silent un-kill/un-pause.
+                        continue
+                    if not entry.name.endswith(
+                            file_suffixes):
+                        continue
+                    dest = quarantine_move(entry)
+                except Exception as exc:  # noqa: BLE001
+                    self.degraded_notices.append(
+                        f"{entry.name} has the wrong type "
+                        "for a state file and could not "
+                        "be moved aside ("
+                        + _log_swallowed(
+                            "wrong-type state", exc)
+                        + "); that store may not persist")
+                    continue
+                if dest is not None:
+                    self.degraded_notices.append(
+                        f"{entry.name} was not a regular "
+                        f"file; quarantined to {dest.name} "
+                        "(contents preserved) so its "
+                        "store can persist again")
+
     def _quarantine_corrupt_dbs(self, profile_dir) -> None:
         """Corrupt DB must not brick boot (D-H2): quarantine +
         notice. Scans every profile store (root + one level),
@@ -3002,6 +3144,34 @@ class PanelState:
         ``.quarantined``; surface every one as a degraded
         notice so no store silently starts empty."""
         seen = " ".join(self.degraded_notices)
+        # Wrong-type state folders a store quarantined
+        # on open (memory/ restored as a file, prod19-a):
+        # same visible-degraded contract as corrupt DBs.
+        _holders = [getattr(self, "store", None)] + \
+            list(vars(self).values())
+        for attr in _holders:
+            for _blocker, _dest in (
+                    getattr(attr, "state_dir_recovered",
+                            None) or []):
+                _label = (_dest.name if _dest is not None
+                          else _blocker.name)
+                if _label in seen:
+                    continue
+                self.degraded_notices.append(
+                    f"{_blocker.name} was not a folder; "
+                    + (f"quarantined to {_dest.name} "
+                       "(bytes preserved) and recreated "
+                       "as a folder"
+                       if _dest is not None else
+                       "its other hardlink keeps the "
+                       "data, so this name was unlinked "
+                       "and recreated as a folder"))
+                seen += " " + _label
+            _dir_error = getattr(
+                attr, "state_dir_error", "")
+            if _dir_error and _dir_error not in seen:
+                self.degraded_notices.append(_dir_error)
+                seen += " " + _dir_error
         for attr in list(vars(self).values()):
             dest = getattr(attr, "quarantined", None)
             if not dest or not isinstance(dest, str):

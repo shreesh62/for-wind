@@ -275,9 +275,42 @@ class ProfileStore:
         else:
             self.root = Path(root) if root \
                 else default_profiles_root()
+        # Profiles root restored as a file (prod19-a):
+        # every later lock/mkdir under it raw-crashed
+        # boot. Quarantine-preserve it and recreate the
+        # root; an absent root stays absent until first
+        # save (create=False). Failure is recorded for
+        # the panel's degraded notices, never raised
+        # from construction.
+        self.state_dir_recovered = []
+        self.state_dir_error = ""
+        try:
+            from friday.atomic_io import ensure_state_dir
+            self.state_dir_recovered = ensure_state_dir(
+                self.root, create=False)
+        except Exception as exc:  # noqa: BLE001
+            self.state_dir_error = (
+                "profiles root is not a usable folder "
+                f"({type(exc).__name__}); profile state "
+                "may not persist")
 
     def profile_dir(self, name: str) -> Path:
         return self.root / slugify(name)
+
+    def _ensure_folder(self, folder: Path) -> None:
+        """Profile folder + memory subfolder as usable
+        directories, quarantining a wrong-type blocker
+        (folder/memory restored as a file) with its
+        bytes preserved instead of raw-crashing the
+        save/create (prod19-a). Recoveries accumulate
+        on the store for the panel's degraded notices."""
+        from friday.atomic_io import ensure_state_dir
+        recovered = ensure_state_dir(folder)
+        recovered += ensure_state_dir(folder / "memory")
+        if recovered:
+            self.state_dir_recovered = list(
+                getattr(self, "state_dir_recovered", [])
+            ) + recovered
 
     def _collision_dir(self, name: str) -> Path:
         import hashlib
@@ -773,8 +806,7 @@ class ProfileStore:
                     raise FileExistsError(
                         f"profile already exists: {name}")
                 path = hashed
-                path.mkdir(parents=True, exist_ok=True)
-                (path / "memory").mkdir(exist_ok=True)
+                self._ensure_folder(path)
                 self.quarantine_unloadable_profile(path)
                 from friday.atomic_io import (
                     write_text_atomic)
@@ -799,8 +831,7 @@ class ProfileStore:
                             "mismatch; refusing to load or "
                             "overwrite another profile")
                     path = hashed
-                    path.mkdir(parents=True, exist_ok=True)
-                    (path / "memory").mkdir(exist_ok=True)
+                    self._ensure_folder(path)
                     self.quarantine_unloadable_profile(path)
                     from friday.atomic_io import (
                         write_text_atomic)
@@ -815,8 +846,7 @@ class ProfileStore:
                 raise FileExistsError(
                     f"profile already exists: {name}")
         path = self._folder_for_identity(name, for_save=True)
-        path.mkdir(parents=True, exist_ok=True)
-        (path / "memory").mkdir(exist_ok=True)
+        self._ensure_folder(path)
         self.save(profile, set_active=False)
         folder = self._folder_for_identity(
             name, for_save=True).name
@@ -850,8 +880,7 @@ class ProfileStore:
         with interprocess_lock(self.root / ACTIVE_FILE):
             path = self._folder_for_identity(
                 profile.user_name or "default", for_save=True)
-            path.mkdir(parents=True, exist_ok=True)
-            (path / "memory").mkdir(exist_ok=True)
+            self._ensure_folder(path)
             target = path / PROFILE_FILE
             # Never overwrite an unloadable profile.toml
             # (suite50): quarantine it first inside the
@@ -911,8 +940,7 @@ class ProfileStore:
             # exact folder (suite50); boot recovery's
             # folder already exists. Either way the
             # folder is the address, never a lookup.
-            folder.mkdir(parents=True, exist_ok=True)
-            (folder / "memory").mkdir(exist_ok=True)
+            self._ensure_folder(folder)
             self.quarantine_unloadable_profile(folder)
             target = folder / PROFILE_FILE
             write_text_atomic(

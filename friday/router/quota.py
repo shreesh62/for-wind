@@ -351,7 +351,9 @@ class QuotaLedger:
             base = Path(profile_dir) if profile_dir else Path(".")
             path = base / "router.db"
         self.path = Path(path)
-        self.path.parent.mkdir(parents=True, exist_ok=True)
+        from friday.atomic_io import ensure_state_dir
+        self.state_dir_recovered = ensure_state_dir(
+            self.path.parent)
         self._lock = threading.RLock()
         # In-flight reservations live in SQLite, not memory:
         # headroom() alone is check-then-record, and an

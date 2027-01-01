@@ -131,7 +131,9 @@ class CheckpointStore:
 
     def __init__(self, profile_dir: Path) -> None:
         self.path = Path(profile_dir) / "brain.db"
-        self.path.parent.mkdir(parents=True, exist_ok=True)
+        from friday.atomic_io import ensure_state_dir
+        self.state_dir_recovered = ensure_state_dir(
+            self.path.parent)
         # Identity binding (observer41): checkpoints are stamped
         # with a hash of a per-profile token file, and resume
         # re-verifies it. Copying brain.db alone into another

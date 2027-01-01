@@ -615,6 +615,60 @@ def _apply_diff(contents: Dict[str, str], diff: str):
     return result, ""
 
 
+def _degenerate_patch(contents, patched, error_text):
+    """Problem string when a patch collapses a function to
+    one constant return (live prod19-c: a boundary fix
+    proposed ``if total < 1000: return 100`` / ``return
+    100`` -- every path returns the expected boundary
+    value, so the failing assertion passes while the
+    function is wrong everywhere else). A function whose
+    original returns carried distinct constants and whose
+    patched returns are all the same constant is a
+    degenerate proposal, not a repair; it earns the one
+    format retry with this named, then refusal. An error
+    that itself demands an always/constant result, a
+    non-Python file, or unparseable code never trips it:
+    the pipeline tests remain the proof gate there."""
+    if re.search(r"(?i)\b(always|constant|regardless)\b",
+                 error_text or ""):
+        return ""
+    import ast as _ast
+
+    def _returns(tree):
+        out = {}
+        for node in _ast.walk(tree):
+            if isinstance(node, (_ast.FunctionDef,
+                                 _ast.AsyncFunctionDef)):
+                values = []
+                for sub in _ast.walk(node):
+                    if isinstance(sub, _ast.Return) \
+                            and isinstance(
+                                sub.value, _ast.Constant):
+                        values.append(sub.value.value)
+                out[node.name] = values
+        return out
+    for rel, new_text in (patched or {}).items():
+        if not rel.endswith(".py") \
+                or rel not in (contents or {}):
+            continue
+        try:
+            before = _returns(_ast.parse(contents[rel]))
+            after = _returns(_ast.parse(new_text))
+        except (SyntaxError, ValueError):
+            continue
+        for name, values in after.items():
+            original = before.get(name) or []
+            if len(set(map(repr, original))) >= 2 \
+                    and values \
+                    and len(set(map(repr, values))) == 1:
+                return (
+                    f"degenerate patch: {name} in {rel} "
+                    f"now returns {values[0]!r} on every "
+                    "path; preserve the other return "
+                    "values and fix only the failing case")
+    return ""
+
+
 def _model_identity(result: Any):
     """(text, provider, model, problem) from a router result,
     a dict, or a plain string. ``ok`` must be exactly True
@@ -797,7 +851,7 @@ def propose_model_patch(error_text: str, *, source_root: Path,
         "unexpected diff line", "unexpected hunk line",
         "diff headers must be", "diff file header",
         "has no hunks", "not valid JSON",
-        "not a clean JSON object")
+        "not a clean JSON object", "degenerate patch")
     provider = model = rationale = ""
     patched = None
     for attempt in (1, 2):
@@ -835,6 +889,9 @@ def propose_model_patch(error_text: str, *, source_root: Path,
         rationale, diff, problem = _parse_model_json(text)
         if not problem:
             patched, problem = _apply_diff(contents, diff)
+        if not problem:
+            problem = _degenerate_patch(
+                contents, patched, scrubbed)
         if not problem:
             break
         if attempt == 2 or not problem.startswith(_retryable):

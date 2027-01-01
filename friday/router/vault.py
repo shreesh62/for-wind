@@ -425,7 +425,11 @@ class KeyVault:
         if not self.state_path:
             return
         try:
-            self.state_path.parent.mkdir(parents=True, exist_ok=True)
+            from friday.atomic_io import ensure_state_dir
+            _recovered = ensure_state_dir(
+                self.state_path.parent)
+            if _recovered:
+                self.state_dir_recovered = _recovered
             from friday.atomic_io import (
                 interprocess_lock, write_text_atomic)
             # Serialised merge, never a stale whole-file

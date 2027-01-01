@@ -296,7 +296,8 @@ class LocalQueue:
     def __init__(self, profile_dir: Path, *,
                  clock: Callable[[], float] = time.time) -> None:
         self.dir = Path(profile_dir)
-        self.dir.mkdir(parents=True, exist_ok=True)
+        from friday.atomic_io import ensure_state_dir
+        self.state_dir_recovered = ensure_state_dir(self.dir)
         self.db_path = self.dir / "cloud-queue.db"
         self.clock = clock
         self._lock = threading.Lock()

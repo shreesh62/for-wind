@@ -69,7 +69,7 @@ from friday.exc_note import exc_note
 __all__ = [
     "FetchError", "SSRFRefusal", "FetchResult", "pinned_fetch",
     "pinned_stream", "StreamResult",
-    "resolve_validated", 
+    "resolve_validated",
     "resolved_private_refusal", "literal_ssrf_refusal",
     "DEFAULT_MAX_BYTES", "MAX_REDIRECTS",
 ]
@@ -311,38 +311,41 @@ _SENSITIVE_HEADER_TOKENS = frozenset({
     # service-principal header names ride cross-origin
     # exactly like the rings above; request/trace/
     # version/platform/cache names stay.
-    "wages", "pension", "vat", "spouse", "guardian",
+    "wages", "vat", "spouse", "guardian",
     "sibling", "occupation", "employment",
     "ethnicity", "race", "pronouns", "bmi", "glucose",
     "vaccine", "hospital", "deductible", "mortgage",
-    "debt", "bankruptcy", "fico", "routing", "degree",
+    "debt", "bankruptcy", "fico", "degree",
     "gpa", "vin", "epf", "pran", "vpa", "cif",
     "citizenship", "father", "mother", "children",
     "partner", "pregnancy", "hiv", "dosage", "lease",
     "allowance", "stipend", "tuition", "fees",
     "balance", "savings", "investment", "dividend",
-    "payslip", "folio", "demat", "swift", "micr",
-    "gst", "tan", "cin", "esic", "nps", "ppf", "emi",
-    "ctc", "hra", "braintree", "adyen", "postmark",
-    "digitalocean", "splunk", "signal", "vault",
-    "consul", "kubernetes", "docker", "terraform",
-    "ansible", "jenkins", "circleci", "travis",
-    "vault", "keybase", "bitwarden", "lastpass",
+    "payslip", "swift", "micr",
+    "esic", "nps", "ppf", "emi",
+    "braintree", "adyen", "postmark",
+    "digitalocean", "splunk",
+    "keybase", "bitwarden", "lastpass",
     "keepass", "dashlane", "authy", "duo", "yubikey",
     "plaid", "coinbase", "binance", "kraken",
     "metamask", "ledger", "trezor", "revolut",
     "wise", "venmo", "cashapp", "zelle", "klarna",
     "affirm", "afterpay", "checkout", "worldpay",
     "authorize", "cybersource", "square", "toast",
-    "clover", "lightspeed", "shopify", "bigcommerce",
+    "clover", "lightspeed", "bigcommerce",
     "squarespace", "wix", "wordpress", "webflow",
-    "framer", "figma", "canva", "miro", "airtable",
-    "monday", "clickup", "basecamp", "trello",
-    "todoist", "evernote", "dropbox", "box", "drive",
-    "onedrive", "icloud", "backblaze", "wasabi",
+    "framer", "figma", "canva", "miro",
+    "basecamp", "trello",
+    "todoist", "evernote",
+    "backblaze", "wasabi",
     "linode", "vultr", "hetzner", "ovh", "alibaba",
-    "oracle", "ibm", "sap", "servicenow", "workday",
-    "netsuite", "dynamics", "peoplesoft", "successfactors"})
+    "oracle", "ibm", "servicenow", "workday",
+    "netsuite", "dynamics", "peoplesoft", "successfactors",
+    # prod19-d identity/health/financial and next
+    # service-principal header names ride cross-origin
+    # exactly like the rings above; request/trace/
+    # version/platform/cache names stay.
+    "birthplace", "hometown", "marital", "divorced", "widow", "widower", "asthma", "diabetes", "cancer", "surgery", "depression", "anxiety", "addiction", "smoking", "alcohol", "expenses", "overdraft", "arrears", "kyc", "dependent", "household", "marksheet", "cgpa", "percentile", "cousin", "uncle", "aunt", "nephew", "niece", "grandparent", "grandfather", "grandmother", "husband", "daughter", "son", "brother", "sister", "relative", "symptoms", "treatment", "immunization", "fertility", "insulin", "dialysis", "chemotherapy", "biopsy", "prognosis", "remission", "foreclosure", "garnishment", "lien", "escrow", "annuity", "royalties", "commission", "overtime", "provident", "severance", "unemployment", "welfare", "inheritance", "testament", "probate", "coordinates", "altitude", "dna", "genome", "genotype", "bloodtype", "bloodpressure", "heartrate", "pulse", "hemoglobin", "creatinine", "bilirubin", "platelet", "keycdn", "bunnycdn", "tencent", "algolia", "typesense", "meilisearch", "pinecone", "weaviate", "appwrite", "pocketbase", "parse", "onelogin", "ping", "forgerock", "keycloak", "appveyor", "buildkite", "drone", "argo", "flux", "pulumi", "chef", "puppet", "paytm", "phonepe", "gpay", "n26", "monzo", "starling"})
 
 # Sensitive tokens whose digits are part of the name
 # (spo2/form16/2fa): glued spellings (XSpo2, X-Form-16)
@@ -449,7 +452,12 @@ def _is_sensitive_header(name: str) -> bool:
     # number/name/code/value/...), or what precedes
     # it (past the x- prefix) is itself a sensitive
     # stem -- XPasswordReset/XSlackId/XUserPassword
-    # still strip, the ordinary-word heads stay.
+    # still strip, the ordinary-word heads stay.  A
+    # digit-bearing marker at the core head
+    # (Spo2Level/Form16Copy, suite55) is its own
+    # component whatever word follows the digits:
+    # the digit-to-letter step is the boundary,
+    # and no ordinary word starts spo2/form16/2fa.
     _marker_tails = (
         "id", "key", "token", "secret", "reset",
         "number", "name", "code", "value", "hash",
@@ -570,7 +578,13 @@ def _is_sensitive_header(name: str) -> bool:
             "revolut", "venmo", "cashapp", "klarna",
             "affirm", "afterpay", "worldpay",
             "cybersource", "servicenow", "workday",
-            "netsuite", "backblaze", "hetzner")
+            "netsuite", "backblaze", "hetzner",
+            # prod19-d compact identity/service
+            # spellings (distinctive nouns only: short
+            # son/dna/kyc/lien/wife/pulse/roll stay
+            # token/core judged, so sonata and kin
+            # stay).
+            "birthplace", "hometown", "marital", "divorced", "widow", "widower", "blood", "asthma", "diabetes", "cancer", "surgery", "depression", "anxiety", "addiction", "smoking", "alcohol", "expenses", "overdraft", "arrears", "dependent", "household", "marksheet", "transcript", "percentile", "hostel", "cousin", "uncle", "nephew", "niece", "grandparent", "grandfather", "grandmother", "husband", "daughter", "brother", "sister", "family", "relative", "symptoms", "treatment", "immunization", "menstrual", "fertility", "insulin", "dialysis", "chemotherapy", "biopsy", "prognosis", "remission", "foreclosure", "garnishment", "escrow", "annuity", "royalties", "commission", "overtime", "gratuity", "provident", "severance", "unemployment", "welfare", "inheritance", "testament", "probate", "coordinates", "altitude", "genome", "genotype", "bloodtype", "bloodpressure", "heartrate", "pulse", "hemoglobin", "creatinine", "bilirubin", "platelet", "diagnosis", "prescription", "keycdn", "bunnycdn", "tencent", "algolia", "typesense", "meilisearch", "pinecone", "weaviate", "appwrite", "pocketbase", "parse", "onelogin", "forgerock", "keycloak", "appveyor", "buildkite", "drone", "pulumi", "puppet", "paytm", "phonepe", "monzo", "starling")
             + _DIGIT_SENSITIVE_TOKENS):
         _at = compact.find(marker)
         while _at >= 0:
@@ -580,6 +594,8 @@ def _is_sensitive_header(name: str) -> bool:
                 _before = _before[1:]
             if not _after or _after[0].isdigit() \
                     or _after.startswith(_marker_tails) \
+                    or (marker in _DIGIT_SENSITIVE_TOKENS
+                        and not _before) \
                     or _before in (
                         "user", "client", "account",
                         "customer", "login", "auth",

@@ -1112,6 +1112,119 @@ def quarantine_move(path, expected_signature=_QUARANTINE_UNSET,
         return dest
 
 
+def ensure_state_dir(path, *, create=True):
+    """Make ``path`` a usable state directory; return the
+    list of ``(blocker, quarantined_dest_or_None)`` moved
+    aside to do it (empty when it already was one).
+
+    A state folder that stands as a regular file / FIFO /
+    broken or file-pointing symlink (torn backup restore,
+    wrong-type copy, hand-created placeholder) used to
+    brick every store under it with a raw FileExists /
+    NotADirectory error at boot (prod19-a). The blocker
+    is quarantined aside with its bytes preserved --
+    never deleted -- under the interprocess lock, so two
+    instances cold-booting on the same corrupt folder
+    recover exactly once: the loser re-checks inside the
+    lock and finds the winner's fresh directory instead
+    of moving it. A hardlinked regular file is the one
+    exception to the move: unlinking this name destroys
+    nothing (the data lives on at its other name), so it
+    is unlinked and reported with dest None. A symlink
+    to a real directory is left alone (a deliberate
+    relocation); callers that refuse linked state
+    folders divert before calling. The nearest existing
+    ancestor is recovered the same way when it is the
+    blocker (profiles root restored as a file), but
+    never the filesystem root or the home directory.
+    Genuine failures (permission, lock timeout) raise:
+    the caller degrades visibly instead of pretending
+    state is durable somewhere it is not."""
+    path = Path(path)
+    if path.is_dir():
+        return []
+    if create:
+        _mkdir_error = None
+        try:
+            path.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            _mkdir_error = exc
+        if path.is_dir():
+            return []
+        if _mkdir_error is not None and \
+                not path.exists() and \
+                not path.is_symlink() and \
+                path.parent.is_dir():
+            # Nothing stands at the path and its parent
+            # is a folder, yet mkdir failed: permission,
+            # not wrong type. Surface it, never move
+            # unrelated entries aside chasing it.
+            raise _mkdir_error
+    # Nearest existing ancestor (path itself included):
+    # that is the entry whose type blocks the mkdir.
+    blocker = path
+    while True:
+        try:
+            blocker.lstat()
+            break
+        except FileNotFoundError:
+            if blocker.parent == blocker:
+                raise OSError(
+                    f"no existing ancestor for {path}")
+            blocker = blocker.parent
+        except OSError:
+            # e.g. NotADirectory from a higher file: keep
+            # walking up to the entry that does lstat.
+            if blocker.parent == blocker:
+                raise
+            blocker = blocker.parent
+    _home = os.path.expanduser("~")
+    if blocker.parent == blocker or \
+            (_home != "~" and blocker == Path(_home)):
+        raise OSError(
+            f"{blocker} is not a directory and must not "
+            "be moved aside")
+    if not create and blocker != path:
+        # Absent folder: only the folder itself standing
+        # as a non-directory is recovered here; a blocking
+        # ancestor is the caller's designated root to
+        # recover explicitly, never moved from below.
+        return []
+    recovered = []
+    # Lock a sibling key, not the blocker itself: the
+    # lock refuses hardlinked regular files, which is
+    # one of the shapes being recovered here.
+    _lock_key = blocker.with_name(
+        blocker.name + ".ensure-dir") \
+        if blocker.name else blocker
+    with interprocess_lock(_lock_key):
+        if path.is_dir():
+            return []
+        try:
+            st = blocker.lstat()
+        except FileNotFoundError:
+            st = None
+        if st is not None:
+            import stat as _stat
+            if _stat.S_ISDIR(st.st_mode) \
+                    or blocker.is_dir():
+                pass  # peer recovered it; mkdir below
+            elif _stat.S_ISREG(st.st_mode) \
+                    and st.st_nlink > 1 \
+                    and not blocker.is_symlink():
+                blocker.unlink()
+                recovered.append((blocker, None))
+            else:
+                dest = quarantine_move(
+                    blocker, allow_symlink=True)
+                if dest is not None:
+                    recovered.append((blocker, dest))
+        path.mkdir(parents=True, exist_ok=True)
+    if not path.is_dir():
+        raise OSError(f"{path} is still not a directory")
+    return recovered
+
+
 # -- hash-chain head anchor ------------------------------------------
 # A hash chain alone cannot detect truncation: any valid
 # prefix verifies, and the next append forks silently from

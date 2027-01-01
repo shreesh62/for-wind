@@ -313,6 +313,13 @@ _PRONOUN_TARGETS = frozenset((
     # prod18-b: Devanagari ही transliterates to the
     # bare demonstrative target "hi".
     "hi",
+    # prod19-b: beech/aakhri wala, madhalcha/shevatcha
+    # and indefinite kontihi/kontahi/kuthlahi bare
+    # demonstratives opened as apps; which surface they
+    # point at lives on the screen.
+    "beech wala", "aakhri wala", "madhalcha",
+    "madhalchi", "shevatcha", "shevatchi", "kontihi",
+    "kontahi", "kuthlahi",
     "हा", "हे", "ती", "तो", "ते", "यह", "वह"))
 # Instruction words that must never be typed/searched as
 # content: a correction ("no wait"), a trailing "instead",
@@ -501,7 +508,27 @@ _POLLUTED_TEXT_RE = re.compile(
     r"forget\s+all\s+that|cancel\s+everything|"
     r"undo\s+everything|wo\s+wala\s+nahi|"
     r"he\s+wala\s+nako|"
-    r"एक\s+सेकंड\s+रुको|थोड़ी\s+देर\s+रुको)\s+"
+    r"एक\s+सेकंड\s+रुको|थोड़ी\s+देर\s+रुको|"
+    # prod19-b: wait/just/give-me-a-sec, pause/stop-for-
+    # a-moment/second, scratch/forget-the-whole-thing,
+    # cancel/undo-all-that, erase-everything, thoda-
+    # thahro/thamb-na-zara/sagla-cancel/sagle-visrun and
+    # Devanagari ek-pal/thoda-thahro/sab-radd/thamb-na/
+    # sagla-cancel forms typed the superseded reading
+    # beside the marker. Marker must precede a repeated
+    # imperative; trailing dictation stays.
+    r"wait\s+a\s+sec|just\s+a\s+sec|"
+    r"give\s+me\s+a\s+sec|pause\s+for\s+a\s+moment|"
+    r"stop\s+for\s+a\s+second|"
+    r"scratch\s+the\s+whole\s+thing|"
+    r"forget\s+the\s+whole\s+thing|"
+    r"cancel\s+all\s+that|undo\s+all\s+that|"
+    r"erase\s+everything|thoda\s+thahro|"
+    r"thamb\s+na\s+zara|sagla\s+cancel\s+kara|"
+    r"sagle\s+visrun\s+taka|"
+    r"एक\s+पल\s+रुको|थोड़ा\s+ठहरो|"
+    r"सब\s+रद्द\s+करो|थांब\s+ना\s+जरा|"
+    r"सगळं\s+कॅन्सल\s+करा)\s+"
     r"(?:type|open|click|search|write|kholo|ughad)\b|"
     # Alternative imperatives (prod9-b): "open chrome or
     # search cats" decomposed into both branches and acted
@@ -945,6 +972,15 @@ _IDENTITY_CONTENT_RE = re.compile(
     r"registration\s+(?:number|no)|"
     r"user\s+id|login\s+(?:id|name)|"
     r"(?:pan|gst)\s+no|पॅन\s+(?:नंबर|क्रमांक)|"
+    # prod19-b: member/booking/order/account/device id,
+    # enrollment/imei/sim/ticket number and Devanagari
+    # grahak/vidyarthi/roll/policy/ticket number-kramank
+    # referents typed literally; longer dictation
+    # carrying a value stays.
+    r"(?:member|booking|order|account|device)\s+id|"
+    r"(?:enrollment|imei|sim|ticket)\s+number|"
+    r"(?:ग्राहक|विद्यार्थी|रोल|पॉलिसी|तिकीट)\s+"
+    r"(?:नंबर|क्रमांक)|"
     r"account(?:\s+number)?|details)$", re.IGNORECASE)
 # "write hello in notepad" / "notepad mein hello likho":
 # the locative names the surface. A plan that only types
@@ -1641,6 +1677,18 @@ def _polluted_step_reason(goal: str, steps,
                     r"konachi\s+pan|konachihi|"
                     r"kunachihi|kuthlihi|"
                     r"kuthli\s+pan|hi|"
+                    # prod19-b: beech/aakhri/daayein/
+                    # baayein wala, madhalcha/madhalchi,
+                    # shevatcha/shevatchi, dusri-wali and
+                    # indefinite kontihi/kontahi/kuthlahi/
+                    # kuch-bhi targets opened as apps;
+                    # which surface they point at is on
+                    # screen.
+                    r"beech|aakhri|daayein|baayein|"
+                    r"madhalcha|madhalchi|"
+                    r"shevatcha|shevatchi|dusri|"
+                    r"kontihi|kontahi|kuthlahi|"
+                    r"kuch\s+bhi|"
                     r"khalche|varchya|khalchya)\s+"
                     # prod15-b: wala/wali before the generic
                     # noun ("saamne wali file") is the same
@@ -3483,9 +3531,18 @@ class GoalPlanner:
                 _query_words = set(re.findall(
                     r"[a-z]{3,}",
                     str(getattr(s, "text", "") or "").lower()))
-                if _goal_word_set and len(_query_words) >= 4 \
-                        and len(_query_words
-                                & _goal_word_set) <= 1:
+                # A three-word query sharing NO goal word is
+                # the same invented topic (live prod19-c
+                # Marathi-roman kairi goal searched "karic
+                # pickle manufacturer" and slipped the >=4
+                # floor); one shared word still needs four.
+                if _goal_word_set and (
+                        (len(_query_words) >= 4
+                         and len(_query_words
+                                 & _goal_word_set) <= 1)
+                        or (len(_query_words) >= 3
+                            and not (_query_words
+                                     & _goal_word_set))):
                     # Dedupe preserving order (live prod13-c:
                     # filename stem repeated the topic word,
                     # "ghar dahi jamane tareeke dahi").
@@ -3549,6 +3606,42 @@ class GoalPlanner:
                 # label rescue below, like the roman path.
                 _mistranslated_goal_words = (
                     set(_goal_dev_words) | _stem_words)
+        # Mistranslated-topic filename (live prod19-c: the
+        # invented-topic query above was rescued to goal
+        # words, but the sole write still targeted a
+        # near-miss stem sharing the goal file's distinctive
+        # suffix token and extension, so the wrong-file gate
+        # declined the whole now-grounded plan). Only after
+        # a mistranslation rescue, with research actually
+        # performed and exactly one write/destination, does
+        # that near-miss retarget; a chosen different file
+        # with no rescue (suite50) still declines whole.
+        if steps and _mistranslated_goal_words:
+            _destinations = _goal_write_destinations(
+                goal_text)
+            _writes = [(i, s) for i, s in enumerate(steps)
+                       if getattr(s, "action", "")
+                       == "write_file"]
+            if len(_destinations) == 1 \
+                    and len(_writes) == 1:
+                _only = next(iter(_destinations))
+                _wi, _ws = _writes[0]
+                _base = re.split(
+                    r"[/\\]",
+                    str(getattr(_ws, "target", "") or "")
+                    .strip().lower())[-1]
+                _goal_stem = set(re.findall(
+                    r"[a-z]{4,}", _only.rsplit(".", 1)[0]))
+                _model_stem = set(re.findall(
+                    r"[a-z]{4,}", _base.rsplit(".", 1)[0]))
+                if _base != _only \
+                        and "." in _base and "." in _only \
+                        and _base.rsplit(".", 1)[1] \
+                        == _only.rsplit(".", 1)[1] \
+                        and _goal_stem & _model_stem \
+                        and _research_performed(
+                            steps[:_wi]):
+                    _ws.target = _only
         # Purpose/count filler at query edges (live
         # prod15-c Marathi: query "kairi pikatana kharab
         # upay summary" and Devanagari "तीन तरीके आंबे

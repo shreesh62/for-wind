@@ -781,6 +781,30 @@ class FileTool:
                 f"refusing Windows drive path on this "
                 f"platform: {filename!r}")
         raw_parts = re.split(r"[/\\]+", str(filename))
+        # Meaningful raw components (drive/empty/"." dropped,
+        # ".." kept as a spelling slot) and the positions of
+        # any 8.3 short-name components among them.  The 8.3
+        # verdict is deferred until the resolved candidate
+        # and its containing root are known (below): a short
+        # component inside the root aliases a long name the
+        # secret/reserved checks cannot see, but a short
+        # component that merely spells the configured root
+        # or an ancestor of it (RUNNER~1 under Windows TEMP,
+        # a long profile name's short form) is how the
+        # caller's own root is named -- refusing it made a
+        # just-created file unreadable through this same
+        # tool whenever created_files kept that spelling
+        # (run62).
+        _raw_components = []
+        _component_index = {}
+        for _i, _p in enumerate(raw_parts):
+            if not _p or _p == ".":
+                continue
+            if _i == 0 and re.fullmatch(r"[A-Za-z]:", _p):
+                continue  # drive letter
+            _component_index[_i] = len(_raw_components)
+            _raw_components.append(_p)
+        _short_name_positions = []
         for index, part in enumerate(raw_parts):
             if not part or part in (".", ".."):
                 continue
@@ -814,11 +838,14 @@ class FileTool:
             # NTFS 8.3 short-name spelling ("PASSWO~1.txt",
             # "CREDEN~1.json") aliases a long name the secret/
             # reserved checks cannot see; the named object is
-            # not provably the object reached.  Refuse it.
+            # not provably the object reached.  Recorded here,
+            # refused below when the short component lies
+            # inside the allowed root; a short component in
+            # the root's own prefix spelling is the caller's
+            # configured root, not a model-chosen alias.
             if re.fullmatch(r"[^.~]{1,6}~\d+(\..*)?", part):
-                raise ValueError(
-                    f"refusing 8.3 short-name path: "
-                    f"{filename!r}")
+                _short_name_positions.append(
+                    _component_index[index])
             # "aux .txt": Windows strips the space before the
             # dot, so the stem is the reserved device name
             # even though the raw stem carries a trailing space.
@@ -857,6 +884,36 @@ class FileTool:
             raise ValueError(
                 f"path outside the allowed JARVIS roots: "
                 f"{filename!r}")
+        if _short_name_positions:
+            # The inside-root tail of the raw spelling is
+            # its last len(rel) components (resolve() expands
+            # each short component to exactly one long
+            # component, so spelling slots align from the
+            # end; symlink/home expansion only ever makes
+            # the tail start earlier, i.e. more conservative).
+            # A short component in that tail aliases an
+            # object inside the root and is refused; one
+            # before it only spells the root/its ancestors,
+            # and the resolved candidate has already proven
+            # confinement, with the secret/reserved checks
+            # below still judging the resolved name.
+            _best_rel_len = None
+            for _root in self._roots:
+                try:
+                    _rel_len = len(
+                        candidate.relative_to(_root).parts)
+                except ValueError:
+                    continue
+                if _best_rel_len is None or \
+                        _rel_len < _best_rel_len:
+                    _best_rel_len = _rel_len
+            _tail_start = len(_raw_components) - \
+                (_best_rel_len or 0)
+            if any(_pos >= _tail_start
+                   for _pos in _short_name_positions):
+                raise ValueError(
+                    f"refusing 8.3 short-name path: "
+                    f"{filename!r}")
         inside_output = candidate == root or \
             root in candidate.parents
         lowered = [part.lower() for part in candidate.parts]

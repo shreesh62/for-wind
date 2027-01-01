@@ -268,7 +268,27 @@ class ToastLane:
         # Last known held count for prompt poll reads
         # while a slow persist holds _lock (run60-b).
         self._deferred_count_cache = 0
+        self.state_dir_recovered = []
         if self.queue_path is not None:
+            # Queue parent restored as a file: the queue
+            # read as absent and every persist failed
+            # forever, silently at boot (prod19-a).
+            # Recover the parent folder (blocker
+            # quarantined, bytes preserved) or say at
+            # boot that held toasts are memory-only.
+            try:
+                from friday.atomic_io import (
+                    ensure_state_dir)
+                self.state_dir_recovered = \
+                    ensure_state_dir(
+                        _Path(self.queue_path).parent)
+            except Exception as exc:  # noqa: BLE001
+                self.persistence_error = (
+                    "deferred toast queue folder is not "
+                    f"usable ({type(exc).__name__}); held "
+                    "toasts are in memory only, a restart "
+                    "would lose them (panel inbox keeps "
+                    "the notices)")
             self._load_queue()
         self._deferred_count_cache = len(self._deferred) \
             + self._deferred_overflow
@@ -340,6 +360,17 @@ class ToastLane:
             raise OSError("deferred toast queue is a "
                           "symlink; refusing to read it")
         if not path.is_file():
+            if path.exists():
+                # Directory/FIFO/device where the queue
+                # file belongs: reading it as an absent
+                # queue left the lane silently
+                # non-durable, every persist failing
+                # against the wrong type (prod19-a).
+                # Corrupt-shape path: quarantine it
+                # aside visibly, then persist normally.
+                raise OSError(
+                    "deferred toast queue is not a "
+                    "regular file")
             return [], 0, set(), False
         from friday.bounded_io import read_text_capped
         import json as _json

@@ -519,7 +519,9 @@ class QuotaLedger:
 
     def __init__(self, profile_dir: Path) -> None:
         self.path = Path(profile_dir) / "brain.db"
-        self.path.parent.mkdir(parents=True, exist_ok=True)
+        from friday.atomic_io import ensure_state_dir
+        self.state_dir_recovered = ensure_state_dir(
+            self.path.parent)
         self._lock = threading.RLock()
         from friday.sqlite_guard import open_resilient
         def _init(conn):

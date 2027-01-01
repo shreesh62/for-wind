@@ -1105,6 +1105,39 @@ _COMMIT_PHRASES = (
     ("card", "band"), ("ticket", "radd"),
     ("कर्ज", "बंद"), ("टिकट", "रद्द"),
     ("खाते", "बंद"), ("खाता", "बंद"),
+    # lex20 (prod19-b): PPF/PF/insurance-claim/account-
+    # convert/Aadhaar-seed/MPIN/online-transactions/
+    # cheque-cancel/loan-restructure/nominee-update,
+    # access-key/billing/workspace-invite/project/
+    # request-changes/migration/table/database-restore-
+    # import-export, cab-schedule/gift-card/wallet-add/
+    # autopay-pause/mandate-sign and Indic SIP-start/
+    # loan-bill-pay/money-withdraw/account-open commits
+    # clicked without approval. Structural head+object
+    # shapes below bind intervening words; details/
+    # status/list neighbours stay.
+    ("open", "ppf"), ("claim", "pf"),
+    ("claim", "insurance"), ("convert", "account"),
+    ("seed", "aadhaar"), ("seed", "aadhar"),
+    ("reset", "mpin"), ("change", "mpin"),
+    ("set", "mpin"), ("enable", "online"),
+    ("cancel", "cheque"), ("restructure", "loan"),
+    ("update", "nominee"), ("nominee", "update"),
+    ("beneficiary", "add"),
+    ("rotate", "access"), ("create", "access"),
+    ("disable", "access"), ("regenerate", "api"),
+    ("enable", "billing"), ("disable", "billing"),
+    ("archive", "project"), ("restore", "project"),
+    ("request", "changes"), ("apply", "migration"),
+    ("run", "migration"), ("truncate", "table"),
+    ("restore", "database"), ("import", "database"),
+    ("export", "database"), ("schedule", "cab"),
+    ("pause", "autopay"), ("esign", "document"),
+    ("sip", "suru"), ("loan", "bharo"),
+    ("paise", "kadho"), ("khata", "ughda"),
+    ("karj", "feda"), ("bill", "bhara"),
+    ("एसआयपी", "बंद"), ("एसआयपी", "सुरू"),
+    ("बिल", "भरो"),
 )
 _SECRET_FIELD_TOKENS = frozenset({
     "password", "passwd", "otp", "pin", "cvv", "credential",
@@ -1331,6 +1364,14 @@ def classify_v13(action: PlannedAction, scope: Optional[Scope] = None,
                     # prod18-b: Topup/Hire/Lease with an
                     # amount are the same label.
                     "topup", "hire", "lease",
+                    # prod19-b: Cashback (residual) and
+                    # Bonus/Reward/Scratch/Win/Earn/Grab/
+                    # Unlock/Activate/Premium with an
+                    # amount are the same claim/purchase
+                    # label; the bare noun stays.
+                    "cashback", "bonus", "reward",
+                    "scratch", "win", "earn", "grab",
+                    "unlock", "activate", "premium",
                     "recharge", "subscribe", "renew") and \
                 any(t.isdigit() for t in _amt_tokens[1:]):
             return done(Decision.ASK, ReasonCode.DANGER_LABEL,
@@ -1348,9 +1389,12 @@ def classify_v13(action: PlannedAction, scope: Optional[Scope] = None,
                     and "admin" in token_set)
                 or (tokens[0] == "share"
                     and "screen" in token_set)
-                or (tokens[0] == "sign" and token_set & {
+                or (tokens[0].split("-")[0] == "sign"
+                    and token_set & {
                     "document", "agreement", "contract",
-                    "lease", "nda", "waiver"})
+                    "lease", "nda", "waiver",
+                    # lex20: sign-mandate intervening kin.
+                    "mandate"})
                 # Grant/role/link heads with the object a
                 # word or a name away (prod7-b): "grant
                 # camera access", "make Priya an editor",
@@ -1442,26 +1486,54 @@ def classify_v13(action: PlannedAction, scope: Optional[Scope] = None,
                         "stop", "scale", "resize",
                         "restart", "terminate")
                     and token_set & {
-                        "server", "instance", "cluster"})
+                        "server", "instance", "cluster",
+                        # lex20: scale-deployment kin.
+                        "deployment", "service"})
                 or (tokens[0].split("-")[0] in (
                         "create", "drop", "delete")
                     and token_set & {
-                        "database", "cluster", "bucket"})
+                        "database", "cluster", "bucket",
+                        # lex20: drop-table kin.
+                        "table"})
                 or (tokens[0].split("-")[0] == "invite"
                     and token_set & {
-                        "member", "teammate", "user"})
+                        "member", "teammate", "user",
+                        # lex20: invite-to-workspace kin.
+                        "workspace"})
                 or (tokens[0].split("-")[0] == "file"
                     and token_set & {
                         "return", "itr", "tds", "gst"})
                 or (tokens[0].split("-")[0] == "apply"
                     and token_set & {"pan", "passport",
-                                     "visa"})
+                                     "visa",
+                                     # lex20: apply-for-
+                                     # credit/debit-card kin.
+                                     "credit", "debit"})
                 or (tokens[0].split("-")[0] == "register"
                     and token_set & {"vehicle",
                                      "business"})
                 or (tokens[0].split("-")[0] in (
                         "port", "switch")
-                    and "policy" in token_set)):
+                    and "policy" in token_set)
+                # Lex20 heads with an intervening object
+                # word (prod19-b): "hotlist debit card",
+                # "claim my insurance", "update my
+                # nominee", "add to wallet", "add gift
+                # card", "push to main" clicked because
+                # only the contiguous phrase was known.
+                or (tokens[0].split("-")[0] == "hotlist"
+                    and "card" in token_set)
+                or (tokens[0].split("-")[0] == "claim"
+                    and token_set & {
+                        "pf", "insurance", "pension"})
+                or (tokens[0].split("-")[0] == "update"
+                    and "nominee" in token_set)
+                or (tokens[0].split("-")[0] == "add"
+                    and token_set & {"wallet", "gift"})
+                or (tokens[0].split("-")[0] == "push"
+                    and token_set & {
+                        "main", "master",
+                        "production"})):
             return done(Decision.ASK, ReasonCode.DANGER_LABEL,
                         "1", "commit head with named object")
         head = tokens[0] if tokens else ""

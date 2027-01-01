@@ -719,6 +719,17 @@ _FORBIDDEN_SHIPPED_SUFFIXES = (
     ".kubeconfig", ".dockercfg", ".netrc", ".npmrc",
     ".pypirc", ".dbf", ".engine", ".mlpackage",
     ".coreml",
+    # prod19-d store/data families: credential-store
+    # spellings under a suffixed name (a.ccache,
+    # a.token, a.aws) and statistical data stores
+    # are runtime state or unprovable payload exactly
+    # like the families above.  Content-scanned
+    # payload suffixes (.csv/.sql/.crt) stay payload.
+    ".ccache", ".ticket", ".credentials", ".token",
+    ".session", ".cookie", ".passwd", ".shadow",
+    ".htpasswd", ".pgpass", ".aws", ".azure",
+    ".gcloud", ".kube", ".docker", ".ssh", ".gnupg",
+    ".rds", ".rdata", ".dta", ".sas7bdat",
 )
 _FORBIDDEN_SHIPPED_TOP_DIRS = {"memory", "kernel-memory",
                                "profiles", "daemon",
@@ -841,7 +852,26 @@ _FORBIDDEN_SHIPPED_TOP_DIRS = {"memory", "kernel-memory",
                                "htmlcov", ".nyc_output",
                                "coverage", "logs", "log",
                                "tmp",
-                               "temp"}
+                               "temp",
+                               # prod19-d credential/tool
+                               # state dirs ship their
+                               # contents whatever each
+                               # file is named, like
+                               # .config above.
+                               ".vagrant", ".consul",
+                               ".nomad", ".etcd", ".redis",
+                               ".mongo", ".postgres",
+                               ".mysql", ".sqlite",
+                               ".doppler", ".infisical",
+                               ".chamber", ".sops", ".age",
+                               ".minisign", ".cosign",
+                               ".sigstore", ".keybase",
+                               ".bitwarden", ".keepass",
+                               ".tailscale", ".wireguard",
+                               ".openvpn", ".tor", ".ipfs",
+                               ".rclone", ".restic",
+                               ".borg", ".kopia",
+                               ".duplicati", ".vault"}
 # Text payloads whose CONTENTS are secret-scanned (below).
 # Code payloads get only the bare high-confidence key-shape
 # scan: panel.html / pattern tables legitimately contain
@@ -1048,7 +1078,14 @@ def _forbidden_shipped(rel_parts) -> bool:
                 "savings", "investment", "dividend",
                 "bank-routing", "folio", "demat",
                 "swift", "gst", "tan", "cin", "esic",
-                "nps", "ppf", "emi", "ctc", "hra") \
+                "nps", "ppf", "emi", "ctc", "hra",
+                # prod19-d identity/health/financial
+                # stems state the person by stem
+                # exactly like salary/passport above;
+                # compound guides (cancer-research,
+                # diabetes-guide, family-tree) stay
+                # payload by exact-stem judgement.
+                "birthplace", "hometown", "marital", "divorced", "widow", "widower", "blood", "asthma", "diabetes", "cancer", "surgery", "depression", "anxiety", "addiction", "smoking", "alcohol", "expenses", "loan", "overdraft", "arrears", "kyc", "dependent", "household", "roll", "marksheet", "transcript", "cgpa", "percentile", "hostel", "cousin", "uncle", "aunt", "nephew", "niece", "grandparent", "grandfather", "grandmother", "wife", "husband", "daughter", "son", "brother", "sister", "family", "relative", "symptoms", "treatment", "immunization", "menstrual", "fertility", "insulin", "dialysis", "chemotherapy", "biopsy", "prognosis", "remission", "foreclosure", "garnishment", "lien", "escrow", "annuity", "royalties", "commission", "overtime", "gratuity", "provident", "severance", "unemployment", "welfare", "inheritance", "testament", "probate", "coordinates", "altitude", "dna", "genome", "genotype", "bloodtype", "bloodpressure", "heartrate", "pulse", "hemoglobin", "creatinine", "bilirubin", "platelet", "diagnosis", "prescription") \
                 and _suffix not in (
                     "py", "js", "ts", "html", "htm",
                     "c", "h", "cpp", "java", "rs", "go") \
@@ -1683,10 +1720,9 @@ def _embedded_compressed_has_secret(raw: bytes) -> bool:
     A zstd/lz4 frame embedded in media has no
     stdlib reader on the build Python and is
     unprovable compressed metadata, failing closed
-    like the unscannable archive families.  Raw
-    deflate and brotli carry no magic to find
-    embedded; the woff2 lane below owns the one
-    container that names its brotli stream."""
+    like the unscannable archive families.  Brotli,
+    raw deflate and LZMA-alone are judged by the
+    no-magic lane below (prod19-d)."""
     if _embedded_zlib_has_secret(raw):
         return True
     if b"\x28\xb5\x2f\xfd" in raw or \
@@ -1721,7 +1757,7 @@ def _embedded_compressed_has_secret(raw: bytes) -> bool:
                     format=lzma.FORMAT_XZ),
                 [view[at:]], 4_000_000):
             return True
-    return False
+    return _embedded_nomagic_has_secret(raw)
 
 
 def _woff2_has_secret(raw: bytes) -> bool:
@@ -1752,6 +1788,397 @@ def _woff2_has_secret(raw: bytes) -> bool:
     if len(out) > 16_000_000:
         return True
     return _prose_has_secret(out)
+
+
+
+def _nomagic_candidate_starts(raw: bytes):
+    """Plausible starts for a magic-less compressed
+    stream embedded in media (prod19-d): brotli and
+    raw deflate carry no header to find, so every
+    offset is not a candidate an installer scan can
+    afford on entropy data.  A metadata stream sits
+    at a container boundary: the payload head, a
+    JPEG segment's data (past its identifier), a PNG
+    chunk's data, or appended past the container
+    trailer.  Those starts are judged; a stream
+    buried mid-entropy remains a residual, stated
+    rather than claimed."""
+    starts = set(range(min(len(raw), 65)))
+    if raw.startswith(b"\xff\xd8"):
+        pos = 2
+        for _ in range(64):
+            if pos + 4 > len(raw) or raw[pos] != 0xFF:
+                break
+            marker = raw[pos + 1]
+            if marker in (0xD8, 0xD9, 0x01) or \
+                    0xD0 <= marker <= 0xD7:
+                pos += 2
+                continue
+            if marker == 0xDA:  # SOS: entropy follows
+                break
+            size = int.from_bytes(
+                raw[pos + 2:pos + 4], "big")
+            if size < 2 or pos + 2 + size > len(raw):
+                break
+            data = pos + 4
+            starts.add(data)
+            nul = raw.find(b"\x00", data,
+                           pos + 2 + size)
+            if nul >= 0:
+                starts.add(nul + 1)
+            pos += 2 + size
+        at = raw.find(b"\xff\xd9")
+        while 0 <= at and len(starts) < 512:
+            starts.add(at + 2)
+            at = raw.find(b"\xff\xd9", at + 2)
+    if raw.startswith(b"\x89PNG\r\n\x1a\n"):
+        pos = 8
+        for _ in range(64):
+            if pos + 8 > len(raw):
+                break
+            size = int.from_bytes(
+                raw[pos:pos + 4], "big")
+            if pos + 12 + size > len(raw):
+                break
+            starts.add(pos + 8)
+            if raw[pos + 4:pos + 8] == b"IEND":
+                starts.add(pos + 12 + size)
+                break
+            pos += 12 + size
+    return sorted(s for s in starts
+                  if 0 <= s < len(raw))[:512]
+
+
+def _brotli_stream_has_secret(raw: bytes,
+                              start: int) -> bool:
+    """Brotli stream at ``start``, prose-judged.
+
+    Only a stream that finishes cleanly is judged:
+    brotli is permissive enough that entropy bytes
+    decode to garbage output before erroring, and
+    judging that garbage flags clean media.  Trailing
+    container bytes after a real stream make piece
+    feeding error past the stream end, so on error
+    after output re-feed byte by byte, which stops
+    exactly at the finish.  Without a brotli reader
+    in the build environment this is a residual, like
+    the woff2 lane."""
+    try:
+        import brotli
+    except Exception:  # noqa: BLE001 - residual
+        return False
+    view = raw[start:start + 1048576]
+    for step in (64, 1):
+        decompressor = brotli.Decompressor()
+        out = bytearray()
+        failed = False
+        try:
+            for at in range(0, len(view), step):
+                out += decompressor.process(
+                    view[at:at + step])
+                if len(out) > 4_000_000:
+                    break
+                if decompressor.is_finished():
+                    break
+        except Exception:  # noqa: BLE001 - corrupt
+            failed = True
+        if decompressor.is_finished() and out:
+            return _prose_has_secret(bytes(out))
+        if not failed or step == 1:
+            return False
+        if not out and not decompressor.is_finished():
+            # Error before any output at piece grain
+            # can still hide a short stream inside the
+            # failing piece; byte grain decides.
+            continue
+    return False
+
+
+_LZMA_ALONE_HEADER = re.compile(
+    rb"(?=[\x00-\xe0](?:\x00\x10\x00\x00|"
+    rb"\x00\x20\x00\x00|\x00\x40\x00\x00|"
+    rb"\x00\x80\x00\x00|\x00\x00\x01\x00|"
+    rb"\x00\x00\x02\x00|\x00\x00\x04\x00|"
+    rb"\x00\x00\x08\x00|\x00\x00\x10\x00|"
+    rb"\x00\x00\x20\x00|\x00\x00\x40\x00|"
+    rb"\x00\x00\x80\x00|\x00\x00\x00\x01|"
+    rb"\x00\x00\x00\x02|\x00\x00\x00\x04|"
+    rb"\x00\x00\x00\x08|\xff\xff\xff\xff)"
+    rb"(?:\xff{8}|[\x00-\xff]{4}\x00{4}))")
+
+
+def _embedded_nomagic_has_secret(raw: bytes) -> bool:
+    """Brotli/raw-deflate/LZMA-alone embedded in
+    media (prod19-d), the prod18-d residuals.
+
+    LZMA-alone carries a 13-byte header (props, dict
+    size, uncompressed size) distinctive enough to
+    find anywhere; brotli and raw deflate carry no
+    magic and are judged at container-boundary
+    candidate starts.  A snappy-framing or lzop
+    frame has no stdlib reader and fails closed
+    exactly like zstd/lz4 above."""
+    if b"\xff\x06\x00\x00sNaPpY" in raw or \
+            b"\x89LZO\x00\r\n\x1a\n" in raw:
+        return True  # snappy/lzop frame: unprovable
+    view = memoryview(raw)
+    attempts = 0
+    for match in _LZMA_ALONE_HEADER.finditer(raw):
+        if attempts >= 2048:
+            break
+        at = match.start()
+        props = raw[at]
+        if props % 9 > 4 or (props // 9) % 5 > 4 \
+                or props // 45 > 4:
+            continue
+        attempts += 1
+        import lzma
+        if _stream_windows_has_secret(
+                lzma.LZMADecompressor(
+                    format=lzma.FORMAT_ALONE),
+                [view[at:at + 1048576]], 4_000_000):
+            return True
+    for start in _nomagic_candidate_starts(raw):
+        if _zlib_windows_has_secret(
+                [view[start:start + 1048576]],
+                4_000_000, _wbits=-15):
+            return True
+        if _brotli_stream_has_secret(raw, start):
+            return True
+    return False
+
+
+def _elf_overlay_range(head: bytes, total: int):
+    """(start, None, None) overlay bounds for an ELF
+    image, or None when it does not parse (prod19-d):
+    bytes past the last segment/section are appended
+    payload, not the label data the binary exemption
+    exists for, exactly like the PE overlay."""
+    try:
+        if len(head) < 52 or head[:4] != b"\x7fELF":
+            return None
+        is64 = head[4] == 2
+        if head[4] not in (1, 2) or head[5] not in (1, 2):
+            return None
+        endian = "little" if head[5] == 1 else "big"
+        def field(at, size):
+            return int.from_bytes(
+                head[at:at + size], endian)
+        if is64:
+            if len(head) < 64:
+                return None
+            phoff, shoff = field(32, 8), field(40, 8)
+            ehsize, phentsize = field(52, 2), field(54, 2)
+            phnum, shentsize = field(56, 2), field(58, 2)
+            shnum = field(60, 2)
+        else:
+            phoff, shoff = field(28, 4), field(32, 4)
+            ehsize, phentsize = field(40, 2), field(42, 2)
+            phnum, shentsize = field(44, 2), field(46, 2)
+            shnum = field(48, 2)
+        if phnum == 0xFFFF or phentsize > 4096 or \
+                shentsize > 4096:
+            return None
+        end = ehsize or (64 if is64 else 52)
+        if phoff:
+            if phoff + phentsize * phnum > len(head):
+                return None
+            end = max(end, phoff + phentsize * phnum)
+            for i in range(phnum):
+                entry = phoff + i * phentsize
+                if is64:
+                    offset = field(entry + 8, 8)
+                    filesz = field(entry + 32, 8)
+                else:
+                    offset = field(entry + 4, 4)
+                    filesz = field(entry + 16, 4)
+                end = max(end, offset + filesz)
+        if shoff:
+            if shoff + shentsize * max(shnum, 1) \
+                    > len(head):
+                return None
+            if shnum == 0:
+                shnum = field(
+                    shoff + (32 if is64 else 20),
+                    8 if is64 else 4)
+                if shnum > 100000 or shoff + \
+                        shentsize * shnum > len(head):
+                    return None
+            end = max(end, shoff + shentsize * shnum)
+            for i in range(shnum):
+                entry = shoff + i * shentsize
+                sh_type = field(entry + 4, 4)
+                if sh_type == 8:  # NOBITS: no file bytes
+                    continue
+                if is64:
+                    offset = field(entry + 24, 8)
+                    size = field(entry + 32, 8)
+                else:
+                    offset = field(entry + 16, 4)
+                    size = field(entry + 20, 4)
+                end = max(end, offset + size)
+        if end > total:
+            return None
+        return (end, None, None)
+    except (ValueError, IndexError, OverflowError):
+        return None
+
+
+def _macho_overlay_range(head: bytes, total: int):
+    """(start, sig_start, sig_end) overlay bounds for
+    a Mach-O image, or None when it does not parse
+    (prod19-d): bytes past the last segment are
+    appended payload; the code-signature blob is the
+    legitimate overlay resident and is excluded by
+    its load command, like the PE certificate."""
+    try:
+        magic = head[:4]
+        if magic in (b"\xca\xfe\xba\xbe",
+                     b"\xca\xfe\xba\xbf"):
+            is64 = magic == b"\xca\xfe\xba\xbf"
+            if len(head) < 8:
+                return None
+            count = int.from_bytes(head[4:8], "big")
+            entry_size = 32 if is64 else 20
+            if count > 64 or 8 + entry_size * count \
+                    > len(head):
+                return None
+            end = 8 + entry_size * count
+            for i in range(count):
+                entry = 8 + i * entry_size
+                if is64:
+                    offset = int.from_bytes(
+                        head[entry + 8:entry + 16], "big")
+                    size = int.from_bytes(
+                        head[entry + 16:entry + 24], "big")
+                else:
+                    offset = int.from_bytes(
+                        head[entry + 8:entry + 12], "big")
+                    size = int.from_bytes(
+                        head[entry + 12:entry + 16], "big")
+                end = max(end, offset + size)
+            if end > total:
+                return None
+            return (end, None, None)
+        if magic in (b"\xfe\xed\xfa\xce",
+                     b"\xfe\xed\xfa\xcf"):
+            endian = "big"
+        elif magic in (b"\xce\xfa\xed\xfe",
+                       b"\xcf\xfa\xed\xfe"):
+            endian = "little"
+        else:
+            return None
+        is64 = magic[3] == 0xCF or magic[0] == 0xCF
+        header = 32 if is64 else 28
+        if len(head) < header:
+            return None
+        def field(at, size=4):
+            return int.from_bytes(
+                head[at:at + size], endian)
+        ncmds, sizeofcmds = field(16), field(20)
+        if ncmds > 4096 or header + sizeofcmds \
+                > len(head):
+            return None
+        end = header + sizeofcmds
+        sig_start = sig_end = None
+        pos = header
+        for _ in range(ncmds):
+            if pos + 8 > len(head):
+                return None
+            cmd, cmdsize = field(pos), field(pos + 4)
+            if cmdsize < 8 or pos + cmdsize > len(head):
+                return None
+            if cmd == 0x19 and cmdsize >= 72:
+                end = max(end, field(pos + 40, 8)
+                          + field(pos + 48, 8))
+            elif cmd == 0x1 and cmdsize >= 56:
+                end = max(end, field(pos + 32)
+                          + field(pos + 36))
+            elif cmd == 0x1D and cmdsize >= 16:
+                sig_start = field(pos + 8)
+                sig_size = field(pos + 12)
+                if sig_start and sig_size:
+                    sig_end = sig_start + sig_size
+                else:
+                    sig_start = sig_end = None
+            pos += cmdsize
+        if end > total:
+            return None
+        return (end, sig_start, sig_end)
+    except (ValueError, IndexError, OverflowError):
+        return None
+
+
+def _overlay_regions(start, sig_start, sig_end, total):
+    regions = [(start, total)]
+    if sig_start is not None and \
+            start <= sig_start < total:
+        regions = [(start, sig_start)]
+        if sig_end and sig_end < total:
+            regions.append((sig_end, total))
+    return [(a, b) for a, b in regions if b > a]
+
+
+def _exec_overlay_bytes_has_secret(raw: bytes) -> bool:
+    """ELF/Mach-O overlay scan (prod19-d); an image
+    that does not parse is judged whole by the media
+    metadata scan, never waved by its magic."""
+    if raw.startswith(b"\x7fELF"):
+        bounds = _elf_overlay_range(raw, len(raw))
+    else:
+        bounds = _macho_overlay_range(raw, len(raw))
+    if bounds is None:
+        return _media_metadata_has_secret(raw)
+    return any(
+        _media_metadata_has_secret(raw[a:b])
+        for a, b in _overlay_regions(
+            bounds[0], bounds[1], bounds[2], len(raw)))
+
+
+def _exec_overlay_file_has_secret(path) -> bool:
+    """Streamed ELF/Mach-O overlay scan (prod19-d),
+    bounded memory however large the shipped binary;
+    an unparseable image is judged whole."""
+    try:
+        size = path.stat().st_size
+        with path.open("rb") as fh:
+            head = fh.read(1048576)
+            if head.startswith(b"\x7fELF"):
+                bounds = _elf_overlay_range(head, size)
+            else:
+                bounds = _macho_overlay_range(head, size)
+            if bounds is None and size > len(head) \
+                    and size <= 16777216:
+                fh.seek(0)
+                head = fh.read(size)
+                if head.startswith(b"\x7fELF"):
+                    bounds = _elf_overlay_range(
+                        head, size)
+                else:
+                    bounds = _macho_overlay_range(
+                        head, size)
+            if bounds is None:
+                return _media_file_has_secret(path)
+            for region_start, region_end in \
+                    _overlay_regions(
+                        bounds[0], bounds[1],
+                        bounds[2], size):
+                fh.seek(region_start)
+                left = region_end - region_start
+                overlap = b""
+                while left > 0:
+                    chunk = fh.read(min(left, 1048576))
+                    if not chunk:
+                        break
+                    left -= len(chunk)
+                    window = overlap + chunk
+                    if _media_metadata_has_secret(
+                            window):
+                        return True
+                    overlap = window[-65536:]
+    except OSError:
+        return True
+    return False
 
 
 def _pe_overlay_range(head: bytes, total: int):
@@ -1826,10 +2253,14 @@ def _pe_overlay_range(head: bytes, total: int):
 
 
 def _pe_overlay_bytes_has_secret(raw: bytes) -> bool:
-    bounds = _pe_overlay_range(raw[:1048576],
-                               len(raw))
+    bounds = _pe_overlay_range(raw, len(raw))
     if bounds is None:
-        return False
+        # Unparseable MZ (prod19-d): no section table
+        # to bound the overlay, so the whole payload
+        # is judged by the media metadata scan rather
+        # than waved by its magic; label prose
+        # ("password field required") still ships.
+        return _media_metadata_has_secret(raw)
     start, cert_start, cert_end = bounds
     pieces = []
     if cert_start is not None and \
@@ -1852,8 +2283,20 @@ def _pe_overlay_file_has_secret(path) -> bool:
         with path.open("rb") as fh:
             head = fh.read(1048576)
             bounds = _pe_overlay_range(head, size)
+            if bounds is None and len(head) >= 0x40 \
+                    and head[:2] == b"MZ":
+                pe_at = int.from_bytes(
+                    head[0x3C:0x40], "little")
+                if len(head) < pe_at <= 16777216:
+                    fh.seek(0)
+                    head = fh.read(
+                        min(size, pe_at + 1048576))
+                    bounds = _pe_overlay_range(
+                        head, size)
             if bounds is None:
-                return False
+                # Unparseable MZ (prod19-d): judged
+                # whole, streamed, like the bytes lane.
+                return _media_file_has_secret(path)
             start, cert_start, cert_end = bounds
             regions = [(start, size)]
             if cert_start is not None and \
@@ -2444,6 +2887,15 @@ def _entry_has_secret(name: str, raw: bytes,
         # the last section are not the label data
         # the binary exemption exists for.
         return _pe_overlay_bytes_has_secret(raw)
+    if suffix in (".so", ".dylib", ".o", ".node") \
+            and raw.startswith((
+                b"\x7fELF", b"\xfe\xed\xfa",
+                b"\xcf\xfa\xed\xfe", b"\xce\xfa\xed\xfe",
+                b"\xca\xfe\xba\xbe", b"\xca\xfe\xba\xbf")):
+        # ELF/Mach-O overlay (prod19-d): appended
+        # bytes past the last segment/section are
+        # not label data, exactly like the PE overlay.
+        return _exec_overlay_bytes_has_secret(raw)
     if suffix in _MEDIA_METADATA_SUFFIXES:
         # Metadata scan needs no magic (prod13-d): an
         # .eot (no stable magic) or renamed media
@@ -2737,6 +3189,15 @@ def _content_has_secret(path: Path) -> bool:
                         and head[:2] == b"MZ":
                     return _pe_overlay_file_has_secret(
                         path)
+                if suffix in (".so", ".dylib", ".o",
+                              ".node") and head.startswith((
+                        b"\x7fELF", b"\xfe\xed\xfa",
+                        b"\xcf\xfa\xed\xfe",
+                        b"\xce\xfa\xed\xfe",
+                        b"\xca\xfe\xba\xbe",
+                        b"\xca\xfe\xba\xbf")):
+                    return _exec_overlay_file_has_secret(
+                        path)
                 return suffix not in _CODE_SUFFIXES \
                     and (suffix not in _BINARY_SUFFIXES
                          or not _binary_magic_ok(
@@ -2770,6 +3231,14 @@ def _content_has_secret(path: Path) -> bool:
                       ".sys", ".ocx", ".cpl") \
                 and raw[:2] == b"MZ":
             return _pe_overlay_bytes_has_secret(raw)
+        if suffix in (".so", ".dylib", ".o", ".node") \
+                and raw.startswith((
+                    b"\x7fELF", b"\xfe\xed\xfa",
+                    b"\xcf\xfa\xed\xfe",
+                    b"\xce\xfa\xed\xfe",
+                    b"\xca\xfe\xba\xbe",
+                    b"\xca\xfe\xba\xbf")):
+            return _exec_overlay_bytes_has_secret(raw)
         return False
     if _bare_key_in_bytes(path):
         return True

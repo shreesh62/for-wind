@@ -2115,6 +2115,10 @@ _NEG_BRIDGE = {"to", "be", "been", "yet", "still", "fully",
                # prod18-b: "unable to block card"
                # false-oked.
                "block",
+               # prod19-b: "unable to reissue/resume/
+               # dispute/port/waive/invite" false-oked.
+               "reissue", "resume", "dispute", "port",
+               "waive", "invite",
                "decline", "hold", "lock",
                # suite49: keep/close/discard are the same
                # dialog-answer verb class as delete/remove.
@@ -2496,6 +2500,14 @@ def _expect_scan(haystack: str, expect: str):
                                 # prod18-b: account/card
                                 # not-completed false-oked.
                                 "closed", "blocked",
+                                # prod19-b: card/SIP/
+                                # transaction/policy/fee/
+                                # server/member not-
+                                # completed false-oked.
+                                "reissued", "resumed",
+                                "disputed", "ported",
+                                "waived", "stopped",
+                                "invited",
                                 "dropped") \
                             and "not" not in _exp_tokens:
                         # Negated completion after the noun
@@ -2646,6 +2658,13 @@ def _expect_scan(haystack: str, expect: str):
                         # झाले नाही", "कार्ड ब्लॉक झाले
                         # नाही").
                         "बंद", "ब्लॉक",
+                        # prod19-b: card-reissue/policy-
+                        # port/database-delete participles
+                        # ("कार्ड पुन्हा जारी झाले नाही",
+                        # "पॉलिसी पोर्ट झाली नाही",
+                        # "डेटाबेस हटवला नाही").
+                        "पुन्हा", "जारी", "पोर्ट",
+                        "हटवला", "हटवली", "हटवले",
                         "band", "revoke", "surrender",
                         "transfer",
                         "exit",
@@ -5524,10 +5543,24 @@ class HumanOperator:
                             r"messaging|dm\s+to|"
                             r"whatsapp\s+to|email\s+to|"
                             r"forward\s+to|share\s+with|"
-                            r"group|chat|conversation)"
+                            r"group|chat|conversation|"
+                            # prod19-b: Devanagari recipient/
+                            # send headers, mention/tag/dm/
+                            # message/whatsapp/telegram/
+                            # signal headers and @mention
+                            # values typed into beside an
+                            # exact text header; longer forms
+                            # precede their bare heads.
+                            r"प्राप्तकर्ता|पाठवा|भेजो|"
+                            r"mention|tagged|tag|dm|"
+                            r"message|whatsapp|"
+                            r"telegram\s+to|signal\s+to|"
+                            r"telegram|signal)"
                             r"(?:\s*:\s*|\s+)"
-                            r"([A-Z][\w.'-]*"
-                            r"(?:[ \t]+[A-Z][\w.'-]*){0,2})"
+                            r"@?((?:[A-Z][\w.'-]*|"
+                            r"[\u0900-\u097f]+)"
+                            r"(?:[ \t]+(?:[A-Z][\w.'-]*|"
+                            r"[\u0900-\u097f]+)){0,2})"
                             r"[ \t]*$", _hay):
                         _norm = " ".join(
                             _name.lower().split())
@@ -5544,11 +5577,49 @@ class HumanOperator:
                                 "whatsapp to", "email to",
                                 "forward to", "share with",
                                 "group", "chat",
-                                "conversation"):
+                                "conversation",
+                                # prod19-b alias headers
+                                # normalise to the To pair
+                                # so an exact repeat dedups.
+                                "प्राप्तकर्ता", "पाठवा",
+                                "भेजो", "mention", "tagged",
+                                "tag", "dm", "message",
+                                "whatsapp", "telegram to",
+                                "signal to", "telegram",
+                                "signal"):
                             _norm = "to"
                         _pair = (_norm, " ".join(
                             _val.split()).rstrip("."))
                         if _pair[1] and _pair not in _seen:
+                            _seen.append(_pair)
+                    # Bare @mention and name-first
+                    # postposed send shapes (prod19-b):
+                    # "@Rahul", "Rahul ko bhejo", "Rahul la
+                    # pathav", "राहुल ला पाठवा" own lines
+                    # typed into beside an exact text
+                    # header; they name the same recipient
+                    # identity, so an exact repeat dedups.
+                    for _val in _re.findall(
+                            r"(?im)^[ \t]*@"
+                            r"([A-Z][\w.'-]*)[ \t]*$",
+                            _hay):
+                        _pair = ("to", _val.rstrip("."))
+                        if _pair not in _seen:
+                            _seen.append(_pair)
+                    for _val in _re.findall(
+                            r"(?im)^[ \t]*"
+                            r"((?:[A-Z][\w.'-]*|"
+                            r"[\u0900-\u097f]+)"
+                            r"(?:[ \t]+(?:[A-Z][\w.'-]*|"
+                            r"[\u0900-\u097f]+)){0,2})"
+                            r"[ \t]+(?:ko\s+bhejo|"
+                            r"ko\s+bhej\s+do|la\s+pathav|"
+                            r"la\s+pathva|ला\s+पाठवा|"
+                            r"को\s+भेजो|tagged)"
+                            r"[ \t]*$", _hay):
+                        _pair = ("to", " ".join(
+                            _val.split()).rstrip("."))
+                        if _pair not in _seen:
                             _seen.append(_pair)
                     if _seen and _seen != [(
                             _hdr.group(1).lower(), _want)]:

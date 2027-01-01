@@ -325,14 +325,27 @@ class RequestClassifier:
                         r"[a-z0-9]+|[\u0900-\u097f]+",
                         _head[0])) & _ACTION_VERBS:
                 _beside = True
+        # The how-to tail is a gerundive form, not only
+        # karaycha (prod19-c probe: "screenshot kasa
+        # ghyaycha" routed FRIDAY on screenshot while its
+        # karaycha twin was JARVIS). Marathi -aycha/-ayche/
+        # -aychi (Devanagari -ायचा/-ायचे/-ायची) on any verb
+        # stem, and Hindi infinitive + hai, are the same
+        # question tail; an imperative never ends so.
+        def _gerundive(word):
+            return len(word) > 5 and word.endswith(
+                ("aycha", "ayche", "aychi",
+                 "ायचा", "ायचे", "ायची"))
         _how_to = bool(words & _INDIC_QUESTION_WORDS) \
-            and not _beside and (
-            (_ordered and _ordered[-1] in (
-                "karaycha", "karayche", "karaychi",
-                "करायचा", "करायचे", "करायची"))
-            or _ordered[-2:] in (
-                ["karna", "hai"], ["karaycha", "ahe"],
-                ["करना", "है"], ["करायचा", "आहे"]))
+            and not _beside and bool(_ordered) and (
+            _gerundive(_ordered[-1])
+            or (len(_ordered) >= 2
+                and _ordered[-1] in ("ahe", "आहे")
+                and _gerundive(_ordered[-2]))
+            or (len(_ordered) >= 2
+                and _ordered[-1] in ("hai", "है")
+                and len(_ordered[-2]) > 3
+                and _ordered[-2].endswith(("na", "ना"))))
         if (self._is_question(text_lower)
                 or (words & _INDIC_QUESTION_WORDS
                     and not has_action)

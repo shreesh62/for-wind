@@ -240,7 +240,8 @@ def _clamp_limit(limit, default: int = 20, maximum: int = 500) -> int:
 class MemoryImportStore:
     def __init__(self, profile_dir: Path) -> None:
         self.dir = Path(profile_dir)
-        self.dir.mkdir(parents=True, exist_ok=True)
+        from friday.atomic_io import ensure_state_dir
+        self.state_dir_recovered = ensure_state_dir(self.dir)
         self._lock = threading.RLock()
         from friday.sqlite_guard import quarantine_if_corrupt
         self.quarantined = quarantine_if_corrupt(

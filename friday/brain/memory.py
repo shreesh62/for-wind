@@ -522,8 +522,12 @@ def _relation_identity_key_compute(text: str):
 
 class ProfileMemory:
     def __init__(self, profile_dir: Path) -> None:
+        from friday.atomic_io import ensure_state_dir
+        self.state_dir_recovered = ensure_state_dir(
+            Path(profile_dir))
         self.dir = Path(profile_dir) / "memory"
-        self.dir.mkdir(parents=True, exist_ok=True)
+        self.state_dir_recovered += ensure_state_dir(
+            self.dir)
         self.path = self.dir / "memory.db"
         self._lock = threading.RLock()
         self._consolidate_lock = threading.Lock()

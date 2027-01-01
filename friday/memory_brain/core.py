@@ -772,7 +772,8 @@ class MemoryBrain:
         self.last_error: str = ""
         self.last_recall_error: str = ""
         self.dir = Path(profile_dir)
-        self.dir.mkdir(parents=True, exist_ok=True)
+        from friday.atomic_io import ensure_state_dir
+        self.state_dir_recovered = ensure_state_dir(self.dir)
         self.consent = dict(DEFAULT_CONSENT)
         if isinstance(consent, dict):
             for key, value in consent.items():

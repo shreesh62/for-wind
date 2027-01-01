@@ -284,6 +284,12 @@ _CODE_LOADING_VARS = frozenset({
     # terminal, and OTEL exporter headers carry the
     # bearer credential in header form.
     "KRB5_KTNAME", "SSH_TTY",
+    # prod19-d locators: a boot classpath and
+    # terraform's data directory name code/state a
+    # child loads exactly like KRB5_KTNAME above
+    # (the Kerberos credential cache KRB5CCNAME is
+    # already listed with the credential locators).
+    "BOOTCLASSPATH", "TF_DATA_DIR",
     "OTEL_EXPORTER_OTLP_HEADERS",
     "OTEL_EXPORTER_OTLP_TRACES_HEADERS",
     "OTEL_EXPORTER_OTLP_METRICS_HEADERS",
@@ -393,7 +399,10 @@ def _code_loading_var(upper: str) -> bool:
                      "NOMINEE",
                      # prod18-d bare identity/health/
                      # financial names.
-                     "WAGES", "PENSION", "VAT", "SPOUSE", "GUARDIAN", "SIBLING", "OCCUPATION", "EMPLOYMENT", "DISABILITY", "ETHNICITY", "RACE", "PRONOUNS", "BMI", "CHOLESTEROL", "GLUCOSE", "VACCINE", "HOSPITAL", "PREMIUM", "DEDUCTIBLE", "MORTGAGE", "DEBT", "BANKRUPTCY", "FICO", "DEGREE", "GPA", "VIN", "EPF", "PRAN", "VPA", "CIF", "VISA", "CITIZENSHIP", "FATHER", "MOTHER", "CHILDREN", "PARTNER", "THERAPY", "PREGNANCY", "HIV", "DOSAGE", "LEASE", "RENT", "ALLOWANCE", "STIPEND", "SCHOLARSHIP", "TUITION", "FEES", "BALANCE", "SAVINGS", "INVESTMENT", "DIVIDEND", "PAYSLIP", "FOLIO", "DEMAT", "SWIFT", "MICR", "GST", "TAN", "CIN", "ESIC", "NPS", "PPF", "EMI", "CTC", "HRA", "LATITUDE", "LONGITUDE"):
+                     "WAGES", "PENSION", "VAT", "SPOUSE", "GUARDIAN", "SIBLING", "OCCUPATION", "EMPLOYMENT", "DISABILITY", "ETHNICITY", "RACE", "PRONOUNS", "BMI", "CHOLESTEROL", "GLUCOSE", "VACCINE", "HOSPITAL", "PREMIUM", "DEDUCTIBLE", "MORTGAGE", "DEBT", "BANKRUPTCY", "FICO", "DEGREE", "GPA", "VIN", "EPF", "PRAN", "VPA", "CIF", "VISA", "CITIZENSHIP", "FATHER", "MOTHER", "CHILDREN", "PARTNER", "THERAPY", "PREGNANCY", "HIV", "DOSAGE", "LEASE", "RENT", "ALLOWANCE", "STIPEND", "SCHOLARSHIP", "TUITION", "FEES", "BALANCE", "SAVINGS", "INVESTMENT", "DIVIDEND", "PAYSLIP", "FOLIO", "DEMAT", "SWIFT", "MICR", "GST", "TAN", "CIN", "ESIC", "NPS", "PPF", "EMI", "CTC", "HRA", "LATITUDE", "LONGITUDE",
+                     # prod19-d bare identity/health/
+                     # financial names.
+                     "BIRTHPLACE", "HOMETOWN", "MARITAL", "DIVORCED", "WIDOW", "WIDOWER", "BLOOD", "ASTHMA", "DIABETES", "CANCER", "SURGERY", "DEPRESSION", "ANXIETY", "ADDICTION", "SMOKING", "ALCOHOL", "EXPENSES", "LOAN", "OVERDRAFT", "ARREARS", "KYC", "DEPENDENT", "HOUSEHOLD", "ROLL", "MARKSHEET", "TRANSCRIPT", "CGPA", "PERCENTILE", "HOSTEL", "COUSIN", "UNCLE", "AUNT", "NEPHEW", "NIECE", "GRANDPARENT", "GRANDFATHER", "GRANDMOTHER", "WIFE", "HUSBAND", "DAUGHTER", "SON", "BROTHER", "SISTER", "FAMILY", "RELATIVE", "SYMPTOMS", "TREATMENT", "IMMUNIZATION", "MENSTRUAL", "FERTILITY", "INSULIN", "DIALYSIS", "CHEMOTHERAPY", "BIOPSY", "PROGNOSIS", "REMISSION", "FORECLOSURE", "GARNISHMENT", "LIEN", "ESCROW", "ANNUITY", "ROYALTIES", "COMMISSION", "OVERTIME", "GRATUITY", "PROVIDENT", "SEVERANCE", "UNEMPLOYMENT", "WELFARE", "INHERITANCE", "TESTAMENT", "PROBATE", "COORDINATES", "ALTITUDE", "DNA", "GENOME", "GENOTYPE", "BLOODTYPE", "BLOODPRESSURE", "HEARTRATE", "PULSE", "HEMOGLOBIN", "CREATININE", "BILIRUBIN", "PLATELET", "DIAGNOSIS", "PRESCRIPTION"):
             return True
     if upper == "VIRTUAL_ENV":
         return False
@@ -464,7 +473,20 @@ def _code_loading_var(upper: str) -> bool:
                 "BUILDING", "TEAM", "WORKSPACE",
                 "DEPARTMENT", "DIVISION", "UNIT",
                 "SECTION", "BENEFICIARY", "EMPLOYER",
-                "PET", "NOMINEE"):
+                "PET", "NOMINEE",
+                # prod19-d restricted name stems.
+                "WIFE", "HUSBAND", "DAUGHTER", "SON",
+                "BROTHER", "SISTER", "COUSIN", "UNCLE",
+                "AUNT", "NEPHEW", "NIECE", "GRANDFATHER",
+                "GRANDMOTHER", "GRANDPARENT", "RELATIVE",
+                "DEPENDENT", "FAMILY"):
+            return True
+        if _tail == "NAME" and _stem == "MEMBER" \
+                and len(_segments) > 2 \
+                and _segments[-3] in (
+                    "FAMILY", "RELATIVE", "DEPENDENT"):
+            # FAMILY_MEMBER_NAME (prod19-d): the member
+            # segment does not anonymise the principal.
             return True
         if _tail == "NUMBER" and _stem in (
                 "ACCOUNT", "CARD", "PHONE", "MOBILE",
@@ -492,7 +514,10 @@ def _code_loading_var(upper: str) -> bool:
                 "TRAIN", "BUS", "COACH", "BERTH",
                 "CABIN", "DECK", "GATE", "PLATFORM",
                 "COUNTER", "QUEUE", "TIN", "EIN",
-                "BIC", "WHATSAPP", "TELEGRAM"):
+                "BIC", "WHATSAPP", "TELEGRAM",
+                # prod19-d restricted number stems.
+                "MARKSHEET", "TRANSCRIPT", "KYC",
+                "DEPENDENT", "HOUSEHOLD"):
             return True
         if _tail == "ADDRESS" and _stem in (
                 "EMAIL", "HOME", "IP", "MAC", "WALLET",
@@ -530,7 +555,12 @@ def _code_loading_var(upper: str) -> bool:
          # prod18-d: GSSAPI mechanism/config locators
          # name code and credential state a child
          # loads exactly like KRB5_CONFIG above.
-         "GSSAPI_")) or upper.endswith(
+         "GSSAPI_",
+         # prod19-d: OTEL exporter/resource, Kerberos
+         # and SASL families carry header credentials,
+         # ticket/keytab locators and mechanism config
+         # exactly like GSSAPI_ above.
+         "OTEL_", "KRB5_", "SASL_")) or upper.endswith(
         # Proxy family and secret-named variables
         # (prod7-d): extra_keep naming one must not hand a
         # helper the daemon's credentials or network path;
@@ -769,7 +799,18 @@ def _code_loading_var(upper: str) -> bool:
          # request/trace ids stay keepable.
          "_WAGES", "_PENSION", "_VAT", "_SPOUSE", "_GUARDIAN", "_SIBLING", "_OCCUPATION", "_EMPLOYMENT", "_DISABILITY", "_ETHNICITY", "_RACE", "_PRONOUNS", "_BMI", "_CHOLESTEROL", "_GLUCOSE", "_VACCINE", "_HOSPITAL", "_PREMIUM", "_DEDUCTIBLE", "_MORTGAGE", "_DEBT", "_BANKRUPTCY", "_FICO", "_DEGREE", "_GPA", "_VIN", "_EPF", "_PRAN", "_VPA", "_CIF", "_VISA", "_CITIZENSHIP", "_FATHER", "_MOTHER", "_CHILDREN", "_PARTNER", "_THERAPY", "_PREGNANCY", "_HIV", "_DOSAGE", "_LEASE", "_RENT", "_ALLOWANCE", "_STIPEND", "_SCHOLARSHIP", "_TUITION", "_FEES", "_BALANCE", "_SAVINGS", "_INVESTMENT", "_DIVIDEND", "_PAYSLIP", "_FOLIO", "_DEMAT", "_SWIFT", "_MICR", "_GST", "_TAN", "_CIN", "_ESIC", "_NPS", "_PPF", "_EMI", "_CTC", "_HRA", "_LATITUDE", "_LONGITUDE",
          "_HEADERS", "_CONF", "_HOME_DIR",
-         "_KTNAME", "_SCORE", "_SLIP"))
+         "_KTNAME", "_SCORE", "_SLIP",
+         # prod19-d identity/health/financial suffix
+         # families and credential-cache/session/
+         # plugin-dir locators exactly like the
+         # families above; toolchain homes stay.
+         "_BIRTHPLACE", "_HOMETOWN", "_MARITAL", "_DIVORCED", "_WIDOW", "_WIDOWER", "_BLOOD", "_ASTHMA", "_DIABETES", "_CANCER", "_SURGERY", "_DEPRESSION", "_ANXIETY", "_ADDICTION", "_SMOKING", "_ALCOHOL", "_EXPENSES", "_LOAN", "_OVERDRAFT", "_ARREARS", "_KYC", "_DEPENDENT", "_HOUSEHOLD", "_ROLL", "_MARKSHEET", "_TRANSCRIPT", "_CGPA", "_PERCENTILE", "_HOSTEL", "_COUSIN", "_UNCLE", "_AUNT", "_NEPHEW", "_NIECE", "_GRANDPARENT", "_GRANDFATHER", "_GRANDMOTHER", "_WIFE", "_HUSBAND", "_DAUGHTER", "_SON", "_BROTHER", "_SISTER", "_FAMILY", "_RELATIVE", "_SYMPTOMS", "_TREATMENT", "_IMMUNIZATION", "_MENSTRUAL", "_FERTILITY", "_INSULIN", "_DIALYSIS", "_CHEMOTHERAPY", "_BIOPSY", "_PROGNOSIS", "_REMISSION", "_FORECLOSURE", "_GARNISHMENT", "_LIEN", "_ESCROW", "_ANNUITY", "_ROYALTIES", "_COMMISSION", "_OVERTIME", "_GRATUITY", "_PROVIDENT", "_SEVERANCE", "_UNEMPLOYMENT", "_WELFARE", "_INHERITANCE", "_TESTAMENT", "_PROBATE", "_COORDINATES", "_ALTITUDE", "_DNA", "_GENOME", "_GENOTYPE", "_BLOODTYPE", "_BLOODPRESSURE", "_HEARTRATE", "_PULSE", "_HEMOGLOBIN", "_CREATININE", "_BILIRUBIN", "_PLATELET", "_DIAGNOSIS", "_PRESCRIPTION",
+         "_KEYTAB", "_CCNAME", "_TICKET_CACHE",
+         "_CREDENTIAL_CACHE", "_TOKEN_CACHE",
+         "_AUTH_CACHE", "_SESSION_FILE", "_RCFILE",
+         "_INIT_FILE", "_STARTUP_FILE", "_PLUGIN_DIR",
+         "_EXTENSION_DIR", "_MODULE_DIR",
+         "_ADDON_DIR", "_HOOKS_DIR"))
 
 
 # Only real executable extensions may ride PATHEXT into a
@@ -1557,13 +1598,34 @@ def _file_realpath_in_cwd(candidate, cwd_key) -> bool:
         # no second name in cwd on a host that
         # reports link counts, and clean tools in a
         # huge cwd still resolve.
-        if truncated and getattr(
-                stat, "st_nlink", 1) > 1:
-            return True
+        if truncated:
+            # st_nlink is not proof (prod19-d): a host
+            # that reports every file singly-linked
+            # (the Windows scandir/stat reliability
+            # residual) read a trusted hardlink to a
+            # plant past the scan bound as clean.
+            # Finish the identity search for this
+            # candidate alone under a larger bound;
+            # past that bound it refuses, never trusts
+            # the partial set or the link count.
+            return _cwd_identity_search(
+                cwd_key, (stat.st_dev, stat.st_ino),
+                stat.st_size, stat.st_mtime_ns,
+                candidate)
         # Identified cwd files are proven distinct by
         # inode; only files whose identity no stat could
         # report still need the content judgement below.
         paths = unidentified
+    if not stat.st_ino and truncated:
+        # No candidate identity and a truncated scan
+        # (prod19-d): the content-identity search
+        # below over the partial path set cannot clear
+        # a plant past the bound, so finish it under
+        # the larger bound exactly like the identified
+        # case above.
+        return _cwd_identity_search(
+            cwd_key, None, stat.st_size,
+            stat.st_mtime_ns, candidate)
     # No inode to compare (and samefile compares
     # inodes, so it cannot help): a cwd file with the
     # candidate's exact size, mtime and bounded
@@ -1600,6 +1662,112 @@ def _same_bounded_content(left, right, size) -> bool:
 
 
 _CWD_INODE_CACHE: Dict[str, tuple] = {}
+_CWD_IDENTITY_CACHE: Dict[tuple, tuple] = {}
+
+
+def _cwd_identity_search(cwd_key, identity, size,
+                         mtime_ns, candidate) -> bool:
+    """True when the candidate's other name is in cwd,
+    or the search itself truncates (prod19-d).
+
+    The bounded inode scan truncates at 20000 entries;
+    a candidate it cannot clear used to be judged by
+    st_nlink, which a host may report as 1 for a real
+    hardlink.  This targeted completion walks the
+    tree for this candidate's identity alone (inode,
+    or size+mtime+bounded content where identity is
+    unreportable) under a larger entry/depth bound:
+    a clean tool in a huge cwd completes and
+    resolves, a plant past the first bound is found,
+    and a tree past the larger bound refuses rather
+    than trusting a partial set.  The verdict is
+    cached on every scanned directory's mtime, like
+    the inode set, so repeated resolution in the
+    same huge cwd does not re-walk it."""
+    cache_key = (cwd_key, identity, size, mtime_ns)
+    cached = _CWD_IDENTITY_CACHE.get(cache_key)
+    if cached is not None:
+        try:
+            if all(os.stat(directory).st_mtime_ns
+                   == mtime
+                   for directory, mtime in cached[0]):
+                return cached[1]
+        except OSError:
+            cached = None  # stale: re-walk below
+    dir_mtimes = []
+    seen_entries = 0
+    verdict = False
+    stack = [(cwd_key, 0)]
+    while stack:
+        directory, depth = stack.pop()
+        try:
+            dir_mtimes.append(
+                (directory,
+                 os.stat(directory).st_mtime_ns))
+        except OSError:
+            return True  # unprovable tree: refuse
+        try:
+            entries = os.scandir(directory)
+        except OSError:
+            return True  # unreadable dir may hide it
+        with entries:
+            for entry in entries:
+                seen_entries += 1
+                if seen_entries > 250000:
+                    verdict = True  # past proof: refuse
+                    stack = []
+                    break
+                try:
+                    if entry.is_dir(
+                            follow_symlinks=False):
+                        if depth < 256:
+                            stack.append(
+                                (entry.path, depth + 1))
+                        else:
+                            verdict = True
+                            stack = []
+                            break
+                        continue
+                    if not entry.is_file(
+                            follow_symlinks=False):
+                        continue
+                    if identity is not None:
+                        try:
+                            inode = entry.inode()
+                        except (OSError, AttributeError):
+                            inode = 0
+                        if inode and inode != identity[1]:
+                            continue
+                        other = os.stat(
+                            entry.path,
+                            follow_symlinks=False)
+                        if other.st_ino and (
+                                other.st_dev,
+                                other.st_ino) == identity:
+                            verdict = True
+                            stack = []
+                            break
+                        if other.st_ino:
+                            continue
+                    else:
+                        other = os.stat(
+                            entry.path,
+                            follow_symlinks=False)
+                    if other.st_size == size and \
+                            other.st_mtime_ns == mtime_ns \
+                            and _same_bounded_content(
+                                candidate, entry.path,
+                                size):
+                        verdict = True
+                        stack = []
+                        break
+                except OSError:
+                    continue
+    if len(_CWD_IDENTITY_CACHE) > 64:
+        _CWD_IDENTITY_CACHE.clear()
+    _CWD_IDENTITY_CACHE[cache_key] = (
+        tuple(dir_mtimes), verdict)
+    return verdict
 
 
 def _cwd_files(cwd_key: str):

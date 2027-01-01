@@ -80,8 +80,12 @@ def _key_memo(kind: str, key, compute):
     if not isinstance(key, str) or len(key) > 128:
         return compute(key)
     cache_key = (kind, key)
-    with _KEY_MEMO_LOCK:
-        hit = _KEY_MEMO.get(cache_key)
+    # Lock-free hit (prod19-d): the judgement is pure,
+    # so a racing duplicate compute is harmless, and a
+    # distinct-key paste paid two lock round-trips per
+    # judgement (secret/compound/identity/fold) for a
+    # dict get the GIL already makes atomic.
+    hit = _KEY_MEMO.get(cache_key)
     if hit is not None:
         return hit
     result = compute(key)
@@ -114,8 +118,7 @@ def _token_memo(kind: str, token, compute):
         return compute(token)
     cache_key = (kind, hashlib.sha256(
         token.encode("utf-8", "surrogatepass")).digest())
-    with _KEY_MEMO_LOCK:
-        hit = _TOKEN_MEMO.get(cache_key)
+    hit = _TOKEN_MEMO.get(cache_key)
     if hit is not None:
         return hit
     result = compute(token)
@@ -2443,7 +2446,37 @@ _CLI_GATE = ("mysql", "mariadb", "htpasswd", "useradd",
              # consumers below.
              "-wages", "-pension", "-tax", "-vat", "-spouse", "-guardian", "-sibling", "-occupation", "-employment", "-disability", "-ethnicity", "-race", "-pronouns", "-bmi", "-cholesterol", "-glucose", "-vaccine", "-hospital", "-insurance", "-premium", "-deductible", "-mortgage", "-debt", "-bankruptcy", "-fico", "-routing", "-degree", "-gpa", "-vin", "-uan", "-epf", "-pran", "-vpa", "-cif", "-visa", "-citizenship", "-father", "-mother", "-children", "-partner", "-therapy", "-pregnancy", "-hiv", "-dosage", "-claim", "-lease", "-rent", "-bonus", "-allowance", "-stipend", "-scholarship", "-tuition", "-fees", "-balance", "-savings", "-investment", "-dividend", "-payslip", "-latitude", "-longitude", "-plate", "-pan", "-folio", "-demat", "-swift", "-micr", "-gst", "-tan", "-cin", "-esic", "-nps", "-ppf", "-emi", "-ctc", "-hra",
              "-score", "-slip", "-policy", "-contact",
-             "-plate", "vault write", "twine",
+             "-plate",
+             # prod19-d flag stems / CLI frames / stdin
+             # consumers below.
+             "-birthplace", "-hometown", "-marital", "-divorced", "-widow", "-widower", "-blood", "-asthma", "-diabetes", "-cancer", "-surgery", "-depression", "-anxiety", "-addiction", "-smoking", "-alcohol", "-expenses", "-loan", "-overdraft", "-arrears", "-kyc", "-dependent", "-household", "-roll", "-marksheet", "-transcript", "-cgpa", "-percentile", "-hostel", "-cousin", "-uncle", "-aunt", "-nephew", "-niece", "-grandparent", "-grandfather", "-grandmother", "-wife", "-husband", "-daughter", "-son", "-brother", "-sister", "-family", "-relative", "-symptoms", "-treatment", "-immunization", "-menstrual", "-fertility", "-insulin", "-dialysis", "-chemotherapy", "-biopsy", "-prognosis", "-remission", "-foreclosure", "-garnishment", "-lien", "-escrow", "-annuity", "-royalties", "-commission", "-overtime", "-gratuity", "-provident", "-severance", "-unemployment", "-welfare", "-inheritance", "-testament", "-probate", "-coordinates", "-altitude", "-dna", "-genome", "-genotype", "-bloodtype", "-bloodpressure", "-heartrate", "-pulse", "-hemoglobin", "-creatinine", "-bilirubin", "-platelet", "-diagnosis", "-prescription",
+             "-type", "-pressure", "-rate",
+             "bwrap", "firejail", "nohup", "doas ",
+             "ansible-playbook", "cmake", "mvn",
+             "gradle", "java -d", "pulumi config",
+             "cdk", "serverless", "parameter-overrides",
+             "set-env-vars", "eb setenv", "kustomize",
+             "argo", "tekton", "redis-cli set",
+             "redis-cli hset", "xclip", "xsel",
+             "wl-copy", "pbcopy", "clip.exe",
+             "notify-send", "logger", "systemd-cat",
+             "wall", "sendmail", "crontab", "pandoc",
+             "qrencode", "espeak", "ssh-add",
+             "/dev/tcp", "/dev/udp", "cpio",
+             "restic backup",
+             "borg create", "from-file", "feature=-",
+             "timeout", "nice ", "ionice", "stdbuf",
+             "setsid", "chrt", "taskset", "unshare",
+             "nsenter", "pkexec", "runuser", "grep",
+             "paste", "column", "| nl", "bzip2",
+             "iconv", "shuf", "expand", "unexpand",
+             "| fmt", "join", "comm", "mail ",
+             "mutt", "batch", "| lp", "lpr", "| pr",
+             "pr <<<", "pr <<", "lp <<<", "lpr <<<",
+             "tar ",
+             "diff ", "at now", "festival", "dotnet",
+             "msbuild", "sbt", "scala", "ant ",
+             "vault write", "twine",
              "defaults write", "systemd-run",
              "kubectl run", "sudo ", "ssh ",
              "yarn config", "pnpm config",
@@ -3442,7 +3475,10 @@ _CLI_TEXT_PATTERNS = (
       # prod18-d flag stems (see _CLI_GATE).
       "-wages", "-pension", "-tax", "-vat", "-spouse", "-guardian", "-sibling", "-occupation", "-employment", "-disability", "-ethnicity", "-race", "-pronouns", "-bmi", "-cholesterol", "-glucose", "-vaccine", "-hospital", "-insurance", "-premium", "-deductible", "-mortgage", "-debt", "-bankruptcy", "-fico", "-routing", "-degree", "-gpa", "-vin", "-uan", "-epf", "-pran", "-vpa", "-cif", "-visa", "-citizenship", "-father", "-mother", "-children", "-partner", "-therapy", "-pregnancy", "-hiv", "-dosage", "-claim", "-lease", "-rent", "-bonus", "-allowance", "-stipend", "-scholarship", "-tuition", "-fees", "-balance", "-savings", "-investment", "-dividend", "-payslip", "-latitude", "-longitude", "-plate", "-pan", "-folio", "-demat", "-swift", "-micr", "-gst", "-tan", "-cin", "-esic", "-nps", "-ppf", "-emi", "-ctc", "-hra",
       "-score", "-slip", "-policy", "-contact",
-      "-plate"),
+      "-plate",
+      # prod19-d flag stems (see _CLI_GATE).
+      "-birthplace", "-hometown", "-marital", "-divorced", "-widow", "-widower", "-blood", "-asthma", "-diabetes", "-cancer", "-surgery", "-depression", "-anxiety", "-addiction", "-smoking", "-alcohol", "-expenses", "-loan", "-overdraft", "-arrears", "-kyc", "-dependent", "-household", "-roll", "-marksheet", "-transcript", "-cgpa", "-percentile", "-hostel", "-cousin", "-uncle", "-aunt", "-nephew", "-niece", "-grandparent", "-grandfather", "-grandmother", "-wife", "-husband", "-daughter", "-son", "-brother", "-sister", "-family", "-relative", "-symptoms", "-treatment", "-immunization", "-menstrual", "-fertility", "-insulin", "-dialysis", "-chemotherapy", "-biopsy", "-prognosis", "-remission", "-foreclosure", "-garnishment", "-lien", "-escrow", "-annuity", "-royalties", "-commission", "-overtime", "-gratuity", "-provident", "-severance", "-unemployment", "-welfare", "-inheritance", "-testament", "-probate", "-coordinates", "-altitude", "-dna", "-genome", "-genotype", "-bloodtype", "-bloodpressure", "-heartrate", "-pulse", "-hemoglobin", "-creatinine", "-bilirubin", "-platelet", "-diagnosis", "-prescription",
+      "-type", "-pressure", "-rate"),
      # Single-dash long flags (-pass/-password/-token,
      # the Java/Windows spelling) and the access-key /
      # secret-key / private-token / subscription-key
@@ -3545,6 +3581,13 @@ _CLI_TEXT_PATTERNS = (
      r"prescription|nominee|"
      # prod18-d flag families / compound tails.
      r"wages|pension|tax|vat|spouse|guardian|sibling|occupation|employment|disability|ethnicity|race|pronouns|bmi|cholesterol|glucose|vaccine|hospital|insurance|premium|deductible|mortgage|debt|bankruptcy|fico|routing|degree|gpa|vin|uan|epf|pran|vpa|cif|visa|citizenship|father|mother|children|partner|therapy|pregnancy|hiv|dosage|claim|lease|rent|bonus|allowance|stipend|scholarship|tuition|fees|balance|savings|investment|dividend|payslip|latitude|longitude|plate|pan|folio|demat|swift|micr|gst|tan|cin|esic|nps|ppf|emi|ctc|hra|"
+     # prod19-d flag families / compound tails.
+     r"birthplace|hometown|marital|divorced|widow|widower|blood|asthma|diabetes|cancer|surgery|depression|anxiety|addiction|smoking|alcohol|expenses|loan|overdraft|arrears|kyc|dependent|household|roll|marksheet|transcript|cgpa|percentile|hostel|cousin|uncle|aunt|nephew|niece|grandparent|grandfather|grandmother|wife|husband|daughter|son|brother|sister|family|relative|symptoms|treatment|immunization|menstrual|fertility|insulin|dialysis|chemotherapy|biopsy|prognosis|remission|foreclosure|garnishment|lien|escrow|annuity|royalties|commission|overtime|gratuity|provident|severance|unemployment|welfare|inheritance|testament|probate|coordinates|altitude|dna|genome|genotype|bloodtype|bloodpressure|heartrate|pulse|hemoglobin|creatinine|bilirubin|platelet|diagnosis|prescription|"
+     r"(?:[a-z][a-z0-9]*[-_])*blood[-_](?:type|pressure)|"
+     r"(?:[a-z][a-z0-9]*[-_])*heart[-_]rate|"
+     r"(?:[a-z][a-z0-9]*[-_])*(?:wife|husband|daughter|son|brother|sister|cousin|uncle|aunt|nephew|niece|grandfather|grandmother|relative|dependent|family)[-_]name|"
+     r"(?:[a-z][a-z0-9]*[-_])*(?:family|relative|dependent)[-_]member[-_]name|"
+     r"(?:[a-z][a-z0-9]*[-_])*(?:marksheet|transcript|kyc|dependent|household)[-_]number|"
      r"(?:[a-z][a-z0-9]*[-_])*(?:credit|fico|cibil)[-_]score(?:[-_](?:value|number|id))?|"
      r"(?:[a-z][a-z0-9]*[-_])*(?:salary|pay|pension|wage|wages)[-_]slip|"
      r"(?:[a-z][a-z0-9]*[-_])*(?:insurance|health|life|auto|motor|travel|home|medical)[-_]policy|"
@@ -3605,7 +3648,7 @@ _CLI_TEXT_PATTERNS = (
      r"bic|tin|ein|gstin|diagnosis|prescription|"
      r"pet|nominee|city|state|country|pincode|age|"
      r"gender|nationality|attendance|rating|"
-     r"wages|pension|tax|vat|spouse|guardian|sibling|occupation|employment|disability|ethnicity|race|pronouns|bmi|cholesterol|glucose|vaccine|hospital|insurance|premium|deductible|mortgage|debt|bankruptcy|fico|routing|degree|gpa|vin|uan|epf|pran|vpa|cif|visa|citizenship|father|mother|children|partner|therapy|pregnancy|hiv|dosage|claim|lease|rent|bonus|allowance|stipend|scholarship|tuition|fees|balance|savings|investment|dividend|payslip|latitude|longitude|plate|pan)|"
+     r"wages|pension|tax|vat|spouse|guardian|sibling|occupation|employment|disability|ethnicity|race|pronouns|bmi|cholesterol|glucose|vaccine|hospital|insurance|premium|deductible|mortgage|debt|bankruptcy|fico|routing|degree|gpa|vin|uan|epf|pran|vpa|cif|visa|citizenship|father|mother|children|partner|therapy|pregnancy|hiv|dosage|claim|lease|rent|bonus|allowance|stipend|scholarship|tuition|fees|balance|savings|investment|dividend|payslip|latitude|longitude|plate|pan|birthplace|hometown|marital|divorced|widow|widower|blood|asthma|diabetes|cancer|surgery|depression|anxiety|addiction|smoking|alcohol|expenses|loan|overdraft|arrears|kyc|dependent|household|roll|marksheet|transcript|cgpa|percentile|hostel|cousin|uncle|aunt|nephew|niece|grandparent|grandfather|grandmother|wife|husband|daughter|son|brother|sister|family|relative|symptoms|treatment|immunization|menstrual|fertility|insulin|dialysis|chemotherapy|biopsy|prognosis|remission|foreclosure|garnishment|lien|escrow|annuity|royalties|commission|overtime|gratuity|provident|severance|unemployment|welfare|inheritance|testament|probate|coordinates|altitude|dna|genome|genotype|bloodtype|bloodpressure|heartrate|pulse|hemoglobin|creatinine|bilirubin|platelet|diagnosis|prescription)|"
      # Digit-suffixed flag spellings (prod16-d):
      # --token2/--oauth2/--client-id2 are the same flag
      # however numbered; a metadata tail after the
@@ -3850,7 +3893,7 @@ _CLI_TEXT_PATTERNS = (
      r"(?P<val>(?!'\")(?:'[^'\n]{3,}'|\"[^\"]{3,}\"|"
      r"(?![-])[^\s;|&]{3,}))"),
     (("systemd-run", "kubectl run", "sudo ", "ssh ",
-      "defaults write", "reg add", "yarn config",
+      "doas ", "defaults write", "reg add", "yarn config",
       "pnpm config", "pip config", "poetry config",
       "conda config", "argocd", "twine"),
      r"(?i)(?:\bsystemd-run\b[^;\n]{0,120}?--setenv(?:=|\s++)|\b(?:kubectl|oc)\s++(?:run|create|exec)\b[^;\n]{0,160}?\s--env(?:=|\s++)|\b(?:sudo|doas|ssh)\b[^;\n]{0,80}?\s|\bargocd\s++app\s++set\b[^;\n]{0,120}?\s-p\s++)['\"]?[A-Za-z_][\w.-]{0,63}=['\"]?(?P<val>'(?=[^'\n]*[A-Za-z])(?=[^'\n]*\d)(?=[^'\n]*[!@#$%^&*])[^'\n]{6,}'|\"(?=[^\"\n]*[A-Za-z])(?=[^\"\n]*\d)(?=[^\"\n]*[!@#$%^&*])[^\"\n]{6,}\"|(?=[^\s;|&'\"]*[A-Za-z])(?=[^\s;|&'\"]*\d)(?=[^\s;|&'\"]*[!@#$%^&*])[^\s;|&'\"]{6,})"),
@@ -3899,6 +3942,199 @@ _CLI_TEXT_PATTERNS = (
      r"(?i)\bcat\s++<<-?(?![<])\s*+['\"]?(?P<tag>[A-Za-z_][\w-]*)['\"]?[^\n]{0,80}?\|[^\n]{0,80}?(?:\b(?:strings|dd|xargs|tee|split|csplit|sponge)\b|\bcat\b(?:\s*+>>?\s*+[^\s|]+)?|\b(?:install|cp|mv)\b[^;\n|]{0,80}?/dev/stdin|\b(?:python3?|node|ruby|perl|php)\b[^;\n|]{0,80}?\s-(?:c|e|r|pe|ne)\b)[^\n]{0,160}\n(?P<val>'(?=[^'\n]*[A-Za-z])(?=[^'\n]*\d)(?=[^'\n]*[!@#$%^&*])[^'\n]{6,}'|\"(?=[^\"\n]*[A-Za-z])(?=[^\"\n]*\d)(?=[^\"\n]*[!@#$%^&*])[^\"\n]{6,}\"|(?=[^\s;|&'\"]*[A-Za-z])(?=[^\s;|&'\"]*\d)(?=[^\s;|&'\"]*[!@#$%^&*])[^\s;|&'\"]{6,})\n[ \t]*(?P=tag)\b")
 )
 
+
+
+# Prod19-d CLI/env frames and stdin consumers.  The
+# consumer alternations are shared strings so the
+# pipe/printf/cat-here-string/here-string/heredoc
+# forms cannot drift apart (the prod18-d gate tuple
+# that lacked its own doas alternative is the drift
+# this prevents): every gate below names a literal
+# from each alternative it judges.
+_CRED_VAL = (
+    r"(?P<val>'(?=[^'\n]*[A-Za-z])(?=[^'\n]*\d)"
+    r"(?=[^'\n]*[!@#$%^&*])[^'\n]{6,}'"
+    r"|\"(?=[^\"\n]*[A-Za-z])(?=[^\"\n]*\d)"
+    r"(?=[^\"\n]*[!@#$%^&*])[^\"\n]{6,}\""
+    r"|(?=[^\s;|&'\"]*[A-Za-z])"
+    r"(?=[^\s;|&'\"]*\d)"
+    r"(?=[^\s;|&'\"]*[!@#$%^&*])"
+    r"[^\s;|&'\"]{6,})")
+_ANY_VAL = (
+    r"(?P<val>'[^'\n]{3,}'|\"[^\"\n]{3,}\""
+    r"|(?![-])[^\s;|&]{3,})")
+# Stdin consumers that read the value as a credential
+# or secret payload whatever it looks like: ssh-add
+# key material, a kubectl/oc secret from /dev/stdin,
+# and a vault kv value spelled "-" (read from stdin).
+_STDIN_ANY_CONSUMER = (
+    r"(?:\bssh-add\b"
+    r"|\b(?:kubectl|oc)\b[^;\n|]{0,120}?"
+    r"create\s++secret\b[^;\n|]{0,120}?"
+    r"--from-file(?:=|\s++)[^\s=]{1,64}=/dev/stdin\b"
+    r"|\bvault\s++(?:kv\s++put|write)\b"
+    r"[^;\n|]{0,120}?\s[^\s=]{1,64}=-(?:\s|$))")
+# Transform/clipboard/notify/mail/print/archive
+# consumers print, file, send or store the piped
+# value whole or transformed exactly like tee/cat
+# above; credential-shaped only, so an echoed hello
+# to grep/xclip/zip stays usable.
+_STDIN_CRED_CONSUMER = (
+    r"(?:\b(?:grep|egrep|fgrep|paste|column|nl|"
+    r"bzip2|iconv|shuf|expand|unexpand|fmt|pr|join|"
+    r"comm|xclip|xsel|wl-copy|pbcopy|notify-send|"
+    r"logger|systemd-cat|wall|sendmail|mutt|"
+    r"crontab|batch|lp|lpr|pandoc|qrencode|espeak|"
+    r"festival|cpio)\b"
+    r"|\bclip\.exe\b"
+    r"|\bmail\b[^;\n|]{0,80}?\s[^\s]+@[^\s]+"
+    r"|\bwrite\s++[^\s]+"
+    r"|\bat\s++(?:now|midnight|noon|\d)"
+    r"|\btar\b[^;\n|]{0,80}?\s-T\s*+-"
+    r"|\bzip\b[^;\n|]{0,80}?\s-"
+    r"|\b7z\b[^;\n|]{0,80}?-si\b"
+    r"|\brestic\s++backup\b[^;\n|]{0,80}?--stdin\b"
+    r"|\bborg\s++create\b[^;\n|]{0,80}?\s-"
+    r"|\bdiff\b[^;\n|]{0,80}?\s-"
+    r"|\btee\b[^;\n|]{0,80}?>\()")
+_STDIN_ANY_GATE = ("ssh-add", "from-file", "vault kv",
+                   "vault write")
+_STDIN_CRED_GATE = (
+    "grep", "paste", "column", "nl", "bzip2", "iconv",
+    "shuf", "expand", "unexpand", "fmt", "join",
+    "comm", "xclip", "xsel", "wl-copy", "pbcopy",
+    "clip.exe", "notify-send", "logger", "systemd-cat",
+    "wall", "sendmail", "mutt", "crontab", "batch",
+    "pandoc", "qrencode", "espeak", "festival",
+    "cpio", "mail", "write", "at ", "tar", "zip",
+    "| lp", "lp <<<", "lp <<", "| lpr", "lpr <<<",
+    "lpr <<", "| pr", "pr <<<", "pr <<",
+    "7z", "restic backup", "borg create", "diff",
+    "tee")
+_CLI_TEXT_PATTERNS = _CLI_TEXT_PATTERNS + (
+    # Env-prefix wrappers and the bare shell env
+    # prefix state a credential-shaped value under an
+    # innocuous key exactly like sudo/ssh above; a
+    # plain DEBUG=1 / FEATURE=enabled prefix stays.
+    (("timeout", "nice", "ionice", "stdbuf", "setsid",
+      "chrt", "taskset", "unshare", "nsenter", "nohup",
+      "doas ", "pkexec", "runuser", "bwrap", "firejail",
+      "systemd-run"),
+     r"(?i)(?:\b(?:timeout|nice|ionice|stdbuf|setsid|"
+     r"chrt|taskset|unshare|nsenter|nohup|doas|pkexec|"
+     r"runuser)\b[^;\n]{0,80}?\s"
+     r"|\bfirejail\b[^;\n]{0,120}?--env(?:=|\s++)"
+     r"|\bsystemd-run\b[^;\n]{0,120}?"
+     r"--property(?:=|\s++)Environment=)"
+     r"['\"]?[A-Za-z_][\w.-]{0,63}=['\"]?" + _CRED_VAL),
+    (("bwrap",),
+     r"(?i)\bbwrap\b[^;\n]{0,120}?--setenv\s++"
+     r"[^\s]+\s++" + _CRED_VAL),
+    # Build/deploy variable frames state the same
+    # credential-shaped value under an innocuous key:
+    # ansible -e, cmake/maven/java -D, gradle -P,
+    # dotnet/msbuild -p:, pulumi config set, cdk -c,
+    # serverless --param, sam/cloudformation
+    # --parameter-overrides, gcloud --set-env-vars,
+    # eb setenv, kustomize/configmap --from-literal
+    # and argo/tekton -p; plain region/skip-tests/
+    # log-level values stay usable.
+    (("ansible-playbook", "cmake", "mvn", "gradle",
+      "java -d", "dotnet", "msbuild", "pulumi config",
+      "cdk", "serverless", "parameter-overrides",
+      "set-env-vars", "eb setenv", "kustomize",
+      "from-literal", "argo", "tekton"),
+     r"(?i)(?:\bansible-playbook\b[^;\n]{0,120}?"
+     r"\s(?:-e|--extra-vars)(?:=|\s++)"
+     r"|\b(?:cmake|mvn|java|sbt|scala|kotlin|groovy|"
+     r"ant)\b[^;\n]{0,120}?\s-D"
+     r"|\bgradle\b[^;\n]{0,120}?\s-P"
+     r"|\b(?:dotnet|msbuild)\b[^;\n]{0,120}?"
+     r"\s[-/]p:"
+     r"|\bcdk\b[^;\n]{0,120}?\s-c\s++"
+     r"|\bserverless\b[^;\n]{0,120}?--param(?:=|\s++)"
+     r"|\b(?:sam|aws)\b[^;\n]{0,160}?"
+     r"--parameter-overrides(?:=|\s++)"
+     r"|\bgcloud\b[^;\n]{0,160}?"
+     r"--(?:set|update)-env-vars(?:=|\s++)"
+     r"|\beb\s++setenv\s++"
+     r"|\b(?:kustomize|kubectl|oc)\b[^;\n]{0,160}?"
+     r"--from-literal(?:=|\s++)"
+     r"|\b(?:argo|tekton)\b[^;\n]{0,120}?\s-p\s++)"
+     r"['\"]?[A-Za-z_][\w.-]{0,63}=['\"]?" + _CRED_VAL),
+    (("pulumi config",),
+     r"(?i)\bpulumi\s++config\s++set\s++[^\s]+\s++"
+     + _CRED_VAL),
+    # A kv-store positional (redis SET/HSET/SETEX)
+    # states a credential-shaped value under an
+    # innocuous key exactly like consul kv put.
+    (("redis-cli set", "redis-cli hset",
+      "redis-cli setex"),
+     r"(?i)\bredis-cli\b[^;\n]{0,80}?\s(?:set|hset)"
+     r"\s++[^\s]+\s++(?:[^\s]+\s++)?" + _CRED_VAL),
+    (("redis-cli setex",),
+     r"(?i)\bredis-cli\b[^;\n]{0,80}?\ssetex\s++"
+     r"[^\s]+\s++\d+\s++" + _CRED_VAL),
+    # Echoed/printed value to the stdin consumers
+    # above, in pipe, cat-here-string, here-string
+    # and heredoc forms.
+    (_STDIN_ANY_GATE,
+     r"(?i)\becho\s++(?:-[a-z]+\s++)?" + _ANY_VAL
+     + r"\s*+\|[^;\n]{0,160}?" + _STDIN_ANY_CONSUMER),
+    (_STDIN_CRED_GATE,
+     r"(?i)\becho\s++(?:-[a-z]+\s++)?" + _CRED_VAL
+     + r"\s*+\|[^;\n]{0,160}?" + _STDIN_CRED_CONSUMER),
+    (_STDIN_ANY_GATE,
+     r"(?i)\bprintf\s++(?:'[^'\n]*'|\"[^\"\n]*\""
+     r"|%[a-z%](?:\\n)?\s++)?" + _ANY_VAL
+     + r"\s*+\|[^;\n]{0,160}?" + _STDIN_ANY_CONSUMER),
+    (_STDIN_CRED_GATE,
+     r"(?i)\bprintf\s++(?:'[^'\n]*'|\"[^\"\n]*\""
+     r"|%[a-z%](?:\\n)?\s++)?" + _CRED_VAL
+     + r"\s*+\|[^;\n]{0,160}?" + _STDIN_CRED_CONSUMER),
+    (_STDIN_ANY_GATE,
+     r"(?i)\bcat\s++<<<\s*+" + _ANY_VAL
+     + r"\s*+\|[^;\n]{0,160}?" + _STDIN_ANY_CONSUMER),
+    (_STDIN_CRED_GATE,
+     r"(?i)\bcat\s++<<<\s*+" + _CRED_VAL
+     + r"\s*+\|[^;\n]{0,160}?" + _STDIN_CRED_CONSUMER),
+    (("<<<",),
+     r"(?i)" + _STDIN_ANY_CONSUMER
+     + r"[^;\n|<]{0,80}?\s*+<<<\s*+" + _ANY_VAL),
+    (("<<<",),
+     r"(?i)" + _STDIN_CRED_CONSUMER
+     + r"[^;\n|<]{0,80}?\s*+<<<\s*+" + _CRED_VAL),
+    (("<<",),
+     r"(?i)" + _STDIN_ANY_CONSUMER
+     + r"[^;\n|<]{0,80}?\s*+<<-?(?![<])\s*+['\"]?"
+     + r"(?P<tag>[A-Za-z_][\w-]*)['\"]?[^\n]{0,160}\n"
+     + _ANY_VAL + r"\n[ \t]*(?P=tag)\b"),
+    (("<<",),
+     r"(?i)\bcat\s++<<-?(?![<])\s*+['\"]?"
+     + r"(?P<tag>[A-Za-z_][\w-]*)['\"]?[^\n]{0,80}?"
+     + r"\|[^\n]{0,80}?" + _STDIN_ANY_CONSUMER
+     + r"[^\n]{0,160}\n" + _ANY_VAL
+     + r"\n[ \t]*(?P=tag)\b"),
+    (("<<",),
+     r"(?i)" + _STDIN_CRED_CONSUMER
+     + r"[^;\n|<]{0,80}?\s*+<<-?(?![<])\s*+['\"]?"
+     + r"(?P<tag>[A-Za-z_][\w-]*)['\"]?[^\n]{0,160}\n"
+     + _CRED_VAL + r"\n[ \t]*(?P=tag)\b"),
+    (("<<",),
+     r"(?i)\bcat\s++<<-?(?![<])\s*+['\"]?"
+     + r"(?P<tag>[A-Za-z_][\w-]*)['\"]?[^\n]{0,80}?"
+     + r"\|[^\n]{0,80}?" + _STDIN_CRED_CONSUMER
+     + r"[^\n]{0,160}\n" + _CRED_VAL
+     + r"\n[ \t]*(?P=tag)\b"),
+    # A value redirected to a /dev/tcp or /dev/udp
+    # socket is sent to the peer exactly like nc.
+    (("/dev/tcp", "/dev/udp"),
+     r"(?i)(?:\becho\s++(?:-[a-z]+\s++)?"
+     r"|\bprintf\s++(?:'[^'\n]*'|\"[^\"\n]*\""
+     r"|%[a-z%](?:\\n)?\s++)?"
+     r"|\bcat\s++<<<\s*+)" + _ANY_VAL
+     + r"\s*+>>?\s*+/dev/(?:tcp|udp)/"),
+)
 
 
 def _cli_match_tokens(text: str, matches):
@@ -4033,11 +4269,11 @@ def _cli_credential_spans(text: str, _limit=None):
         # regex scans (printf formats included) per
         # redact.  A pattern whose head word is absent
         # cannot match, exactly like the consumer gate.
-        if r"\becho" in pat and "echo" not in low:
-            continue
-        if r"\bprintf" in pat and "printf" not in low:
-            continue
-        if r"\bcat\s" in pat and "cat" not in low:
+        _heads = [head for head, marker in (
+            ("echo", r"\becho"), ("printf", r"\bprintf"),
+            ("cat", r"\bcat\s")) if marker in pat]
+        if _heads and not any(
+                head in low for head in _heads):
             continue
         for m in _compiled.finditer(text):
             span = _cli_value_span(
@@ -5185,12 +5421,21 @@ _ASSIGN_LABEL_RE = re.compile(
 _KEY_CLEAN_RE = re.compile(r"[^a-z0-9_]")
 _UNDERSCORE_RUN_RE = re.compile(r"_+")
 _STEM_DIGITS_RE = re.compile(r"_?\d+$")
+_LEET_TABLE = str.maketrans(
+    {"0": "o", "1": "i", "3": "e", "4": "a", "5": "s",
+     "7": "t", "@": "a", "$": "s"})
 
 
 def _compound_secret_key_raw(key: str) -> bool:
     key = fold_key_name(key) if isinstance(key, str) else ""
-    spaced = _CAMEL_LOWER_RE.sub("_", key)
-    spaced = _CAMEL_UPPER_RE.sub("_", spaced)
+    # Camel splits only where a capital can start a
+    # segment (prod19-d): an all-lower/upper key paid
+    # both regex subs per distinct assignment key.
+    spaced = _CAMEL_LOWER_RE.sub("_", key) \
+        if any("a" <= c <= "z" for c in key) and \
+        any("A" <= c <= "Z" for c in key) else key
+    spaced = _CAMEL_UPPER_RE.sub("_", spaced) \
+        if spaced is not key else spaced
     segments = [seg for seg in _SEGMENT_SPLIT_RE.split(
         spaced.lower()) if seg]
     if not segments:
@@ -5213,9 +5458,9 @@ def _compound_secret_key_raw(key: str) -> bool:
     # Leet-folded spelling is the same key name (p455w0rd,
     # t0ken, s3cret, api_k3y): judge the folded compact too,
     # metadata tails above still stay usable.
-    folded = compact.translate(str.maketrans(
-        {"0": "o", "1": "i", "3": "e", "4": "a", "5": "s",
-         "7": "t", "@": "a", "$": "s"}))
+    folded = compact.translate(_LEET_TABLE) \
+        if any(c in "013457" for c in compact) \
+        else compact
     for candidate in {compact, folded}:
         for _m in _ASSIGN_LABEL_RE.finditer(candidate):
             tail = candidate[_m.end():]
@@ -5418,7 +5663,9 @@ _IDENTITY_BARE = frozenset((
     "pet", "employer", "supplier", "bic", "tin", "ein",
     "nominee",
     # prod18-d bare identity/health/financial stems.
-    "wages", "pension", "tax", "vat", "spouse", "guardian", "sibling", "occupation", "employment", "disability", "ethnicity", "race", "pronouns", "bmi", "cholesterol", "glucose", "vaccine", "hospital", "insurance", "premium", "deductible", "mortgage", "debt", "bankruptcy", "fico", "routing", "degree", "gpa", "vin", "uan", "epf", "pran", "vpa", "cif", "visa", "citizenship", "father", "mother", "children", "partner", "therapy", "pregnancy", "hiv", "dosage", "claim", "lease", "rent", "bonus", "allowance", "stipend", "scholarship", "tuition", "fees", "balance", "savings", "investment", "dividend", "payslip", "latitude", "longitude", "plate", "pan", "folio", "demat", "swift", "micr", "gst", "tan", "cin", "esic", "nps", "ppf", "emi", "ctc", "hra"))
+    "wages", "pension", "tax", "vat", "spouse", "guardian", "sibling", "occupation", "employment", "disability", "ethnicity", "race", "pronouns", "bmi", "cholesterol", "glucose", "vaccine", "hospital", "insurance", "premium", "deductible", "mortgage", "debt", "bankruptcy", "fico", "routing", "degree", "gpa", "vin", "uan", "epf", "pran", "vpa", "cif", "visa", "citizenship", "father", "mother", "children", "partner", "therapy", "pregnancy", "hiv", "dosage", "claim", "lease", "rent", "bonus", "allowance", "stipend", "scholarship", "tuition", "fees", "balance", "savings", "investment", "dividend", "payslip", "latitude", "longitude", "plate", "pan", "folio", "demat", "swift", "micr", "gst", "tan", "cin", "esic", "nps", "ppf", "emi", "ctc", "hra",
+    # prod19-d bare identity/health/financial stems.
+    "birthplace", "hometown", "marital", "divorced", "widow", "widower", "blood", "asthma", "diabetes", "cancer", "surgery", "depression", "anxiety", "addiction", "smoking", "alcohol", "expenses", "loan", "overdraft", "arrears", "kyc", "dependent", "household", "roll", "marksheet", "transcript", "cgpa", "percentile", "hostel", "cousin", "uncle", "aunt", "nephew", "niece", "grandparent", "grandfather", "grandmother", "wife", "husband", "daughter", "son", "brother", "sister", "family", "relative", "symptoms", "treatment", "immunization", "menstrual", "fertility", "insulin", "dialysis", "chemotherapy", "biopsy", "prognosis", "remission", "foreclosure", "garnishment", "lien", "escrow", "annuity", "royalties", "commission", "overtime", "gratuity", "provident", "severance", "unemployment", "welfare", "inheritance", "testament", "probate", "coordinates", "altitude", "dna", "genome", "genotype", "bloodtype", "bloodpressure", "heartrate", "pulse", "hemoglobin", "creatinine", "bilirubin", "platelet", "diagnosis", "prescription"))
 _IDENTITY_NOUNS = frozenset((
     "email", "phone", "mobile", "username", "aadhaar",
     "aadhar", "passport", "dob", "ifsc", "imei", "imsi",
@@ -5446,7 +5693,9 @@ _IDENTITY_NOUNS = frozenset((
     "pet", "employer", "supplier", "bic", "tin", "ein",
     "nominee",
     # prod18-d suffix families.
-    "wages", "pension", "tax", "vat", "spouse", "guardian", "sibling", "occupation", "employment", "disability", "ethnicity", "race", "pronouns", "bmi", "cholesterol", "glucose", "vaccine", "hospital", "insurance", "premium", "deductible", "mortgage", "debt", "bankruptcy", "fico", "routing", "degree", "gpa", "vin", "uan", "epf", "pran", "vpa", "cif", "visa", "citizenship", "father", "mother", "children", "partner", "therapy", "pregnancy", "hiv", "dosage", "claim", "lease", "rent", "bonus", "allowance", "stipend", "scholarship", "tuition", "fees", "balance", "savings", "investment", "dividend", "payslip", "latitude", "longitude", "plate", "pan", "folio", "demat", "swift", "micr", "gst", "tan", "cin", "esic", "nps", "ppf", "emi", "ctc", "hra"))
+    "wages", "pension", "tax", "vat", "spouse", "guardian", "sibling", "occupation", "employment", "disability", "ethnicity", "race", "pronouns", "bmi", "cholesterol", "glucose", "vaccine", "hospital", "insurance", "premium", "deductible", "mortgage", "debt", "bankruptcy", "fico", "routing", "degree", "gpa", "vin", "uan", "epf", "pran", "vpa", "cif", "visa", "citizenship", "father", "mother", "children", "partner", "therapy", "pregnancy", "hiv", "dosage", "claim", "lease", "rent", "bonus", "allowance", "stipend", "scholarship", "tuition", "fees", "balance", "savings", "investment", "dividend", "payslip", "latitude", "longitude", "plate", "pan", "folio", "demat", "swift", "micr", "gst", "tan", "cin", "esic", "nps", "ppf", "emi", "ctc", "hra",
+    # prod19-d suffix families.
+    "birthplace", "hometown", "marital", "divorced", "widow", "widower", "blood", "asthma", "diabetes", "cancer", "surgery", "depression", "anxiety", "addiction", "smoking", "alcohol", "expenses", "loan", "overdraft", "arrears", "kyc", "dependent", "household", "roll", "marksheet", "transcript", "cgpa", "percentile", "hostel", "cousin", "uncle", "aunt", "nephew", "niece", "grandparent", "grandfather", "grandmother", "wife", "husband", "daughter", "son", "brother", "sister", "family", "relative", "symptoms", "treatment", "immunization", "menstrual", "fertility", "insulin", "dialysis", "chemotherapy", "biopsy", "prognosis", "remission", "foreclosure", "garnishment", "lien", "escrow", "annuity", "royalties", "commission", "overtime", "gratuity", "provident", "severance", "unemployment", "welfare", "inheritance", "testament", "probate", "coordinates", "altitude", "dna", "genome", "genotype", "bloodtype", "bloodpressure", "heartrate", "pulse", "hemoglobin", "creatinine", "bilirubin", "platelet", "diagnosis", "prescription"))
 _IDENTITY_ID_STEMS = frozenset((
     "client", "tenant", "subscription", "account", "user",
     "customer", "device", "employee", "student", "patient",
@@ -5481,7 +5730,12 @@ _IDENTITY_NAME_STEMS = frozenset((
     "department", "division", "unit",
     "section",
     # prod17-d restricted name stems.
-    "beneficiary", "employer", "pet", "nominee"))
+    "beneficiary", "employer", "pet", "nominee",
+    # prod19-d restricted name stems.
+    "wife", "husband", "daughter", "son", "brother",
+    "sister", "cousin", "uncle", "aunt", "nephew",
+    "niece", "grandfather", "grandmother",
+    "grandparent", "relative", "dependent", "family"))
 _IDENTITY_NUMBER_STEMS = frozenset((
     "account", "card", "phone", "mobile", "passport",
     "license", "licence", "serial", "registration", "roll",
@@ -5503,7 +5757,10 @@ _IDENTITY_NUMBER_STEMS = frozenset((
     "bus", "coach", "berth", "cabin", "deck", "gate",
     "platform", "counter", "queue",
     # prod17-d restricted number stems.
-    "tin", "ein", "bic", "whatsapp", "telegram"))
+    "tin", "ein", "bic", "whatsapp", "telegram",
+    # prod19-d restricted number stems.
+    "marksheet", "transcript", "kyc", "dependent",
+    "household"))
 _IDENTITY_ADDRESS_STEMS = frozenset((
     "email", "home", "ip", "mac", "wallet", "billing",
     "shipping", "postal", "permanent", "current",
@@ -5638,6 +5895,13 @@ _IDENTITY_TAIL_STEMS = {
                          "allowance", "dividend",
                          "investment", "savings",
                          "claim", "deductible")),
+    # prod19-d compound tails: BLOOD_TYPE/
+    # BLOOD_PRESSURE/HEART_RATE state the health
+    # fact; insurance-type/game-rate metadata stems
+    # stay usable.
+    "type": frozenset(("blood",)),
+    "pressure": frozenset(("blood",)),
+    "rate": frozenset(("heart",)),
 }
 
 
@@ -5645,8 +5909,11 @@ def _identity_assignment_key_raw(key) -> bool:
     if not isinstance(key, str):
         return False
     folded = fold_key_name(key)
-    spaced = _CAMEL_LOWER_RE.sub("_", folded)
-    spaced = _CAMEL_UPPER_RE.sub("_", spaced)
+    spaced = _CAMEL_LOWER_RE.sub("_", folded) \
+        if any("a" <= c <= "z" for c in folded) and \
+        any("A" <= c <= "Z" for c in folded) else folded
+    spaced = _CAMEL_UPPER_RE.sub("_", spaced) \
+        if spaced is not folded else spaced
     segments = [re.sub(r"\d+$", "", seg)
                 for seg in _SEGMENT_SPLIT_RE.split(
                     spaced.lower()) if seg]
@@ -5673,6 +5940,12 @@ def _identity_assignment_key_raw(key) -> bool:
         return True
     stems = _IDENTITY_TAIL_STEMS.get(segments[-1])
     if stems is not None and segments[-2] in stems:
+        return True
+    if len(segments) > 2 and segments[-1] == "name" \
+            and segments[-2] == "member" \
+            and segments[-3] in _IDENTITY_NAME_STEMS:
+        # family_member_name (prod19-d): the member
+        # segment does not anonymise the principal.
         return True
     # A metadata tail names a fact about the identity
     # field, not the field itself (email_count); "name"
@@ -5715,8 +5988,11 @@ _PLAIN_USERNAME_RE = re.compile(
 def _cli_username_selector(text, match) -> bool:
     key = match.group("key")
     folded = fold_key_name(key)
-    spaced = _CAMEL_LOWER_RE.sub("_", folded)
-    spaced = _CAMEL_UPPER_RE.sub("_", spaced)
+    spaced = _CAMEL_LOWER_RE.sub("_", folded) \
+        if any("a" <= c <= "z" for c in folded) and \
+        any("A" <= c <= "Z" for c in folded) else folded
+    spaced = _CAMEL_UPPER_RE.sub("_", spaced) \
+        if spaced is not folded else spaced
     segments = [re.sub(r"\d+$", "", seg)
                 for seg in _SEGMENT_SPLIT_RE.split(
                     spaced.lower()) if seg]
@@ -5777,8 +6053,11 @@ _PLAIN_WORD_VALUE_RE = re.compile(
 def _prose_status_assignment(text, match) -> bool:
     key = match.group("key")
     folded = fold_key_name(key)
-    spaced = _CAMEL_LOWER_RE.sub("_", folded)
-    spaced = _CAMEL_UPPER_RE.sub("_", spaced)
+    spaced = _CAMEL_LOWER_RE.sub("_", folded) \
+        if any("a" <= c <= "z" for c in folded) and \
+        any("A" <= c <= "Z" for c in folded) else folded
+    spaced = _CAMEL_UPPER_RE.sub("_", spaced) \
+        if spaced is not folded else spaced
     segments = [re.sub(r"\d+$", "", seg)
                 for seg in _SEGMENT_SPLIT_RE.split(
                     spaced.lower()) if seg]
@@ -5849,6 +6128,38 @@ def _assignment_spans(text: str):
                 _key_verdicts[key] = _verdict
         secret_key, compound_key, _any_key = _verdict
         if not _any_key:
+            # Bare shell env prefix (prod19-d):
+            # FEATURE=<credential-shaped> printenv
+            # states the value in the child's
+            # environment exactly like the sudo/ssh
+            # prefix; judged here, where assignments
+            # already iterate, so no CLI gate literal
+            # opens that lane on every "=" paste.  A
+            # plain DEBUG=1 / FEATURE=enabled prefix
+            # and a mid-line config assignment stay.
+            _val = m.group("val")
+            if len(_val) >= 6 and any(
+                    c.isalpha() for c in _val) and any(
+                    c.isdigit() for c in _val) and any(
+                    c in "!@#$%^&*" for c in _val):
+                _line_start = text.rfind(
+                    "\n", max(0, m.start() - 512),
+                    m.start()) + 1
+                _before = text[_line_start:m.start()]
+                _sep = max(_before.rfind(";"),
+                           _before.rfind("|"),
+                           _before.rfind("&"))
+                _before = _before[_sep + 1:]
+                _after_at = m.end("val") + (
+                    1 if m.group("quote") else 0)
+                _after = text[_after_at:_after_at + 64]
+                if re.fullmatch(
+                        r"\s*(?:[A-Za-z_][\w.-]*="
+                        r"(?:'[^'\n]*'|\"[^\"\n]*\"|\S+)"
+                        r"\s+)*", _before) and re.match(
+                        r"[ \t]+(?![;&|\n])\S", _after):
+                    spans.append(
+                        (m.start("val"), m.end("val")))
             continue
         if not secret_key and not compound_key \
                 and _cli_username_selector(text, m):
@@ -6021,6 +6332,11 @@ def fold_key_name(key: Any) -> str:
     Non-str keys fold to ""."""
     if not isinstance(key, str):
         return ""
+    if key.isascii():
+        # ASCII fold is the identity (prod19-d): the
+        # memo round-trip per judgement was pure cost
+        # on a distinct-key paste.
+        return key.strip()
     return _key_memo(
         "fold", key,
         lambda k: _normalised_for_scan(k.strip()))
@@ -7980,10 +8296,16 @@ def _is_secret_key_raw(key: Any) -> bool:
     # the placeholder predicate before judging the name.
     raw = fold_key_name(key if isinstance(key, str)
                         else str(key))
-    raw = _CAMEL_LOWER_RE.sub("_", raw)
-    raw = _CAMEL_UPPER_RE.sub("_", raw)
-    k = _KEY_CLEAN_RE.sub("_", raw.lower())
-    k = _UNDERSCORE_RUN_RE.sub("_", k).strip("_")
+    if any("a" <= c <= "z" for c in raw) and \
+            any("A" <= c <= "Z" for c in raw):
+        raw = _CAMEL_UPPER_RE.sub(
+            "_", _CAMEL_LOWER_RE.sub("_", raw))
+    k = raw.lower()
+    if not all(c.isalnum() or c == "_" for c in k):
+        k = _KEY_CLEAN_RE.sub("_", k)
+    if "__" in k:
+        k = _UNDERSCORE_RUN_RE.sub("_", k)
+    k = k.strip("_")
     if k in _SECRET_KEYS or k.endswith(_SECRET_KEY_SUFFIXES) \
             or (k.endswith("password") and len(k) > len("password")) \
             or _pii_family_key(k):

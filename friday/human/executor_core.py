@@ -1131,6 +1131,14 @@ _UNEXPECTED_PHRASES = (
         # behind.
         "upgrading our servers", "we're upgrading",
         "we are upgrading our servers",
+        # prod19-b: performing-maintenance/maintenance-
+        # window/system-upgrade-tonight/servers-down/
+        # service-unavailable and Devanagari maintenance
+        # wall shapes typed behind.
+        "performing maintenance", "maintenance window",
+        "system upgrade tonight", "servers will be down",
+        "service will be unavailable",
+        "देखभाल आज रात", "सर्व्हर देखभाल",
         "site is down", "temporarily unavailable",
         "payment failed", "transaction failed",
         "payment declined", "card declined",
@@ -1630,6 +1638,9 @@ def unexpected_screen(text, *, title="", goal="",
         if (_re_core.search(
                 r"\b(?:pay|subscribe|buy|checkout|renew|"
                 r"recharge|tip|donate|pledge|contribute|"
+                # prod19-b: cashback/bonus/reward amount
+                # prompt beside a dismiss.
+                r"cashback|bonus|reward|"
                 r"offer|confirm payment)\b"
                 r"[^?\n]{0,24}[\u20b9$\u20ac\u00a3]\s*\d", hay)
                 or _re_core.search(
@@ -1689,6 +1700,13 @@ def unexpected_screen(text, *, title="", goal="",
                     # dismiss.
                     r"\bcancel subscription\b|"
                     r"\btransfer money\b|"
+                    # prod19-b: reissue-card/freeze-
+                    # wallet/invite-member/file-ITR
+                    # prompts beside a dismiss.
+                    r"\breissue card\b|"
+                    r"\bfreeze wallet\b|"
+                    r"\binvite member\b|"
+                    r"\bfile itr\b|"
                     r"\badd money\b", hay)) \
                 and _re_core.search(
                     r"\b(?:dismiss|not now|no thanks)\b",
@@ -1820,6 +1838,20 @@ def unexpected_screen(text, *, title="", goal="",
             "personalized advertising",
             "मायक्रोफोन", "कॅमेरा वापरा",
             "संपर्क शेअर",
+            # prod19-b: location/photos/health-data
+            # share, data-for-marketing/personalise,
+            # personalised-content/track-location and
+            # Devanagari location/photo consent walls
+            # typed behind.
+            "access your location", "share location",
+            "share photos",
+            "use your data for marketing",
+            "use your data to personalise",
+            "use your data to personalize",
+            "personalised content",
+            "personalized content",
+            "track your location", "share health data",
+            "स्थान शेअर", "फोटो शेअर", "लोकेशन परवानगी",
             "cookies vaparto", "cookies vaprat")) \
             and any(w in hay for w in (
                 "accept", "reject", "decline", "allow",
