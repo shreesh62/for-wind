@@ -301,6 +301,21 @@ _CODE_LOADING_VARS = frozenset({
     # REQUEST_ID, prod19/20-d pin).
     "BUILD_NUMBER", "BUILD_URL", "JOB_NAME",
     "JOB_URL", "WORKSPACE_ID",
+    # prod23-d exact names: Azure DevOps build/system
+    # context, Jenkins home, shell/REPL history
+    # locators and the MORE pager options name the
+    # build context, session state or code a child
+    # loads exactly like the families above; CI
+    # itself, REQUEST_ID/BUILD_ID and toolchain
+    # homes stay keepable.
+    "BUILD_SOURCESDIRECTORY",
+    "BUILD_ARTIFACTSTAGINGDIRECTORY",
+    "BUILD_BINARIESDIRECTORY",
+    "SYSTEM_TEAMFOUNDATIONCOLLECTIONURI",
+    "SYSTEM_COLLECTIONURI", "TF_BUILD",
+    "JENKINS_HOME", "HUDSON_HOME", "MORE",
+    "PSQL_HISTORY", "HISTSIZE", "HISTFILESIZE",
+    "HISTCONTROL", "HISTIGNORE", "HISTTIMEFORMAT",
 })
 
 
@@ -430,7 +445,7 @@ def _code_loading_var(upper: str) -> bool:
                      # prod21-d bare identity/health/financial names.
                      "ANCESTRY", "ASSET", "LIABILITY", "EQUITIES", "ANCESTRIES", "LINEAGE", "GENEALOGY", "BLOODLINE", "FAITH", "DENOMINATION", "SECT", "AFFILIATION", "HANDICAP", "IMPAIRMENT", "COVID", "DENGUE", "MALARIA", "TYPHOID", "JAUNDICE", "ANEMIA", "HEARTBEAT", "SPO2", "GENETIC", "CHROMOSOME", "SYMPTOM", "TRANSPLANT", "VACCINATION", "ANTIBODY", "ANTIGEN", "HORMONE", "TESTOSTERONE", "ESTROGEN", "CORTISOL", "NETWORTH", "ASSETS", "LIABILITIES", "EQUITY", "CREDITSCORE", "CIBIL", "COLLATERAL", "GUARANTOR", "PROVIDENTFUND", "ENDOWMENT", "COPAY", "COMPENSATION", "ROYALTY", "HONORARIUM", "OCI", "ITIN", "UDYAM", "FSSAI", "SURVEYNUMBER", "PLOTNUMBER", "FLATNUMBER", "VEHICLENUMBER", "MACADDRESS", "DEVICEID", "VOICEPRINT", "SIGNATURE",
                      # prod22-d bare identity/health/financial names.
-                     "MARRIAGE", "DIVORCE", "SEXUALITY", "ORIENTATION", "HERITAGE", "CREED", "WORSHIP", "POLITICAL", "IDEOLOGY", "ACTIVIST", "PROTEST", "MIGRATION", "REFUGEE", "ASYLUM", "ANCESTOR", "DESCENDANT", "ORPHAN", "DEPENDENTS", "BIRTHCERTIFICATE", "DRIVINGLICENCE", "DRIVINGLICENSE", "PHYSICIAN", "VIRUS", "BACTERIA", "PAIN", "WOUND", "INJURY", "FRACTURE", "MENSTRUATION", "MENOPAUSE", "ABORTION", "MENTAL", "BIPOLAR", "SCHIZOPHRENIA", "AUTISM", "ADHD", "DEMENTIA", "ALZHEIMER", "PARKINSON", "RESPIRATION", "CALORIES", "DIET", "NUTRITION", "ALLERGIES", "ECZEMA", "PSORIASIS", "TUMOR", "TUMOUR", "LEUKEMIA", "LYMPHOMA", "MELANOMA", "CARCINOMA", "PNEUMONIA", "BRONCHITIS", "SINUSITIS", "OSTEOPOROSIS", "INSOMNIA", "NICOTINE", "CANNABIS", "OPIOID", "QUARANTINE", "ISOLATION", "VENTILATOR", "OXYGEN", "RADIATION", "MRI", "CTSCAN", "EEG", "LABREPORT", "PATHOLOGY", "RADIOLOGY", "BLEEDING", "HOSPITALIZATION", "ICU", "REVENUE", "PROFIT", "TURNOVER", "BUDGET", "EXPENSE", "EXPENDITURE", "STOCK", "BOND", "WITHDRAWAL", "INTEREST", "TENURE", "EXPIRY", "RECEIPT", "CHARGEBACK", "DISPUTE", "FRAUD", "COVERAGE", "RETIREMENT", "CAPITAL", "VALUATION", "FUNDING", "GRANT", "SUBSIDY", "PROPERTY", "APARTMENT", "ZIPCODE",
+                     "MARRIAGE", "DIVORCE", "SEXUALITY", "ORIENTATION", "HERITAGE", "CREED", "WORSHIP", "POLITICAL", "IDEOLOGY", "ACTIVIST", "PROTEST", "MIGRATION", "REFUGEE", "ASYLUM", "ANCESTOR", "DESCENDANT", "ORPHAN", "DEPENDENTS", "BIRTHCERTIFICATE", "DRIVINGLICENCE", "DRIVINGLICENSE", "PHYSICIAN", "VIRUS", "BACTERIA", "PAIN", "WOUND", "INJURY", "FRACTURE", "MENSTRUATION", "MENOPAUSE", "ABORTION", "MENTAL", "BIPOLAR", "SCHIZOPHRENIA", "AUTISM", "ADHD", "DEMENTIA", "ALZHEIMER", "PARKINSON", "RESPIRATION", "CALORIES", "DIET", "NUTRITION", "ALLERGIES", "ECZEMA", "PSORIASIS", "TUMOR", "TUMOUR", "LEUKEMIA", "LYMPHOMA", "MELANOMA", "CARCINOMA", "PNEUMONIA", "BRONCHITIS", "SINUSITIS", "OSTEOPOROSIS", "INSOMNIA", "NICOTINE", "CANNABIS", "OPIOID", "QUARANTINE", "ISOLATION", "VENTILATOR", "OXYGEN", "RADIATION", "MRI", "CTSCAN", "EEG", "LABREPORT", "PATHOLOGY", "RADIOLOGY", "BLEEDING", "HOSPITALIZATION", "ICU", "REVENUE", "PROFIT", "TURNOVER", "BUDGET", "EXPENSE", "EXPENDITURE", "STOCK", "BOND", "WITHDRAWAL", "INTEREST", "TENURE", "EXPIRY", "RECEIPT", "CHARGEBACK", "DISPUTE", "FRAUD", "COVERAGE", "RETIREMENT", "CAPITAL", "VALUATION", "FUNDING", "GRANT", "SUBSIDY", "PROPERTY", "APARTMENT", "ZIPCODE", "ADOPTION", "SURROGACY", "INFERTILITY", "MISCARRIAGE", "STILLBIRTH", "LACTATION", "BREASTFEEDING", "PUBERTY", "OVULATION", "CONTRACEPTION", "SEXUALHEALTH", "SEXUALORIENTATION", "GENDERIDENTITY", "ETHNICORIGIN", "RACIALORIGIN", "NATIONALORIGIN", "PLACEOFBIRTH", "COUNTRYOFBIRTH", "RELIGIONSTATUS", "POLITICALAFFILIATION", "UNIONMEMBERSHIP", "VOTERREGISTRATION", "POSTCODE", "GEOLOCATION", "GUARDIANSHIP", "CUSTODY", "ALIMONY", "CHILDSUPPORT", "CRIMINALHISTORY", "CONVICTION", "PROBATION", "PAROLE", "LITIGATION", "LAWSUIT", "IMMIGRATIONSTATUS", "DEPORTATION", "WORKPERMIT", "RESIDENCEPERMIT", "LIVINGWILL", "POWEROFATTORNEY", "ORGANDONOR", "HIVSTATUS", "IMMUNISATION", "CONTACTTRACING", "ANAESTHESIA", "ANESTHESIA", "REHABILITATION", "PTSD", "EATINGDISORDER", "MEDICALHISTORY", "FAMILYHISTORY", "BLOODSUGAR", "HBA1C", "LIPIDPROFILE", "FERRITIN", "HAEMOGLOBIN", "PLATELETCOUNT", "KIDNEYFUNCTION", "LIVERFUNCTION", "BONEDENSITY", "SLEEPDURATION", "STEPCOUNT", "BLOODOXYGEN", "BODYTEMPERATURE", "PAINSCORE", "SUBSTANCEUSE", "SMOKINGSTATUS", "ALCOHOLUSE", "INSOLVENCY", "EVICTION", "AMOUNTDUE", "OUTSTANDINGBALANCE", "LOANBALANCE", "MORTGAGEBALANCE", "INTERESTRATE", "SALARYSLIP", "GROSSPAY", "NETPAY", "HOUSEHOLDINCOME", "ANNUALINCOME", "MONTHLYINCOME", "PROPERTYVALUE", "SUMASSURED", "CLAIMAMOUNT", "SHAREHOLDING", "CRYPTOBALANCE", "WALLETBALANCE", "SEEDPHRASE",
                      "FPATH", "VERCEL", "NETLIFY", "DYNO",
                      # prod22-d CI/service-context bare
                      # names exactly like the prefix
@@ -621,7 +636,13 @@ def _code_loading_var(upper: str) -> bool:
          "CODECOV_", "SONAR_", "BAMBOO_",
          "CONCOURSE_", "SPINNAKER_", "ARGO_",
          "FLUX_", "RUNNER_", "AGENT_",
-         "EXECUTOR_")) or upper.endswith(
+         "EXECUTOR_",
+         # prod23-d CI/service-context prefix
+         # families exactly like above (CI itself
+         # stays keepable; CI_* names the run).
+         "CI_", "SYSTEM_", "JENKINS_", "HUDSON_",
+         "AZURE_", "GCLOUD_", "GOOGLE_CLOUD_",
+         "AWS_")) or upper.endswith(
         # Proxy family and secret-named variables
         # (prod7-d): extra_keep naming one must not hand a
         # helper the daemon's credentials or network path;
@@ -888,7 +909,7 @@ def _code_loading_var(upper: str) -> bool:
          # toolchain homes stay keepable.
          "_ANCESTRY", "_ASSET", "_LIABILITY", "_EQUITIES", "_ANCESTRIES", "_LINEAGE", "_GENEALOGY", "_BLOODLINE", "_FAITH", "_DENOMINATION", "_SECT", "_AFFILIATION", "_HANDICAP", "_IMPAIRMENT", "_COVID", "_DENGUE", "_MALARIA", "_TYPHOID", "_JAUNDICE", "_ANEMIA", "_HEARTBEAT", "_SPO2", "_GENETIC", "_CHROMOSOME", "_SYMPTOM", "_TRANSPLANT", "_VACCINATION", "_ANTIBODY", "_ANTIGEN", "_HORMONE", "_TESTOSTERONE", "_ESTROGEN", "_CORTISOL", "_NETWORTH", "_ASSETS", "_LIABILITIES", "_EQUITY", "_CREDITSCORE", "_CIBIL", "_COLLATERAL", "_GUARANTOR", "_PROVIDENTFUND", "_ENDOWMENT", "_COPAY", "_COMPENSATION", "_ROYALTY", "_HONORARIUM", "_OCI", "_ITIN", "_UDYAM", "_FSSAI", "_SURVEYNUMBER", "_PLOTNUMBER", "_FLATNUMBER", "_VEHICLENUMBER", "_MACADDRESS", "_DEVICEID", "_VOICEPRINT", "_SIGNATURE",
          # prod22-d identity/health/financial suffix families.
-         "_MARRIAGE", "_DIVORCE", "_SEXUALITY", "_ORIENTATION", "_HERITAGE", "_CREED", "_WORSHIP", "_POLITICAL", "_IDEOLOGY", "_ACTIVIST", "_PROTEST", "_MIGRATION", "_REFUGEE", "_ASYLUM", "_ANCESTOR", "_DESCENDANT", "_ORPHAN", "_DEPENDENTS", "_BIRTHCERTIFICATE", "_DRIVINGLICENCE", "_DRIVINGLICENSE", "_PHYSICIAN", "_VIRUS", "_BACTERIA", "_PAIN", "_WOUND", "_INJURY", "_FRACTURE", "_MENSTRUATION", "_MENOPAUSE", "_ABORTION", "_MENTAL", "_BIPOLAR", "_SCHIZOPHRENIA", "_AUTISM", "_ADHD", "_DEMENTIA", "_ALZHEIMER", "_PARKINSON", "_RESPIRATION", "_CALORIES", "_DIET", "_NUTRITION", "_ALLERGIES", "_ECZEMA", "_PSORIASIS", "_TUMOR", "_TUMOUR", "_LEUKEMIA", "_LYMPHOMA", "_MELANOMA", "_CARCINOMA", "_PNEUMONIA", "_BRONCHITIS", "_SINUSITIS", "_OSTEOPOROSIS", "_INSOMNIA", "_NICOTINE", "_CANNABIS", "_OPIOID", "_QUARANTINE", "_ISOLATION", "_VENTILATOR", "_OXYGEN", "_RADIATION", "_MRI", "_CTSCAN", "_EEG", "_LABREPORT", "_PATHOLOGY", "_RADIOLOGY", "_BLEEDING", "_HOSPITALIZATION", "_ICU", "_REVENUE", "_PROFIT", "_TURNOVER", "_BUDGET", "_EXPENSE", "_EXPENDITURE", "_STOCK", "_BOND", "_WITHDRAWAL", "_INTEREST", "_TENURE", "_EXPIRY", "_RECEIPT", "_CHARGEBACK", "_DISPUTE", "_FRAUD", "_COVERAGE", "_RETIREMENT", "_CAPITAL", "_VALUATION", "_FUNDING", "_GRANT", "_SUBSIDY", "_PROPERTY", "_APARTMENT", "_ZIPCODE",
+         "_MARRIAGE", "_DIVORCE", "_SEXUALITY", "_ORIENTATION", "_HERITAGE", "_CREED", "_WORSHIP", "_POLITICAL", "_IDEOLOGY", "_ACTIVIST", "_PROTEST", "_MIGRATION", "_REFUGEE", "_ASYLUM", "_ANCESTOR", "_DESCENDANT", "_ORPHAN", "_DEPENDENTS", "_BIRTHCERTIFICATE", "_DRIVINGLICENCE", "_DRIVINGLICENSE", "_PHYSICIAN", "_VIRUS", "_BACTERIA", "_PAIN", "_WOUND", "_INJURY", "_FRACTURE", "_MENSTRUATION", "_MENOPAUSE", "_ABORTION", "_MENTAL", "_BIPOLAR", "_SCHIZOPHRENIA", "_AUTISM", "_ADHD", "_DEMENTIA", "_ALZHEIMER", "_PARKINSON", "_RESPIRATION", "_CALORIES", "_DIET", "_NUTRITION", "_ALLERGIES", "_ECZEMA", "_PSORIASIS", "_TUMOR", "_TUMOUR", "_LEUKEMIA", "_LYMPHOMA", "_MELANOMA", "_CARCINOMA", "_PNEUMONIA", "_BRONCHITIS", "_SINUSITIS", "_OSTEOPOROSIS", "_INSOMNIA", "_NICOTINE", "_CANNABIS", "_OPIOID", "_QUARANTINE", "_ISOLATION", "_VENTILATOR", "_OXYGEN", "_RADIATION", "_MRI", "_CTSCAN", "_EEG", "_LABREPORT", "_PATHOLOGY", "_RADIOLOGY", "_BLEEDING", "_HOSPITALIZATION", "_ICU", "_REVENUE", "_PROFIT", "_TURNOVER", "_BUDGET", "_EXPENSE", "_EXPENDITURE", "_STOCK", "_BOND", "_WITHDRAWAL", "_INTEREST", "_TENURE", "_EXPIRY", "_RECEIPT", "_CHARGEBACK", "_DISPUTE", "_FRAUD", "_COVERAGE", "_RETIREMENT", "_CAPITAL", "_VALUATION", "_FUNDING", "_GRANT", "_SUBSIDY", "_PROPERTY", "_APARTMENT", "_ZIPCODE", "_ADOPTION", "_SURROGACY", "_INFERTILITY", "_MISCARRIAGE", "_STILLBIRTH", "_LACTATION", "_BREASTFEEDING", "_PUBERTY", "_OVULATION", "_CONTRACEPTION", "_SEXUALHEALTH", "_SEXUALORIENTATION", "_GENDERIDENTITY", "_ETHNICORIGIN", "_RACIALORIGIN", "_NATIONALORIGIN", "_PLACEOFBIRTH", "_COUNTRYOFBIRTH", "_RELIGIONSTATUS", "_POLITICALAFFILIATION", "_UNIONMEMBERSHIP", "_VOTERREGISTRATION", "_POSTCODE", "_GEOLOCATION", "_GUARDIANSHIP", "_CUSTODY", "_ALIMONY", "_CHILDSUPPORT", "_CRIMINALHISTORY", "_CONVICTION", "_PROBATION", "_PAROLE", "_LITIGATION", "_LAWSUIT", "_IMMIGRATIONSTATUS", "_DEPORTATION", "_WORKPERMIT", "_RESIDENCEPERMIT", "_LIVINGWILL", "_POWEROFATTORNEY", "_ORGANDONOR", "_HIVSTATUS", "_IMMUNISATION", "_CONTACTTRACING", "_ANAESTHESIA", "_ANESTHESIA", "_REHABILITATION", "_PTSD", "_EATINGDISORDER", "_MEDICALHISTORY", "_FAMILYHISTORY", "_BLOODSUGAR", "_HBA1C", "_LIPIDPROFILE", "_FERRITIN", "_HAEMOGLOBIN", "_PLATELETCOUNT", "_KIDNEYFUNCTION", "_LIVERFUNCTION", "_BONEDENSITY", "_SLEEPDURATION", "_STEPCOUNT", "_BLOODOXYGEN", "_BODYTEMPERATURE", "_PAINSCORE", "_SUBSTANCEUSE", "_SMOKINGSTATUS", "_ALCOHOLUSE", "_INSOLVENCY", "_EVICTION", "_AMOUNTDUE", "_OUTSTANDINGBALANCE", "_LOANBALANCE", "_MORTGAGEBALANCE", "_INTERESTRATE", "_SALARYSLIP", "_GROSSPAY", "_NETPAY", "_HOUSEHOLDINCOME", "_ANNUALINCOME", "_MONTHLYINCOME", "_PROPERTYVALUE", "_SUMASSURED", "_CLAIMAMOUNT", "_SHAREHOLDING", "_CRYPTOBALANCE", "_WALLETBALANCE", "_SEEDPHRASE",
          "_INSTALL_DIR", "_BASE_DIR", "_PROJECT_DIR",
          "_REPO_DIR", "_BUILD_DIR", "_OUTPUT_DIR",
          "_ARTIFACT_DIR", "_DOWNLOAD_DIR",
@@ -1766,6 +1787,27 @@ def _same_bounded_content(left, right, size) -> bool:
         return False
 
 
+def _is_broken_link_like(path) -> bool:
+    """True for a broken symlink/junction/reparse leaf.
+
+    A broken link names no plant, so the cwd scans
+    below exempt it instead of reading the tree as
+    unprovable.  ``entry.is_symlink()`` alone misses
+    a Windows junction (it lstats as a directory, and
+    a broken one queues as a directory whose stat
+    then fails), so judge link-likeness through
+    friday.atomic_io.is_link_like, which also reads
+    the reparse tag and keeps non-redirect reparse
+    leaves (cloud placeholder, dedup) unexempted.
+    No import cycle: atomic_io imports only stdlib
+    at module level and never this module; the
+    import stays lazy so this module still loads
+    standalone.  Absent/unstatable paths are not
+    link-like and stay unexempted (fail closed)."""
+    from friday.atomic_io import is_link_like
+    return is_link_like(path) and not os.path.exists(path)
+
+
 _CWD_INODE_CACHE: Dict[str, tuple] = {}
 _CWD_IDENTITY_CACHE: Dict[tuple, tuple] = {}
 
@@ -1820,6 +1862,20 @@ def _cwd_identity_search(cwd_fs, identity, size,
             dir_mtimes.append(
                 (directory, dir_stat.st_mtime_ns))
         except OSError:
+            # A broken junction queues as a directory
+            # (is_dir, not is_symlink) and its stat
+            # fails here: it names no plant, exactly
+            # like a broken symlink entry below.  The
+            # root itself is never exempted.  The
+            # (path, 0) sentinel keeps the cache
+            # honest: validation stats it, fails while
+            # broken and mismatches once the target
+            # stands again, so a repaired link is
+            # re-walked instead of serving this verdict.
+            if depth > 0 and _is_broken_link_like(
+                    directory):
+                dir_mtimes.append((directory, 0))
+                continue
             return True  # unprovable tree: refuse
         if dir_stat.st_ino:
             dir_identity = (dir_stat.st_dev,
@@ -1852,6 +1908,14 @@ def _cwd_identity_search(cwd_fs, identity, size,
                         continue
                     if not entry.is_file(
                             follow_symlinks=True):
+                        # Neither dir nor file: a broken
+                        # link-like leaf is exempt, with
+                        # the cache sentinel so a later
+                        # repair re-walks.
+                        if _is_broken_link_like(
+                                entry.path):
+                            dir_mtimes.append(
+                                (entry.path, 0))
                         continue
                     if identity is not None:
                         inode = 0
@@ -1887,13 +1951,13 @@ def _cwd_identity_search(cwd_fs, identity, size,
                     # other unreadable entry may hide
                     # the identity, exactly like an
                     # unreadable directory above.
-                    try:
-                        if entry.is_symlink() and not \
-                                os.path.exists(
-                                    entry.path):
-                            continue
-                    except OSError:
-                        pass
+                    # Link-like, not is_symlink: a
+                    # broken junction is not a symlink
+                    # to the entry.  Sentinel as above.
+                    if _is_broken_link_like(entry.path):
+                        dir_mtimes.append(
+                            (entry.path, 0))
+                        continue
                     verdict = True
                     stack = []
                     break
@@ -1957,7 +2021,16 @@ def _cwd_files(cwd_fs: str):
             dir_mtimes.append(
                 (directory, dir_stat.st_mtime_ns))
         except OSError:
-            truncated = True
+            # Broken junction queued as a directory:
+            # no plant, not truncated (see identity
+            # search); root never exempted, and the
+            # (path, 0) sentinel forces a rescan once
+            # the target stands again.
+            if depth > 0 and _is_broken_link_like(
+                    directory):
+                dir_mtimes.append((directory, 0))
+            else:
+                truncated = True
             continue
         if dir_stat.st_ino:
             dir_identity = (dir_stat.st_dev,
@@ -2014,18 +2087,27 @@ def _cwd_files(cwd_fs: str):
                             else:
                                 unidentified.append(
                                     entry.path)
+                        elif _is_broken_link_like(
+                                entry.path):
+                            # Neither dir nor file and
+                            # link-like: broken, exempt,
+                            # cache sentinel as above.
+                            dir_mtimes.append(
+                                (entry.path, 0))
                     except OSError:
                         # Broken link: no plant.
                         # Anything else unreadable may
                         # hide one: report truncated
                         # so the identity search
                         # completes or refuses.
-                        try:
-                            if not (entry.is_symlink()
-                                    and not os.path
-                                    .exists(entry.path)):
-                                truncated = True
-                        except OSError:
+                        # Link-like, not is_symlink: a
+                        # broken junction is not a
+                        # symlink to the entry.
+                        if _is_broken_link_like(
+                                entry.path):
+                            dir_mtimes.append(
+                                (entry.path, 0))
+                        else:
                             truncated = True
                         continue
         except OSError:
@@ -2589,13 +2671,27 @@ def _spawn_argv(program: str, rest: Sequence[str], *,
         # unquoted; a UNC/device batch path likewise
         # runs a network-share script.  Refuse the
         # spelling, never strip-and-run it.
-        _stem = lower.replace("\\", "/").rsplit(
-            "/", 1)[-1]
+        # Trailing separators and invisible/format
+        # characters (prod23-d) are the same spelling
+        # bypass one step further: "x.bat/" / "x.bat\\"
+        # / "x.bat\u200b" name no batch suffix to the
+        # check below, while a handler that strips
+        # them runs the batch file unquoted.
+        _canon = "".join(
+            ch for ch in lower
+            if ch not in "\u200b\u200c\u200d\ufeff"
+            "\u00ad\u061c\u180e"
+            and not "\u202a" <= ch <= "\u202e"
+            and not "\u2066" <= ch <= "\u2069")
+        _stem = _canon.replace("\\", "/").rstrip(
+            "/").rsplit("/", 1)[-1]
         _batchish = _stem.rstrip(". ").split(
             ":", 1)[0].endswith((".bat", ".cmd"))
         if _batchish and (
                 program != program.rstrip(". ")
                 or ":" in _stem
+                or _canon != lower
+                or lower != lower.rstrip("/\\")
                 or program.startswith(
                     ("\\\\", "//", "\\/", "/\\"))):
             raise OSError(

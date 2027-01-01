@@ -2130,6 +2130,12 @@ _NEG_BRIDGE = {"to", "be", "been", "yet", "still", "fully",
                # false-oked.
                "stop", "issue", "switch", "release",
                "drain", "kill", "delist", "end",
+               # prod23-b: "unable to sell/empty/
+               # invalidate/approve/downgrade/dispatch/
+               # ship/unenroll" false-oked.
+               "sell", "empty", "invalidate",
+               "approve", "downgrade", "dispatch",
+               "ship", "unenroll",
                "decline", "hold", "lock",
                # suite49: keep/close/discard are the same
                # dialog-answer verb class as delete/remove.
@@ -2542,7 +2548,18 @@ def _expect_scan(haystack: str, expect: str):
                                 "issued", "switched",
                                 "released", "drained",
                                 "killed", "delisted",
-                                "ended") \
+                                "ended",
+                                # prod23-b: shares/bucket/
+                                # cache/plan/order/device
+                                # not-sold/emptied/
+                                # invalidated/downgraded/
+                                # dispatched/shipped/
+                                # unenrolled false-oked.
+                                "sold", "emptied",
+                                "invalidated",
+                                "downgraded",
+                                "dispatched", "shipped",
+                                "unenrolled") \
                             and "not" not in _exp_tokens:
                         # Negated completion after the noun
                         # (prod5-b): "payment not completed"
@@ -5607,16 +5624,61 @@ class HumanOperator:
                             # headers are the same identity.
                             r"(to|recipient|cc|bcc|group|"
                             r"group\s+chat|thread|"
-                            r"participants|members)"
+                            r"participants|members|"
+                            # prod23-b: direct-message/
+                            # channel/room/space/inbox/
+                            # recipient-list/mailing-list/
+                            # broadcast/audience/
+                            # subscribers list headers
+                            # are the same identity;
+                            # carbon/blind/copy are Cc/
+                            # Bcc identities. Longer
+                            # forms precede bare heads.
+                            r"direct\s+message|channel|"
+                            r"room|space|inbox|"
+                            r"recipient\s+list|"
+                            r"mailing\s+list|"
+                            r"broadcast\s+list|broadcast|"
+                            r"audience|subscribers|"
+                            r"carbon\s+copy|blind\s+copy|"
+                            r"copy)"
                             r"\s*:\s*([^\n]{1,80})", _hay):
-                        _pair = (("to" if " ".join(
-                                      _name.lower().split())
+                        _lname = " ".join(
+                            _name.lower().split())
+                        _pair = (("to" if _lname
                                   in ("group", "group chat",
                                       "thread",
                                       "participants",
-                                      "members")
-                                  else _name.lower()),
+                                      "members",
+                                      "direct message",
+                                      "channel", "room",
+                                      "space", "inbox",
+                                      "recipient list",
+                                      "mailing list",
+                                      "broadcast list",
+                                      "broadcast",
+                                      "audience",
+                                      "subscribers")
+                                  else "cc" if _lname
+                                  in ("carbon copy", "copy")
+                                  else "bcc" if _lname
+                                  == "blind copy"
+                                  else _lname),
                                  " ".join(
+                            _val.split()).rstrip("."))
+                        if _pair[1] and _pair not in _seen:
+                            _seen.append(_pair)
+                    # Cc/Bcc dash and bare list shapes
+                    # (prod23-b): "CC - Rahul", "Bcc -
+                    # Rahul", "Cc Rahul, Priya" typed
+                    # into beside an exact To header;
+                    # the whole list is the Cc/Bcc
+                    # identity, never the To pair.
+                    for _name, _val in _re.findall(
+                            r"(?im)^[ \t]*(cc|bcc)"
+                            r"(?:[ \t]*-[ \t]*|[ \t]+)"
+                            r"([^\n]{1,80})$", _hay):
+                        _pair = (_name.lower(), " ".join(
                             _val.split()).rstrip("."))
                         if _pair[1] and _pair not in _seen:
                             _seen.append(_pair)
@@ -5688,7 +5750,23 @@ class HumanOperator:
                             # prod22-b: copy-to is a Cc
                             # identity, never the To pair,
                             # so even an exact copy blocks.
-                            r"copy\s+to)"
+                            r"copy\s+to|"
+                            # prod23-b: copied/also/and-to
+                            # are Cc identities; direct-
+                            # message/channel/room/space/
+                            # inbox/list/broadcast/
+                            # audience/subscribers and
+                            # carbon/blind/copy headers
+                            # name the same recipient.
+                            r"copied\s+to|also\s+to|"
+                            r"and\s+to|direct\s+message|"
+                            r"channel|room|space|inbox|"
+                            r"recipient\s+list|"
+                            r"mailing\s+list|"
+                            r"broadcast\s+list|broadcast|"
+                            r"audience|subscribers|"
+                            r"carbon\s+copy|blind\s+copy|"
+                            r"copy)"
                             # prod20-b: same-line separator
                             # only; \s+ glued a "Send"
                             # button line onto the next
@@ -5736,10 +5814,24 @@ class HumanOperator:
                                 "deliver to", "fwd",
                                 "quoted", "from", "dear",
                                 "hi", "hello", "attention",
-                                "ping", "notify"):
+                                "ping", "notify",
+                                "direct message",
+                                "channel", "room",
+                                "space", "inbox",
+                                "recipient list",
+                                "mailing list",
+                                "broadcast list",
+                                "broadcast", "audience",
+                                "subscribers"):
                             _norm = "to"
-                        if _norm == "copy to":
+                        if _norm in ("copy to",
+                                     "copied to",
+                                     "also to", "and to",
+                                     "carbon copy",
+                                     "copy"):
                             _norm = "cc"
+                        if _norm == "blind copy":
+                            _norm = "bcc"
                         _pair = (_norm, " ".join(
                             _val.split()).rstrip("."))
                         if _pair[1] and _pair not in _seen:
@@ -5787,6 +5879,14 @@ class HumanOperator:
                             # ke-paas-bhejo dative shapes.
                             r"sathi\s+(?:pathva|pathav)|"
                             r"ke\s+(?:paas|pas)\s+bhejo|"
+                            # prod23-b: karita-pathva,
+                            # khatir/ke-liye-bhejo and
+                            # Devanagari ke-liye-bhejo
+                            # dative shapes.
+                            r"karita\s+(?:pathva|pathav)|"
+                            r"khatir\s+bhejo|"
+                            r"ke\s+liye\s+bhejo|"
+                            r"के\s+लिए\s+भेजो|"
                             r"sathi|साठी|la|ko)"
                             r"[ \t]*$", _hay):
                         _pair = ("to", " ".join(
@@ -5822,8 +5922,10 @@ class HumanOperator:
                             # prod21-b: Marathi -kade dative
                             # beside -la.
                             # prod22-b: -sathi dative too.
+                            # prod23-b: -karita/-khatar
+                            # dative too.
                             r"([\u0900-\u097f]+?)"
-                            r"(?:ला|कडे|साठी)"
+                            r"(?:ला|कडे|साठी|करिता|खातर)"
                             r"(?:[ \t]+पाठवा)?[ \t]*$",
                             _hay):
                         _pair = ("to", _val.rstrip("."))
@@ -5834,12 +5936,34 @@ class HumanOperator:
                     # draft beside the exact text header;
                     # the whole list is the identity.
                     # prod22-b: and/&/+ joined lists too.
+                    # prod23-b: slash/pipe/semicolon/
+                    # dash/with joined lists too; a
+                    # dash before a channel name is
+                    # the channel suffix, not a group.
                     for _val in _re.findall(
                             r"(?m)^[ \t]*"
+                            # prod23-b: a header word
+                            # heading a with-phrase
+                            # ("Chat with Priya") is the
+                            # alias header, not a group.
+                            r"(?!(?:Chat|Conversation|"
+                            r"Group|Thread|Channel|Room|"
+                            r"Space|Inbox|Broadcast|"
+                            r"Audience|Members|"
+                            r"Participants|Share|Send|"
+                            r"Text|Email|Call|Message|"
+                            r"Messaging|Reply|Forward|"
+                            r"Copy|Copied|Also|And|"
+                            r"Direct|Recipient|Mailing|"
+                            r"Carbon|Blind|Subscribers)\b)"
                             r"([A-Z][\w.'-]*"
                             r"(?:(?:[ \t]*,[ \t]*|"
                             r"[ \t]+and[ \t]+|"
-                            r"[ \t]*[&+][ \t]*)"
+                            r"[ \t]+with[ \t]+|"
+                            r"[ \t]*[&+/|;][ \t]*|"
+                            r"[ \t]+-(?![ \t]*(?:WhatsApp|"
+                            r"Telegram|Signal|Instagram|"
+                            r"Messenger)\b)[ \t]+)"
                             r"[A-Z][\w.'-]*)+)"
                             r"[ \t]*$", _hay):
                         _pair = ("to", " ".join(
@@ -5865,6 +5989,33 @@ class HumanOperator:
                             _pair = ("to", _val)
                             if _pair not in _seen:
                                 _seen.append(_pair)
+                    # Titled/qualified similar name
+                    # (prod23-b): a "Ms Priya"/"Dr Priya"
+                    # or "Priya (work)" own line beside
+                    # an exact "To: Priya" is a fuller,
+                    # different identity; a channel
+                    # suffix stays the exact alias.
+                    for _val in _re.findall(
+                            r"(?m)^[ \t]*((?:Ms|Mr|Mrs|"
+                            r"Dr|Miss)\.?[ \t]+"
+                            + _re.escape(_want)
+                            + r")[ \t]*$", _hay):
+                        _pair = ("to", " ".join(
+                            _val.split()))
+                        if _pair not in _seen:
+                            _seen.append(_pair)
+                    for _val in _re.findall(
+                            r"(?m)^[ \t]*("
+                            + _re.escape(_want)
+                            + r"[ \t]*\((?!(?:whatsapp|"
+                            r"telegram|signal|instagram|"
+                            r"messenger)\))[^)\n]{1,40}\))"
+                            r"[ \t]*$", _hay,
+                            flags=_re.IGNORECASE):
+                        _pair = ("to", " ".join(
+                            _val.split()))
+                        if _pair not in _seen:
+                            _seen.append(_pair)
                     if _seen and _seen != [(
                             _hdr.group(1).lower(), _want)]:
                         return self._unexpected_human(

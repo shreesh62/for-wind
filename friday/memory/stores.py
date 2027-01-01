@@ -50,6 +50,14 @@ class JSONFileStore(MemoryStore):
         self._token_cache: dict = {}
         self._lock = threading.RLock()
         self.quarantined = None
+        # How the corrupt original was preserved:
+        # "moved" (store restarted empty), "copy"
+        # (readable rows kept, original copied aside),
+        # or "unmovable" (nothing moved/recreated).
+        # Notice wording must not claim a move or an
+        # empty recreation that never happened
+        # (prod23-a).
+        self.quarantine_kind = None
         # Corrupt original could not be preserved (run60-b):
         # saves refuse rather than overwrite the only copy,
         # the same contract the inbox/toast lanes keep. A
@@ -627,6 +635,7 @@ class JSONFileStore(MemoryStore):
             # copy.
             kept = None
         self.quarantined = str(kept) if kept else "unmovable"
+        self.quarantine_kind = "copy" if kept else "unmovable"
         self._quarantine_failed = not kept
 
     def _quarantine_move(self, expected_sig) -> bool:
@@ -640,12 +649,14 @@ class JSONFileStore(MemoryStore):
             dest = quarantine_move(self._path, expected_sig)
         except OSError:
             self.quarantined = "unmovable"
+            self.quarantine_kind = "unmovable"
             self._quarantine_failed = True
             self._signature = self._file_signature()
             return True
         if dest is None:
             return False
         self.quarantined = str(dest)
+        self.quarantine_kind = "moved"
         self._quarantine_failed = False
         self._signature = self._file_signature()
         return True
@@ -663,11 +674,14 @@ class JSONFileStore(MemoryStore):
             # Fail closed like an unmovable quarantine.
             self._entries = []
             self.quarantined = "unmovable"
+            self.quarantine_kind = "unmovable"
             self._quarantine_failed = True
             return
         if not _exists:
             self._entries = []
             self._quarantine_failed = False
+            self.quarantined = None
+            self.quarantine_kind = None
             return
         try:
             from friday.bounded_io import read_text_capped
@@ -800,6 +814,11 @@ class JSONFileStore(MemoryStore):
             self._quarantine_copy()
         else:
             self._quarantine_failed = False
+            # A clean (re)load after an external repair
+            # must not keep reporting the old quarantine
+            # as current degradation (prod23-a).
+            self.quarantined = None
+            self.quarantine_kind = None
         self._entries = entries
         self._token_cache.clear()
 

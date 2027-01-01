@@ -398,9 +398,12 @@ def _acquire_instance_lock():
             notices
 
 
-def _attach(kernel, label, fn):
+def _attach(kernel, label, fn, panel=None):
     """Guarded kernel attach: degrade with a named warning,
-    never prevent startup, never fail silently."""
+    never prevent startup, never fail silently. The
+    warning also lands as a panel degraded notice
+    (prod23-a): a console line nobody sees left the
+    panel looking healthy with a kernel tier missing."""
     try:
         result = fn()
         print(f"[✓] Kernel: {label} active")
@@ -408,6 +411,15 @@ def _attach(kernel, label, fn):
     except Exception as exc:  # noqa: BLE001 - degradation boundary
         print(f"[⚠] Kernel: {label} wiring skipped: "
               f"{exc_note(exc)}")
+        if panel is not None:
+            try:
+                panel._add_degraded_notice(
+                    f"kernel {label} wiring was skipped "
+                    f"({type(exc).__name__}); that kernel "
+                    "tier is unavailable this boot",
+                    key=("kernel-attach", label))
+            except Exception:  # noqa: BLE001
+                pass
         return None
 
 
@@ -447,7 +459,18 @@ def _build_kernel(panel, singular_memory):
             kernel, failure_memory=bounded["failure"],
             capability_memory=bounded["capability"],
             preference_memory=bounded["preference"])
-    _attach(kernel, "reactive loop", _reactive)
+    _attach(kernel, "reactive loop", _reactive, panel)
+    # Kernel JSON tiers quarantine corrupt files on
+    # load, after PanelState boot collection ran
+    # (prod23-a): surface each as a visible degraded
+    # notice exactly once, contents preserved beside
+    # the store, instead of a silent empty restart.
+    try:
+        panel._collect_quarantine_notices(
+            extra=list(bounded.values()))
+    except Exception as exc:  # noqa: BLE001
+        print(f"[⚠] Kernel: quarantine notice "
+              f"collection failed: {exc_note(exc)}")
 
     def _retrieval():
         from friday.memory.controller import build_retrieval_router
@@ -459,32 +482,32 @@ def _build_kernel(panel, singular_memory):
         print(f"    retrieval sources="
               f"{kernel.retrieval_router.source_count} tiers="
               f"{[t.value for t in kernel.retrieval_router.tiers()]}")
-    _attach(kernel, "retrieval router (profile memory)", _retrieval)
+    _attach(kernel, "retrieval router (profile memory)", _retrieval, panel)
 
     def _reflection():
         from friday.cognition.reflection_layers import \
             attach_reflection_layers
         kernel.reflection_layers = attach_reflection_layers(kernel)
-    _attach(kernel, "reflection layers", _reflection)
+    _attach(kernel, "reflection layers", _reflection, panel)
 
     def _skill():
         from friday.learning.skill_pipeline import \
             attach_skill_pipeline
         kernel.skill_pipeline = attach_skill_pipeline(kernel)
-    _attach(kernel, "skill evolution pipeline", _skill)
+    _attach(kernel, "skill evolution pipeline", _skill, panel)
 
     def _fingerprint():
         from friday.perception.fingerprint_monitor import \
             attach_fingerprint_monitor
         kernel.fingerprint_monitor = \
             attach_fingerprint_monitor(kernel)
-    _attach(kernel, "environment fingerprint monitor", _fingerprint)
+    _attach(kernel, "environment fingerprint monitor", _fingerprint, panel)
 
     def _cognitive():
         from friday.cognition.state import CognitiveStateManager
         kernel.cognitive_state = CognitiveStateManager()
         kernel.cognitive_state.attach(kernel)
-    _attach(kernel, "cognitive state manager", _cognitive)
+    _attach(kernel, "cognitive state manager", _cognitive, panel)
 
     def _preference():
         from friday.deliberation.preference_resolver import \
@@ -497,7 +520,7 @@ def _build_kernel(panel, singular_memory):
             cognitive_state=getattr(
                 kernel, "cognitive_state", None),
             failure_memory=bounded.get("failure"))
-    _attach(kernel, "preference resolver", _preference)
+    _attach(kernel, "preference resolver", _preference, panel)
 
     def _operator_factory(goal_text: str):
         # Paste-key/privacy router + profile memory: kernel work
@@ -634,6 +657,15 @@ def create_app():
         except Exception as exc:
             print(f"[⚠] Kernel execution wiring failed, using "
                   f"conversation/operator path: {exc_note(exc)}")
+            try:
+                panel._add_degraded_notice(
+                    "kernel execution wiring failed "
+                    f"({type(exc).__name__}); booted "
+                    "degraded on the conversation/operator "
+                    "path without the kernel",
+                    key=("kernel-wiring",))
+            except Exception:  # noqa: BLE001
+                pass
             kernel = None
             use_kernel = False
     elif second_instance:

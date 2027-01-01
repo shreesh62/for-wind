@@ -1164,6 +1164,23 @@ _UNEXPECTED_PHRASES = (
         "force update", "version outdated",
         "login expired", "प्रणाली देखभाल",
         "नेटवर्क बंद", "अॅप अपडेट आवश्यक",
+        # prod23-b: API/app/website/portal/database/
+        # bank-server down, system/unplanned outage,
+        # network/emergency maintenance, gateway
+        # timeout, service interrupted, connectivity
+        # issue, login/payments/UPI unavailable and
+        # Devanagari system/network-maintenance/
+        # payment/login-closed walls typed behind.
+        "api down", "app down", "website down",
+        "portal down", "system outage",
+        "network maintenance", "database down",
+        "gateway timeout", "service interrupted",
+        "emergency maintenance", "unplanned outage",
+        "connectivity issue", "login unavailable",
+        "payments unavailable", "upi unavailable",
+        "bank server down", "प्रणाली बंद",
+        "नेटवर्क देखभाल", "पेमेंट बंद",
+        "लॉगिन बंद",
         "site is down", "temporarily unavailable",
         "payment failed", "transaction failed",
         "payment declined", "card declined",
@@ -1683,7 +1700,21 @@ def unexpected_screen(text, *, title="", goal="",
                 r"sasta|kimat|daam|dhamaka|loot|"
                 r"bumper|bachao|kamai|inaam|tohfa|"
                 r"बचत|लाभ|जमा|मिळवा|कॅशबॅक|बोनस|"
-                r"offer|confirm payment)\b"
+                # prod23-b: savings/deals/price/value/
+                # benefits/package/membership and
+                # Indic/Devanagari amount prompt
+                # beside a dismiss.
+                r"savings|deals|price|value|worth|"
+                r"benefits|privilege|advantage|"
+                r"package|membership|subscription|"
+                r"muft|fayda|suvidha|yojana|"
+                r"फायदा|मुफ्त|मोफत|किंमत|मूल्य|"
+                r"योजना|पॅकेज|सदस्यता|"
+                # prod23-b: a Devanagari amount head
+                # ending in a vowel sign (फायदा/योजना)
+                # has no \b after it; a Latin-letter
+                # lookahead is the same boundary.
+                r"offer|confirm payment)(?![a-z])"
                 r"[^?\n]{0,24}[\u20b9$\u20ac\u00a3]\s*\d", hay)
                 or _re_core.search(
                     r"\b(?:delete|close) account\b|"
@@ -1793,6 +1824,16 @@ def unexpected_screen(text, *, title="", goal="",
                     r"\bupdate bank details\b|"
                     r"\buse gift card\b|"
                     r"\bclose credit card\b|"
+                    # prod23-b: exit-fund/sell-shares/
+                    # revoke-session/empty-bucket/
+                    # pause-ads/claim-subsidy prompts
+                    # beside a dismiss.
+                    r"\bexit fund\b|\bsell shares\b|"
+                    r"\bredeem units\b|"
+                    r"\brevoke session\b|"
+                    r"\bempty bucket\b|"
+                    r"\bpause ads\b|"
+                    r"\bclaim subsidy\b|"
                     r"\badd money\b", hay)) \
                 and _re_core.search(
                     r"\b(?:dismiss|not now|no thanks)\b",
@@ -1979,7 +2020,35 @@ def unexpected_screen(text, *, title="", goal="",
             "allow background data",
             "फोटो परवानगी", "आरोग्य माहिती शेअर",
             "सूचना परवानगी", "स्थान परवानगी",
-            "संपर्क प्रवेश")) \
+            "संपर्क प्रवेश",
+            # prod23-b: health-records/calendar/
+            # reminders/notes/screen-recording/
+            # clipboard/VPN/certificate/device-admin/
+            # accessibility/notification-access/
+            # usage-data/activity/bookmarks/passwords
+            # and Devanagari mic/health/calendar/
+            # clipboard/screen-recording consent
+            # walls typed behind.
+            "access health records", "sync health",
+            "allow health tracking",
+            "access calendar", "read calendar",
+            "access reminders", "access notes",
+            "share screen recording",
+            "record screen", "access clipboard",
+            "read clipboard", "allow vpn",
+            "install vpn profile",
+            "trust certificate",
+            "allow device admin",
+            "enable accessibility",
+            "grant accessibility",
+            "allow notification access",
+            "read notifications",
+            "access usage data", "track activity",
+            "import bookmarks", "import passwords",
+            "sync passwords", "माइक परवानगी",
+            "आरोग्य डेटा", "कॅलेंडर प्रवेश",
+            "क्लिपबोर्ड प्रवेश",
+            "स्क्रीन रेकॉर्डिंग")) \
             and any(w in hay for w in (
                 "accept", "reject", "decline", "allow",
                 # prod20-b: Enable/Turn-on/Sync are the
@@ -1991,6 +2060,9 @@ def unexpected_screen(text, *, title="", goal="",
                 # prod22-b: Send/Scan/Install are the
                 # consent verb on those walls.
                 "send", "scan", "install",
+                # prod23-b: Start/Trust/Grant are the
+                # consent verb on those walls.
+                "start", "trust", "grant",
                 # prod18-b: a Share/Cancel contacts
                 # consent wall carries no accept/allow
                 # control; Share is its consent verb.

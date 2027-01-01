@@ -389,8 +389,22 @@ class ToastLane:
             return [], 0, set(), False
         from friday.bounded_io import read_text_capped
         import json as _json
-        data = _json.loads(read_text_capped(path, 262144))
+        def _no_dupes(pairs):
+            # Duplicate keys: last-wins silently rewrote
+            # the held queue (entries/overflow swapped
+            # by a restore/merge artefact, prod23-a).
+            obj = {}
+            for k, v in pairs:
+                if k in obj:
+                    raise ValueError(
+                        "deferred toast duplicate key")
+                obj[k] = v
+            return obj
+        data = _json.loads(
+            read_text_capped(path, 262144),
+            object_pairs_hook=_no_dupes)
         if not isinstance(data, dict) \
+                or isinstance(data.get("version"), bool) \
                 or data.get("version") != 1 \
                 or not isinstance(data.get("entries"), list):
             raise ValueError("deferred toast queue shape")

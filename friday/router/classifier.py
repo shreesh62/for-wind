@@ -172,6 +172,15 @@ _ACTION_VERBS: Set[str] = {
     # (lagaya/nikala + kya) are distinct tokens and the
     # final-particle question rule below keeps them JARVIS.)
     "lagao", "nikalo", "nikal",
+    # Capture imperatives (prod23-c probe: Hindi "photo
+    # kheecho" and Marathi "photo kadh" classified JARVIS
+    # while "photo nikalo" / "फोटो काढा" were FRIDAY;
+    # kheechna/kadhne is the same take-a-photo/print
+    # action class. Past/question and how-to forms
+    # (kheechli/kadhla + ka/kya, kheechte/kadhaycha) are
+    # distinct tokens and stay JARVIS.)
+    "kheecho", "kheech", "kheencho", "kheench",
+    "kadh", "kadha",
     # Bare-stem imperatives (prod18-c probe: "video band
     # kar" / "folder banav" classified JARVIS while the
     # polite twins "band karo" / "banva" were FRIDAY; the
@@ -189,6 +198,10 @@ _ACTION_VERBS: Set[str] = {
     "घ्या", "घे", "लो", "ठेवा", "ठेव", "रखो", "रख",
     # Set/take-out Devanagari twins of the prod22-c class.
     "लगाओ", "निकालो", "निकाल",
+    # Capture Devanagari twins of the prod23-c class
+    # (काढा above is the polite Marathi form; bare काढ
+    # and Hindi खींचो/खींच were missing).
+    "खींचो", "खींच", "काढ",
     # Bare Devanagari stems, same class as above
     # (prod18-c: "आवाज वाढव" / "क्रोम बंद कर" / "फोल्डर बनव"
     # / "ईमेल पाठव" / "गुगलवर शोध" were JARVIS while

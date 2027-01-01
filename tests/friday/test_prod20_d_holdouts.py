@@ -694,37 +694,68 @@ def test_which_symlinked_dir_and_file_plant_refused(
     outside = tmp_path / "outside"
     for directory in (cwd, tools, outside):
         directory.mkdir(parents=True, exist_ok=True)
-    clean = tools / "clean"
+    # On Windows a bare name resolves through PATHEXT,
+    # so the fixtures carry .exe there and the env
+    # states the PATHEXT order judged; POSIX fixtures
+    # stay extensionless and executable.
+    suffix = ".exe" if os.name == "nt" else ""
+    env = {"PATH": str(tools)}
+    if os.name == "nt":
+        env["PATHEXT"] = ".EXE;.CMD"
+
+    def _link_or_skip(make, *args, **kwargs):
+        # Symlink creation needs privilege/developer
+        # mode on Windows (WinError 1314) and hardlinks
+        # a link-capable filesystem: the fixture shape
+        # is unavailable there, not a resolver verdict.
+        try:
+            make(*args, **kwargs)
+        except (OSError, NotImplementedError):
+            pytest.skip("link creation unavailable")
+
+    clean = tools / ("clean" + suffix)
     clean.write_text("x", encoding="utf-8")
     clean.chmod(0o755)
     # Plant named only through a symlinked directory
     # inside cwd: the hardlink twin lives outside
     # the tree, so a scan that never follows the
     # link cannot see the identity.
-    planted = outside / "planted"
+    planted = outside / ("planted" + suffix)
     planted.write_text("y", encoding="utf-8")
     planted.chmod(0o755)
-    os.link(planted, tools / "realdir")
-    os.symlink(outside, cwd / "linkdir")
+    _link_or_skip(
+        os.link, planted, tools / ("realdir" + suffix))
+    _link_or_skip(
+        os.symlink, outside, cwd / "linkdir",
+        target_is_directory=True)
     # Plant named only through a symlinked file.
-    planted2 = outside / "planted2"
+    planted2 = outside / ("planted2" + suffix)
     planted2.write_text("z", encoding="utf-8")
     planted2.chmod(0o755)
-    os.link(planted2, tools / "realfile")
-    os.symlink(planted2, cwd / "linkfile")
+    _link_or_skip(
+        os.link, planted2, tools / ("realfile" + suffix))
+    _link_or_skip(os.symlink, planted2, cwd / "linkfile")
     # A symlink cycle and a FIFO are not plants.
-    os.symlink(cwd, cwd / "cycle")
-    os.mkfifo(cwd / "fifo")
+    # os.mkfifo does not exist on Windows.
+    _link_or_skip(
+        os.symlink, cwd, cwd / "cycle",
+        target_is_directory=True)
+    if hasattr(os, "mkfifo"):
+        os.mkfifo(cwd / "fifo")
     monkeypatch.chdir(cwd)
     assert resolve_executable(
-        "realdir", env={"PATH": str(tools)}) is None
+        "realdir", env=env) is None
     assert resolve_executable(
-        "realfile", env={"PATH": str(tools)}) is None
+        "realfile", env=env) is None
     # A clean tool beside the same links resolves:
     # the followed scan completes instead of
-    # refusing everything.
-    assert resolve_executable(
-        "clean", env={"PATH": str(tools)}) == str(clean)
+    # refusing everything.  Oracle is identity, not
+    # spelling: case, 8.3 and symlinked tmp roots
+    # spell the same file differently on Windows.
+    got = resolve_executable("clean", env=env)
+    assert got is not None
+    assert os.path.normcase(os.path.realpath(got)) == \
+        os.path.normcase(os.path.realpath(str(clean)))
 
 
 def _short_root(tmp_path, *parts):

@@ -376,6 +376,23 @@ class PreferenceMemory:
         self._kernel: Any = None
         self.last_error = ""
 
+    # Quarantine evidence from the inner JSON store
+    # (prod23-a): boot collected only direct panel
+    # holders, so a corrupt kernel-memory file was
+    # quarantined silently and the tier restarted
+    # empty with no degraded notice.
+    @property
+    def quarantined(self):
+        return getattr(self._store, "quarantined", None)
+
+    @property
+    def quarantine_kind(self):
+        return getattr(self._store, "quarantine_kind", None)
+
+    @property
+    def store_path(self):
+        return getattr(self._store, "_path", None)
+
     # --------------------------------------------------------------- wiring
 
     def attach(self, kernel: Any) -> None:

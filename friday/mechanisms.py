@@ -160,11 +160,73 @@ class ObserveCache:
         return copy.deepcopy(routine)
 
     @staticmethod
-    def _result_ok(result: dict) -> bool:
+    def _has_evidence(result: dict) -> bool:
+        """Positive end-state evidence, not a bare claim.
+
+        prod23-c: ``{"ok": True}`` (or ok beside only
+        absence flags like ``failed: False`` / a done
+        status / ``verified: True``) counted as a
+        successful replay and incremented successes with
+        nothing observed. Success now needs an evidence
+        carrier: non-failure evidence/observation/output
+        text, a substantive detail, a non-empty artifact
+        list, or a concrete url/path reference. Bare
+        claim words ("done", "ok", "success") and
+        failure-shaped text ("no evidence", "not
+        verified") are not evidence."""
+        from friday.actions.result import failure_evidence_text
+        bare = {"ok", "done", "success", "successful",
+                "completed", "complete", "finished",
+                "verified", "confirmed", "true", "yes"}
+        for key in ("evidence", "evidence_detail",
+                    "observation", "observed", "readback",
+                    "read_back", "output", "result_text",
+                    "text", "detail", "summary"):
+            value = result.get(key)
+            if isinstance(value, str) and value.strip() \
+                    and value.strip().lower().strip(
+                        ".! ") not in bare \
+                    and not failure_evidence_text(value):
+                return True
+            if isinstance(value, (list, tuple)) and value \
+                    and any(isinstance(item, str)
+                            and item.strip()
+                            and not failure_evidence_text(item)
+                            for item in value[:20]):
+                return True
+            if isinstance(value, dict) and value and any(
+                    isinstance(item, str) and item.strip()
+                    and not failure_evidence_text(item)
+                    for item in list(value.values())[:20]):
+                return True
+        for key in ("artifacts", "evidence_artifacts",
+                    "observations"):
+            value = result.get(key)
+            if isinstance(value, (list, tuple)) and any(
+                    (isinstance(item, dict) and item)
+                    or (isinstance(item, str)
+                        and item.strip()
+                        and not failure_evidence_text(item))
+                    for item in value[:20]):
+                return True
+        for key in ("url", "path", "file_path", "filepath",
+                    "artifact_path", "screenshot_path"):
+            value = result.get(key)
+            if isinstance(value, str) and value.strip() \
+                    and not failure_evidence_text(value):
+                return True
+        return False
+
+    @classmethod
+    def _result_ok(cls, result: dict) -> bool:
         # ok=True beside verified=False / status failed /
         # truncated / an error is a contradictory verdict,
-        # not a successful replay.
-        if result.get("ok") is not True:
+        # not a successful replay. A bare ok with no
+        # evidence carrier is not success either.
+        if not isinstance(result, dict) \
+                or result.get("ok") is not True:
+            return False
+        if not cls._has_evidence(result):
             return False
         if any(key in result and result[key] is not True
                for key in ("success", "verified", "approved",
@@ -273,9 +335,7 @@ class ObserveCache:
                 self._note_success(routine)
             # Executor cannot relabel a replay as done/verified,
             # and its payload text is redacted before returning.
-            return {**self._safe_result(result),
-                    "status": "replayed",
-                    "ok": self._result_ok(result)}
+            return self._replay_verdict(result, "replayed")
         # Claim the single self-heal atomically before any
         # re-observe work, so concurrent stale replays cannot
         # each spend it.
@@ -318,9 +378,22 @@ class ObserveCache:
         result = self._execute(execute, clean)
         if self._result_ok(result):
             self._note_success(routine)
-        return {**self._safe_result(result),
-                "status": "self_healed_once",
-                "ok": self._result_ok(result)}
+        return self._replay_verdict(result, "self_healed_once")
+
+    @classmethod
+    def _replay_verdict(cls, result: dict, status: str) -> dict:
+        ok = cls._result_ok(result)
+        verdict = {**cls._safe_result(result),
+                   "status": status, "ok": ok}
+        if not ok and result.get("ok") is True \
+                and not cls._has_evidence(result):
+            # Say why a bare ok did not count, instead of a
+            # silent ok=False beside the executor's claim.
+            verdict["detail"] = (
+                "executor reported ok with no evidence; "
+                "not counted as success")
+            verdict["evidence_missing"] = True
+        return verdict
 
 
 # ------------------------------------------------ snapshot-bound refs

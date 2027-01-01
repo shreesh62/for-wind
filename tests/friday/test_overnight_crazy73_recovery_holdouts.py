@@ -307,7 +307,7 @@ def test_symlinked_inbox_not_imported(tmp_path):
     kept = list(path.parent.glob(
         "approvals-tasks.json.corrupt-*"))
     assert len(kept) == 1 and kept[0].is_symlink()
-    assert Path(os.readlink(kept[0])) == outside
+    assert os.path.normcase(os.path.realpath(kept[0])) == os.path.normcase(os.path.realpath(outside))  # win \?\ spelling
     # Outside file untouched by load or the next persist,
     # and recovery happens exactly once.
     assert panel.persist_inbox() is True

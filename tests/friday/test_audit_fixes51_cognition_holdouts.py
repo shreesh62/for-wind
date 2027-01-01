@@ -32,7 +32,13 @@ def test_mechanisms_result_and_heartbeat_explicit_failure():
     assert not ObserveCache._result_ok({"ok": True, "status": "timed_out"})
     assert not ObserveCache._result_ok({"ok": True, "truncated": "true"})
     assert not ObserveCache._result_ok({"ok": True, "blocked": True})
-    assert ObserveCache._result_ok({"ok": True, "failed": False})
+    # prod23-c: bare ok beside only an absence flag is
+    # not success; evidence is required.
+    assert not ObserveCache._result_ok(
+        {"ok": True, "failed": False})
+    assert ObserveCache._result_ok(
+        {"ok": True, "failed": False,
+         "detail": "saved notes.md and read it back"})
     beat = Heartbeat(lambda: {"ok": True, "failed": True}).beat()
     assert beat["status"] == "error"
     beat = Heartbeat(lambda: {"ok": True, "truncated": True}).beat()

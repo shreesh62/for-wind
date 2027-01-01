@@ -416,7 +416,7 @@ def test_audit_duplicate_keys_and_symlink_refused(tmp_path):
     assert linked.verify() is True
     kept = [q for q in tmp_path.glob("link.jsonl.corrupt-*")]
     assert len(kept) == 1 and kept[0].is_symlink()
-    assert Path(os.readlink(kept[0])) == target
+    assert os.path.normcase(os.path.realpath(kept[0])) == os.path.normcase(os.path.realpath(target))  # win \?\ spelling
 
 
 def test_audit_huge_field_key_bounded(tmp_path):
@@ -460,7 +460,7 @@ def test_task_ledger_verify_directory_and_symlink(tmp_path):
     assert linked.verify() is True
     kept = list(tmp_path.glob("ledger.jsonl.corrupt-*"))
     assert len(kept) == 1 and kept[0].is_symlink()
-    assert Path(os.readlink(kept[0])) == target
+    assert os.path.normcase(os.path.realpath(kept[0])) == os.path.normcase(os.path.realpath(target))  # win \?\ spelling
 
 
 def test_approval_binding_collisions_and_surrogates():

@@ -619,6 +619,14 @@ _FORBIDDEN_SHIPPED_NAMES = {
     "google-services.json",
     "googleservice-info.plist", "history.json",
     "bookmarks.json",
+    # prod23-d credential-store canonical names:
+    # docker config, dotenv local spelling, a bare
+    # core dump and SQL dumps state credentials or
+    # runtime state by name like the families above;
+    # a clean schema.sql stays content-scanned
+    # payload.
+    "dockerconfig.json", "env.local", "core",
+    "dump.sql", "backup.sql", "database.sql",
 }
 _FORBIDDEN_SHIPPED_SUFFIXES = (
     ".db", ".db-wal", ".db-shm", ".sqlite", ".sqlite3",
@@ -751,13 +759,13 @@ _FORBIDDEN_SHIPPED_SUFFIXES = (
     # content-scanned payload.
     ".frm", ".ibd", ".sdf", ".pgdump", ".rdb",
     ".aof", ".trace", ".jfr",
-    ".ancestry", ".asset", ".liability", ".equities", ".ancestries", ".lineage", ".genealogy", ".bloodline", ".faith", ".denomination", ".sect", ".affiliation", ".handicap", ".impairment", ".covid", ".dengue", ".malaria", ".typhoid", ".jaundice", ".anemia", ".heartbeat", ".spo2", ".genetic", ".chromosome", ".symptom", ".transplant", ".vaccination", ".antibody", ".antigen", ".hormone", ".testosterone", ".estrogen", ".cortisol", ".networth", ".assets", ".liabilities", ".equity", ".creditscore", ".cibil", ".collateral", ".guarantor", ".providentfund", ".endowment", ".copay", ".compensation", ".royalty", ".honorarium", ".itin", ".udyam", ".fssai", ".surveynumber", ".plotnumber", ".flatnumber", ".vehiclenumber", ".macaddress", ".deviceid", ".voiceprint", ".signature",
+    ".ancestry", ".asset", ".liability", ".equities", ".ancestries", ".lineage", ".genealogy", ".bloodline", ".faith", ".denomination", ".sect", ".affiliation", ".handicap", ".impairment", ".covid", ".dengue", ".malaria", ".typhoid", ".jaundice", ".anemia", ".heartbeat", ".spo2", ".genetic", ".chromosome", ".symptom", ".transplant", ".vaccination", ".antibody", ".antigen", ".hormone", ".testosterone", ".estrogen", ".cortisol", ".networth", ".assets", ".liabilities", ".equity", ".creditscore", ".cibil", ".collateral", ".guarantor", ".providentfund", ".endowment", ".copay", ".compensation", ".royalty", ".honorarium", ".oci", ".itin", ".udyam", ".fssai", ".surveynumber", ".plotnumber", ".flatnumber", ".vehiclenumber", ".macaddress", ".deviceid", ".voiceprint", ".signature",
     # prod22-d identity/health/financial spellings
     # under a suffixed name, plus store families:
     # 1Password export, Kerberos cache, terraform
     # plan, history/cookie/token stores, SQL Server
     # secondary/log files, capture and crash stores.
-    ".marriage", ".divorce", ".sexuality", ".orientation", ".heritage", ".creed", ".worship", ".political", ".ideology", ".activist", ".protest", ".migration", ".refugee", ".asylum", ".ancestor", ".descendant", ".orphan", ".dependents", ".birthcertificate", ".drivinglicence", ".drivinglicense", ".physician", ".virus", ".bacteria", ".pain", ".wound", ".injury", ".fracture", ".menstruation", ".menopause", ".abortion", ".mental", ".bipolar", ".schizophrenia", ".autism", ".adhd", ".dementia", ".alzheimer", ".parkinson", ".respiration", ".calories", ".diet", ".nutrition", ".allergies", ".eczema", ".psoriasis", ".tumor", ".tumour", ".leukemia", ".lymphoma", ".melanoma", ".carcinoma", ".pneumonia", ".bronchitis", ".sinusitis", ".osteoporosis", ".insomnia", ".nicotine", ".cannabis", ".opioid", ".quarantine", ".isolation", ".ventilator", ".oxygen", ".radiation", ".mri", ".ctscan", ".eeg", ".labreport", ".pathology", ".radiology", ".bleeding", ".hospitalization", ".icu", ".revenue", ".profit", ".turnover", ".budget", ".expense", ".expenditure", ".stock", ".bond", ".withdrawal", ".interest", ".tenure", ".expiry", ".receipt", ".chargeback", ".dispute", ".fraud", ".coverage", ".retirement", ".capital", ".valuation", ".funding", ".grant", ".subsidy", ".property", ".apartment", ".zipcode",
+    ".marriage", ".divorce", ".sexuality", ".orientation", ".heritage", ".creed", ".worship", ".political", ".ideology", ".activist", ".protest", ".migration", ".refugee", ".asylum", ".ancestor", ".descendant", ".orphan", ".dependents", ".birthcertificate", ".drivinglicence", ".drivinglicense", ".physician", ".virus", ".bacteria", ".pain", ".wound", ".injury", ".fracture", ".menstruation", ".menopause", ".abortion", ".mental", ".bipolar", ".schizophrenia", ".autism", ".adhd", ".dementia", ".alzheimer", ".parkinson", ".respiration", ".calories", ".diet", ".nutrition", ".allergies", ".eczema", ".psoriasis", ".tumor", ".tumour", ".leukemia", ".lymphoma", ".melanoma", ".carcinoma", ".pneumonia", ".bronchitis", ".sinusitis", ".osteoporosis", ".insomnia", ".nicotine", ".cannabis", ".opioid", ".quarantine", ".isolation", ".ventilator", ".oxygen", ".radiation", ".mri", ".ctscan", ".eeg", ".labreport", ".pathology", ".radiology", ".bleeding", ".hospitalization", ".icu", ".revenue", ".profit", ".turnover", ".budget", ".expense", ".expenditure", ".stock", ".bond", ".withdrawal", ".interest", ".tenure", ".expiry", ".receipt", ".chargeback", ".dispute", ".fraud", ".coverage", ".retirement", ".capital", ".valuation", ".funding", ".grant", ".subsidy", ".property", ".apartment", ".zipcode", ".adoption", ".surrogacy", ".infertility", ".miscarriage", ".stillbirth", ".lactation", ".breastfeeding", ".puberty", ".ovulation", ".contraception", ".sexualhealth", ".sexualorientation", ".genderidentity", ".ethnicorigin", ".racialorigin", ".nationalorigin", ".placeofbirth", ".countryofbirth", ".religionstatus", ".politicalaffiliation", ".unionmembership", ".voterregistration", ".postcode", ".geolocation", ".guardianship", ".custody", ".alimony", ".childsupport", ".criminalhistory", ".conviction", ".probation", ".parole", ".litigation", ".lawsuit", ".immigrationstatus", ".deportation", ".workpermit", ".residencepermit", ".livingwill", ".powerofattorney", ".organdonor", ".hivstatus", ".immunisation", ".contacttracing", ".anaesthesia", ".anesthesia", ".rehabilitation", ".ptsd", ".eatingdisorder", ".medicalhistory", ".familyhistory", ".bloodsugar", ".hba1c", ".lipidprofile", ".ferritin", ".haemoglobin", ".plateletcount", ".kidneyfunction", ".liverfunction", ".bonedensity", ".sleepduration", ".stepcount", ".bloodoxygen", ".bodytemperature", ".painscore", ".substanceuse", ".smokingstatus", ".alcoholuse", ".insolvency", ".eviction", ".amountdue", ".outstandingbalance", ".loanbalance", ".mortgagebalance", ".interestrate", ".salaryslip", ".grosspay", ".netpay", ".householdincome", ".annualincome", ".monthlyincome", ".propertyvalue", ".sumassured", ".claimamount", ".shareholding", ".cryptobalance", ".walletbalance", ".seedphrase",
     ".1pux", ".keyfile", ".krb5cc", ".tfplan",
     ".git-credentials", ".password-store", ".lesshst",
     ".viminfo", ".wget-hsts", ".curlrc", ".cookies",
@@ -765,6 +773,12 @@ _FORBIDDEN_SHIPPED_SUFFIXES = (
     ".s3cfg", ".boto", ".my.cnf", ".stackdump",
     ".wer", ".crash", ".abbu", ".wab", ".ndf", ".ldf",
     ".cap",
+    # prod23-d store/dump families: password-manager
+    # and WireGuard spellings under a suffixed name,
+    # profile/heap dumps are runtime state exactly
+    # like the crash families above.
+    ".bitwarden", ".keepass", ".wireguard",
+    ".prof", ".pprof", ".mem", ".envrc",
 )
 _FORBIDDEN_SHIPPED_TOP_DIRS = {"memory", "kernel-memory",
                                "profiles", "daemon",
@@ -916,10 +930,10 @@ _FORBIDDEN_SHIPPED_TOP_DIRS = {"memory", "kernel-memory",
                                # prod21-d identity/health/
                                # financial state dirs, like
                                # the tool-state dirs above.
-                               ".ancestry", ".lineage", ".genealogy", ".bloodline", ".faith", ".denomination", ".sect", ".affiliation", ".handicap", ".impairment", ".covid", ".dengue", ".malaria", ".typhoid", ".jaundice", ".anemia", ".heartbeat", ".spo2", ".genetic", ".chromosome", ".symptom", ".transplant", ".vaccination", ".antibody", ".antigen", ".hormone", ".testosterone", ".estrogen", ".cortisol", ".networth", ".assets", ".asset", ".liabilities", ".liability", ".equity", ".equities", ".creditscore", ".cibil", ".collateral", ".guarantor", ".providentfund", ".endowment", ".copay", ".compensation", ".royalty", ".honorarium", ".itin", ".udyam", ".fssai", ".surveynumber", ".plotnumber", ".flatnumber", ".vehiclenumber", ".macaddress", ".deviceid", ".voiceprint", ".signature",
+                               ".ancestry", ".lineage", ".genealogy", ".bloodline", ".faith", ".denomination", ".sect", ".affiliation", ".handicap", ".impairment", ".covid", ".dengue", ".malaria", ".typhoid", ".jaundice", ".anemia", ".heartbeat", ".spo2", ".genetic", ".chromosome", ".symptom", ".transplant", ".vaccination", ".antibody", ".antigen", ".hormone", ".testosterone", ".estrogen", ".cortisol", ".networth", ".assets", ".asset", ".liabilities", ".liability", ".equity", ".equities", ".creditscore", ".cibil", ".collateral", ".guarantor", ".providentfund", ".endowment", ".copay", ".compensation", ".royalty", ".honorarium", ".oci", ".itin", ".udyam", ".fssai", ".surveynumber", ".plotnumber", ".flatnumber", ".vehiclenumber", ".macaddress", ".deviceid", ".voiceprint", ".signature",
                                # prod22-d identity/health/
                                # financial state dirs.
-                               ".marriage", ".divorce", ".sexuality", ".orientation", ".heritage", ".creed", ".worship", ".political", ".ideology", ".activist", ".protest", ".migration", ".refugee", ".asylum", ".ancestor", ".descendant", ".orphan", ".dependents", ".birthcertificate", ".drivinglicence", ".drivinglicense", ".physician", ".virus", ".bacteria", ".pain", ".wound", ".injury", ".fracture", ".menstruation", ".menopause", ".abortion", ".mental", ".bipolar", ".schizophrenia", ".autism", ".adhd", ".dementia", ".alzheimer", ".parkinson", ".respiration", ".calories", ".diet", ".nutrition", ".allergies", ".eczema", ".psoriasis", ".tumor", ".tumour", ".leukemia", ".lymphoma", ".melanoma", ".carcinoma", ".pneumonia", ".bronchitis", ".sinusitis", ".osteoporosis", ".insomnia", ".nicotine", ".cannabis", ".opioid", ".quarantine", ".isolation", ".ventilator", ".oxygen", ".radiation", ".mri", ".ctscan", ".eeg", ".labreport", ".pathology", ".radiology", ".bleeding", ".hospitalization", ".icu", ".revenue", ".profit", ".turnover", ".budget", ".expense", ".expenditure", ".stock", ".bond", ".withdrawal", ".interest", ".tenure", ".expiry", ".receipt", ".chargeback", ".dispute", ".fraud", ".coverage", ".retirement", ".capital", ".valuation", ".funding", ".grant", ".subsidy", ".property", ".apartment", ".zipcode"}
+                               ".marriage", ".divorce", ".sexuality", ".orientation", ".heritage", ".creed", ".worship", ".political", ".ideology", ".activist", ".protest", ".migration", ".refugee", ".asylum", ".ancestor", ".descendant", ".orphan", ".dependents", ".birthcertificate", ".drivinglicence", ".drivinglicense", ".physician", ".virus", ".bacteria", ".pain", ".wound", ".injury", ".fracture", ".menstruation", ".menopause", ".abortion", ".mental", ".bipolar", ".schizophrenia", ".autism", ".adhd", ".dementia", ".alzheimer", ".parkinson", ".respiration", ".calories", ".diet", ".nutrition", ".allergies", ".eczema", ".psoriasis", ".tumor", ".tumour", ".leukemia", ".lymphoma", ".melanoma", ".carcinoma", ".pneumonia", ".bronchitis", ".sinusitis", ".osteoporosis", ".insomnia", ".nicotine", ".cannabis", ".opioid", ".quarantine", ".isolation", ".ventilator", ".oxygen", ".radiation", ".mri", ".ctscan", ".eeg", ".labreport", ".pathology", ".radiology", ".bleeding", ".hospitalization", ".icu", ".revenue", ".profit", ".turnover", ".budget", ".expense", ".expenditure", ".stock", ".bond", ".withdrawal", ".interest", ".tenure", ".expiry", ".receipt", ".chargeback", ".dispute", ".fraud", ".coverage", ".retirement", ".capital", ".valuation", ".funding", ".grant", ".subsidy", ".property", ".apartment", ".zipcode", ".adoption", ".surrogacy", ".infertility", ".miscarriage", ".stillbirth", ".lactation", ".breastfeeding", ".puberty", ".ovulation", ".contraception", ".sexualhealth", ".sexualorientation", ".genderidentity", ".ethnicorigin", ".racialorigin", ".nationalorigin", ".placeofbirth", ".countryofbirth", ".religionstatus", ".politicalaffiliation", ".unionmembership", ".voterregistration", ".postcode", ".geolocation", ".guardianship", ".custody", ".alimony", ".childsupport", ".criminalhistory", ".conviction", ".probation", ".parole", ".litigation", ".lawsuit", ".immigrationstatus", ".deportation", ".workpermit", ".residencepermit", ".livingwill", ".powerofattorney", ".organdonor", ".hivstatus", ".immunisation", ".contacttracing", ".anaesthesia", ".anesthesia", ".rehabilitation", ".ptsd", ".eatingdisorder", ".medicalhistory", ".familyhistory", ".bloodsugar", ".hba1c", ".lipidprofile", ".ferritin", ".haemoglobin", ".plateletcount", ".kidneyfunction", ".liverfunction", ".bonedensity", ".sleepduration", ".stepcount", ".bloodoxygen", ".bodytemperature", ".painscore", ".substanceuse", ".smokingstatus", ".alcoholuse", ".insolvency", ".eviction", ".amountdue", ".outstandingbalance", ".loanbalance", ".mortgagebalance", ".interestrate", ".salaryslip", ".grosspay", ".netpay", ".householdincome", ".annualincome", ".monthlyincome", ".propertyvalue", ".sumassured", ".claimamount", ".shareholding", ".cryptobalance", ".walletbalance", ".seedphrase"}
 # Text payloads whose CONTENTS are secret-scanned (below).
 # Code payloads get only the bare high-confidence key-shape
 # scan: panel.html / pattern tables legitimately contain
@@ -994,7 +1008,7 @@ _BARE_KEY_SHAPE = re.compile(
 _CONTENT_SCAN_MAX_BYTES = 2_000_000
 
 
-def _forbidden_shipped(rel_parts) -> bool:
+def _forbidden_shipped(rel_parts, _nested=False) -> bool:
     # Windows strips trailing dots/spaces from each path
     # component (prod7-d): ".env ", "prod.env." and a
     # "memory." dir are the forbidden names they spell.
@@ -1055,7 +1069,28 @@ def _forbidden_shipped(rel_parts) -> bool:
         # exactly like vault/token/oauth.txt.
         if stem not in ("wg0", "wg1", "spo2"):
             stem = stem.rstrip("0123456789") or stem
-        if stem in (
+        # Every dot-component is judged, not only the
+        # whole stem (run66-fix-c): a.oci.txt /
+        # a.token.txt hid the forbidden component
+        # behind a clean prefix and a clean final
+        # suffix, shipping exactly like oci.txt /
+        # token.txt.  Component-exact judgement keeps
+        # ancestry-guide / ocio / social / notes
+        # payload: a hyphen compound or a substring
+        # is not the component it contains.  The
+        # code-suffix exemption below is preserved
+        # for every component (a.oci.py / vault.py
+        # are modules, like oci.py).
+        def _digit_stripped(component):
+            if component in ("wg0", "wg1", "spo2"):
+                return component
+            return component.rstrip(
+                "0123456789") or component
+        _dot_parts = candidate.split(".")
+        _judged_stems = {stem} | {
+            _digit_stripped(part)
+            for part in _dot_parts if part}
+        if any(_component in (
                 "passcode", "iban", "ssn", "hmac",
                 "nonce", "activation", "serial",
                 "entitlement", "connection", "webhook",
@@ -1159,7 +1194,8 @@ def _forbidden_shipped(rel_parts) -> bool:
                 # prod21-d identity/health/financial stems.
                 "ancestry", "asset", "liability", "equities", "ancestries", "lineage", "genealogy", "bloodline", "faith", "denomination", "sect", "affiliation", "handicap", "impairment", "covid", "dengue", "malaria", "typhoid", "jaundice", "anemia", "heartbeat", "spo2", "genetic", "chromosome", "symptom", "transplant", "vaccination", "antibody", "antigen", "hormone", "testosterone", "estrogen", "cortisol", "networth", "assets", "liabilities", "equity", "creditscore", "cibil", "collateral", "guarantor", "providentfund", "endowment", "copay", "compensation", "royalty", "honorarium", "oci", "itin", "udyam", "fssai", "surveynumber", "plotnumber", "flatnumber", "vehiclenumber", "macaddress", "deviceid", "voiceprint", "signature",
                 # prod22-d identity/health/financial stems.
-                "marriage", "divorce", "sexuality", "orientation", "heritage", "creed", "worship", "political", "ideology", "activist", "protest", "migration", "refugee", "asylum", "ancestor", "descendant", "orphan", "dependents", "birthcertificate", "drivinglicence", "drivinglicense", "physician", "virus", "bacteria", "pain", "wound", "injury", "fracture", "menstruation", "menopause", "abortion", "mental", "bipolar", "schizophrenia", "autism", "adhd", "dementia", "alzheimer", "parkinson", "respiration", "calories", "diet", "nutrition", "allergies", "eczema", "psoriasis", "tumor", "tumour", "leukemia", "lymphoma", "melanoma", "carcinoma", "pneumonia", "bronchitis", "sinusitis", "osteoporosis", "insomnia", "nicotine", "cannabis", "opioid", "quarantine", "isolation", "ventilator", "oxygen", "radiation", "mri", "ctscan", "eeg", "labreport", "pathology", "radiology", "bleeding", "hospitalization", "icu", "revenue", "profit", "turnover", "budget", "expense", "expenditure", "stock", "bond", "withdrawal", "interest", "tenure", "expiry", "receipt", "chargeback", "dispute", "fraud", "coverage", "retirement", "capital", "valuation", "funding", "grant", "subsidy", "property", "apartment", "zipcode") \
+                "marriage", "divorce", "sexuality", "orientation", "heritage", "creed", "worship", "political", "ideology", "activist", "protest", "migration", "refugee", "asylum", "ancestor", "descendant", "orphan", "dependents", "birthcertificate", "drivinglicence", "drivinglicense", "physician", "virus", "bacteria", "pain", "wound", "injury", "fracture", "menstruation", "menopause", "abortion", "mental", "bipolar", "schizophrenia", "autism", "adhd", "dementia", "alzheimer", "parkinson", "respiration", "calories", "diet", "nutrition", "allergies", "eczema", "psoriasis", "tumor", "tumour", "leukemia", "lymphoma", "melanoma", "carcinoma", "pneumonia", "bronchitis", "sinusitis", "osteoporosis", "insomnia", "nicotine", "cannabis", "opioid", "quarantine", "isolation", "ventilator", "oxygen", "radiation", "mri", "ctscan", "eeg", "labreport", "pathology", "radiology", "bleeding", "hospitalization", "icu", "revenue", "profit", "turnover", "budget", "expense", "expenditure", "stock", "bond", "withdrawal", "interest", "tenure", "expiry", "receipt", "chargeback", "dispute", "fraud", "coverage", "retirement", "capital", "valuation", "funding", "grant", "subsidy", "property", "apartment", "zipcode", "adoption", "surrogacy", "infertility", "miscarriage", "stillbirth", "lactation", "breastfeeding", "puberty", "ovulation", "contraception", "sexualhealth", "sexualorientation", "genderidentity", "ethnicorigin", "racialorigin", "nationalorigin", "placeofbirth", "countryofbirth", "religionstatus", "politicalaffiliation", "unionmembership", "voterregistration", "postcode", "geolocation", "guardianship", "custody", "alimony", "childsupport", "criminalhistory", "conviction", "probation", "parole", "litigation", "lawsuit", "immigrationstatus", "deportation", "workpermit", "residencepermit", "livingwill", "powerofattorney", "organdonor", "hivstatus", "immunisation", "contacttracing", "anaesthesia", "anesthesia", "rehabilitation", "ptsd", "eatingdisorder", "medicalhistory", "familyhistory", "bloodsugar", "hba1c", "lipidprofile", "ferritin", "haemoglobin", "plateletcount", "kidneyfunction", "liverfunction", "bonedensity", "sleepduration", "stepcount", "bloodoxygen", "bodytemperature", "painscore", "substanceuse", "smokingstatus", "alcoholuse", "insolvency", "eviction", "amountdue", "outstandingbalance", "loanbalance", "mortgagebalance", "interestrate", "salaryslip", "grosspay", "netpay", "householdincome", "annualincome", "monthlyincome", "propertyvalue", "sumassured", "claimamount", "shareholding", "cryptobalance", "walletbalance", "seedphrase")
+                for _component in _judged_stems) \
                 and _suffix not in (
                     "py", "js", "ts", "html", "htm",
                     "c", "h", "cpp", "java", "rs", "go") \
@@ -1169,7 +1205,8 @@ def _forbidden_shipped(rel_parts) -> bool:
                     "LICENCE.txt", "LICENCE.md",
                     "COPYING", "NOTICE"):
             return True
-        if stem in ("token", "password", "passwords",
+        if any(_component in (
+                    "token", "password", "passwords",
                     "secret", "secrets",
                     "credential", "auth-token",
                     "session-token", "bearer", "jwt",
@@ -1180,7 +1217,7 @@ def _forbidden_shipped(rel_parts) -> bool:
                     "master-key", "license-key",
                     "licence-key", "activation-key",
                     "ssh-key", "gpg-key", "private-key",
-                    "wg0") or stem.endswith(
+                    "wg0") or _component.endswith(
                         ("-key", "-token", "-secret",
                          "_key", "_token", "_secret",
                          # Credential-compound stems
@@ -1223,8 +1260,66 @@ def _forbidden_shipped(rel_parts) -> bool:
                          "_contact", "_device", "_plan",
                          "_backup", "_provider",
                          "_issuer", "_endpoint", "_url",
-                         "_uri", "_dsn", "_kin")):
+                         "_uri", "_dsn", "_kin"))
+                for _component in _judged_stems):
             return True
+        # A forbidden suffix/name as a middle
+        # dot-component or dotted sub-name ships
+        # exactly like the final spelling
+        # (run66-fix-c): x.env.txt, a.db.txt,
+        # a.credentials.txt and a.profile.toml.txt
+        # hid .env/.db/credentials/profile.toml
+        # behind a clean final suffix.  Each dotted
+        # sequence is also judged as the name it
+        # spells with this candidate's final suffix
+        # (a.id_rsa.txt, a.service-account.json.txt),
+        # under the pre-existing rules only
+        # (_nested: no sequence recursion), so the
+        # code-suffix exemption is preserved exactly:
+        # a.oci.py / a.env.py / cookies.py stay
+        # payload like oci.py / env.py, while
+        # a.credentials.py / a.token.py stay
+        # forbidden like credentials.py / token.py.
+        # The canonical LICENSE leaf is exempt as
+        # above; a.license.txt is not that leaf and
+        # the component judgement already refused it.
+        if not _nested and rel_parts[-1] not in (
+                "LICENSE", "LICENSE.txt", "LICENSE.md",
+                "LICENCE", "LICENCE.txt", "LICENCE.md",
+                "COPYING", "NOTICE"):
+            _code_suffix = _suffix in (
+                "py", "js", "ts", "html", "htm",
+                "c", "h", "cpp", "java", "rs", "go")
+            for _i in range(len(_dot_parts)):
+                for _j in range(
+                        _i + 1, len(_dot_parts) + 1):
+                    _seq_parts = _dot_parts[_i:_j]
+                    if not any(_seq_parts):
+                        continue
+                    _seq = ".".join(
+                        _digit_stripped(part) if part
+                        else part
+                        for part in _seq_parts)
+                    if _forbidden_shipped(
+                            (_seq + "." + (
+                                _suffix or "txt"),),
+                            _nested=True):
+                        return True
+                    # Stem position alone keeps its
+                    # existing verdict (docker.txt /
+                    # env.txt are service/guide names,
+                    # judged by the stem/component and
+                    # candidate rules above); the
+                    # suffix/name sequence rule is for
+                    # a middle component or a dotted
+                    # sub-name hiding behind a prefix.
+                    if not _code_suffix and (
+                            _i > 0 or _j - _i > 1) and (
+                            _seq in
+                            _FORBIDDEN_SHIPPED_NAMES
+                            or "." + _seq in
+                            _FORBIDDEN_SHIPPED_SUFFIXES):
+                        return True
         if candidate == ".env" \
                 or candidate.startswith(".env.") \
                 or candidate.startswith((
@@ -1588,6 +1683,96 @@ def _prose_has_secret(raw: bytes) -> bool:
             r"\1[redacted]", text)
         if contains_secret(text):
             return True
+    return False
+
+
+# Printable-string secret scan (prod23-d): a secret
+# stated as a string constant inside a PE/ELF section,
+# a .pyc/.class constant pool, a code assignment or a
+# binary-embedded notes blob shipped under the bare-key
+# scan alone, which only knows key shapes.  The prose
+# scan cannot run over code/binary payloads whole
+# (label tables false-positive it), so each printable
+# run is judged on its own and only when it both
+# states a secret frame and carries a credential-
+# shaped value token (letter+digit+symbol): a label
+# table ("password": "Password"), a format string
+# ("password: %s", "Authorization: Bearer %s") and an
+# env reference carry no such token and ship.
+_STRINGS_TRIGGERS = (
+    "password", "passwd", "passphrase", "token",
+    "secret", "api", "auth", "credential", "bearer",
+    "private", "session", "cookie", "adoption",
+    "custody", "seedphrase", "geolocation",
+    "amountdue", "salaryslip", "householdincome",
+    "medicalhistory", "echo", "printenv", "doppler",
+    "dotenv", "feature=", "python", "curl", "wget",
+    "ssh", "vault", "keychain", "wallet")
+_CRED_TOKEN_RE = re.compile(
+    r"(?=[^\s'\"]*[A-Za-z])(?=[^\s'\"]*\d)"
+    r"(?=[^\s'\"]*[!@#$%^&*])[^\s'\"]{6,}")
+
+
+def _strings_has_secret(raw: bytes) -> bool:
+    runs = [run.decode("utf-8", errors="ignore")
+            for run in re.findall(rb"[\x20-\x7e]{8,}",
+                                  raw)]
+    for offset in (0, 1):
+        runs.extend(
+            run.decode("utf-16-le", errors="ignore")
+            for run in re.findall(
+                rb"(?:[\x20-\x7e]\x00){8,}",
+                raw[offset:]))
+        runs.extend(
+            run.decode("utf-16-be", errors="ignore")
+            for run in re.findall(
+                rb"(?:\x00[\x20-\x7e]){8,}",
+                raw[offset:]))
+    for run in runs:
+        low = run.lower()
+        if not any(trigger in low
+                   for trigger in _STRINGS_TRIGGERS):
+            continue
+        if not _CRED_TOKEN_RE.search(run):
+            continue
+        if any(marker in run for marker in (
+                "(?:", "(?i", "(?<", "[A-Za-z", "\\b",
+                "\\s", "\\d", "[^", ".*", ".+")):
+            # A regex/pattern definition stating the
+            # label grammar is not a stated secret;
+            # its fragments are the credential-shaped
+            # tokens above.
+            continue
+        if _prose_has_secret(
+                run.encode("utf-8", errors="ignore")):
+            return True
+    return False
+
+
+def _strings_file_has_secret(path, start=0,
+                             end=None) -> bool:
+    """Streamed printable-string scan over a file
+    region, bounded memory like the overlay lanes;
+    windows overlap so a run straddling a boundary
+    is judged whole."""
+    try:
+        size = path.stat().st_size
+        stop = size if end is None else min(end, size)
+        with path.open("rb") as fh:
+            fh.seek(start)
+            left = stop - start
+            overlap = b""
+            while left > 0:
+                chunk = fh.read(min(left, 1048576))
+                if not chunk:
+                    break
+                left -= len(chunk)
+                window = overlap + chunk
+                if _strings_has_secret(window):
+                    return True
+                overlap = window[-65536:]
+    except OSError:
+        return True
     return False
 
 
@@ -2188,7 +2373,23 @@ def _embedded_nomagic_has_secret(raw: bytes,
             b"\xc1\x83\x2a\x9e", b"GDPC",
             b"fig-kiwi", b"OSTREE",
             b"\x45\x3d\xcd\x28", b"-rom1fs-",
-            b"NSR02", b"NSR03")):
+            b"NSR02", b"NSR03",
+            # prod23-d embedded credential-store/code/
+            # dump/filesystem magics: KeePass, 1Password,
+            # macOS keychain, OpenSSH/PuTTY private
+            # keys, pickle frames, Feather, minidump/
+            # crash dump and NTFS/exFAT/FAT boot-sector
+            # signatures are unprovable exactly like
+            # the families above; the magics are the
+            # families' distinctive headers, so clean
+            # entropy media carries none.
+            b"\x03\xd9\xa2\x9a", b"OPDATA01",
+            b"kycl\x00\x01", b"openssh-key-v1\x00",
+            b"PuTTY-User-Key-File-",
+            b"\x80\x04\x95", b"\x80\x05\x95",
+            b"FEA1", b"MDMP", b"PAGEDUMP",
+            b"NTFS    ", b"EXFAT   ", b"MSDOS5.0",
+            b"MSWIN4.1")):
         return True  # archive magic: unprovable
     if re.search(rb"\x60\xea(?:[\x1e-\xff]\x00|"
                  rb"[\x00-\xff][\x01-\x0a])", raw):
@@ -2426,7 +2627,7 @@ def _exec_overlay_bytes_has_secret(raw: bytes) -> bool:
     if bounds is None:
         return _media_metadata_has_secret(
             raw, own_executable=True)
-    return any(
+    return _strings_has_secret(raw[:bounds[0]]) or any(
         _media_metadata_has_secret(raw[a:b])
         for a, b in _overlay_regions(
             bounds[0], bounds[1], bounds[2], len(raw)))
@@ -2460,6 +2661,9 @@ def _exec_overlay_file_has_secret(path) -> bool:
                 # header magic only (suite58-b).
                 return _media_file_has_secret(
                     path, own_executable=True)
+            if _strings_file_has_secret(
+                    path, 0, bounds[0]):
+                return True
             for region_start, region_end in \
                     _overlay_regions(
                         bounds[0], bounds[1],
@@ -2575,7 +2779,11 @@ def _pe_overlay_bytes_has_secret(raw: bytes) -> bool:
             pieces.append(raw[cert_end:])
     else:
         pieces.append(raw[start:])
-    return any(
+    # Section string constants (prod23-d) beside the
+    # overlay: a secret stated in .rdata shipped
+    # under the label-data exemption; the certificate
+    # table past the overlay stays excluded.
+    return _strings_has_secret(raw[:start]) or any(
         piece and _media_metadata_has_secret(piece)
         for piece in pieces)
 
@@ -2605,6 +2813,8 @@ def _pe_overlay_file_has_secret(path) -> bool:
                 return _media_file_has_secret(
                     path, own_executable=True)
             start, cert_start, cert_end = bounds
+            if _strings_file_has_secret(path, 0, start):
+                return True
             regions = [(start, size)]
             if cert_start is not None and \
                     start <= cert_start < size:
@@ -3174,7 +3384,15 @@ def _renamed_magic_kind(head: bytes, suffix: str):
             b"\x0a\x0d\x0d\x0a",
             b"\xc1\x83\x2a\x9e", b"GDPC",
             b"fig-kiwi", b"OSTREE",
-            b"\x45\x3d\xcd\x28", b"-rom1fs-")) \
+            b"\x45\x3d\xcd\x28", b"-rom1fs-",
+            # prod23-d closed magics renamed to an
+            # innocent suffix, like the families above.
+            b"\x03\xd9\xa2\x9a", b"OPDATA01",
+            b"kycl\x00\x01", b"openssh-key-v1\x00",
+            b"PuTTY-User-Key-File-", b"FEA1",
+            b"MDMP", b"PAGEDUMP")) \
+            or head[3:11] in (b"NTFS    ", b"EXFAT   ",
+                              b"MSDOS5.0", b"MSWIN4.1") \
             or head[4:8] == b"TFL3" \
             or head[4:19] == b"Standard Jet DB" \
             or head[60:68] == b"BOOKMOBI" \
@@ -3295,6 +3513,30 @@ def _entry_has_secret(name: str, raw: bytes,
             or part != part.rstrip(". ")
             for part in _raw_parts if part):
         return True
+    # Encoded traversal, %VAR% components and
+    # invisible/bidi names (prod23-d) extract to a
+    # different object than the one spelled, exactly
+    # like the plain traversal above: "%2e%2e",
+    # "..;", "%TEMP%" and "notes\u202e.exe" shipped
+    # while their plain spellings refused.
+    import urllib.parse as _urlparse
+    _decoded = _urlparse.unquote(name)
+    if _decoded != name and any(
+            part in ("..", ".")
+            for part in _decoded.replace(
+                "\\", "/").split("/")):
+        return True
+    if any(part.rstrip(";") == ".."
+           or re.fullmatch(
+               r"%[A-Za-z_][A-Za-z0-9_()]*%", part)
+           for part in _raw_parts if part):
+        return True
+    if any(ch in name for ch in
+           "\u200b\ufeff\u00ad\u061c\u180e") or any(
+            "\u202a" <= ch <= "\u202e"
+            or "\u2066" <= ch <= "\u2069"
+            for ch in name):
+        return True
     parts = tuple(p for p in _raw_parts
                   if p not in ("", "."))
     if not parts:
@@ -3344,6 +3586,7 @@ def _entry_has_secret(name: str, raw: bytes,
     # an extensionless or .bin notes entry stating a
     # password is a text payload, not binary data.
     if suffix not in _CODE_SUFFIXES \
+            and suffix != ".wasm" \
             and (suffix not in _BINARY_SUFFIXES
                  or not _binary_magic_ok(suffix, raw)) \
             and len(raw) <= _CONTENT_SCAN_MAX_BYTES \
@@ -3375,11 +3618,11 @@ def _entry_has_secret(name: str, raw: bytes,
         # data still ships.
         return _media_metadata_has_secret(raw)
     if suffix == ".wasm":
-        # Section-judged module, or a compressed
-        # payload renamed .wasm (prod21-d).
+        # Section-judged module; a payload with no
+        # module header is unprovable (prod23-d),
+        # exactly like a bad version word.
         return _wasm_has_secret(raw) \
-            if raw.startswith(b"\x00asm") else \
-            _embedded_compressed_has_secret(raw)
+            if raw.startswith(b"\x00asm") else True
     if suffix not in _CODE_SUFFIXES \
             and suffix not in _BINARY_SUFFIXES:
         # Plain compressed payload under an unknown
@@ -3390,8 +3633,12 @@ def _entry_has_secret(name: str, raw: bytes,
         # exactly like media metadata.  Binary/code
         # suffixes keep their own lanes above (their
         # own magics are in the embedded list).
-        return _embedded_compressed_has_secret(raw)
-    return False
+        return _embedded_compressed_has_secret(raw) \
+            or _strings_has_secret(raw)
+    # Code/binary entry (prod23-d): a secret string
+    # constant / assignment shipped under the
+    # bare-key scan alone.
+    return _strings_has_secret(raw)
 
 
 def _archive_bytes_has_secret(raw: bytes, name: str,
@@ -3432,15 +3679,23 @@ def _archive_bytes_has_secret(raw: bytes, name: str,
             # Decompress with a hard output bound: a zip
             # bomb must fail closed, not balloon the build.
             import io as _io
-            stream_cls = gzip.GzipFile \
-                if kind == "gz" or (
+            # BZ2File/LZMAFile take the file object
+            # positionally (prod23-d): fileobj= raised
+            # TypeError, the except below failed every
+            # clean bz2/xz payload closed, and the
+            # secret judgement never ran at all.
+            if kind == "gz" or (
                     kind is None
-                    and lowered.endswith(".gz")) else \
-                bz2.BZ2File if kind == "bz2" or (
+                    and lowered.endswith(".gz")):
+                _stream = gzip.GzipFile(
+                    fileobj=_io.BytesIO(raw))
+            elif kind == "bz2" or (
                     kind is None
-                    and lowered.endswith(".bz2")) \
-                else lzma.LZMAFile
-            with stream_cls(fileobj=_io.BytesIO(raw)) as fh:
+                    and lowered.endswith(".bz2")):
+                _stream = bz2.BZ2File(_io.BytesIO(raw))
+            else:
+                _stream = lzma.LZMAFile(_io.BytesIO(raw))
+            with _stream as fh:
                 entry = fh.read(_ARCHIVE_MAX_TOTAL_BYTES + 1)
                 # The gzip header names the inner file: a
                 # .env gzipped and renamed .dat is judged
@@ -3509,12 +3764,25 @@ def _archive_bytes_has_secret(raw: bytes, name: str,
                     return True
                 total = 0
                 for info in infos:
-                    if info.is_dir():
-                        continue
                     mode = (info.external_attr >> 16) \
                         & 0o170000
                     if mode == 0o120000:
                         return True  # symlink entry
+                    if mode not in (0, 0o100000, 0o040000):
+                        # FIFO/device/socket entry
+                        # (prod23-d): extracts to the
+                        # special file it spells, exactly
+                        # like a symlink entry.
+                        return True
+                    if info.is_dir():
+                        # A directory entry is judged by
+                        # its name (prod23-d): "../" and
+                        # a forbidden/reserved dir shipped
+                        # while file entries refused.
+                        if _entry_has_secret(
+                                info.filename, b"", depth):
+                            return True
+                        continue
                     total += info.file_size
                     if total > _ARCHIVE_MAX_TOTAL_BYTES:
                         return True
@@ -3563,8 +3831,16 @@ def _archive_bytes_has_secret(raw: bytes, name: str,
                     return True
                 if member.issym() or member.islnk():
                     return True  # link entry: unprovable
-                if not member.isfile():
+                if member.isdir():
+                    if _entry_has_secret(
+                            member.name, b"", depth):
+                        return True
                     continue
+                if not member.isfile():
+                    # FIFO/device entry (prod23-d):
+                    # extracts to the special file it
+                    # spells, exactly like a link entry.
+                    return True
                 total += member.size
                 if total > _ARCHIVE_MAX_TOTAL_BYTES:
                     return True
@@ -3695,9 +3971,15 @@ def _content_has_secret(path: Path) -> bool:
                         b"\xca\xfe\xba\xbf")):
                     return _exec_overlay_file_has_secret(
                         path)
-                if suffix == ".wasm" and head.startswith(
-                        b"\x00asm"):
-                    return _wasm_file_has_secret(path)
+                if suffix == ".wasm":
+                    # A .wasm payload with no module
+                    # header (prod23-d) is unprovable
+                    # exactly like a bad version word;
+                    # it shipped under the compressed
+                    # lane when it carried no secret.
+                    return _wasm_file_has_secret(path) \
+                        if head.startswith(b"\x00asm") \
+                        else True
                 if suffix not in _CODE_SUFFIXES \
                         and suffix not in _BINARY_SUFFIXES \
                         and len(head) > 1 and (
@@ -3711,13 +3993,14 @@ def _content_has_secret(path: Path) -> bool:
                     # under an unknown suffix (prod21-d):
                     # streamed window scan, like media.
                     return _media_file_has_secret(path)
-                return suffix not in _CODE_SUFFIXES \
+                return (suffix not in _CODE_SUFFIXES \
                     and (suffix not in _BINARY_SUFFIXES
                          or not _binary_magic_ok(
                              suffix, head)) \
                     and _looks_textual(
                         head.decode("utf-8",
-                                    errors="ignore"))
+                                    errors="ignore"))) \
+                    or _strings_file_has_secret(path)
             raw = path.read_bytes()
         except OSError:
             return True
@@ -3731,6 +4014,7 @@ def _content_has_secret(path: Path) -> bool:
         # (label tables); binary suffixes and non-textual
         # renderings stay bare-key only too.
         if suffix not in _CODE_SUFFIXES \
+                and suffix != ".wasm" \
                 and (suffix not in _BINARY_SUFFIXES
                      or not _binary_magic_ok(suffix, raw)) \
                 and len(raw) <= _CONTENT_SCAN_MAX_BYTES \
@@ -3753,16 +4037,21 @@ def _content_has_secret(path: Path) -> bool:
                     b"\xca\xfe\xba\xbf")):
             return _exec_overlay_bytes_has_secret(raw)
         if suffix == ".wasm":
+            # Invalid module header fails closed
+            # (prod23-d), as in the entry lane below.
             return _wasm_has_secret(raw) \
-                if raw.startswith(b"\x00asm") else \
-                _embedded_compressed_has_secret(raw)
+                if raw.startswith(b"\x00asm") else True
         if suffix not in _CODE_SUFFIXES \
                 and suffix not in _BINARY_SUFFIXES:
             # Plain compressed payload under an
             # unknown suffix (prod21-d), as in the
             # archive-entry lane.
-            return _embedded_compressed_has_secret(raw)
-        return False
+            return _embedded_compressed_has_secret(raw) \
+                or _strings_has_secret(raw)
+        # Code/binary payload (prod23-d): a secret
+        # string constant / assignment shipped under
+        # the bare-key scan alone.
+        return _strings_has_secret(raw)
     if _bare_key_in_bytes(path):
         return True
     try:
@@ -3846,7 +4135,12 @@ def _dist_inventory():
         # beside notes.txt extract to one Windows file,
         # so the hashed inventory cannot describe what
         # ships; the twin is forbidden, not hashed.
-        _folded = rel_posix.casefold()
+        # Unicode-normalisation twins (prod23-d):
+        # NFC/NFD spellings of one name extract to
+        # one Windows file exactly like case twins.
+        import unicodedata as _unicodedata
+        _folded = _unicodedata.normalize(
+            "NFC", rel_posix).casefold()
         if _folded in _seen_folded and \
                 _seen_folded[_folded] != rel_posix:
             forbidden.append(rel_posix)
@@ -3860,6 +4154,14 @@ def _dist_inventory():
             symlinks.append(rel_posix)
             continue
         if path.is_dir():
+            # An empty forbidden/reserved directory
+            # (prod23-d) ships via NSIS File /r exactly
+            # like its contents would; only files were
+            # name-judged.
+            if _forbidden_shipped(rel.parts) or \
+                    _forbidden_shipped(
+                        rel.parts + ("x",)):
+                forbidden.append(rel_posix)
             continue
         if not path.is_file():
             # FIFO/device/socket in the shipped tree
@@ -3900,6 +4202,10 @@ def _dist_inventory():
         except OSError:
             small = False
         if (small or suffix in _MEDIA_METADATA_SUFFIXES
+                or suffix in (
+                    ".exe", ".dll", ".pyd", ".node",
+                    ".com", ".scr", ".sys", ".ocx",
+                    ".cpl", ".so", ".dylib", ".o")
                 or suffix not in _CODE_SUFFIXES
                 and suffix not in _BINARY_SUFFIXES) \
                 and _content_has_secret(path):
@@ -3911,13 +4217,20 @@ def _dist_inventory():
             # Small code/binary payloads also get the
             # decoded-rendering scan (UTF-16 key, prod6-d);
             # large text-like payloads fail closed past
-            # the scan bound (prod7-d); large known
-            # binaries keep the single streamed pass.
+            # the scan bound (prod7-d); a large
+            # executable (prod23-d) gets the streamed
+            # overlay/section-strings content scan,
+            # whose certificate exclusion the bare
+            # streamed pass below cannot express.
             forbidden.append(rel_posix)
             continue
-        # Single pass for binary/code payloads: hash and
-        # bare-key scan together instead of reading a large
-        # dist tree twice (prod3-d packaging latency).
+        # Single pass for binary/code payloads: hash,
+        # bare-key and printable-string secret scan
+        # together instead of reading a large dist
+        # tree twice (prod3-d packaging latency; the
+        # string scan is prod23-d, a secret stated in
+        # a large code/binary payload shipped under
+        # the bare-key shape alone).
         import hashlib
         digest = hashlib.sha256()
         shape = re.compile(_BARE_KEY_SHAPE.pattern.encode())
@@ -3930,9 +4243,13 @@ def _dist_inventory():
                     if not chunk:
                         break
                     digest.update(chunk)
-                    if not has_secret and shape.search(tail + chunk):
+                    if not has_secret and (
+                            shape.search(tail + chunk)
+                            or _strings_has_secret(
+                                tail + chunk)):
                         has_secret = True
-                    tail = chunk[-8192:]  # long-token overlap
+                    # Long-token / string-run overlap.
+                    tail = chunk[-65536:]
         except OSError:
             has_secret = True
         if has_secret:

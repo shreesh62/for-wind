@@ -97,7 +97,7 @@ def test_ledger_link_to_directory_target_untouched(tmp_path):
         encoding="utf-8") == "keep"
     kept = _quarantined(tmp_path, "ledger.jsonl")
     assert len(kept) == 1 and kept[0].is_symlink()
-    assert Path(os.readlink(kept[0])) == elsewhere
+    assert os.path.normcase(os.path.realpath(kept[0])) == os.path.normcase(os.path.realpath(elsewhere))  # win \?\ spelling
 
 
 def test_audit_fifo_and_anchor_pair_quarantined(tmp_path):
@@ -291,7 +291,7 @@ def test_panel_symlinked_inbox_midrun_not_imported(tmp_path):
     assert path.is_file() and not path.is_symlink()
     kept = _quarantined(path.parent, "approvals-tasks.json")
     assert len(kept) == 1 and kept[0].is_symlink()
-    assert Path(os.readlink(kept[0])) == outside
+    assert os.path.normcase(os.path.realpath(kept[0])) == os.path.normcase(os.path.realpath(outside))  # win \?\ spelling
     assert any("inbox was not a regular file" in n
                for n in panel._degraded_notices_view())
 

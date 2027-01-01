@@ -85,7 +85,9 @@ def test_observe_cache_concurrent_replay_executes_once():
         calls.append(steps)
         started.set()
         release.wait(5)
-        return {"ok": True}
+        # prod23-c: bare ok is not success; evidence req.
+        return {"ok": True,
+                "detail": "clicked save; dialog closed"}
 
     results = []
     t = threading.Thread(target=lambda: results.append(

@@ -229,13 +229,14 @@ _LEGIT_REMAINDER = {
     ('friday/api/routes/panel.py', 'Exception', True, False): 21,  # prod15-a peer-recovery reload degraded fallback
     ('friday/api/routes/panel.py', 'AttributeError', False, True): 1,  # run50-b2 unset slot probe
     ('friday/api/routes/panel.py', 'TypeError', False, True): 1,  # run50-b2 slots-only vars probe
+    ('friday/api/routes/panel.py', 'OSError', False, True): 1,  # prod23-a notice collect probe
     ('friday/sqlite_guard.py', 'TypeError', False, True): 1,  # run50-b2 slots-only vars probe
     ('friday/api/routes/status.py', 'Exception', True, False): 1,
     ('friday/api/routes/perception.py', 'Exception', True, False): 1,
     ('friday/api/routes/websocket.py', 'WebSocketDisconnect', False, True): 1,
     ('friday/api/schemas/memory.py', 'Exception', True, False): 1,
     ('friday/api/server.py', 'Exception', True, False): 1,
-    ('friday/api/server.py', 'Exception', True, True): 1,
+    ('friday/api/server.py', 'Exception', True, True): 3,  # prod23-a kernel attach degraded notices
     ('friday/api/singular.py', 'Exception', True, False): 2,
     ('friday/api/singular.py', 'Exception', True, True): 1,
     ('friday/atomic_io.py', 'OSError', False, True): 10,  # prod6 lock + run49-c cached-fd + run50-b2 idle-cache close + prod20-a wrong-type/lock-leaf recovery refusals, fail-closed
@@ -258,7 +259,7 @@ _LEGIT_REMAINDER = {
     ('friday/brain/providers.py', 'TypeError', False, True): 1,
     ('friday/brain/scheduler.py', 'Exception', True, False): 6,  # prod6 superseded lease release + prod18 discard-stash clear, logged
     ('friday/bounded_subprocess.py', 'subprocess.TimeoutExpired', False, True): 1,
-    ('friday/bounded_subprocess.py', 'OSError', False, True): 2,  # run61-a cwd identity + prod20-d which symlink scan; unprovable -> refuse, fail-closed
+    ('friday/bounded_subprocess.py', 'OSError', False, True): 1,  # run66 broken-link exemption via is_link_like removed one pass-only handler; unprovable -> refuse, fail-closed
     ('friday/bridge.py', 'Exception', True, False): 15,
     ('friday/browser_unknown.py', 'Exception', True, False): 3,
     ('friday/capabilities/verification_wall.py', 'Exception', True, False): 1,

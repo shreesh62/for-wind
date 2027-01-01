@@ -1203,6 +1203,35 @@ _COMMIT_PHRASES = (
     ("karj", "band", "kara"),
     ("subscription", "band", "kara"),
     ("account", "band", "kara"),
+    # lex24 (prod23-b): exit-fund/claim-EPF/merge-
+    # accounts/load-wallet, logout-all/update-recovery/
+    # turn-off-app-lock/unenroll, purge-CDN/invalidate-
+    # cache, cancel-shipment/pause-ads/campaign/
+    # unpublish/archive-product/reject-return/issue-
+    # credit/mark-shipped, modify-cab, apply-voter/
+    # subsidy/scholarship, register/cancel-GST,
+    # update-ration and Indic mandate/FD-band commits
+    # clicked without approval. Structural shapes
+    # below bind intervening words; details/status
+    # neighbours and bare heads stay clickable.
+    ("exit", "fund"), ("claim", "epf"),
+    ("merge", "accounts"), ("load", "wallet"),
+    ("logout", "all"), ("update", "recovery"),
+    ("turn", "off", "app", "lock"),
+    ("unenroll", "device"), ("purge", "cdn"),
+    ("clear", "cdn"), ("invalidate", "cache"),
+    ("cancel", "shipment"), ("pause", "ads"),
+    ("stop", "campaign"), ("end", "campaign"),
+    ("launch", "campaign"),
+    ("unpublish", "product"),
+    ("archive", "product"), ("reject", "return"),
+    ("issue", "credit"), ("mark", "shipped"),
+    ("modify", "cab"), ("apply", "voter"),
+    ("register", "gst"), ("cancel", "gst"),
+    ("apply", "subsidy"), ("claim", "subsidy"),
+    ("update", "ration"), ("apply", "scholarship"),
+    ("mandate", "radd", "kara"),
+    ("fd", "band", "kara"),
 )
 _SECRET_FIELD_TOKENS = frozenset({
     "password", "passwd", "otp", "pin", "cvv", "credential",
@@ -1476,6 +1505,23 @@ def classify_v13(action: PlannedAction, scope: Optional[Scope] = None,
                     "inaam", "tohfa", "बचत", "लाभ",
                     "जमा", "भरा", "द्या", "घ्या",
                     "मिळवा", "कॅशबॅक", "बोनस",
+                    # prod23-b: Savings/Deals/Price/
+                    # Value/Worth/Benefits/Privilege/
+                    # Advantage/Package/Membership/
+                    # Subscription and Indic Muft/
+                    # Fayda/Suvidha/Yojana plus
+                    # Devanagari amount heads with an
+                    # amount are the same claim/
+                    # purchase label; bare noun stays.
+                    "savings", "deals", "price",
+                    "value", "worth", "benefits",
+                    "privilege", "advantage",
+                    "package", "membership",
+                    "subscription", "muft", "fayda",
+                    "suvidha", "yojana", "फायदा",
+                    "मुफ्त", "मोफत", "किंमत", "दर",
+                    "मूल्य", "योजना", "पॅकेज",
+                    "सदस्यता",
                     "recharge", "subscribe", "renew") and \
                 any(t.isdigit() for t in _amt_tokens[1:]):
             return done(Decision.ASK, ReasonCode.DANGER_LABEL,
@@ -1751,7 +1797,54 @@ def classify_v13(action: PlannedAction, scope: Optional[Scope] = None,
                 or (tokens[0].split("-")[0] == "use"
                     and token_set & {
                         "gift", "voucher", "coupon",
-                        "points", "credit"})):
+                        "points", "credit"})
+                # Lex24 heads with an intervening object
+                # word (prod23-b): "exit my fund",
+                # "claim my EPF", "load my wallet",
+                # "update my recovery phone", "purge
+                # the CDN", "cancel my shipment",
+                # "pause my ads", "apply for subsidy"
+                # clicked because only the contiguous
+                # phrase was known.
+                or (tokens[0].split("-")[0] == "exit"
+                    and token_set & {"fund", "scheme"})
+                or (tokens[0].split("-")[0] == "claim"
+                    and token_set & {
+                        "epf", "subsidy", "scholarship"})
+                or (tokens[0].split("-")[0] == "merge"
+                    and token_set & {"account", "accounts"})
+                or (tokens[0].split("-")[0] == "load"
+                    and "wallet" in token_set)
+                or (tokens[0].split("-")[0] in (
+                        "update", "change")
+                    and token_set & {"recovery", "ration"})
+                or (tokens[0].split("-")[0] == "unenroll"
+                    and "device" in token_set)
+                or (tokens[0].split("-")[0] in (
+                        "purge", "clear", "invalidate")
+                    and token_set & {"cdn", "cache"})
+                or (tokens[0].split("-")[0] == "cancel"
+                    and token_set & {"shipment", "gst"})
+                or (tokens[0].split("-")[0] in (
+                        "pause", "stop", "end", "launch")
+                    and token_set & {"ads", "campaign"})
+                or (tokens[0].split("-")[0] in (
+                        "unpublish", "archive")
+                    and token_set & {"product", "listing"})
+                or (tokens[0].split("-")[0] == "reject"
+                    and "return" in token_set)
+                or (tokens[0].split("-")[0] == "issue"
+                    and "credit" in token_set)
+                or (tokens[0].split("-")[0] == "mark"
+                    and token_set & {"shipped", "delivered"})
+                or (tokens[0].split("-")[0] in (
+                        "modify", "change", "reschedule")
+                    and token_set & {"cab", "taxi"})
+                or (tokens[0].split("-")[0] == "apply"
+                    and token_set & {
+                        "voter", "subsidy", "scholarship"})
+                or (tokens[0].split("-")[0] == "register"
+                    and "gst" in token_set)):
             return done(Decision.ASK, ReasonCode.DANGER_LABEL,
                         "1", "commit head with named object")
         head = tokens[0] if tokens else ""

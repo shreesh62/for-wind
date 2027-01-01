@@ -44,6 +44,7 @@ logger = logging.getLogger(__name__)
 # on replace) on any platform without patching stdlib globals.
 _WINDOWS = sys.platform == "win32"
 _os_replace = os.replace
+_os_rename = os.rename
 _sleep = time.sleep
 
 # ERROR_ACCESS_DENIED / ERROR_SHARING_VIOLATION /
@@ -337,15 +338,17 @@ def _is_transient(exc: OSError) -> bool:
                                       errno.EPERM)
 
 
-def replace_atomic(src: Union[str, Path],
-                   dst: Union[str, Path], *,
-                   timeout_s: Optional[float] = None) -> Path:
-    """os.replace that survives Windows sharing violations.
-
-    Serialised per destination in-process; transient external
-    holds retried with backoff until ``timeout_s``. Works for
-    files and for directories replacing an empty/absent target.
-    """
+def _move_with_transient_retry(
+        src: Union[str, Path], dst: Union[str, Path], mover, *,
+        timeout_s: Optional[float] = None) -> Path:
+    """One ``mover(src, dst)`` that survives Windows sharing
+    violations: serialised per destination in-process, a
+    transient external hold retried with bounded backoff.
+    Shared by replace_atomic (clobbering mover, atomic
+    writers) and quarantine_move (no-clobber mover, fresh
+    destination); a non-transient error -- FileExists from
+    the no-clobber mover included -- raises at once for the
+    caller to judge."""
     src, dst = Path(src), Path(dst)
     with _stripe_for(dst):
         # Bounded (poll14): a non-finite timeout cannot retry
@@ -362,13 +365,30 @@ def replace_atomic(src: Union[str, Path],
         retry_sleep = _RetrySleep(deadline, timeout_s)
         while True:
             try:
-                _os_replace(src, dst)
+                mover(src, dst)
                 return dst
             except OSError as exc:
                 if not _is_transient(exc) or \
                         not retry_sleep.wait(delay):
                     raise
                 delay = min(delay * 2, 0.1)
+
+
+def replace_atomic(src: Union[str, Path],
+                   dst: Union[str, Path], *,
+                   timeout_s: Optional[float] = None) -> Path:
+    """os.replace that survives Windows sharing violations.
+
+    Serialised per destination in-process; transient external
+    holds retried with backoff until ``timeout_s``. Works for
+    files and for directories replacing an empty/absent target.
+    Unchanged for the atomic writers, whose whole point is
+    clobbering the previous state file; quarantine_move,
+    whose destination is freshly generated and must never
+    clobber, renames instead (see there).
+    """
+    return _move_with_transient_retry(
+        src, dst, _os_replace, timeout_s=timeout_s)
 
 
 def _fsync_dir(parent: Path) -> None:
@@ -1306,20 +1326,51 @@ class interprocess_lock:
 _QUARANTINE_UNSET = object()
 
 
+def _normalize_link_target(target):
+    """Strip the Windows device prefix from a readlink
+    target: ``\\\\?\\C:\\...`` and ``\\\\?\\UNC\\server\\...``
+    name the same target as ``C:\\...`` / ``\\\\server\\...``.
+
+    Windows readlink returns the ``\\\\?\\`` form for some
+    link shapes / query spellings (junctions especially)
+    and the plain form for others, so one unchanged entry
+    captured through two spellings compared as two
+    different blockers and wrong-type recovery returned
+    None over the blocker still standing there (run66).
+    Windows only: on POSIX a backslash target is a literal
+    relative name and stripping would conflate distinct
+    links."""
+    if not _WINDOWS or not target:
+        return target
+    if isinstance(target, bytes):
+        if target[:8].lower() == b"\\\\?\\unc\\":
+            return b"\\\\" + target[8:]
+        if target.startswith(b"\\\\?\\"):
+            return target[4:]
+        return target
+    if target[:8].lower() == "\\\\?\\unc\\":
+        return "\\\\" + target[8:]
+    if target.startswith("\\\\?\\"):
+        return target[4:]
+    return target
+
+
 def _lstat_identity(path, st=None):
     """Identity of the directory entry itself, not of
     whatever a link points at: (dev, ino, mode, size,
     mtime_ns, link target or None). Wrong-type recovery
     moves the entry, so this -- not the target's content
     signature -- is what a swap must preserve to be the
-    same blocker (suite57)."""
+    same blocker (suite57). The target is device-prefix
+    normalised so the same entry reads identically
+    however Windows spells it (run66)."""
     if st is None:
         st = Path(path).lstat()
-    import stat as _stat
     target = None
     if is_link_like(path, st):
         try:
-            target = os.readlink(path)
+            target = _normalize_link_target(
+                os.readlink(path))
         except OSError:
             target = ""
     return (st.st_dev, st.st_ino, st.st_mode, st.st_size,
@@ -1363,7 +1414,24 @@ def quarantine_move(path, expected_signature=_QUARANTINE_UNSET,
     returned None and the caller parsed through the link
     (suite57 credentials linkfile). A genuine move
     failure also raises; callers keep their
-    quarantine-failed honesty for that case only."""
+    quarantine-failed honesty for that case only.
+
+    The move itself is a no-clobber os.rename, never
+    os.replace (run66): the destination is freshly
+    generated, so there is nothing to replace, and
+    MoveFileEx with MOVEFILE_REPLACE_EXISTING fails on
+    Windows for exactly the wrong-type shapes recovery
+    exists for -- a broken symlink, a directory symlink
+    or a junction -- even with the destination absent,
+    wedging every such store in quarantine-failed.
+    Rename moves the entry itself (link/junction target
+    untouched). A generated name that already stands
+    there (lexists, broken link included) or springs up
+    in the race (FileExists) is regenerated, never
+    clobbered: whatever stands at a collision name is
+    somebody else's preserved state. Transient Windows
+    sharing/lock holds still retry, via the core shared
+    with replace_atomic."""
     path = Path(path)
     with interprocess_lock(path):
         try:
@@ -1385,12 +1453,50 @@ def quarantine_move(path, expected_signature=_QUARANTINE_UNSET,
         elif expected_signature is not _QUARANTINE_UNSET \
                 and file_signature(path) != expected_signature:
             return None
-        import uuid as _uuid
+        return _quarantine_rename_no_clobber(path)
+
+
+def _quarantine_rename_no_clobber(path: Path) -> Path:
+    """Rename ``path`` to a fresh quarantine name beside
+    itself; never clobber whatever stands at a generated
+    name. Caller holds the interprocess lock and has
+    judged the entry. Bounded: fresh uuid names colliding
+    dozens of times is a planter/filesystem fault, and an
+    honest raise beats spinning in a boot sweep."""
+    import uuid as _uuid
+    last_collision = None
+    for _attempt in range(32):
         dest = path.with_name(
             f"{path.name}.corrupt-{int(time.time())}-"
             f"{_uuid.uuid4().hex[:8]}")
-        replace_atomic(path, dest)
-        return dest
+        if os.path.lexists(dest):
+            continue  # sentinel stands there; regenerate
+        try:
+            return _move_with_transient_retry(
+                path, dest, _os_rename)
+        except FileExistsError as exc:
+            # Sprang up between the lexists check and the
+            # rename (or the platform reports the existing
+            # destination this way): regenerate, the
+            # sentinel is never the thing we move onto.
+            last_collision = exc
+            continue
+        except OSError:
+            # Windows reports an existing destination
+            # directory as access denied (winerror 5),
+            # which the shared core first retries as a
+            # transient hold; if the name stands there
+            # now and our entry still stands too, it was
+            # a collision, not a hold -- regenerate. Any
+            # other failure is genuine and raises.
+            if os.path.lexists(dest) \
+                    and os.path.lexists(path):
+                continue
+            raise
+    if last_collision is not None:
+        raise last_collision
+    raise FileExistsError(
+        f"no free quarantine name beside {path.name}")
 
 
 def ensure_state_dir(path, *, create=True):

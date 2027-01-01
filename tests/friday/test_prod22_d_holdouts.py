@@ -129,6 +129,7 @@ no PC, no voice, no sends.  Defects pinned here:
 import gzip
 import io
 import os
+import sys
 import time
 import zlib
 import zipfile
@@ -663,26 +664,35 @@ def test_batch_spelling_and_shebang_long_options(
 
 def test_run_bounded_caps_hold():
     from friday.bounded_subprocess import run_bounded
-    result = run_bounded(["/bin/echo", "hi"])
+    # sys.executable -c children only: /bin/echo and
+    # /bin/sh do not exist on Windows, and the daemon's
+    # own interpreter is the one trusted child on
+    # either host.
+    py = sys.executable
+    result = run_bounded(
+        [py, "-c", "print('hi')"], timeout_s=10)
     assert result.returncode == 0
     assert result.stdout == "hi\n"
     result = run_bounded(
-        ["/bin/sh", "-c", "sleep 2"], timeout_s=0.2)
+        [py, "-c", "import time; time.sleep(2)"],
+        timeout_s=0.2)
     assert result.timed_out
     result = run_bounded(
-        ["/bin/sh", "-c", "yes | head -c 100000"],
-        max_stdout_chars=1000)
+        [py, "-c",
+         "import sys; sys.stdout.write('y' * 100000)"],
+        timeout_s=10, max_stdout_chars=1000)
     assert len(result.stdout) == 1000
     assert result.overflow
     # Non-finite / oversized caps clamp, never widen.
     result = run_bounded(
-        ["/bin/echo", "hi"], timeout_s=float("inf"),
+        [py, "-c", "print('hi')"],
+        timeout_s=float("inf"),
         max_stdout_chars=10 ** 18)
     assert result.returncode == 0
     with pytest.raises((ValueError, FileNotFoundError)):
         run_bounded([])
     with pytest.raises((ValueError, FileNotFoundError)):
-        run_bounded(["/nonexistent-xyz"])
+        run_bounded(["nonexistent-xyz-jarvis-holdout"])
 
 
 def test_redirect_strips_next_headers():

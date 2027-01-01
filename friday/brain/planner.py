@@ -562,7 +562,20 @@ _POLLUTED_TEXT_RE = re.compile(
     r"wapis\s+lo|undo\s+karo|"
     r"(?:पहला|पुराना|पिछला)\s+वाला\s+"
     r"(?:रद्द\s+करो|हटाओ)|"
-    r"जरा\s+रुको)\s+"
+    r"जरा\s+रुको|"
+    # prod23-b: naya/navin-wala rakho/theva, purana
+    # hata-do, yeh-wala-nahi-dusra, galat-likha,
+    # wrong-one-delete, dobara-likho and Devanagari
+    # galat-likha/phir-se-likho/naya-wala-rakho/
+    # junam-kadha corrections typed beside the
+    # superseded reading.
+    r"(?:naya|navin)\s+wala\s+(?:rakho|theva)|"
+    r"purana\s+hata\s+do|"
+    r"(?:yeh|ye)\s+wala\s+nahi\s+dusra|"
+    r"galat\s+likha|wrong\s+one\s+delete|"
+    r"dobara\s+likho|गलत\s+लिखा|"
+    r"फिर\s+से\s+लिखो|नया\s+वाला\s+रखो|"
+    r"जुनं\s+काढा)\s+"
     r"(?:type|open|click|search|write|kholo|ughad)\b|"
     # Alternative imperatives (prod9-b): "open chrome or
     # search cats" decomposed into both branches and acted
@@ -1059,6 +1072,29 @@ _IDENTITY_CONTENT_RE = re.compile(
     r"code|"
     r"(?:दावा|अर्ज|आवेदन|टिकट|विक्रेता|व्यापारी|"
     r"दुकान)\s+(?:नंबर|क्रमांक)|"
+    # prod23-b: supplier/wholesaler/retailer/reseller/
+    # affiliate/landlord/tenant/borrower/lender/insurer/
+    # nominee/guardian/sponsor/donor/volunteer/intern/
+    # contractor/freelancer/consultant/broker id, loan/
+    # demat/meter/bill/voucher/coupon/loyalty/membership/
+    # customer number, supplier/retailer/micr/employee/
+    # department/product/item/sku/hsn/area/country/
+    # referral/invite/access code and Devanagari
+    # supplier/tenant/landlord/loan/cheque/folio/meter/
+    # bill/membership referents typed literally; longer
+    # dictation carrying a value stays.
+    r"(?:supplier|wholesaler|retailer|reseller|"
+    r"affiliate|landlord|tenant|borrower|lender|"
+    r"insurer|nominee|guardian|sponsor|donor|"
+    r"volunteer|intern|contractor|freelancer|"
+    r"consultant|broker)\s+id|"
+    r"(?:loan|demat|meter|bill|voucher|coupon|"
+    r"loyalty|membership|customer)\s+number|"
+    r"(?:supplier|retailer|micr|employee|department|"
+    r"product|item|sku|hsn|area|country|referral|"
+    r"invite|access)\s+code|"
+    r"(?:पुरवठादार|भाडेकरू|घरमालक|कर्ज|चेक|फोलिओ|"
+    r"मीटर|बिल|सदस्यता)\s+(?:नंबर|क्रमांक)|"
     r"account(?:\s+number)?|details)$", re.IGNORECASE)
 # "write hello in notepad" / "notepad mein hello likho":
 # the locative names the surface. A plan that only types
@@ -1664,7 +1700,9 @@ def _polluted_step_reason(goal: str, steps,
                     r"sarvacha|sarvachi|"
                     # prod22-b possessive-wala ring.
                     r"hyancha|hyanchi|kashacha|"
-                    r"kashachi)\s+"
+                    r"kashachi|"
+                    # prod23-b possessive-wala ring.
+                    r"bakichyancha|bakichyanchi)\s+"
                     # prod20-b: possessive + wala/wali +
                     # generic ("uska wala file", "tyacha
                     # wala file") is the same identityless
@@ -1796,7 +1834,14 @@ def _polluted_step_reason(goal: str, steps,
                     r"bagalcha|bagalchi|shejarcha|"
                     r"shejarchi|lambcha|lambchi|durcha|"
                     r"durchi|door|nazdeek|"
-                    r"khalche|varchya|khalchya)\s+"
+                    r"khalche|varchya|khalchya|"
+                    # prod23-b: edge/front/back/upper/
+                    # lower/inner/outer and shejari/
+                    # ujavikadcha/kona/kinari wala
+                    # targets opened as apps.
+                    r"edge|front|back|upper|lower|"
+                    r"inner|outer|shejari|ujavikadcha|"
+                    r"ujavikadchi|kona|kinari)\s+"
                     # prod15-b: wala/wali before the generic
                     # noun ("saamne wali file") is the same
                     # demonstrative shape.
@@ -3675,14 +3720,22 @@ class GoalPlanner:
                 # the same invented topic (live prod19-c
                 # Marathi-roman kairi goal searched "karic
                 # pickle manufacturer" and slipped the >=4
-                # floor); one shared word still needs four.
+                # floor). One shared word at three words is
+                # the same drift (live prod23-c Marathi-roman
+                # kothimbir-fresh goal searched "kothimbir
+                # thecha recipe": topic noun kept, intent
+                # invented). The rescue only rewrites the
+                # query to the goal's own content words, so
+                # a borderline translated query still
+                # searches the ordered topic.
                 if _goal_word_set and (
                         (len(_query_words) >= 4
                          and len(_query_words
                                  & _goal_word_set) <= 1)
                         or (len(_query_words) >= 3
-                            and not (_query_words
-                                     & _goal_word_set))):
+                            and len(_goal_word_set) >= 3
+                            and len(_query_words
+                                    & _goal_word_set) <= 1)):
                     # Dedupe preserving order (live prod13-c:
                     # filename stem repeated the topic word,
                     # "ghar dahi jamane tareeke dahi").
@@ -3932,11 +3985,23 @@ class GoalPlanner:
                 # A label sharing no content word with the
                 # goal after a mistranslation replacement is
                 # the same wrong topic; the filename label
-                # is the honest placeholder.
-                if _mistranslated_goal_words and not (
-                        set(re.findall(
-                            r"[a-z]{4,}", stripped.lower()))
-                        & _mistranslated_goal_words) and not any(
+                # is the honest placeholder. Sharing only
+                # the topic noun beside an invented intent
+                # word is the same drift (live prod23-c:
+                # "kothimbir thecha summary" for a
+                # fresh-keeping goal).
+                _label_words = set(re.findall(
+                    r"[a-z]{4,}", stripped.lower())) - {
+                    "summary", "notes", "label", "tips",
+                    "report", "saraansh"}
+                _label_shared = (
+                    _label_words & _mistranslated_goal_words)
+                _label_invented = (
+                    _label_words - _mistranslated_goal_words)
+                if _mistranslated_goal_words and (
+                        not _label_shared
+                        or (len(_label_shared) <= 1
+                            and _label_invented)) and not any(
                         w in stripped
                         for w in _mistranslated_goal_words
                         if not w.isascii()):

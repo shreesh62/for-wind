@@ -5225,13 +5225,23 @@ class RepairPipeline:
                 return False
 
         def _audit(ok):
+            # prod23-c: an audit append failure was only
+            # logged and rollback still returned True, so
+            # an unaudited restore presented as proven.
+            # The failure must surface in the verdict:
+            # callers treat False as rollback incomplete
+            # (promote-failure detail says so), never as
+            # audited success. Files already restored are
+            # not un-restored; the claim is what changes.
             try:
                 self.audit.record(
                     "rollback", snapshot_id=snapshot_id, ok=ok)
+                return True
             except Exception as exc:  # noqa: BLE001
                 logger.warning(
                     "repair rollback audit failed (%s)",
                     type(exc).__name__)
+                return False
 
         # Preflight EVERY entry before mutating any file:
         # restoring a.txt then discovering b.txt's stored
@@ -5442,8 +5452,8 @@ class RepairPipeline:
                         _dir.rmdir()  # only when empty
                 except OSError:
                     pass
-        _audit(ok)
-        return ok
+        audited = _audit(ok)
+        return bool(ok and audited)
 
     def _target_problems(self, proposal: PatchProposal) -> List[str]:
         """Patch shapes that can never be a proven repair:
@@ -5805,11 +5815,18 @@ class RepairPipeline:
             except Exception as audit_exc:  # noqa: BLE001
                 logger.warning("repair_error audit failed (%s)",
                                type(audit_exc).__name__)
+                _audit_note = ("; audit append failed "
+                               f"({type(audit_exc).__name__}), "
+                               "so this outcome was not "
+                               "recorded in the audit trail")
+            else:
+                _audit_note = ""
             detail = (f"repair failed internally "
                       f"({_exc_note(exc)}); original "
                       + ("restored from snapshot" if rolled
                          else "untouched" if rolled is None
-                         else "rollback INCOMPLETE, see audit"))
+                         else "rollback INCOMPLETE, see audit")
+                      + _audit_note)
             return RepairOutcome(
                 "failed_rolled_back", detail,
                 **{**base, "snapshot_id": repair_id})
@@ -7266,6 +7283,12 @@ class RepairPipeline:
                 logger.warning(
                     "promote_failed audit failed (%s)",
                     type(audit_exc).__name__)
+                _audit_note = ("; audit append failed "
+                               f"({type(audit_exc).__name__}), "
+                               "so this outcome was not "
+                               "recorded in the audit trail")
+            else:
+                _audit_note = ""
             status = ("paused" if isinstance(exc, InterruptedError)
                       and "paused" in str(exc)
                       else "killed" if isinstance(
@@ -7275,7 +7298,8 @@ class RepairPipeline:
                 status,
                 f"promotion failed ({_exc_note(exc)}); "
                 f"rollback "
-                f"{'succeeded' if rolled else 'INCOMPLETE'}", **base)
+                f"{'succeeded' if rolled else 'INCOMPLETE'}"
+                + _audit_note, **base)
         except BaseException:
             # KeyboardInterrupt/SystemExit mid-promote must
             # not leave a half-promoted tree: roll back what

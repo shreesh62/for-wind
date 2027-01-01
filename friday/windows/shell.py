@@ -646,11 +646,43 @@ def validate_launch_target(target: str, *,
         raise SurfaceUnavailable(
             "refusing launch target with trailing dot: "
             f"{_shown_target(target)!r}")
+    if any(ch in target for ch in
+           "\u200b\ufeff\u00ad\u061c\u180e") or any(
+            "\u202a" <= ch <= "\u202e"
+            or "\u2066" <= ch <= "\u2069"
+            for ch in target):
+        # Invisible/bidi format characters (prod23-d)
+        # spell a different object than the one shown:
+        # "notes\u202e.txt" and kin are not the plain
+        # document the caller spelled, exactly like
+        # the trailing dot above.  ZWJ/ZWNJ stay: they
+        # are part of legitimate Indic/emoji names.
+        raise SurfaceUnavailable(
+            "refusing launch target with invisible/"
+            f"bidi characters: {_shown_target(target)!r}")
+    if target[-1:] in ("/", "\\") and re.search(
+            r"\.[A-Za-z0-9]{1,10}[/\\]+$", target):
+        # A trailing separator after a file component
+        # (prod23-d): "notes.txt/" is stripped to the
+        # file by some handlers and refused by others,
+        # so the launched object is not the spelled
+        # one; a folder spelling (Documents/) stays.
+        raise SurfaceUnavailable(
+            "refusing launch target with trailing "
+            f"separator after a file: "
+            f"{_shown_target(target)!r}")
+    low = target.lower()
+    # "?" is a wildcard in a local path but the query
+    # delimiter in an http/https URL (suite59: refusing
+    # it broke every query-string launch, including the
+    # secret-redaction path); other metacharacters stay
+    # refused everywhere, query included.
+    _meta = '"<>|`*' if low.startswith(
+        ("http://", "https://")) else '"<>|`*?'
     if any(ord(ch) < 0x20 for ch in target) or \
-            any(ch in target for ch in '"<>|`*?'):
+            any(ch in target for ch in _meta):
         raise SurfaceUnavailable(
             f"refusing launch target with metacharacters: {_shown_target(target)!r}")
-    low = target.lower()
     if re.match(r"^[\\/]{2}", target):
         # Mixed-slash UNC (\/server/share) is the UNC
         # spelling Windows normalises, exactly like
@@ -668,15 +700,41 @@ def validate_launch_target(target: str, *,
         raise SurfaceUnavailable(
             "refusing device/root-relative launch "
             f"target: {_shown_target(target)!r}")
-    if re.search(r"%[A-Za-z_][A-Za-z0-9_]*%", target) \
+    # Environment-expansion judgement is scoped
+    # (run66-fix-c): a local target is judged whole,
+    # and so is the pre-query part of an http/https
+    # URL (scheme/authority/path, where %TEMP% or
+    # ${HOME} would name a different host/object
+    # than spelled).  The query/fragment is data
+    # handed to the browser verbatim: percent-
+    # encoding there (%20, %2F) and literal search
+    # terms (%TEMP%, ${HOME}) are the spelled
+    # query, not an expansion spelling, and
+    # refusing them broke ordinary encoded search/
+    # redirect launches.  SSRF/userinfo checks
+    # below still judge the whole URL.
+    _env_judged = target
+    if low.startswith(("http://", "https://")):
+        _cut = len(target)
+        for _sep in ("?", "#"):
+            _idx = target.find(_sep)
+            if _idx != -1:
+                _cut = min(_cut, _idx)
+        _env_judged = target[:_cut]
+    if re.search(
+            r"%[A-Za-z_][A-Za-z0-9_()]*%", _env_judged) \
+            or re.search(r"%[0-9*~]", _env_judged) \
+            or "$(" in _env_judged \
             or re.search(
-                r"\$\{[A-Za-z_][A-Za-z0-9_]*\}", target) \
+                r"\$\{[A-Za-z_][A-Za-z0-9_]*\}",
+                _env_judged) \
             or re.search(
-                r"![A-Za-z_][A-Za-z0-9_]*!", target) \
-            or target.startswith(
+                r"![A-Za-z_][A-Za-z0-9_]*!", _env_judged) \
+            or _env_judged.startswith(
                 ("~/", "~\\", "~+", "~-")) \
-            or re.match(r"^~[A-Za-z0-9_.-]+[\\/]", target) \
-            or re.match(r"^\$[A-Za-z_]", target):
+            or re.match(
+                r"^~[A-Za-z0-9_.-]+[\\/]", _env_judged) \
+            or re.match(r"^\$[A-Za-z_]", _env_judged):
         # Environment/home expansion spellings
         # (%TEMP%\x, ~/x, $HOME/x) are expanded by
         # some ShellExecute handlers and not others,
@@ -890,7 +948,21 @@ def validate_launch_target(target: str, *,
                         "secret", "secrets", "password",
                         "passwd", "token", "keychain",
                         "keyring", "wallet", "vault",
-                        "ssh", "gnupg"}) and not (
+                        "ssh", "gnupg",
+                        # prod23-d: the same secret-store
+                        # segments the 8.3-ancestor lane
+                        # judges; a linked folder to a
+                        # private/auth/kube/docker/aws/
+                        # session store launched its
+                        # contents under the narrower set.
+                        "private", "auth", "kube",
+                        "docker", "aws", "azure",
+                        "gcloud", "env", "session",
+                        "cookie", "cookies", "apikey",
+                        "key", "rsa", "ed25519",
+                        "ecdsa", "dsa", "pgpass",
+                        "netrc", "htpasswd", "shadow",
+                        "passwords", "tokens"}) and not (
                     approved_target is not None
                     and approved_target.strip()
                     == target):
@@ -904,13 +976,35 @@ def validate_launch_target(target: str, *,
     except OSError:
         pass
     if _candidate.is_symlink():
-        _resolved_ext = _candidate.resolve().suffix.lower()
-        if _resolved_ext in EXECUTABLE_EXTS and not (
+        _resolved = _candidate.resolve()
+        _resolved_ext = _resolved.suffix.lower()
+        # A document-named symlink to a secret store
+        # (prod23-d) launches the secret document
+        # exactly like the linked-folder lane above;
+        # only the executable target was judged.
+        _resolved_segments = {
+            seg for part in _resolved.parts
+            for seg in re.split(
+                r"[^a-z0-9]+", part.lower()) if seg}
+        if (_resolved_ext in EXECUTABLE_EXTS or (
+                _resolved_segments & {
+                    "credential", "credentials",
+                    "secret", "secrets", "password",
+                    "passwords", "passwd", "token",
+                    "tokens", "keychain", "keyring",
+                    "wallet", "vault", "ssh", "gnupg",
+                    "private", "auth", "kube", "docker",
+                    "aws", "azure", "gcloud", "env",
+                    "session", "cookie", "cookies",
+                    "apikey", "key", "rsa", "ed25519",
+                    "ecdsa", "dsa", "pgpass", "netrc",
+                    "htpasswd", "shadow"})) and not (
                 approved_target is not None
                 and approved_target.strip() == target):
             raise SurfaceUnavailable(
                 "refusing to launch a document-named symlink "
-                "to an executable without exact approval")
+                "to an executable/secret store without "
+                "exact approval")
     if "\\" not in target and "/" not in target and \
             (target in KNOWN_FOLDERS or _APP_ID.match(target)):
         suffix = Path(target).suffix.lower()
