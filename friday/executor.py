@@ -362,6 +362,7 @@ class GoalExecutor:
             return True
         return any(marker in low for marker in (
             "outcome unknown", "unverified", "unconfirmed",
+            "verified: not confirmed", "not confirmed",
             "not verified", "did not succeed",
             "search results only", "block state unknown",
             "but blocked", "no evidence yet"))
@@ -941,6 +942,15 @@ class GoalExecutor:
                 landed = _landed[:2000] if isinstance(_landed, str) \
                     and _landed else url
                 ctx.navigated_urls.append(url)
+                if "verified" in result and \
+                        result.get("verified") is not True:
+                    # run65: ok+verified=False is dispatch, not
+                    # landing proof; minting confirmed evidence
+                    # here fabricated goal success and blocked
+                    # recovery/replan.
+                    return (f"Navigation unconfirmed for {url}: "
+                            "verified: not confirmed (no evidence "
+                            "recorded; do not re-navigate blind)")
                 ctx.evidence.add_navigation(landed)  # EVIDENCE: confirmed navigation
                 # Visual evidence + block detection after landing.
                 from friday.verification.screenshot_evidence import (
@@ -1034,6 +1044,12 @@ class GoalExecutor:
                         _lu = result.get("url")
                         landed = _lu[:2000] if isinstance(
                             _lu, str) and _lu else next_url
+                        if "verified" in result and \
+                                result.get("verified") is not True:
+                            return ("Navigation unconfirmed for "
+                                    f"gathered source {next_url}: "
+                                    "verified: not confirmed (no "
+                                    "evidence recorded)")
                         ctx.evidence.add_navigation(landed)  # EVIDENCE: confirmed nav
                         from friday.verification.screenshot_evidence import (
                             capture_browser_screenshot,
@@ -3021,6 +3037,13 @@ class GoalExecutor:
                                 result,
                                 ignore=("truncated", "verified")):
                         notes = result_notes(result)
+                        if "verified" in result and \
+                                result.get("verified") is not True:
+                            return (f"Click unconfirmed '{target}': "
+                                    "landed value not verified; do "
+                                    "not click again"
+                                    + (f"; {'; '.join(notes)}"
+                                       if notes else ""))
                         return (f"Clicked '{target}'"
                                 + (f" ({'; '.join(notes)}; landed, do "
                                    "not click again)" if notes else ""))

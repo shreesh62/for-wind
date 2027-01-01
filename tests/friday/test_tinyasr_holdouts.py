@@ -103,6 +103,7 @@ def _fake_models(tmp_path, *, tiny=True):
         shim_dir = tmp_path / "tinyasr"
         shim_dir.mkdir()
         (shim_dir / "tinyasr-shim").write_bytes(b"x")
+        (shim_dir / "tinyasr-shim").chmod(0o755)
         for name in ("en-ru-uk.tzf.gz", "hi-mr-ur.tzf.gz"):
             (tmp_path / name).write_bytes(gzip.compress(b"x"))
     return tmp_path

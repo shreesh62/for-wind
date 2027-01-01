@@ -2527,8 +2527,13 @@ _CLI_GATE = ("mysql", "mariadb", "htpasswd", "useradd",
              "-tribe", "-clan", "-subcaste", "-mothertongue", "-nativelanguage", "-retina", "-iris", "-handwriting", "-permit", "-admission", "-enrollment", "-residency", "-domicile", "-qualification", "-marks", "-grade", "-thyroid", "-hypertension", "-epilepsy", "-migraine", "-arthritis", "-hepatitis", "-tuberculosis", "-chronic", "-rehab", "-counselling", "-counseling", "-pharmacy", "-doctor", "-surgeon", "-clinic", "-xray", "-ultrasound", "-ecg", "-sugar", "-kidney", "-liver", "-lung", "-dental", "-vision", "-hearing", "-wheelchair", "-spectacles", "-contraceptive", "-fever", "-disease", "-illness", "-disorder", "-infection", "-wage", "-incentive", "-remittance", "-forex", "-mutualfund", "-shares", "-trading", "-portfolio", "-capitalgains", "-taxreturn", "-invoice", "-billing", "-payment", "-refund", "-cashback", "-debit", "-transaction", "-passbook", "-cheque", "-installment", "-instalment", "-deposit", "-brokerage", "-stampduty", "-khata", "-outstanding", "-dues", "-neft", "-rtgs", "-imps", "-bloodgroup", "-maritalstatus", "-emergencycontact", "-nextofkin", "-creditcard", "-debitcard", "-rationcard", "-bankaccount", "-savingsaccount", "-currentaccount", "-loanaccount", "-demataccount", "-medicalrecord", "-healthrecord", "-patientrecord", "-criminalrecord", "-employmentrecord", "-insurancepolicy", "-healthpolicy", "-lifepolicy", "-motorpolicy", "-salaryamount", "-incomeamount", "-loanamount", "-rentamount", "-premiumamount", "-respiratoryrate", "-oxygenlevel", "-sugarlevel", "-cholesterollevel", "-accountnumber", "-cardnumber", "-passportnumber", "-licencenumber", "-licensenumber", "-policynumber", "-claimnumber", "-voterid", "-employeeid", "-studentid", "-hallticket", "-seatnumber", "-birthdate", "-deathdate", "-weddingdate", "-anniversarydate", "-joiningdate", "-retirementdate", "-admissiondate", "-creditlimit", "-familyname", "-fathername", "-mothername", "-spousename", "-childname", "-guardianname", "-level", "-statement", "-report", "-summary", "-history", "-details", "-information", "-amount", "-principal",
              # prod21-d flag stems / CLI frames / stdin consumers.
              "-ancestry", "-asset", "-liability", "-equities", "-ancestries", "-lineage", "-genealogy", "-bloodline", "-faith", "-denomination", "-sect", "-affiliation", "-handicap", "-impairment", "-covid", "-dengue", "-malaria", "-typhoid", "-jaundice", "-anemia", "-heartbeat", "-spo2", "-genetic", "-chromosome", "-symptom", "-transplant", "-vaccination", "-antibody", "-antigen", "-hormone", "-testosterone", "-estrogen", "-cortisol", "-networth", "-assets", "-liabilities", "-equity", "-creditscore", "-cibil", "-collateral", "-guarantor", "-providentfund", "-endowment", "-copay", "-compensation", "-royalty", "-honorarium", "-oci", "-itin", "-udyam", "-fssai", "-surveynumber", "-plotnumber", "-flatnumber", "-vehiclenumber", "-macaddress", "-deviceid", "-voiceprint", "-signature", "-chassis",
+             # prod22-d flag stems / CLI frames / stdin consumers.
+             "-marriage", "-divorce", "-sexuality", "-orientation", "-heritage", "-creed", "-worship", "-political", "-ideology", "-activist", "-protest", "-migration", "-refugee", "-asylum", "-ancestor", "-descendant", "-orphan", "-dependents", "-birthcertificate", "-drivinglicence", "-drivinglicense", "-physician", "-virus", "-bacteria", "-pain", "-wound", "-injury", "-fracture", "-menstruation", "-menopause", "-abortion", "-mental", "-bipolar", "-schizophrenia", "-autism", "-adhd", "-dementia", "-alzheimer", "-parkinson", "-respiration", "-calories", "-diet", "-nutrition", "-allergies", "-eczema", "-psoriasis", "-tumor", "-tumour", "-leukemia", "-lymphoma", "-melanoma", "-carcinoma", "-pneumonia", "-bronchitis", "-sinusitis", "-osteoporosis", "-insomnia", "-nicotine", "-cannabis", "-opioid", "-quarantine", "-isolation", "-ventilator", "-oxygen", "-radiation", "-mri", "-ctscan", "-eeg", "-labreport", "-pathology", "-radiology", "-bleeding", "-hospitalization", "-icu", "-revenue", "-profit", "-turnover", "-budget", "-expense", "-expenditure", "-stock", "-bond", "-withdrawal", "-interest", "-tenure", "-expiry", "-receipt", "-chargeback", "-dispute", "-fraud", "-coverage", "-retirement", "-capital", "-valuation", "-funding", "-grant", "-subsidy", "-property", "-apartment", "-zipcode",
              "-net-worth", "-provident-fund", "-survey-number", "-plot-number", "-flat-number", "-vehicle-number", "-mac-address", "-device-id", "-credit-score", "-new-password",
              "flatpak", "distrobox", "toolbox", "direnv", "chamber exec", "aws-vault", "conda run", "poetry run", "uv run", "hatch run", "tox ", "consul-template", "envconsul", "vault agent", "berglas", "cargo run", "esbuild", "kafka-configs", "nomad job", "kubeseal", "argocd account", "envman", "store-secret", "functions:secrets:set", "keepassxc-cli", "mosquitto_passwd", "drush", "register_new_matrix_user", "prosodyctl", "ejabberdctl", "zkcli", "mc alias", "mc pipe", "vultr-cli", "key-content", "http post", "xh post", "b2 upload-file", "kcat", "kafka-console-producer", "nats pub", "gpg --import", "keyctl", "kwallet-query", "bw encode", "op item create", "mongoimport", "insert into t format", "copy t from stdin", "veracrypt", "pico2wave", "piper", "tmux load-buffer", "dunstify", "makoctl", "gdbus", "xmessage", "gxmessage", "dialog --msgbox", "whiptail", "rofi", "dmenu", "wofi", "bemenu", "tofi", "fuzzel", "| fzf", "terminal-notifier", "growlnotify", "| msg", "| write", "write bob", "sentry-cli", "dogshell", "fluent-bit", "| vector", "logstash", "promtail", "groff", "| col", "| rg", "dasel", "mlr", "pigz", "ant -d", "sbt -d", "scala -d", "kotlin -d", "groovy -d", "systemd-run -e",
+             "yarn", "pnpm publish", "bun publish", "hatch", "fakechroot", "schroot", "charliecloud", "enroot", "lxd", "lima shell", "consul exec", "nomad alloc", "buildkit", "buck2", "flux", "bw create item", "op vault create", "1password", "mosquitto_ctrl", "vernemq", "| tv", "television", "wlogout", "nwg-bar", "eww", "| ags", "newrelic-admin", "grafana-cli",
+             # prod22-d CLI frames / stdin consumers.
+             "--textbox", "<<", "<<<", "a2ps", "acl token create", "activemq user", "aerc", "age -r", "airflow variables", "alertmanager", "alloy", "alpine", "anyrun", "apptainer", "appwrite", "artisan tinker", "axel", "az servicebus", "bazel build", "bq query", "bubblewrap", "buildah run", "busctl", "bwrap", "cdialog", "cdktf", "cfssl", "chef-client", "clipboard", "clojure", "cmd /c", "codesign", "conky", "coqui-tts", "cortex", "cosign", "crackmapexec", "cryptsetup", "cscript", "cupsfilter", "curl -h", "datadog-agent", "dbt run", "dbus-send", "discord-cli", "django-admin shell", "doit ", "doppler run", "duckdb -c", "duplicity", "dzen2", "edge-tts", "elvish", "emqx", "enscript", "esxcli", "finch", "firejail", "flink run", "fzy", "gdialog", "gedit", "ghost config", "gomuks", "groovy", "gtts-cli", "guile", "guix shell", "hadoop credential", "hashcat", "hbase shell", "helix", "helm install", "helm template", "hexchat", "hydra", "impacket", "incus exec", "infisical run", "invoke ", "irssi", "jaeger-agent", "jenkins-cli groovy", "john --wordlist", "journalctl", "julia", "just ", "kafka-topics", "kaniko", "kate", "key-file=", "kotlin", "kubectl exec", "kubeseal", "kustomize", "kwallet-query", "lemonade", "lemonbar", "lpass add", "lxc exec", "lzop", "mage ", "mailx", "man -l", "matrix-commander", "mcabber", "memcached -y", "memcached-tool", "micro", "micromamba", "mimic3", "mimir", "minisign", "mongosh --eval", "mosquitto_pub", "mousepad", "msmtp", "multipass exec", "mysql --init-command", "neo4j-admin", "neomutt", "net localgroup", "netcat", "nix-shell", "nroff", "nvim", "oc exec", "otelcol", "pass insert", "pdbedit", "pdflatex", "pdm run", "peco", "percol", "pidgin", "pixi run", "pluma", "pocketbase", "podman exec", "polybar", "powershell", "prefect secret", "profanity", "prometheus", "psql -v", "pubsub topics publish", "pulsar-client", "puppet apply", "pwsh", "pyroscope", "qdbus", "rabbitmqadmin", "racket", "rails runner", "rbw add", "redis-cli --pipe", "redis-cli eval", "rscript", "runas", "rye run", "salt-call", "sbcl", "scala", "secret create", "secret-tool store", "selecta", "sentaku", "signal-cli", "singularity", "skim", "slack-cli", "smbpasswd", "snowflake sql", "snowsql", "snzip", "sonar-scanner", "sops --set", "spack env", "spark-submit", "splunk", "sqlite3", "sqs send-message", "step ca", "subl", "syslog", "tarsnap", "task ", "tclsh", "telegram-cli", "terragrunt", "thanos", "troff", "typst", "vagrant up", "vault kv put", "vault write", "virsh secret", "walker", "waybar", "weechat", "wget --header", "whatsapp-cli", "winrm", "wish", "wscat", "wscript", "xdialog", "xed", "xelatex", "xonsh", "zipkin", "zookeeper-shell", "| atom", "| bark", "| bash", "| bat", "| bun", "| cat", "| clip", "| code", "| deno", "| ed", "| ex", "| fish", "| gum", "| info", "| kak", "| latex", "| less", "| loki", "| more", "| most", "| mqtt", "| nano", "| node", "| nu", "| patch", "| perl", "| php", "| pick", "| pine", "| python", "| rar", "| ruby", "| sh -s", "| sk", "| tempo", "| vi", "| vim", "| xq", "| zsh",
              "valkey", "keydb", "nomad var",
              "wrangler secret", "secret create",
              "pass insert", "gopass insert",
@@ -3536,7 +3541,9 @@ _CLI_TEXT_PATTERNS = (
       # prod20-d flag stems (see _CLI_GATE).
       "-tribe", "-clan", "-subcaste", "-mothertongue", "-nativelanguage", "-retina", "-iris", "-handwriting", "-permit", "-admission", "-enrollment", "-residency", "-domicile", "-qualification", "-marks", "-grade", "-thyroid", "-hypertension", "-epilepsy", "-migraine", "-arthritis", "-hepatitis", "-tuberculosis", "-chronic", "-rehab", "-counselling", "-counseling", "-pharmacy", "-doctor", "-surgeon", "-clinic", "-xray", "-ultrasound", "-ecg", "-sugar", "-kidney", "-liver", "-lung", "-dental", "-vision", "-hearing", "-wheelchair", "-spectacles", "-contraceptive", "-fever", "-disease", "-illness", "-disorder", "-infection", "-wage", "-incentive", "-remittance", "-forex", "-mutualfund", "-shares", "-trading", "-portfolio", "-capitalgains", "-taxreturn", "-invoice", "-billing", "-payment", "-refund", "-cashback", "-debit", "-transaction", "-passbook", "-cheque", "-installment", "-instalment", "-deposit", "-brokerage", "-stampduty", "-khata", "-outstanding", "-dues", "-neft", "-rtgs", "-imps", "-bloodgroup", "-maritalstatus", "-emergencycontact", "-nextofkin", "-creditcard", "-debitcard", "-rationcard", "-bankaccount", "-savingsaccount", "-currentaccount", "-loanaccount", "-demataccount", "-medicalrecord", "-healthrecord", "-patientrecord", "-criminalrecord", "-employmentrecord", "-insurancepolicy", "-healthpolicy", "-lifepolicy", "-motorpolicy", "-salaryamount", "-incomeamount", "-loanamount", "-rentamount", "-premiumamount", "-respiratoryrate", "-oxygenlevel", "-sugarlevel", "-cholesterollevel", "-accountnumber", "-cardnumber", "-passportnumber", "-licencenumber", "-licensenumber", "-policynumber", "-claimnumber", "-voterid", "-employeeid", "-studentid", "-hallticket", "-seatnumber", "-birthdate", "-deathdate", "-weddingdate", "-anniversarydate", "-joiningdate", "-retirementdate", "-admissiondate", "-creditlimit", "-familyname", "-fathername", "-mothername", "-spousename", "-childname", "-guardianname", "-level", "-statement", "-report", "-summary", "-history", "-details", "-information", "-amount", "-principal",
       # prod21-d flag stems (see _CLI_GATE).
-      "-ancestry", "-asset", "-liability", "-equities", "-ancestries", "-lineage", "-genealogy", "-bloodline", "-faith", "-denomination", "-sect", "-affiliation", "-handicap", "-impairment", "-covid", "-dengue", "-malaria", "-typhoid", "-jaundice", "-anemia", "-heartbeat", "-spo2", "-genetic", "-chromosome", "-symptom", "-transplant", "-vaccination", "-antibody", "-antigen", "-hormone", "-testosterone", "-estrogen", "-cortisol", "-networth", "-assets", "-liabilities", "-equity", "-creditscore", "-cibil", "-collateral", "-guarantor", "-providentfund", "-endowment", "-copay", "-compensation", "-royalty", "-honorarium", "-oci", "-itin", "-udyam", "-fssai", "-surveynumber", "-plotnumber", "-flatnumber", "-vehiclenumber", "-macaddress", "-deviceid", "-voiceprint", "-signature", "-chassis", "-net-worth", "-provident-fund", "-survey-number", "-plot-number", "-flat-number", "-vehicle-number", "-mac-address", "-device-id", "-credit-score"),
+      "-ancestry", "-asset", "-liability", "-equities", "-ancestries", "-lineage", "-genealogy", "-bloodline", "-faith", "-denomination", "-sect", "-affiliation", "-handicap", "-impairment", "-covid", "-dengue", "-malaria", "-typhoid", "-jaundice", "-anemia", "-heartbeat", "-spo2", "-genetic", "-chromosome", "-symptom", "-transplant", "-vaccination", "-antibody", "-antigen", "-hormone", "-testosterone", "-estrogen", "-cortisol", "-networth", "-assets", "-liabilities", "-equity", "-creditscore", "-cibil", "-collateral", "-guarantor", "-providentfund", "-endowment", "-copay", "-compensation", "-royalty", "-honorarium", "-oci", "-itin", "-udyam", "-fssai", "-surveynumber", "-plotnumber", "-flatnumber", "-vehiclenumber", "-macaddress", "-deviceid", "-voiceprint", "-signature", "-chassis", "-net-worth", "-provident-fund", "-survey-number", "-plot-number", "-flat-number", "-vehicle-number", "-mac-address", "-device-id", "-credit-score",
+      # prod22-d flag stems (see _CLI_GATE).
+      "-marriage", "-divorce", "-sexuality", "-orientation", "-heritage", "-creed", "-worship", "-political", "-ideology", "-activist", "-protest", "-migration", "-refugee", "-asylum", "-ancestor", "-descendant", "-orphan", "-dependents", "-birthcertificate", "-drivinglicence", "-drivinglicense", "-physician", "-virus", "-bacteria", "-pain", "-wound", "-injury", "-fracture", "-menstruation", "-menopause", "-abortion", "-mental", "-bipolar", "-schizophrenia", "-autism", "-adhd", "-dementia", "-alzheimer", "-parkinson", "-respiration", "-calories", "-diet", "-nutrition", "-allergies", "-eczema", "-psoriasis", "-tumor", "-tumour", "-leukemia", "-lymphoma", "-melanoma", "-carcinoma", "-pneumonia", "-bronchitis", "-sinusitis", "-osteoporosis", "-insomnia", "-nicotine", "-cannabis", "-opioid", "-quarantine", "-isolation", "-ventilator", "-oxygen", "-radiation", "-mri", "-ctscan", "-eeg", "-labreport", "-pathology", "-radiology", "-bleeding", "-hospitalization", "-icu", "-revenue", "-profit", "-turnover", "-budget", "-expense", "-expenditure", "-stock", "-bond", "-withdrawal", "-interest", "-tenure", "-expiry", "-receipt", "-chargeback", "-dispute", "-fraud", "-coverage", "-retirement", "-capital", "-valuation", "-funding", "-grant", "-subsidy", "-property", "-apartment", "-zipcode"),
      # Single-dash long flags (-pass/-password/-token,
      # the Java/Windows spelling) and the access-key /
      # secret-key / private-token / subscription-key
@@ -3645,6 +3652,8 @@ _CLI_TEXT_PATTERNS = (
      r"tribe|clan|subcaste|mothertongue|nativelanguage|retina|iris|handwriting|permit|admission|enrollment|residency|domicile|qualification|marks|grade|thyroid|hypertension|epilepsy|migraine|arthritis|hepatitis|tuberculosis|chronic|rehab|counselling|counseling|pharmacy|doctor|surgeon|clinic|xray|ultrasound|ecg|sugar|kidney|liver|lung|dental|vision|hearing|wheelchair|spectacles|contraceptive|fever|disease|illness|disorder|infection|wage|incentive|remittance|forex|mutualfund|shares|trading|portfolio|capitalgains|taxreturn|invoice|billing|payment|refund|cashback|debit|transaction|passbook|cheque|installment|instalment|deposit|brokerage|stampduty|khata|outstanding|dues|neft|rtgs|imps|bloodgroup|maritalstatus|emergencycontact|nextofkin|creditcard|debitcard|rationcard|bankaccount|savingsaccount|currentaccount|loanaccount|demataccount|medicalrecord|healthrecord|patientrecord|criminalrecord|employmentrecord|insurancepolicy|healthpolicy|lifepolicy|motorpolicy|salaryamount|incomeamount|loanamount|rentamount|premiumamount|respiratoryrate|oxygenlevel|sugarlevel|cholesterollevel|accountnumber|cardnumber|passportnumber|licencenumber|licensenumber|policynumber|claimnumber|voterid|employeeid|studentid|hallticket|seatnumber|birthdate|deathdate|weddingdate|anniversarydate|joiningdate|retirementdate|admissiondate|creditlimit|familyname|fathername|mothername|spousename|childname|guardianname|"
      # prod21-d flag families.
      r"ancestry|asset|liability|equities|ancestries|lineage|genealogy|bloodline|faith|denomination|sect|affiliation|handicap|impairment|covid|dengue|malaria|typhoid|jaundice|anemia|heartbeat|spo2|genetic|chromosome|symptom|transplant|vaccination|antibody|antigen|hormone|testosterone|estrogen|cortisol|networth|assets|liabilities|equity|creditscore|cibil|collateral|guarantor|providentfund|endowment|copay|compensation|royalty|honorarium|oci|itin|udyam|fssai|surveynumber|plotnumber|flatnumber|vehiclenumber|macaddress|deviceid|voiceprint|signature|chassis|net[-_]worth|provident[-_]fund|credit[-_]score|"
+     # prod22-d flag families.
+     r"marriage|divorce|sexuality|orientation|heritage|creed|worship|political|ideology|activist|protest|migration|refugee|asylum|ancestor|descendant|orphan|dependents|birthcertificate|drivinglicence|drivinglicense|physician|virus|bacteria|pain|wound|injury|fracture|menstruation|menopause|abortion|mental|bipolar|schizophrenia|autism|adhd|dementia|alzheimer|parkinson|respiration|calories|diet|nutrition|allergies|eczema|psoriasis|tumor|tumour|leukemia|lymphoma|melanoma|carcinoma|pneumonia|bronchitis|sinusitis|osteoporosis|insomnia|nicotine|cannabis|opioid|quarantine|isolation|ventilator|oxygen|radiation|mri|ctscan|eeg|labreport|pathology|radiology|bleeding|hospitalization|icu|revenue|profit|turnover|budget|expense|expenditure|stock|bond|withdrawal|interest|tenure|expiry|receipt|chargeback|dispute|fraud|coverage|retirement|capital|valuation|funding|grant|subsidy|property|apartment|zipcode|"
      r"(?:[a-z][a-z0-9]*[-_])*(?:oxygen|sugar|cholesterol|glucose|hemoglobin|blood)[-_]level|"
      r"(?:[a-z][a-z0-9]*[-_])*(?:bank|account|card|credit|loan)[-_]statement|"
      r"(?:[a-z][a-z0-9]*[-_])*(?:medical|lab|blood|health|credit|patient|diagnostic)[-_]report|"
@@ -3723,7 +3732,7 @@ _CLI_TEXT_PATTERNS = (
      r"bic|tin|ein|gstin|diagnosis|prescription|"
      r"pet|nominee|city|state|country|pincode|age|"
      r"gender|nationality|attendance|rating|"
-     r"wages|pension|tax|vat|spouse|guardian|sibling|occupation|employment|disability|ethnicity|race|pronouns|bmi|cholesterol|glucose|vaccine|hospital|insurance|premium|deductible|mortgage|debt|bankruptcy|fico|routing|degree|gpa|vin|uan|epf|pran|vpa|cif|visa|citizenship|father|mother|children|partner|therapy|pregnancy|hiv|dosage|claim|lease|rent|bonus|allowance|stipend|scholarship|tuition|fees|balance|savings|investment|dividend|payslip|latitude|longitude|plate|pan|birthplace|hometown|marital|divorced|widow|widower|blood|asthma|diabetes|cancer|surgery|depression|anxiety|addiction|smoking|alcohol|expenses|loan|overdraft|arrears|kyc|dependent|household|roll|marksheet|transcript|cgpa|percentile|hostel|cousin|uncle|aunt|nephew|niece|grandparent|grandfather|grandmother|wife|husband|daughter|son|brother|sister|family|relative|symptoms|treatment|immunization|menstrual|fertility|insulin|dialysis|chemotherapy|biopsy|prognosis|remission|foreclosure|garnishment|lien|escrow|annuity|royalties|commission|overtime|gratuity|provident|severance|unemployment|welfare|inheritance|testament|probate|coordinates|altitude|dna|genome|genotype|bloodtype|bloodpressure|heartrate|pulse|hemoglobin|creatinine|bilirubin|platelet|diagnosis|prescription|tribe|clan|subcaste|mothertongue|nativelanguage|retina|iris|handwriting|permit|admission|enrollment|residency|domicile|qualification|marks|grade|thyroid|hypertension|epilepsy|migraine|arthritis|hepatitis|tuberculosis|chronic|rehab|counselling|counseling|pharmacy|doctor|surgeon|clinic|xray|ultrasound|ecg|sugar|kidney|liver|lung|dental|vision|hearing|wheelchair|spectacles|contraceptive|fever|disease|illness|disorder|infection|wage|incentive|remittance|forex|mutualfund|shares|trading|portfolio|capitalgains|taxreturn|invoice|billing|payment|refund|cashback|debit|transaction|passbook|cheque|installment|instalment|deposit|brokerage|stampduty|khata|outstanding|dues|neft|rtgs|imps|bloodgroup|maritalstatus|emergencycontact|nextofkin|creditcard|debitcard|rationcard|bankaccount|savingsaccount|currentaccount|loanaccount|demataccount|medicalrecord|healthrecord|patientrecord|criminalrecord|employmentrecord|insurancepolicy|healthpolicy|lifepolicy|motorpolicy|salaryamount|incomeamount|loanamount|rentamount|premiumamount|respiratoryrate|oxygenlevel|sugarlevel|cholesterollevel|accountnumber|cardnumber|passportnumber|licencenumber|licensenumber|policynumber|claimnumber|voterid|employeeid|studentid|hallticket|seatnumber|birthdate|deathdate|weddingdate|anniversarydate|joiningdate|retirementdate|admissiondate|creditlimit|familyname|fathername|mothername|spousename|childname|guardianname|ancestry|asset|liability|equities|ancestries|lineage|genealogy|bloodline|faith|denomination|sect|affiliation|handicap|impairment|covid|dengue|malaria|typhoid|jaundice|anemia|heartbeat|spo2|genetic|chromosome|symptom|transplant|vaccination|antibody|antigen|hormone|testosterone|estrogen|cortisol|networth|assets|liabilities|equity|creditscore|cibil|collateral|guarantor|providentfund|endowment|copay|compensation|royalty|honorarium|oci|itin|udyam|fssai|surveynumber|plotnumber|flatnumber|vehiclenumber|macaddress|deviceid|voiceprint|signature|chassis)|"
+     r"wages|pension|tax|vat|spouse|guardian|sibling|occupation|employment|disability|ethnicity|race|pronouns|bmi|cholesterol|glucose|vaccine|hospital|insurance|premium|deductible|mortgage|debt|bankruptcy|fico|routing|degree|gpa|vin|uan|epf|pran|vpa|cif|visa|citizenship|father|mother|children|partner|therapy|pregnancy|hiv|dosage|claim|lease|rent|bonus|allowance|stipend|scholarship|tuition|fees|balance|savings|investment|dividend|payslip|latitude|longitude|plate|pan|birthplace|hometown|marital|divorced|widow|widower|blood|asthma|diabetes|cancer|surgery|depression|anxiety|addiction|smoking|alcohol|expenses|loan|overdraft|arrears|kyc|dependent|household|roll|marksheet|transcript|cgpa|percentile|hostel|cousin|uncle|aunt|nephew|niece|grandparent|grandfather|grandmother|wife|husband|daughter|son|brother|sister|family|relative|symptoms|treatment|immunization|menstrual|fertility|insulin|dialysis|chemotherapy|biopsy|prognosis|remission|foreclosure|garnishment|lien|escrow|annuity|royalties|commission|overtime|gratuity|provident|severance|unemployment|welfare|inheritance|testament|probate|coordinates|altitude|dna|genome|genotype|bloodtype|bloodpressure|heartrate|pulse|hemoglobin|creatinine|bilirubin|platelet|diagnosis|prescription|tribe|clan|subcaste|mothertongue|nativelanguage|retina|iris|handwriting|permit|admission|enrollment|residency|domicile|qualification|marks|grade|thyroid|hypertension|epilepsy|migraine|arthritis|hepatitis|tuberculosis|chronic|rehab|counselling|counseling|pharmacy|doctor|surgeon|clinic|xray|ultrasound|ecg|sugar|kidney|liver|lung|dental|vision|hearing|wheelchair|spectacles|contraceptive|fever|disease|illness|disorder|infection|wage|incentive|remittance|forex|mutualfund|shares|trading|portfolio|capitalgains|taxreturn|invoice|billing|payment|refund|cashback|debit|transaction|passbook|cheque|installment|instalment|deposit|brokerage|stampduty|khata|outstanding|dues|neft|rtgs|imps|bloodgroup|maritalstatus|emergencycontact|nextofkin|creditcard|debitcard|rationcard|bankaccount|savingsaccount|currentaccount|loanaccount|demataccount|medicalrecord|healthrecord|patientrecord|criminalrecord|employmentrecord|insurancepolicy|healthpolicy|lifepolicy|motorpolicy|salaryamount|incomeamount|loanamount|rentamount|premiumamount|respiratoryrate|oxygenlevel|sugarlevel|cholesterollevel|accountnumber|cardnumber|passportnumber|licencenumber|licensenumber|policynumber|claimnumber|voterid|employeeid|studentid|hallticket|seatnumber|birthdate|deathdate|weddingdate|anniversarydate|joiningdate|retirementdate|admissiondate|creditlimit|familyname|fathername|mothername|spousename|childname|guardianname|ancestry|asset|liability|equities|ancestries|lineage|genealogy|bloodline|faith|denomination|sect|affiliation|handicap|impairment|covid|dengue|malaria|typhoid|jaundice|anemia|heartbeat|spo2|genetic|chromosome|symptom|transplant|vaccination|antibody|antigen|hormone|testosterone|estrogen|cortisol|networth|assets|liabilities|equity|creditscore|cibil|collateral|guarantor|providentfund|endowment|copay|compensation|royalty|honorarium|oci|itin|udyam|fssai|surveynumber|plotnumber|flatnumber|vehiclenumber|macaddress|deviceid|voiceprint|signature|chassis|marriage|divorce|sexuality|orientation|heritage|creed|worship|political|ideology|activist|protest|migration|refugee|asylum|ancestor|descendant|orphan|dependents|birthcertificate|drivinglicence|drivinglicense|physician|virus|bacteria|pain|wound|injury|fracture|menstruation|menopause|abortion|mental|bipolar|schizophrenia|autism|adhd|dementia|alzheimer|parkinson|respiration|calories|diet|nutrition|allergies|eczema|psoriasis|tumor|tumour|leukemia|lymphoma|melanoma|carcinoma|pneumonia|bronchitis|sinusitis|osteoporosis|insomnia|nicotine|cannabis|opioid|quarantine|isolation|ventilator|oxygen|radiation|mri|ctscan|eeg|labreport|pathology|radiology|bleeding|hospitalization|icu|revenue|profit|turnover|budget|expense|expenditure|stock|bond|withdrawal|interest|tenure|expiry|receipt|chargeback|dispute|fraud|coverage|retirement|capital|valuation|funding|grant|subsidy|property|apartment|zipcode)|"
      # Digit-suffixed flag spellings (prod16-d):
      # --token2/--oauth2/--client-id2 are the same flag
      # however numbered; a metadata tail after the
@@ -4619,6 +4628,369 @@ _CLI_TEXT_PATTERNS = _CLI_TEXT_PATTERNS + (
      r"(?i)\bcat\s++<<-?(?![<])\s*+['\"]?"
      + r"(?P<tag>[A-Za-z_][\w-]*)['\"]?[^\n]{0,80}?"
      + r"\|[^\n]{0,80}?" + _STDIN_CRED_CONSUMER21
+     + r"[^\n]{0,160}\n" + _CRED_VAL
+     + r"\n[ \t]*(?P=tag)\b"),
+)
+
+
+# Prod22-d CLI/env frames and stdin consumers, same
+# shared-string discipline as prod19-21-d: every gate
+# below names a literal from each alternative it
+# judges, and _CLI_GATE carries the same literals so
+# the lane opens at all.
+_STDIN_ANY_CONSUMER22 = (
+    r"(?:\b(?:docker|podman)\s++secret\s++create\b"
+    r"[^;\n|]{0,80}?\s-"
+    r"|\bcryptsetup\b[^;\n|]{0,120}?--key-file\s++-"
+    r"|\bpdbedit\b[^;\n|]{0,80}?\s-t\b"
+    r"|\bhbase\s++shell\b"
+    r"|\bkubeseal\b[^;\n|]{0,120}?"
+    r"--from-file=[^\s]*/dev/stdin\b)")
+_STDIN_CRED_CONSUMER22 = (
+    r"(?:\b(?:gtts-cli|edge-tts|mimic3|coqui-tts|"
+    r"bark|xdialog|gdialog|cdialog|gum|skim|sk|"
+    r"peco|percol|selecta|fzy|pick|sentaku|walker|"
+    r"anyrun|waybar|polybar|lemonbar|dzen2|conky|"
+    r"bash|zsh|fish|nu|elvish|xonsh|python3?|node|"
+    r"deno|bun|ruby|perl|php|rscript|julia|groovy|"
+    r"kotlin|scala|clojure|sbcl|racket|guile|"
+    r"tclsh|wish|powershell|pwsh|cscript|wscript|"
+    r"mailx|msmtp|neomutt|aerc|alpine|pine|"
+    r"slack-cli|discord-cli|telegram-cli|"
+    r"signal-cli|whatsapp-cli|matrix-commander|"
+    r"gomuks|weechat|irssi|hexchat|pidgin|finch|"
+    r"profanity|mcabber|cupsfilter|enscript|a2ps|"
+    r"typst|latex|pdflatex|xelatex|troff|nroff|"
+    r"less|more|most|bat|cat|vi|vim|nvim|nano|"
+    r"micro|helix|kak|code|subl|atom|gedit|kate|"
+    r"mousepad|pluma|xed|ed|ex|patch|clipboard|"
+    r"clip|lemonade|qdbus|dbus-send|busctl|"
+    r"journalctl|syslog-ng|rsyslogd|syslogd|"
+    r"splunk|datadog-agent|otelcol|jaeger-agent|"
+    r"zipkin|prometheus|alertmanager|thanos|"
+    r"cortex|loki|tempo|mimir|pyroscope|alloy|"
+    r"netcat|wscat|mqtt|mosquitto_pub|"
+    r"pulsar-client|rabbitmqadmin|rar|snzip|lzop|"
+    r"xq|memcached-tool)\b"
+    r"|\bsh\s++-s\b"
+    r"|\bcmd(?:\.exe)?\s++/c\b"
+    r"|\bman\s++-l\b"
+    r"|\binfo\s++-"
+    r"|\bredis-cli\b[^;\n|]{0,80}?--pipe\b"
+    r"|\b(?:dialog|whiptail)\b[^;\n|]{0,80}?"
+    r"--textbox\s++/dev/stdin\b"
+    r"|\bsqs\s++send-message\b"
+    r"|\bgcloud\s++pubsub\s++topics\s++publish\b"
+    r"|\baz\s++servicebus\b"
+    r"|\b(?:tv|television|wlogout|nwg-bar|eww|"
+    r"ags|newrelic-admin|grafana-cli)\b"
+    r"|\bxh\b[^;\n|]{0,120}?\s@-)")
+_STDIN_ANY_GATE22 = (
+    "secret create", "cryptsetup", "pdbedit",
+    "hbase shell", "kubeseal")
+_STDIN_CRED_GATE22 = (
+    "gtts-cli", "edge-tts", "mimic3", "coqui-tts",
+    "| bark", "xdialog", "gdialog", "cdialog",
+    "| gum", "skim", "| sk", "peco", "percol",
+    "selecta", "fzy", "| pick", "sentaku",
+    "walker", "anyrun", "waybar", "polybar",
+    "lemonbar", "dzen2", "conky", "| bash",
+    "| sh -s", "| zsh", "| fish", "| nu",
+    "elvish", "xonsh", "| python", "| node",
+    "| deno", "| bun", "| ruby", "| perl",
+    "| php", "rscript", "julia", "groovy",
+    "kotlin", "scala", "clojure", "sbcl",
+    "racket", "guile", "tclsh", "wish",
+    "powershell", "pwsh", "cscript", "wscript",
+    "cmd /c", "mailx", "msmtp", "neomutt",
+    "aerc", "alpine", "| pine", "slack-cli",
+    "discord-cli", "telegram-cli", "signal-cli",
+    "whatsapp-cli", "matrix-commander", "gomuks",
+    "weechat", "irssi", "hexchat", "pidgin",
+    "finch", "profanity", "mcabber", "cupsfilter",
+    "enscript", "a2ps", "typst", "| latex",
+    "pdflatex", "xelatex", "troff", "nroff",
+    "man -l", "| info", "| less", "| more",
+    "| most", "| bat", "| cat", "| vi",
+    "| vim", "nvim", "| nano", "micro",
+    "helix", "| kak", "| code", "subl",
+    "| atom", "gedit", "kate", "mousepad",
+    "pluma", "xed", "| ed", "| ex",
+    "| patch", "clipboard", "| clip", "lemonade",
+    "qdbus", "dbus-send", "busctl", "journalctl",
+    "syslog", "splunk", "datadog-agent",
+    "otelcol", "jaeger-agent", "zipkin",
+    "prometheus", "alertmanager", "thanos",
+    "cortex", "| loki", "| tempo", "mimir",
+    "pyroscope", "alloy", "netcat", "wscat",
+    "| mqtt", "mosquitto_pub", "pulsar-client",
+    "rabbitmqadmin", "| rar", "snzip", "lzop",
+    "| xq", "memcached-tool", "redis-cli --pipe",
+    "--textbox", "sqs send-message",
+    "pubsub topics publish", "az servicebus",
+    "| tv", "television", "wlogout", "nwg-bar",
+    "eww", "| ags", "newrelic-admin",
+    "grafana-cli", "xh post")
+_CLI_TEXT_PATTERNS = _CLI_TEXT_PATTERNS + (
+    # Env-prefix wrappers next families: a secrets/
+    # dev-env/task runner prefix states a credential-
+    # shaped value under an innocuous key exactly
+    # like flatpak/conda run; plain values stay.
+    (("doppler run", "infisical run", "micromamba",
+      "pixi run", "rye run", "pdm run", "guix shell",
+      "spack env", "vagrant up", "just ", "task ",
+      "mage ", "invoke ", "doit ", "firejail",
+      "singularity", "apptainer", "lxc exec",
+      "incus exec", "multipass exec", "kubectl exec",
+      "oc exec", "podman exec", "buildah run",
+      "kaniko", "bazel build", "spark-submit",
+      "terragrunt", "cdktf", "helm install",
+      "helm template", "kustomize", "salt-call",
+      "kafka-topics", "dbt run", "bq query",
+      "yarn", "pnpm publish", "bun publish",
+      "hatch", "fakechroot", "schroot",
+      "charliecloud", "enroot", "lxd", "lima shell",
+      "consul exec", "nomad alloc", "buildkit",
+      "buck2", "flux"),
+     r"(?i)(?:\b(?:doppler|infisical|micromamba|"
+     r"pixi|rye|pdm)\s++run\b"
+     r"|\bguix\s++shell\b|\bspack\s++env\b"
+     r"|\bvagrant\s++up\b"
+     r"|\b(?:just|task|mage|invoke|doit)\b"
+     r"|\bfirejail\b[^;\n]{0,120}?--env(?==|\s)"
+     r"|\b(?:singularity|apptainer)\b"
+     r"[^;\n]{0,120}?--env(?==|\s)"
+     r"|\b(?:lxc|incus|multipass|kubectl|oc|"
+     r"podman)\s++exec\b"
+     r"|\bbuildah\s++run\b"
+     r"|\bkaniko\b[^;\n]{0,120}?--build-arg(?==|\s)"
+     r"|\bbazel\s++build\b[^;\n]{0,120}?"
+     r"--action_env(?==|\s)"
+     r"|\bspark-submit\b[^;\n]{0,120}?--conf(?==|\s)"
+     r"|\b(?:terragrunt|cdktf)\b[^;\n]{0,120}?"
+     r"\s-var(?==|\s)"
+     r"|\bhelm\b[^;\n]{0,160}?"
+     r"(?:--set|--helm-set)(?==|\s)"
+     r"|\bkustomize\b[^;\n]{0,160}?"
+     r"--from-literal(?==|\s)"
+     r"|\bsalt-call\b"
+     r"|\bkafka-topics\b[^;\n]{0,160}?"
+     r"--config(?==|\s)"
+     r"|\b(?:yarn|pnpm|bun)\b[^;\n]{0,40}?"
+     r"\spublish\b"
+     r"|\bhatch\b[^;\n]{0,80}?\srun\b"
+     r"|\b(?:fakechroot|charliecloud|enroot|"
+     r"lxd|consul)\b[^;\n]{0,80}?\s"
+     r"|\bschroot\b[^;\n]{0,80}?\s"
+     r"|\blima\s++shell\b[^;\n]{0,80}?\s"
+     r"|\bnomad\s++alloc\s++exec\b[^;\n]{0,80}?\s"
+     r"|\bbuildkit\b[^;\n]{0,120}?"
+     r"--opt\s++build-arg:"
+     r"|\bbuck2\s++build\b[^;\n]{0,120}?"
+     r"--modifier(?==|\s)"
+     r"|\bflux\b[^;\n]{0,160}?"
+     r"--from-literal(?==|\s))"
+     r"[^;\n]{0,120}?(?:\s|=|:)?['\"]?"
+     r"[A-Za-z_][\w.-]{0,63}=['\"]?" + _CRED_VAL),
+    (("dbt run", "bq query"),
+     r"(?i)(?:\bdbt\s++run\b[^;\n]{0,120}?"
+     r"--vars(?:=|\s++)['\"]?\{['\"]?"
+     r"[A-Za-z_][\w.-]*['\"]?\s*+:\s*+['\"]"
+     r"|\bbq\s++query\b[^;\n]{0,120}?"
+     r"--parameter(?:=|\s++)[A-Za-z_][\w.-]*"
+     r"(?::[A-Za-z]+)?:)" + _CRED_VAL),
+    (("bubblewrap", "bwrap", "nix-shell", "psql -v",
+      "flink run", "sonar-scanner"),
+     r"(?i)(?:\b(?:bubblewrap|bwrap)\b"
+     r"[^;\n]{0,120}?--setenv\s++[A-Za-z_][\w.-]*\s++"
+     r"|\bnix-shell\b[^;\n]{0,120}?"
+     r"--argstr\s++[A-Za-z_][\w.-]*\s++"
+     r"|\bpsql\b[^;\n]{0,120}?\s-v\s++"
+     r"[A-Za-z_][\w.-]*="
+     r"|\bflink\s++run\b[^;\n]{0,120}?"
+     r"\s-D[A-Za-z_][\w.-]*="
+     r"|\bsonar-scanner\b[^;\n]{0,120}?"
+     r"\s-D[\w.-]*login=)" + _CRED_VAL),
+    # Secret-store / account positionals next
+    # families state the value under an innocuous
+    # name exactly like keepassxc-cli add.
+    (("pass insert", "rbw add", "lpass add",
+      "secret-tool store", "kwallet-query",
+      "vault kv put", "vault write",
+      "airflow variables", "prefect secret",
+      "appwrite", "pocketbase", "ghost config",
+      "smbpasswd", "emqx", "activemq user",
+      "zookeeper-shell", "hadoop credential",
+      "neo4j-admin", "acl token create",
+      "memcached -y", "age -r", "minisign",
+      "cosign", "cfssl", "codesign", "step ca",
+      "sops --set", "curl -h", "wget --header",
+      "axel", "duplicity", "tarsnap", "key-file=",
+      "esxcli", "virsh secret", "hydra",
+      "crackmapexec", "winrm", "impacket",
+      "john --wordlist", "hashcat", "runas",
+      "net localgroup", "bw create item",
+      "op vault create", "1password",
+      "mosquitto_ctrl", "vernemq"),
+     r"(?i)(?:\bpass\s++insert\s++[^\s]*?/"
+     r"|\bpass\s++insert\s++[^\s]+\s++"
+     r"|\brbw\s++add\s++[^\s]+\s++"
+     r"|\blpass\s++add\s++[^\s]+\s++"
+     r"|\bsecret-tool\s++store\b[^;\n]{0,120}?"
+     r"\s[^\s]+\s++"
+     r"|\bkwallet-query\b[^;\n]{0,120}?"
+     r"\s-w\s++[^\s]+\s++[^\s]+\s++"
+     r"|\bvault\s++(?:kv\s++put|write)\b"
+     r"[^;\n]{0,120}?\s[A-Za-z_][\w.-]*="
+     r"|\bairflow\s++variables\s++set\s++[^\s]+\s++"
+     r"|\bprefect\s++secret\s++create\s++[^\s]+\s++"
+     r"|\bappwrite\b[^;\n]{0,160}?"
+     r"--value(?:=|\s++)"
+     r"|\bpocketbase\s++admin\s++create\s++[^\s]+\s++"
+     r"|\bghost\s++config\s++set\s++[^\s]+\s++"
+     r"|\bsmbpasswd\b[^;\n]{0,80}?\s-a\s++[^\s]+\s++"
+     r"|\bemqx\s++ctl\s++admins\s++add\s++[^\s]+\s++"
+     r"|\bactivemq\s++user\s++add\s++[^\s]+\s++"
+     r"|\bzookeeper-shell\b[^;\n]{0,80}?"
+     r"\screate\s++[^\s]+\s++"
+     r"|\bhadoop\s++credential\s++create\b"
+     r"[^;\n]{0,120}?-value\s++"
+     r"|\bneo4j-admin\b[^;\n]{0,120}?"
+     r"set-password\s++[^\s]+\s++"
+     r"|\b(?:consul|nomad)\s++acl\s++token\s++create\b"
+     r"[^;\n]{0,120}?(?:-description|-name)(?:=|\s++)"
+     r"|\bmemcached\b[^;\n]{0,80}?\s-Y\s++"
+     r"|\bage\b[^;\n]{0,80}?\s-r\s++"
+     r"|\bminisign\b[^;\n]{0,80}?\s-s\s++"
+     r"|\bcosign\b[^;\n]{0,120}?--key(?:=|\s++)"
+     r"|\bcfssl\b[^;\n]{0,120}?-key(?:=|\s++)"
+     r"|\bcodesign\b[^;\n]{0,120}?"
+     r"--keychain(?:=|\s++)"
+     r"|\bstep\s++ca\s++certificate\s++[^\s]+\s++"
+     r"[^\s]+\s++"
+     r"|\bsops\b[^;\n]{0,120}?--set\s++"
+     r"[^;\n]{0,80}?['\"]"
+     r"|\bcurl\b[^;\n]{0,160}?\s-H\s++['\"]"
+     r"[A-Za-z][\w-]*:\s++"
+     r"|\bwget\b[^;\n]{0,160}?--header(?:=|\s++)"
+     r"['\"][A-Za-z][\w-]*:\s++"
+     r"|\baxel\b[^;\n]{0,80}?\s-N\s++"
+     r"|\bduplicity\b[^;\n]{0,120}?"
+     r"--encrypt-key(?:=|\s++)"
+     r"|\btarsnap\b[^;\n]{0,120}?--keyfile(?:=|\s++)"
+     r"|\bgcloud\b[^;\n]{0,160}?--key-file="
+     r"|\besxcli\b[^;\n]{0,160}?\s-p\s++"
+     r"|\bvirsh\s++secret-set-value\b"
+     r"[^;\n]{0,120}?--base64\s++"
+     r"|\bhydra\b[^;\n]{0,120}?\s-p\s++"
+     r"|\bcrackmapexec\b[^;\n]{0,160}?\s-p\s++"
+     r"|\bwinrm\b[^;\n]{0,120}?\s-p\s++"
+     r"|\bimpacket-[\w-]+\s++[^\s:]+:"
+     r"|\bjohn\b[^;\n]{0,120}?--wordlist(?:=|\s++)"
+     r"|\bhashcat\b[^;\n]{0,80}?\s[^\s]+\s++"
+     r"|\brunas\b[^;\n]{0,120}?/savecred\s++"
+     r"|\bnet\s++localgroup\b[^;\n]{0,120}?"
+     r"/add\s++(?:[^\s]+\s++)?"
+     r"|\bbw\s++create\s++item\s++"
+     r"|\bop\s++vault\s++create\s++[^\s]+\s++"
+     r"|\b1password\s++item\s++create\b"
+     r"[^;\n]{0,120}?\s"
+     r"|\bmosquitto_ctrl\b[^;\n]{0,160}?\s-p\s++"
+     r"|\bvernemq\s++vmq-passwd\b[^;\n]{0,80}?"
+     r"\s[^\s]+\s++[^\s]+\s++"
+     r"|\bflux\b[^;\n]{0,160}?"
+     r"--(?:cert|key)(?:=|\s++))" + _CRED_VAL),
+    (("flux",),
+     r"(?i)--(?:cert|key)(?:=|\s++)" + _CRED_VAL),
+    # Code-string frames next families run the
+    # credential-shaped literal as code exactly like
+    # a shell -c string.
+    (("artisan tinker", "rails runner",
+      "django-admin shell", "puppet apply",
+      "chef-client", "mongosh --eval",
+      "redis-cli eval", "duckdb -c", "sqlite3",
+      "mysql --init-command", "snowflake sql",
+      "snowsql", "jenkins-cli groovy"),
+     r"(?i)(?:\bphp\s++artisan\s++tinker\b"
+     r"[^;\n]{0,80}?--execute(?:=|\s++)['\"]?"
+     r"|\brails\s++runner\s++['\"]?"
+     r"|\bdjango-admin\s++shell\b[^;\n]{0,80}?"
+     r"\s-c\s++['\"]?"
+     r"|\bpuppet\s++apply\b[^;\n]{0,80}?"
+     r"\s-e\s++['\"]?"
+     r"|\bchef-client\b[^;\n]{0,80}?\s-j\s++['\"]?"
+     r"|\bmongosh\b[^;\n]{0,120}?--eval(?:=|\s++)"
+     r"['\"]?[A-Za-z_][\w.-]*=['\"]?"
+     r"|\bredis-cli\s++eval\s++['\"]?"
+     r"(?:return\s++)?['\"]?"
+     r"|\bduckdb\b[^;\n]{0,120}?\s-c\s++['\"]?"
+     r"set\s++variable\s++[A-Za-z_][\w.-]*=['\"]?"
+     r"|\bsqlite3\b[^;\n]{0,160}?"
+     r"(?:\.parameter\s++set\s++@[A-Za-z_][\w.-]*"
+     r"\s++|\.auth\s++)"
+     r"|\bmysql\b[^;\n]{0,160}?"
+     r"--init-command(?:=|\s++)['\"]?"
+     r"set\s++@[A-Za-z_][\w.-]*=['\"]?"
+     r"|\bsnowflake\s++sql\b[^;\n]{0,80}?"
+     r"\s-q\s++['\"]?"
+     r"|\bsnowsql\b[^;\n]{0,80}?\s-p\s++"
+     r"|\bjenkins-cli\s++groovy\s++=\s++)"
+     + _CRED_VAL),
+    # Echoed/printed value to the stdin consumers
+    # above, in pipe, cat-here-string, here-string
+    # and heredoc forms.
+    (_STDIN_ANY_GATE22,
+     r"(?i)\becho\s++(?:-[a-z]+\s++)?" + _ANY_VAL
+     + r"\s*+\|[^;\n]{0,160}?"
+     + _STDIN_ANY_CONSUMER22),
+    (_STDIN_CRED_GATE22,
+     r"(?i)\becho\s++(?:-[a-z]+\s++)?" + _CRED_VAL
+     + r"\s*+\|[^;\n]{0,160}?"
+     + _STDIN_CRED_CONSUMER22),
+    (_STDIN_ANY_GATE22,
+     r"(?i)\bprintf\s++(?:'[^'\n]*'|\"[^\"\n]*\""
+     r"|%[a-z%](?:\\n)?\s++)?" + _ANY_VAL
+     + r"\s*+\|[^;\n]{0,160}?"
+     + _STDIN_ANY_CONSUMER22),
+    (_STDIN_CRED_GATE22,
+     r"(?i)\bprintf\s++(?:'[^'\n]*'|\"[^\"\n]*\""
+     r"|%[a-z%](?:\\n)?\s++)?" + _CRED_VAL
+     + r"\s*+\|[^;\n]{0,160}?"
+     + _STDIN_CRED_CONSUMER22),
+    (_STDIN_ANY_GATE22,
+     r"(?i)\bcat\s++<<<\s*+" + _ANY_VAL
+     + r"\s*+\|[^;\n]{0,160}?"
+     + _STDIN_ANY_CONSUMER22),
+    (_STDIN_CRED_GATE22,
+     r"(?i)\bcat\s++<<<\s*+" + _CRED_VAL
+     + r"\s*+\|[^;\n]{0,160}?"
+     + _STDIN_CRED_CONSUMER22),
+    (("<<<",),
+     r"(?i)" + _STDIN_ANY_CONSUMER22
+     + r"[^;\n|<]{0,80}?\s*+<<<\s*+" + _ANY_VAL),
+    (("<<<",),
+     r"(?i)" + _STDIN_CRED_CONSUMER22
+     + r"[^;\n|<]{0,80}?\s*+<<<\s*+" + _CRED_VAL),
+    (("<<",),
+     r"(?i)" + _STDIN_ANY_CONSUMER22
+     + r"[^;\n|<]{0,80}?\s*+<<-?(?![<])\s*+['\"]?"
+     + r"(?P<tag>[A-Za-z_][\w-]*)['\"]?[^\n]{0,160}\n"
+     + _ANY_VAL + r"\n[ \t]*(?P=tag)\b"),
+    (("<<",),
+     r"(?i)\bcat\s++<<-?(?![<])\s*+['\"]?"
+     + r"(?P<tag>[A-Za-z_][\w-]*)['\"]?[^\n]{0,80}?"
+     + r"\|[^\n]{0,80}?" + _STDIN_ANY_CONSUMER22
+     + r"[^\n]{0,160}\n" + _ANY_VAL
+     + r"\n[ \t]*(?P=tag)\b"),
+    (("<<",),
+     r"(?i)" + _STDIN_CRED_CONSUMER22
+     + r"[^;\n|<]{0,80}?\s*+<<-?(?![<])\s*+['\"]?"
+     + r"(?P<tag>[A-Za-z_][\w-]*)['\"]?[^\n]{0,160}\n"
+     + _CRED_VAL + r"\n[ \t]*(?P=tag)\b"),
+    (("<<",),
+     r"(?i)\bcat\s++<<-?(?![<])\s*+['\"]?"
+     + r"(?P<tag>[A-Za-z_][\w-]*)['\"]?[^\n]{0,80}?"
+     + r"\|[^\n]{0,80}?" + _STDIN_CRED_CONSUMER22
      + r"[^\n]{0,160}\n" + _CRED_VAL
      + r"\n[ \t]*(?P=tag)\b"),
 )
@@ -6156,7 +6528,9 @@ _IDENTITY_BARE = frozenset((
     # prod20-d bare identity/health/financial stems.
     "tribe", "clan", "subcaste", "mothertongue", "nativelanguage", "retina", "iris", "handwriting", "permit", "admission", "enrollment", "residency", "domicile", "qualification", "marks", "grade", "thyroid", "hypertension", "epilepsy", "migraine", "arthritis", "hepatitis", "tuberculosis", "chronic", "rehab", "counselling", "counseling", "pharmacy", "doctor", "surgeon", "clinic", "xray", "ultrasound", "ecg", "sugar", "kidney", "liver", "lung", "dental", "vision", "hearing", "wheelchair", "spectacles", "contraceptive", "fever", "disease", "illness", "disorder", "infection", "wage", "incentive", "remittance", "forex", "mutualfund", "shares", "trading", "portfolio", "capitalgains", "taxreturn", "invoice", "billing", "payment", "refund", "cashback", "debit", "transaction", "passbook", "cheque", "installment", "instalment", "deposit", "brokerage", "stampduty", "khata", "outstanding", "dues", "neft", "rtgs", "imps", "bloodgroup", "maritalstatus", "emergencycontact", "nextofkin", "creditcard", "debitcard", "rationcard", "bankaccount", "savingsaccount", "currentaccount", "loanaccount", "demataccount", "medicalrecord", "healthrecord", "patientrecord", "criminalrecord", "employmentrecord", "insurancepolicy", "healthpolicy", "lifepolicy", "motorpolicy", "salaryamount", "incomeamount", "loanamount", "rentamount", "premiumamount", "respiratoryrate", "oxygenlevel", "sugarlevel", "cholesterollevel", "accountnumber", "cardnumber", "passportnumber", "licencenumber", "licensenumber", "policynumber", "claimnumber", "voterid", "employeeid", "studentid", "hallticket", "seatnumber", "birthdate", "deathdate", "weddingdate", "anniversarydate", "joiningdate", "retirementdate", "admissiondate", "creditlimit", "familyname", "fathername", "mothername", "spousename", "childname", "guardianname",
     # prod21-d bare/suffix identity/health/financial stems.
-    "ancestry", "asset", "liability", "equities", "ancestries", "lineage", "genealogy", "bloodline", "faith", "denomination", "sect", "affiliation", "handicap", "impairment", "covid", "dengue", "malaria", "typhoid", "jaundice", "anemia", "heartbeat", "spo2", "genetic", "chromosome", "symptom", "transplant", "vaccination", "antibody", "antigen", "hormone", "testosterone", "estrogen", "cortisol", "networth", "assets", "liabilities", "equity", "creditscore", "cibil", "collateral", "guarantor", "providentfund", "endowment", "copay", "compensation", "royalty", "honorarium", "oci", "itin", "udyam", "fssai", "surveynumber", "plotnumber", "flatnumber", "vehiclenumber", "macaddress", "deviceid", "voiceprint", "signature", "chassis"))
+    "ancestry", "asset", "liability", "equities", "ancestries", "lineage", "genealogy", "bloodline", "faith", "denomination", "sect", "affiliation", "handicap", "impairment", "covid", "dengue", "malaria", "typhoid", "jaundice", "anemia", "heartbeat", "spo2", "genetic", "chromosome", "symptom", "transplant", "vaccination", "antibody", "antigen", "hormone", "testosterone", "estrogen", "cortisol", "networth", "assets", "liabilities", "equity", "creditscore", "cibil", "collateral", "guarantor", "providentfund", "endowment", "copay", "compensation", "royalty", "honorarium", "oci", "itin", "udyam", "fssai", "surveynumber", "plotnumber", "flatnumber", "vehiclenumber", "macaddress", "deviceid", "voiceprint", "signature",
+    # prod22-d bare/suffix identity/health/financial stems.
+    "marriage", "divorce", "sexuality", "orientation", "heritage", "creed", "worship", "political", "ideology", "activist", "protest", "migration", "refugee", "asylum", "ancestor", "descendant", "orphan", "dependents", "birthcertificate", "drivinglicence", "drivinglicense", "physician", "virus", "bacteria", "pain", "wound", "injury", "fracture", "menstruation", "menopause", "abortion", "mental", "bipolar", "schizophrenia", "autism", "adhd", "dementia", "alzheimer", "parkinson", "respiration", "calories", "diet", "nutrition", "allergies", "eczema", "psoriasis", "tumor", "tumour", "leukemia", "lymphoma", "melanoma", "carcinoma", "pneumonia", "bronchitis", "sinusitis", "osteoporosis", "insomnia", "nicotine", "cannabis", "opioid", "quarantine", "isolation", "ventilator", "oxygen", "radiation", "mri", "ctscan", "eeg", "labreport", "pathology", "radiology", "bleeding", "hospitalization", "icu", "revenue", "profit", "turnover", "budget", "expense", "expenditure", "stock", "bond", "withdrawal", "interest", "tenure", "expiry", "receipt", "chargeback", "dispute", "fraud", "coverage", "retirement", "capital", "valuation", "funding", "grant", "subsidy", "property", "apartment", "zipcode"))
 _IDENTITY_NOUNS = frozenset((
     "email", "phone", "mobile", "username", "aadhaar",
     "aadhar", "passport", "dob", "ifsc", "imei", "imsi",
@@ -6190,7 +6564,9 @@ _IDENTITY_NOUNS = frozenset((
     # prod20-d suffix families.
     "tribe", "clan", "subcaste", "mothertongue", "nativelanguage", "retina", "iris", "handwriting", "permit", "admission", "enrollment", "residency", "domicile", "qualification", "marks", "grade", "thyroid", "hypertension", "epilepsy", "migraine", "arthritis", "hepatitis", "tuberculosis", "chronic", "rehab", "counselling", "counseling", "pharmacy", "doctor", "surgeon", "clinic", "xray", "ultrasound", "ecg", "sugar", "kidney", "liver", "lung", "dental", "vision", "hearing", "wheelchair", "spectacles", "contraceptive", "fever", "disease", "illness", "disorder", "infection", "wage", "incentive", "remittance", "forex", "mutualfund", "shares", "trading", "portfolio", "capitalgains", "taxreturn", "invoice", "billing", "payment", "refund", "cashback", "debit", "transaction", "passbook", "cheque", "installment", "instalment", "deposit", "brokerage", "stampduty", "khata", "outstanding", "dues", "neft", "rtgs", "imps", "bloodgroup", "maritalstatus", "emergencycontact", "nextofkin", "creditcard", "debitcard", "rationcard", "bankaccount", "savingsaccount", "currentaccount", "loanaccount", "demataccount", "medicalrecord", "healthrecord", "patientrecord", "criminalrecord", "employmentrecord", "insurancepolicy", "healthpolicy", "lifepolicy", "motorpolicy", "salaryamount", "incomeamount", "loanamount", "rentamount", "premiumamount", "respiratoryrate", "oxygenlevel", "sugarlevel", "cholesterollevel", "accountnumber", "cardnumber", "passportnumber", "licencenumber", "licensenumber", "policynumber", "claimnumber", "voterid", "employeeid", "studentid", "hallticket", "seatnumber", "birthdate", "deathdate", "weddingdate", "anniversarydate", "joiningdate", "retirementdate", "admissiondate", "creditlimit", "familyname", "fathername", "mothername", "spousename", "childname", "guardianname",
     # prod21-d bare/suffix identity/health/financial stems.
-    "ancestry", "asset", "liability", "equities", "ancestries", "lineage", "genealogy", "bloodline", "faith", "denomination", "sect", "affiliation", "handicap", "impairment", "covid", "dengue", "malaria", "typhoid", "jaundice", "anemia", "heartbeat", "spo2", "genetic", "chromosome", "symptom", "transplant", "vaccination", "antibody", "antigen", "hormone", "testosterone", "estrogen", "cortisol", "networth", "assets", "liabilities", "equity", "creditscore", "cibil", "collateral", "guarantor", "providentfund", "endowment", "copay", "compensation", "royalty", "honorarium", "oci", "itin", "udyam", "fssai", "surveynumber", "plotnumber", "flatnumber", "vehiclenumber", "macaddress", "deviceid", "voiceprint", "signature", "chassis"))
+    "ancestry", "asset", "liability", "equities", "ancestries", "lineage", "genealogy", "bloodline", "faith", "denomination", "sect", "affiliation", "handicap", "impairment", "covid", "dengue", "malaria", "typhoid", "jaundice", "anemia", "heartbeat", "spo2", "genetic", "chromosome", "symptom", "transplant", "vaccination", "antibody", "antigen", "hormone", "testosterone", "estrogen", "cortisol", "networth", "assets", "liabilities", "equity", "creditscore", "cibil", "collateral", "guarantor", "providentfund", "endowment", "copay", "compensation", "royalty", "honorarium", "oci", "itin", "udyam", "fssai", "surveynumber", "plotnumber", "flatnumber", "vehiclenumber", "macaddress", "deviceid", "voiceprint", "signature",
+    # prod22-d bare/suffix identity/health/financial stems.
+    "marriage", "divorce", "sexuality", "orientation", "heritage", "creed", "worship", "political", "ideology", "activist", "protest", "migration", "refugee", "asylum", "ancestor", "descendant", "orphan", "dependents", "birthcertificate", "drivinglicence", "drivinglicense", "physician", "virus", "bacteria", "pain", "wound", "injury", "fracture", "menstruation", "menopause", "abortion", "mental", "bipolar", "schizophrenia", "autism", "adhd", "dementia", "alzheimer", "parkinson", "respiration", "calories", "diet", "nutrition", "allergies", "eczema", "psoriasis", "tumor", "tumour", "leukemia", "lymphoma", "melanoma", "carcinoma", "pneumonia", "bronchitis", "sinusitis", "osteoporosis", "insomnia", "nicotine", "cannabis", "opioid", "quarantine", "isolation", "ventilator", "oxygen", "radiation", "mri", "ctscan", "eeg", "labreport", "pathology", "radiology", "bleeding", "hospitalization", "icu", "revenue", "profit", "turnover", "budget", "expense", "expenditure", "stock", "bond", "withdrawal", "interest", "tenure", "expiry", "receipt", "chargeback", "dispute", "fraud", "coverage", "retirement", "capital", "valuation", "funding", "grant", "subsidy", "property", "apartment", "zipcode"))
 _IDENTITY_ID_STEMS = frozenset((
     "client", "tenant", "subscription", "account", "user",
     "customer", "device", "employee", "student", "patient",
@@ -6259,7 +6635,7 @@ _IDENTITY_NUMBER_STEMS = frozenset((
     # prod20-d restricted number stems.
     "admission", "enrollment", "permit",
     # prod21-d restricted number stems.
-    "survey", "plot", "flat", "vehicle", "mac", "device"))
+    "survey", "plot", "mac", "device"))
 _IDENTITY_ADDRESS_STEMS = frozenset((
     "email", "home", "ip", "mac", "wallet", "billing",
     "shipping", "postal", "permanent", "current",

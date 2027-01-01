@@ -208,7 +208,10 @@ def test_corrupt_retry_after_type_does_not_crash_tick(tmp_path):
     raw_insert(s, retry_after="later")
     raw_insert(s, id="good", goal="good job")
     statuses = {r["job"]: r["status"] for r in s.run_due(NOW)}
-    assert statuses == {"raw1": "invalid", "good": "done"}
+    # prod22-a: corrupt transient backoff resets visibly
+    # and the job runs, like absurd finite retry_after
+    # (prod21-a); it no longer cancels the whole job.
+    assert statuses == {"raw1": "done", "good": "done"}
 
 
 def test_legacy_secret_goal_quarantined_and_never_echoed(tmp_path):

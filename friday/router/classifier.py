@@ -161,6 +161,17 @@ _ACTION_VERBS: Set[str] = {
     # Gerundive how-to tails (ghyaycha/thevaycha) are
     # distinct tokens and still route JARVIS below.)
     "ghya", "ghe", "lo", "theva", "thev", "rakho", "rakh",
+    # Set/take-out imperatives (prod22-c probe: Hindi
+    # "reminder lagao" / "photo nikalo" classified JARVIS
+    # while Marathi "reminder lav" and the English-noun
+    # "screenshot nikalo" were FRIDAY; set an alarm and
+    # take out a photo/print are the same action class.
+    # "laga" alone stays out: "mujhe laga ki..." is
+    # "I thought", so only lagao and the laga-do compound
+    # in classify() count. Past/question forms
+    # (lagaya/nikala + kya) are distinct tokens and the
+    # final-particle question rule below keeps them JARVIS.)
+    "lagao", "nikalo", "nikal",
     # Bare-stem imperatives (prod18-c probe: "video band
     # kar" / "folder banav" classified JARVIS while the
     # polite twins "band karo" / "banva" were FRIDAY; the
@@ -176,6 +187,8 @@ _ACTION_VERBS: Set[str] = {
     "थांबव", "थांबवा", "रोको", "दाखव",
     # Take/keep Devanagari twins of the prod21-c class above.
     "घ्या", "घे", "लो", "ठेवा", "ठेव", "रखो", "रख",
+    # Set/take-out Devanagari twins of the prod22-c class.
+    "लगाओ", "निकालो", "निकाल",
     # Bare Devanagari stems, same class as above
     # (prod18-c: "आवाज वाढव" / "क्रोम बंद कर" / "फोल्डर बनव"
     # / "ईमेल पाठव" / "गुगलवर शोध" were JARVIS while
@@ -200,6 +213,11 @@ _LEADING_ACTION_VERBS: Set[str] = {
     "restart", "shutdown", "hibernate", "mirror",
     "duplicate", "disconnect", "toggle", "enable",
     "disable", "hide", "wake",
+    # "set an alarm/timer" (prod22-c probe) was JARVIS
+    # while "create a reminder" was FRIDAY. Leading only:
+    # "what is set theory" leads with the question word,
+    # and an Indic question word beside it keeps JARVIS.
+    "set",
 }
 
 # Indic conjunctions/sequencers: multi-step only beside an
@@ -214,8 +232,18 @@ _INDIC_MULTI: Set[str] = {
 # question even without "?" (paani kevha dyayche).
 _INDIC_QUESTION_WORDS: Set[str] = {
     "kevha", "kadhi", "kasa", "kashi", "kuthe", "kon",
+    # Neuter/plural how (prod22-c probe: "गाणं कसं चालू
+    # करायचं" / "gaana kas chalu karaycha" routed FRIDAY
+    # on the action word while the कसा/kasa twins were
+    # JARVIS; कसं/kas and कसे/kase are the same question).
+    "kas", "kase",
     "kab", "kaise", "kahan", "kaun", "kyun",
+    # Roman what (prod22-c: "set theory kya hai" routed
+    # FRIDAY on leading set while the क्या twin was
+    # JARVIS; roman kya/kay were missing beside क्या/काय).
+    "kya", "kay",
     "केव्हा", "कधी", "कसा", "कशी", "कुठे", "कोण",
+    "कसं", "कसे",
     "कब", "कैसे", "कहाँ", "कौन", "क्यों", "काय", "क्या",
 }
 
@@ -312,6 +340,15 @@ class RequestClassifier:
 
         # Check for action verbs
         has_action = bool(words & _ACTION_VERBS)
+        # Compound set-imperative "laga do/de" (prod22-c):
+        # bare "laga" is also "I thought" (mujhe laga ki),
+        # so it counts only fused with do/de, both scripts.
+        _seq = re.findall(
+            r"[a-z0-9]+|[\u0900-\u097f]+", text_lower)
+        if any(pair in (("laga", "do"), ("laga", "de"),
+                        ("लगा", "दो"), ("लगा", "दे"))
+               for pair in zip(_seq, _seq[1:])):
+            has_action = True
         _lead = re.findall(
             r"[a-z0-9]+|[\u0900-\u097f]+", text_lower)
         while _lead and _lead[0] in ("please", "hey"):
@@ -341,7 +378,8 @@ class RequestClassifier:
         # kasa karaycha") is a live command.
         _qpos = next(
             (i for i, w in enumerate(_ordered)
-             if w in _INDIC_QUESTION_WORDS), None)
+             if w in _INDIC_QUESTION_WORDS
+             or w in ("ka", "kya", "का", "क्या")), None)
         _beside = False
         if _qpos:
             _prefix = _ordered[:_qpos]
@@ -369,12 +407,38 @@ class RequestClassifier:
         # stem, and Hindi infinitive + hai, are the same
         # question tail; an imperative never ends so.
         def _gerundive(word):
+            # Neuter -ायचं / oblique -ायच्या beside
+            # -ायचा/-ायचे/-ायची (prod22-c: "गाणं कसं चालू
+            # करायचं" routed FRIDAY on चालू).
             return len(word) > 5 and word.endswith(
-                ("aycha", "ayche", "aychi",
-                 "ायचा", "ायचे", "ायची"))
+                ("aycha", "ayche", "aychi", "aychya",
+                 "ायचा", "ायचे", "ायची", "ायचं", "ायच्या"))
+        # Habitual how-to (prod22-c probe: "message kaise
+        # bhejte hain" / "screenshot kaise lete hain" /
+        # "download kaise karte hain" routed FRIDAY on the
+        # English noun while the infinitive+hai twins were
+        # JARVIS): question word + habitual -te/-ti/-ta
+        # (Devanagari -ते/-ती/-ता) + hain/हैं is the same
+        # how question, with or without a tell-me tail
+        # (batao/बताओ/sang/सांग). An imperative after it
+        # ("..., abhi bhejo") ends differently and still
+        # routes FRIDAY.
+        def _habitual(word):
+            return len(word) > 3 and word.endswith(
+                ("te", "ti", "ta", "ते", "ती", "ता"))
+        _habit_tail = (
+            len(_ordered) >= 2
+            and _ordered[-1] in ("hain", "हैं")
+            and _habitual(_ordered[-2])) or (
+            len(_ordered) >= 3
+            and _ordered[-1] in ("batao", "बताओ",
+                                 "sang", "सांग")
+            and _ordered[-2] in ("hain", "हैं")
+            and _habitual(_ordered[-3]))
         _how_to = bool(words & _INDIC_QUESTION_WORDS) \
             and not _beside and bool(_ordered) and (
             _gerundive(_ordered[-1])
+            or _habit_tail
             or (len(_ordered) >= 2
                 and _ordered[-1] in ("ahe", "आहे")
                 and _gerundive(_ordered[-2]))
@@ -382,10 +446,21 @@ class RequestClassifier:
                 and _ordered[-1] in ("hai", "है")
                 and len(_ordered[-2]) > 3
                 and _ordered[-2].endswith(("na", "ना"))))
+        # Final yes/no particle (prod22-c probe:
+        # "screenshot ghetla ka" / "message pathavla ka" /
+        # "download hua kya" routed FRIDAY on the English
+        # noun while their Devanagari twins were JARVIS):
+        # a trailing ka/kya (का/क्या) asks whether it
+        # happened, it does not order it. Mid-sentence ka
+        # (possessive) and an imperative tail after the
+        # question ("kya kar rahe ho, screenshot lo") are
+        # untouched: only the final token counts.
+        _yes_no_q = bool(_ordered) and not _beside \
+            and _ordered[-1] in ("ka", "kya", "का", "क्या")
         if (self._is_question(text_lower)
                 or (words & _INDIC_QUESTION_WORDS
                     and not has_action)
-                or _how_to) \
+                or _how_to or _yes_no_q) \
                 and not self._has_action_tail(text_lower):
             return ClassificationResult(
                 mode=RequestMode.JARVIS,

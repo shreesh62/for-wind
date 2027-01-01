@@ -44,7 +44,7 @@ mirror legacy FRIDAY_* names.
 | Auth fail-closed, panel key entry (no devtools dead end) | dependencies + panel auth box, sessionStorage only | UI retest with REMOTE_API_KEY | works |
 | Onboarding wizard completes only at end, provider key step | panel wizard + /onboarding/complete | onboarding regression + UI retest | works |
 | Installer per-user, profile kept; community open-source later | packaging/installer.nsi, NOTICE | packaging tests | partial: NSIS build/signing on PC/owner; Apache-2.0 LICENSE chosen (reversible until master merge/release), GPL bundled-installer decision still open |
-| Verified repos only, pinned | NOTICE.md regenerated from requirements files; abilities registry version/licence verification | docs review + registry tests: present-but-unverified binaries/modules are not 'ready', GPL FFmpeg not ready | partial: Apache-2.0 LICENSE + NOTICE.md in place (reversible until master merge/release), Python lockfiles with hashes committed, all 10 onboarding model downloads pinned/hash-verified; Cargo.lock and updater pubkey still missing, GPL bundled-installer decision open |
+| Verified repos only, pinned | NOTICE.md regenerated from requirements files; abilities registry version/licence verification | docs review + registry tests: present-but-unverified binaries/modules are not 'ready', GPL FFmpeg not ready | partial: Apache-2.0 LICENSE + NOTICE.md in place (reversible until master merge/release), Python lockfiles with hashes committed, all 7 onboarding model downloads pinned/hash-verified; Cargo.lock and updater pubkey still missing, GPL bundled-installer decision open |
 | No CAPTCHA/2FA/passkey bypass, human-in-loop | operator human lane, friday/capabilities/verification_wall (pause/poll only, no solver), sign-in human lane | lanes/escalation/signin tests | works by design |
 | Desktop files untouched until owner approves | process boundary | all work in VM clone | honoured |
 
@@ -82,9 +82,9 @@ instance lock before PanelState side effects, second instance
 degraded without surface/voice/scheduler). Legacy API routes
 execute through conversation/profile memory in production.
 Module matrix + quarantine enforcement: docs/legacy-quarantine.md
-(328 modules, 313 reachable, 15 explicit CLI/packaging-only,
+(329 modules, 314 reachable, 15 explicit CLI/packaging-only,
 zero quarantined — counts re-derived from the tree
-2026-12-30 by prod3 after friday.bounded_subprocess
-landed past the 327 run32-fix count; the guard test
+2027-01-01 by suite58 after friday.voice.tinyasr
+landed past the 328 prod3 count; the guard test
 `tests/friday/test_nonvoice_wiring_guard.py` is the live source;
 legacy top-level tree deleted).

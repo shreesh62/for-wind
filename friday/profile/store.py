@@ -434,14 +434,51 @@ class ProfileStore:
                 (hashed / PROFILE_FILE).is_file()
         return False
 
+    def _pointer_value_corrupt(self, slug: str) -> bool:
+        """Decoded pointer text no writer could have meant.
+
+        Editor-encoding tolerance (prod21-a) decodes any
+        BOM'd bytes as UTF-16/32, so shifted-ASCII garbage
+        (``\\xff\\xfe\\x00bob-...``) decoded cleanly to a
+        CJK "slug", read as a merely missing folder, and
+        the next pointer write erased the corrupt bytes
+        instead of quarantining them (suite58). A value
+        that resolves to a real profile/folder is always
+        plausible (a hand-typed display name, a manually
+        renamed folder); an unresolved value is readable
+        only in the shapes a pointer can take -- a slug,
+        ``folder:<slug>``, or a plain display name. Any
+        other unresolved shape (controls, separators,
+        multi-line, oversized, non-name characters) is
+        corrupt: visible at boot, quarantined on write.
+        A readable-but-missing name (``folder:ghost``)
+        keeps its named-missing semantics."""
+        prefixed = slug.startswith(_POINTER_PREFIX)
+        value = slug[len(_POINTER_PREFIX):] if prefixed \
+            else slug
+        if not value or value in (".", "..") or \
+                any(ord(c) < 32 or ord(c) == 127
+                    or c in "/\\<>" for c in value):
+            return True
+        if prefixed:
+            folder = self.root / value
+            if not folder.is_symlink() and \
+                    (folder / PROFILE_FILE).is_file():
+                return False
+        elif self.exists(slug):
+            return False
+        return len(slug) > 128 or re.fullmatch(
+            r"[A-Za-z0-9][A-Za-z0-9 ._'-]*", value) is None
+
     def _read_active_pointer(self):
         """(slug, error): the recorded active reference.
 
         Corrupt shapes (non-UTF8, oversized, symlinked,
-        hardlinked) return an error instead of reading
-        as "no pointer": boot then knows it is falling
-        back, and the next pointer write quarantines the
-        corrupt bytes instead of erasing them."""
+        hardlinked, implausible decoded value) return an
+        error instead of reading as "no pointer": boot
+        then knows it is falling back, and the next
+        pointer write quarantines the corrupt bytes
+        instead of erasing them."""
         pointer = self.root / ACTIVE_FILE
         try:
             if pointer.is_symlink():
@@ -470,10 +507,18 @@ class ProfileStore:
             from friday.bounded_io import read_text_capped
             slug = read_text_capped(
                 pointer, 4096, encoding="utf-8").strip()
-        except (OSError, ValueError) as exc:
+        except ValueError as exc:
             return None, (
                 "active profile pointer was corrupt "
                 f"({type(exc).__name__})")
+        except OSError as exc:
+            return None, (
+                "active profile pointer unreadable "
+                f"({type(exc).__name__})")
+        if slug and self._pointer_value_corrupt(slug):
+            return None, (
+                "active profile pointer was corrupt "
+                "(implausible value)")
         return (slug or None), ""
 
     def _prepare_pointer_write_locked(self) -> None:
@@ -502,19 +547,20 @@ class ProfileStore:
             raise OSError(
                 "active profile pointer is hardlinked; "
                 "refusing to diverge its other names")
-        try:
-            from friday.bounded_io import read_text_capped
-            read_text_capped(pointer, 4096,
-                             encoding="utf-8")
-        except ValueError:
+        # Judge by the same read boot uses, not decode
+        # success alone: BOM'd garbage decodes cleanly
+        # (prod21-a) yet is corrupt and must be preserved
+        # aside, exactly like non-UTF8 bytes (suite58).
+        # Unreadable/symlink/hardlink errors keep their
+        # refusals above / surface at the write below.
+        _slug, error = self._read_active_pointer()
+        if "was corrupt" in error:
             from friday.atomic_io import quarantine_move
             if quarantine_move(pointer) is None:
                 raise OSError(
                     "corrupt active profile pointer could "
                     "not be quarantined; refusing to "
                     "overwrite it")
-        except OSError:
-            return  # write below surfaces the real error
 
     def _write_pointer_locked(self, folder_name: str) -> None:
         from friday.atomic_io import write_text_atomic

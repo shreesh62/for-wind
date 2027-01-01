@@ -1236,7 +1236,17 @@ def build_voice_components(profile, models_dir, *,
         "tts_model": models_dir / "kokoro-v1.0.onnx",
         "tts_voices": models_dir / "voices-v1.0.bin",
     }
-    status = {k: ("installed" if v.is_file() else "missing")
+    def _installed(path):
+        # Zero-byte model = truncated write/placeholder,
+        # never installed (prod22-a): ready used to report
+        # True and autostart opened the mic against files
+        # no component could load.
+        try:
+            return path.is_file() and path.stat().st_size > 0
+        except OSError:
+            return False
+
+    status = {k: ("installed" if _installed(v) else "missing")
               for k, v in files.items()}
     from friday.voice.smart_turn import build_turn_detector
     turn = build_turn_detector(models_dir)
@@ -1281,9 +1291,9 @@ def build_voice_components(profile, models_dir, *,
         else "missing"
     components = {
         "wake": LiveKitWakeDetector(str(files["wake"]))
-        if files["wake"].is_file() else None,
+        if _installed(files["wake"]) else None,
         "vad": SileroVAD(str(files["vad"]))
-        if files["vad"].is_file() else None,
+        if _installed(files["vad"]) else None,
         "stt": stt,
         "tts": KokoroTTS(
             getattr(profile, "language", "en"),
@@ -1291,8 +1301,8 @@ def build_voice_components(profile, models_dir, *,
             voice=(_settings.get("voice.voice") if isinstance(_settings.get("voice.voice"), str) else ""),
             speed=_setting_float("voice.speed", 0.95, 0.5, 2.0),
             volume=_setting_float("voice.volume", 1.0, 0.0, 1.0))
-        if files["tts_model"].is_file()
-        and files["tts_voices"].is_file() else None,
+        if _installed(files["tts_model"])
+        and _installed(files["tts_voices"]) else None,
     }
     components["turn"] = turn
     return {"components": components, "files": status,

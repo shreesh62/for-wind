@@ -140,6 +140,7 @@ def test_build_components_settings_persistence(tmp_path):
         (tmp_path / name).write_bytes(b"x")
     (tmp_path / "tinyasr").mkdir()
     (tmp_path / "tinyasr" / "tinyasr-shim").write_bytes(b"x")
+    (tmp_path / "tinyasr" / "tinyasr-shim").chmod(0o755)
     prof = Profile(language="hinglish", settings={
         "voice.voice": "am_michael", "voice.speed": 1.1,
         "voice.volume": 0.7})

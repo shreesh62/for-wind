@@ -24,6 +24,7 @@ this adapter only runs when the voice pipeline is enabled.
 from __future__ import annotations
 
 import gzip
+import hashlib
 import json
 import os
 import shutil
@@ -31,6 +32,7 @@ import subprocess
 import tempfile
 import threading
 import wave
+import zlib
 from pathlib import Path
 from typing import Optional
 
@@ -92,69 +94,233 @@ def legacy_stt_engine_notice(setting="") -> str:
             "recognition.")
 
 
+def _usable_file(path) -> bool:
+    """Regular non-empty file. A zero-byte model/shim/pack
+    is a truncated write or placeholder, never installed:
+    status used to call it ready and voice autostart then
+    opened the mic against an engine that could not load
+    (prod22-a)."""
+    try:
+        return path.is_file() and path.stat().st_size > 0
+    except OSError:
+        return False
+
+
+def _usable_shim(path) -> bool:
+    if not _usable_file(path):
+        return False
+    # POSIX: a non-executable shim cannot start, so it is
+    # missing, not installed. Windows has no exec bit.
+    return os.name == "nt" or os.access(path, os.X_OK)
+
+
 def resolve_tinyasr_shim(models_dir) -> Optional[str]:
-    """Downloaded/built shim first, then PATH. None if absent."""
+    """Downloaded/built shim first, then PATH. None if absent
+    or unusable (empty / non-executable / wrong type)."""
     if isinstance(models_dir, (str, Path)):
         models_dir = Path(models_dir)
         for cand in (models_dir / "tinyasr" / "tinyasr-shim.exe",
                      models_dir / "tinyasr" / "tinyasr-shim",
                      models_dir / "tinyasr-shim.exe",
                      models_dir / "tinyasr-shim"):
-            if cand.is_file():
+            if _usable_shim(cand):
                 return str(cand)
-    return shutil.which("tinyasr-shim") or \
-        shutil.which("tinyasr-shim.exe")
+    for name in ("tinyasr-shim", "tinyasr-shim.exe"):
+        found = shutil.which(name)
+        if found and _usable_shim(Path(found)):
+            return found
+    return None
+
+
+def _pack_pins() -> dict:
+    """{gz filename: (exact_bytes, sha256)} from the pinned
+    onboarding manifest; {} if it cannot be read (the gzip
+    CRC and size cap still apply)."""
+    try:
+        from friday.onboarding.models import MANIFEST
+        return {spec.filename: (spec.exact_bytes, spec.sha256)
+                for spec in MANIFEST
+                if spec.role == "stt_pack"
+                and spec.exact_bytes and spec.sha256}
+    except (ImportError, AttributeError, TypeError,
+            ValueError):
+        return {}
+
+
+def _sha256_file(path) -> Optional[str]:
+    digest = hashlib.sha256()
+    try:
+        with path.open("rb") as fh:
+            while True:
+                chunk = fh.read(1024 * 1024)
+                if not chunk:
+                    break
+                digest.update(chunk)
+    except OSError:
+        return None
+    return digest.hexdigest()
+
+
+def _valid_unpacked(pack) -> bool:
+    try:
+        return pack.is_file() \
+            and 0 < pack.stat().st_size <= _MAX_PACK_BYTES
+    except OSError:
+        return False
+
+
+def _unlink_quiet(path) -> None:
+    try:
+        path.unlink()
+    except OSError:
+        pass
+
+
+def _discard_corrupt_gz(gz, pack) -> None:
+    """Remove a gz proven corrupt/wrong, and quarantine any
+    unpacked pack beside it: that unpacked copy may have
+    been extracted from the corrupt gz, so serving it on
+    the next call would silently undo the refusal. The
+    unpacked bytes are preserved aside, never deleted."""
+    _unlink_quiet(gz)
+    if pack.is_file():
+        try:
+            from friday.atomic_io import quarantine_move
+            quarantine_move(pack)
+        except (OSError, ValueError):
+            # Refusal stands either way; the unpacked copy
+            # is re-judged against the next downloaded .gz.
+            return
 
 
 def ensure_pack(models_dir, filename: str) -> Optional[Path]:
     """Unpacked pack path, decompressing the consent-downloaded
-    .tzf.gz once (atomic rename, size-capped). None if neither
-    form is installed; a corrupt .gz is removed so onboarding
-    can re-download instead of wedging every utterance."""
+    .tzf.gz (atomic rename, size-capped). None if neither form
+    is usable.
+
+    The .gz, when present, is the source of truth (prod22-a):
+    a corrupt/swapped unpacked pack beside a good .gz used
+    to shadow it forever, and a wrong-hash or swapped-pack
+    .gz decoded silently in the wrong language. A .gz whose
+    size matches its manifest pin must match the pinned
+    sha256; a .gz whose size matches a *different* pack's
+    pin is that pack misplaced; either failure removes the
+    .gz (onboarding re-downloads) and quarantines the
+    unpacked copy. A destination-side failure (pack path is
+    a folder, read-only models dir) never deletes the good
+    .gz -- it used to, destroying the only copy."""
     models_dir = Path(models_dir)
     pack = models_dir / filename
-    if pack.is_file() and 0 < pack.stat().st_size <= _MAX_PACK_BYTES:
-        return pack
     gz = models_dir / (filename + ".gz")
     if not gz.is_file():
+        # No usable .gz (absent, or a folder/FIFO restored
+        # over it): an unpacked pack still serves.
+        return pack if _valid_unpacked(pack) else None
+    pins = _pack_pins()
+    own_pin = pins.get(filename + ".gz")
+    try:
+        gz_size = gz.stat().st_size
+    except OSError:
+        return pack if _valid_unpacked(pack) else None
+    if own_pin and gz_size == own_pin[0]:
+        if _sha256_file(gz) != own_pin[1].lower():
+            _discard_corrupt_gz(gz, pack)
+            return None
+    elif any(size == gz_size for name, (size, _sha)
+             in pins.items() if name != filename + ".gz"):
+        _discard_corrupt_gz(gz, pack)
         return None
-    tmp = models_dir / (filename + ".tmp")
+    # Decompress to a unique temp: a fixed .tmp name made
+    # concurrent ensures (panel + daemon) replace each
+    # other's half-written pack, and a folder restored over
+    # the .tmp name deleted the good .gz as "corrupt".
+    try:
+        fd, tmp_name = tempfile.mkstemp(
+            dir=models_dir, prefix=filename + ".",
+            suffix=".tmp")
+    except OSError:
+        return pack if _valid_unpacked(pack) else None
+    tmp = Path(tmp_name)
     try:
         total = 0
-        with gzip.open(gz, "rb") as src, tmp.open("wb") as dst:
-            while True:
-                chunk = src.read(1024 * 1024)
-                if not chunk:
-                    break
-                total += len(chunk)
-                if total > _MAX_PACK_BYTES:
-                    raise ValueError("pack over size cap")
-                dst.write(chunk)
+        try:
+            with os.fdopen(fd, "wb") as dst, \
+                    gzip.open(gz, "rb") as src:
+                while True:
+                    chunk = src.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    total += len(chunk)
+                    if total > _MAX_PACK_BYTES:
+                        raise ValueError("pack over size cap")
+                    dst.write(chunk)
+        except (ValueError, EOFError, zlib.error,
+                gzip.BadGzipFile):
+            # Proven corrupt (bad magic/CRC, truncated,
+            # over cap): remove so onboarding re-downloads.
+            _discard_corrupt_gz(gz, pack)
+            return None
+        except OSError:
+            # Read/write failure mid-decompress: the .gz is
+            # not proven corrupt (disk full, permission), so
+            # it stays for the next attempt.
+            return pack if _valid_unpacked(pack) else None
         if total == 0:
-            raise ValueError("empty pack")
-        os.replace(tmp, pack)
+            _discard_corrupt_gz(gz, pack)
+            return None
+        if _valid_unpacked(pack) \
+                and _sha256_file(pack) == _sha256_file(tmp):
+            return pack  # already the verified pack
+        try:
+            os.replace(tmp, pack)
+        except OSError:
+            # Verified pack cannot land (folder in the way,
+            # read-only dir): keep the .gz, refuse visibly
+            # rather than serve the differing unpacked copy.
+            return None
         return pack
-    except (OSError, ValueError, EOFError):
-        for path in (tmp, gz):
-            try:
-                path.unlink()
-            except OSError:
-                pass
-        return None
+    finally:
+        _unlink_quiet(tmp)
+
+
+def _pack_installed(models_dir, filename: str,
+                    pins: dict) -> bool:
+    pack = models_dir / filename
+    gz = models_dir / (filename + ".gz")
+    # A folder/FIFO over the pack path blocks the verified
+    # .gz from landing; that is missing, not installed.
+    if os.path.lexists(pack) and not pack.is_file():
+        return False
+    if _valid_unpacked(pack):
+        return True
+    if not _usable_file(gz):
+        return False
+    try:
+        if gz.stat().st_size in {
+                size for name, (size, _sha) in pins.items()
+                if name != filename + ".gz"}:
+            return False  # the other pack, misplaced
+        with gz.open("rb") as fh:
+            return fh.read(2) == b"\x1f\x8b"  # gzip magic
+    except OSError:
+        return False
 
 
 def tinyasr_status(models_dir) -> dict:
-    """Installed/missing per piece, for panel/onboarding truth."""
+    """Installed/missing per piece, for panel/onboarding truth.
+    Cheap checks only (non-empty, gzip magic, misplaced-pack
+    size); ensure_pack proves the pinned hash at start."""
     models_dir = Path(models_dir)
+    pins = _pack_pins()
     status = {"shim": "installed" if resolve_tinyasr_shim(models_dir)
               else "missing",
               "vad": "installed"
-              if (models_dir / "silero_vad.onnx").is_file()
+              if _usable_file(models_dir / "silero_vad.onnx")
               else "missing"}
     for filename in _PACK_FILES:
-        ok = (models_dir / filename).is_file() or \
-            (models_dir / (filename + ".gz")).is_file()
-        status[filename] = "installed" if ok else "missing"
+        status[filename] = "installed" \
+            if _pack_installed(models_dir, filename, pins) \
+            else "missing"
     status["ready"] = all(v == "installed" for v in status.values())
     return status
 
@@ -185,6 +351,11 @@ class TinyAsrSTT:
             raise VoiceDependencyError(
                 "tinyasr shim not installed; build "
                 "native/tinyasr-shim in voice setup")
+        if not _usable_file(
+                self.models_dir / "silero_vad.onnx"):
+            raise VoiceDependencyError(
+                "tinyasr VAD silero_vad.onnx not downloaded; "
+                "run onboarding voice setup")
         cmd = [self.shim, "--vad",
                str(self.models_dir / "silero_vad.onnx"),
                "--threads", str(self.threads)]
@@ -198,10 +369,23 @@ class TinyAsrSTT:
         return cmd
 
     def _start(self):
-        self._proc = subprocess.Popen(
-            self.command(), stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            text=True, encoding="utf-8", errors="replace")
+        try:
+            self._proc = subprocess.Popen(
+                self.command(), stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                text=True, encoding="utf-8", errors="replace")
+        except VoiceDependencyError:
+            raise
+        except (OSError, ValueError) as exc:
+            # Shim deleted / made non-executable / wrong
+            # architecture after resolve: a visible voice
+            # dependency failure, never a raw PermissionError
+            # escaping transcribe() (prod22-a).
+            self._proc = None
+            raise VoiceDependencyError(
+                "tinyasr shim could not start "
+                f"({type(exc).__name__}); rebuild "
+                "native/tinyasr-shim in voice setup") from exc
         return self._proc
 
     def _kill(self):

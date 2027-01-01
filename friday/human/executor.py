@@ -2125,6 +2125,11 @@ _NEG_BRIDGE = {"to", "be", "been", "yet", "still", "fully",
                # prod21-b: "unable to foreclose/purge/
                # flush/refund" false-oked.
                "foreclose", "purge", "flush", "refund",
+               # prod22-b: "unable to stop/issue/
+               # switch/release/drain/kill/delist/end"
+               # false-oked.
+               "stop", "issue", "switch", "release",
+               "drain", "kill", "delist", "end",
                "decline", "hold", "lock",
                # suite49: keep/close/discard are the same
                # dialog-answer verb class as delete/remove.
@@ -2528,7 +2533,16 @@ def _expect_scan(haystack: str, expect: str):
                                 # ticket not-foreclosed/purged/
                                 # flushed/refunded false-oked.
                                 "foreclosed", "purged",
-                                "flushed", "refunded") \
+                                "flushed", "refunded",
+                                # prod22-b: refund/fund/
+                                # payout/queue/process/listing
+                                # not-issued/switched/released/
+                                # drained/killed/delisted/ended
+                                # false-oked.
+                                "issued", "switched",
+                                "released", "drained",
+                                "killed", "delisted",
+                                "ended") \
                             and "not" not in _exp_tokens:
                         # Negated completion after the noun
                         # (prod5-b): "payment not completed"
@@ -5588,10 +5602,19 @@ class HumanOperator:
                             # it normalises to the To pair
                             # so an exact single member
                             # dedups and a list mismatches.
-                            r"(to|recipient|cc|bcc|group)"
+                            # prod22-b: thread/group-chat/
+                            # participants/members list
+                            # headers are the same identity.
+                            r"(to|recipient|cc|bcc|group|"
+                            r"group\s+chat|thread|"
+                            r"participants|members)"
                             r"\s*:\s*([^\n]{1,80})", _hay):
-                        _pair = (("to" if _name.lower()
-                                  == "group"
+                        _pair = (("to" if " ".join(
+                                      _name.lower().split())
+                                  in ("group", "group chat",
+                                      "thread",
+                                      "participants",
+                                      "members")
                                   else _name.lower()),
                                  " ".join(
                             _val.split()).rstrip("."))
@@ -5661,7 +5684,11 @@ class HumanOperator:
                             r"forwarded\s+to|in\s+reply\s+to|"
                             r"originally\s+from|deliver\s+to|"
                             r"fwd|quoted|from|dear|hi|hello|"
-                            r"attention|ping|notify)"
+                            r"attention|ping|notify|"
+                            # prod22-b: copy-to is a Cc
+                            # identity, never the To pair,
+                            # so even an exact copy blocks.
+                            r"copy\s+to)"
                             # prod20-b: same-line separator
                             # only; \s+ glued a "Send"
                             # button line onto the next
@@ -5711,6 +5738,8 @@ class HumanOperator:
                                 "hi", "hello", "attention",
                                 "ping", "notify"):
                             _norm = "to"
+                        if _norm == "copy to":
+                            _norm = "cc"
                         _pair = (_norm, " ".join(
                             _val.split()).rstrip("."))
                         if _pair[1] and _pair not in _seen:
@@ -5751,9 +5780,13 @@ class HumanOperator:
                             # prod21-b: ke-naam/kade dative
                             # and bhejna-hai send shapes.
                             r"ke\s+naam|"
-                            r"kade(?:\s+pathva)?|"
+                            r"kade(?:\s+(?:pathva|pathav))?|"
                             r"ko\s+bhejna\s+hai|"
                             r"को\s+भेजना\s+है|"
+                            # prod22-b: sathi-pathva,
+                            # ke-paas-bhejo dative shapes.
+                            r"sathi\s+(?:pathva|pathav)|"
+                            r"ke\s+(?:paas|pas)\s+bhejo|"
                             r"sathi|साठी|la|ko)"
                             r"[ \t]*$", _hay):
                         _pair = ("to", " ".join(
@@ -5788,7 +5821,9 @@ class HumanOperator:
                             r"(?im)^[ \t]*"
                             # prod21-b: Marathi -kade dative
                             # beside -la.
-                            r"([\u0900-\u097f]+?)(?:ला|कडे)"
+                            # prod22-b: -sathi dative too.
+                            r"([\u0900-\u097f]+?)"
+                            r"(?:ला|कडे|साठी)"
                             r"(?:[ \t]+पाठवा)?[ \t]*$",
                             _hay):
                         _pair = ("to", _val.rstrip("."))
@@ -5798,16 +5833,38 @@ class HumanOperator:
                     # a "Priya, Rahul" own line is a group
                     # draft beside the exact text header;
                     # the whole list is the identity.
+                    # prod22-b: and/&/+ joined lists too.
                     for _val in _re.findall(
-                            r"(?im)^[ \t]*"
+                            r"(?m)^[ \t]*"
                             r"([A-Z][\w.'-]*"
-                            r"(?:[ \t]*,[ \t]*"
+                            r"(?:(?:[ \t]*,[ \t]*|"
+                            r"[ \t]+and[ \t]+|"
+                            r"[ \t]*[&+][ \t]*)"
                             r"[A-Z][\w.'-]*)+)"
                             r"[ \t]*$", _hay):
                         _pair = ("to", " ".join(
                             _val.split()).rstrip("."))
                         if _pair not in _seen:
                             _seen.append(_pair)
+                    # Bare similar full name (prod22-b):
+                    # a "Priya Sharma" own line beside an
+                    # exact "To: Priya" header is a
+                    # fuller, different identity, never
+                    # the named draft; only a line whose
+                    # first name is the wanted first name
+                    # counts, so page furniture stays.
+                    for _val in _re.findall(
+                            r"(?m)^[ \t]*"
+                            r"([A-Z][\w.'-]*"
+                            r"(?:[ \t]+[A-Z][\w.'-]*){1,2})"
+                            r"[ \t]*$", _hay):
+                        _val = " ".join(_val.split())
+                        if _val != _want and _want.split() \
+                                and _val.split()[0] == \
+                                _want.split()[0]:
+                            _pair = ("to", _val)
+                            if _pair not in _seen:
+                                _seen.append(_pair)
                     if _seen and _seen != [(
                             _hdr.group(1).lower(), _want)]:
                         return self._unexpected_human(

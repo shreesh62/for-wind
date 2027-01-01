@@ -551,7 +551,18 @@ _POLLUTED_TEXT_RE = re.compile(
     r"एक\s+मिनट\s+रुको|"
     r"(?:दो|तीन)\s+मिनट\s+रुको|"
     r"आखिरी\s+वाला\s+रद्द\s+करो|"
-    r"पिछला\s+वाला\s+रद्द\s+करो)\s+"
+    r"पिछला\s+वाला\s+रद्द\s+करो|"
+    # prod22-b: pehle/pehla/purana/last-wala cancel/
+    # hatao, cancel-karo-pehle-wala, wapis-lo/undo-karo
+    # and Devanagari pehla-wala-radd/jara-ruko
+    # corrections typed beside the superseded reading.
+    r"(?:pehle|pehla|purana|pichhla|last)\s+wala\s+"
+    r"(?:cancel|hatao|hata|radd\s+karo)|"
+    r"cancel\s+karo\s+(?:pehle|pehla|purana)\s+wala|"
+    r"wapis\s+lo|undo\s+karo|"
+    r"(?:पहला|पुराना|पिछला)\s+वाला\s+"
+    r"(?:रद्द\s+करो|हटाओ)|"
+    r"जरा\s+रुको)\s+"
     r"(?:type|open|click|search|write|kholo|ughad)\b|"
     # Alternative imperatives (prod9-b): "open chrome or
     # search cats" decomposed into both branches and acted
@@ -1028,6 +1039,26 @@ _IDENTITY_CONTENT_RE = re.compile(
     r"(?:branch|customer)\s+code|"
     r"(?:ट्रॅकिंग|ऑर्डर|बुकिंग|इनवॉइस)\s+"
     r"(?:नंबर|क्रमांक)|"
+    # prod22-b: dealer/distributor/franchise/outlet/
+    # store/shop/subscriber/consumer/card/beneficiary/
+    # payee/payer/remitter/claim/application/invoice/
+    # receipt/reference id, claim/application/
+    # transaction/payment number, vendor/merchant/
+    # dealer/outlet/store/shop/partner/agent/tracking/
+    # coupon/voucher/promo code and Devanagari claim/
+    # application/ticket/vendor/shop referents typed
+    # literally; longer dictation stays.
+    r"(?:dealer|distributor|franchise|outlet|store|"
+    r"shop|subscriber|consumer|card|beneficiary|"
+    r"payee|payer|remitter|claim|application|"
+    r"invoice|receipt|reference)\s+id|"
+    r"(?:claim|application|transaction|payment)\s+"
+    r"number|"
+    r"(?:vendor|merchant|dealer|outlet|store|shop|"
+    r"partner|agent|tracking|coupon|voucher|promo)\s+"
+    r"code|"
+    r"(?:दावा|अर्ज|आवेदन|टिकट|विक्रेता|व्यापारी|"
+    r"दुकान)\s+(?:नंबर|क्रमांक)|"
     r"account(?:\s+number)?|details)$", re.IGNORECASE)
 # "write hello in notepad" / "notepad mein hello likho":
 # the locative names the surface. A plan that only types
@@ -1630,7 +1661,10 @@ def _polluted_step_reason(goal: str, steps,
                     r"itaranchi|dusrya\s+(?:cha|chi|che)|"
                     # prod21-b possessive-wala ring.
                     r"itarancha|janacha|janachi|"
-                    r"sarvacha|sarvachi)\s+"
+                    r"sarvacha|sarvachi|"
+                    # prod22-b possessive-wala ring.
+                    r"hyancha|hyanchi|kashacha|"
+                    r"kashachi)\s+"
                     # prod20-b: possessive + wala/wali +
                     # generic ("uska wala file", "tyacha
                     # wala file") is the same identityless
@@ -1754,6 +1788,14 @@ def _polluted_step_reason(goal: str, steps,
                     r"kahi\s+tari|jo\s+bhi|"
                     # prod21-b: corner/kinare/madhe wala.
                     r"corner|kinare|madhe|"
+                    # prod22-b: top/bottom/middle/center
+                    # and bagalcha/shejarcha/lambcha/
+                    # durcha/door/nazdeek wala targets
+                    # opened as apps.
+                    r"top|bottom|middle|center|centre|"
+                    r"bagalcha|bagalchi|shejarcha|"
+                    r"shejarchi|lambcha|lambchi|durcha|"
+                    r"durchi|door|nazdeek|"
                     r"khalche|varchya|khalchya)\s+"
                     # prod15-b: wala/wali before the generic
                     # noun ("saamne wali file") is the same

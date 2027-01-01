@@ -2027,10 +2027,13 @@ class PanelState:
                             "recovery; memory/jobs untouched")
                         self.degraded_notices.append(notice)
                     else:
+                        _q = (f"quarantined to {quarantined}"
+                              if quarantined else
+                              "could not be moved aside "
+                              "(already moved or unresolved)")
                         notice = (
                             f"profile.toml was corrupt/empty "
-                            f"({_typed_error(exc)}); "
-                            f"quarantined to {quarantined}, booted "
+                            f"({_typed_error(exc)}); {_q}, booted "
                             "degraded with a fresh identity in the "
                             "same folder; finish setup again; "
                             "memory/jobs untouched")
@@ -5683,6 +5686,30 @@ class PanelState:
         return scheduler_job_tracked(
             self.progress, self.cursor, job, self._run_job_inner)
 
+
+    def _scheduled_outcome(self, result) -> dict:
+        """run65: scheduler must see landed-unknown / dishonest
+        done, not just status+detail, or it retries a possibly
+        landed non-idempotent job up to 5x (duplicate action)."""
+        detail = result.detail if isinstance(
+            getattr(result, "detail", None), str) else ""
+        low = detail.lower()
+        landed_unknown = any(m in low for m in (
+            "may already have taken effect", "outcome unknown",
+            "landed-unknown", "landed unknown"))
+        status = result.status
+        _td = getattr(result, "to_dict", None)
+        _d = _td() if callable(_td) else None
+        honest = isinstance(_d, dict) and _d.get("ok") is True
+        if status in ("done", "ok") and not honest:
+            status = "error"
+            detail = ("runner claimed done without confirmed "
+                      "evidence; " + detail)
+        out = {"status": status, "detail": detail}
+        if landed_unknown:
+            out["landed_unknown"] = True
+        return out
+
     def _run_job_inner(self, job: Job) -> dict:
         if _kill_tripped(self):
             return {"status": "killed",
@@ -5720,8 +5747,7 @@ class PanelState:
                 self.memory.add_event(
                     f"Scheduled: {job.goal} -> {result.status}",
                     kind="scheduled")
-                return {"status": result.status,
-                        "detail": result.detail}
+                return self._scheduled_outcome(result)
             if mapped:
                 return {"status": "queued",
                         "detail": self.surface_status}
@@ -5735,7 +5761,7 @@ class PanelState:
             self.memory.add_event(
                 f"Scheduled: {job.goal} -> {result.status}",
                 kind="scheduled")
-            return {"status": result.status, "detail": result.detail}
+            return self._scheduled_outcome(result)
         return {"status": "queued",
                 "detail": plan.rationale or
                 "no surface attached on this machine yet"}

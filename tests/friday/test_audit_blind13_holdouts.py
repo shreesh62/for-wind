@@ -447,7 +447,7 @@ _LEGIT_REMAINDER = {
     ('friday/windows/chrome.py', 'Exception', True, True): 1,
     ('friday/windows/operator.py', 'Exception', True, False): 3,
     ('friday/windows/operator.py', 'Exception', True, True): 1,
-    ('friday/windows/shell.py', 'OSError', False, True): 1,  # prod20-d 8.3 ancestor resolved-secret check; unresolvable -> spelled check, gates unchanged
+    ('friday/windows/shell.py', 'OSError', False, True): 2,  # prod20-d 8.3 + prod22-d junction ancestor checks; unresolvable -> spelled check, gates unchanged
     ('friday/wiring.py', 'Exception', True, False): 12,
     ('friday/wiring.py', 'Exception', True, True): 2,
     ('friday/world/belief.py', 'Exception', True, False): 2,

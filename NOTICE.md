@@ -209,7 +209,7 @@ never enter the shipped installer or runtime requirements.
 | Smart Turn v3.2 CPU | BSD-2-Clause | pinned revision + sha256, not in default set |
 | Embedding/reranker models (EmbeddingGemma2/Qwen3 family) | per-model terms | not downloaded by default; check before any bundling |
 
-All onboarding manifest downloads are pinned and hash-verified;
+All 7 onboarding manifest downloads are pinned and hash-verified;
 the manifest is the exact size/hash record.
 
 ## Build / shell

@@ -647,7 +647,7 @@ def validate_launch_target(target: str, *,
             "refusing launch target with trailing dot: "
             f"{_shown_target(target)!r}")
     if any(ord(ch) < 0x20 for ch in target) or \
-            any(ch in target for ch in '"<>|`'):
+            any(ch in target for ch in '"<>|`*?'):
         raise SurfaceUnavailable(
             f"refusing launch target with metacharacters: {_shown_target(target)!r}")
     low = target.lower()
@@ -669,7 +669,13 @@ def validate_launch_target(target: str, *,
             "refusing device/root-relative launch "
             f"target: {_shown_target(target)!r}")
     if re.search(r"%[A-Za-z_][A-Za-z0-9_]*%", target) \
-            or target.startswith(("~/", "~\\")) \
+            or re.search(
+                r"\$\{[A-Za-z_][A-Za-z0-9_]*\}", target) \
+            or re.search(
+                r"![A-Za-z_][A-Za-z0-9_]*!", target) \
+            or target.startswith(
+                ("~/", "~\\", "~+", "~-")) \
+            or re.match(r"^~[A-Za-z0-9_.-]+[\\/]", target) \
             or re.match(r"^\$[A-Za-z_]", target):
         # Environment/home expansion spellings
         # (%TEMP%\x, ~/x, $HOME/x) are expanded by
@@ -680,6 +686,16 @@ def validate_launch_target(target: str, *,
             "refusing unexpanded launch target: "
             f"{_shown_target(target)!r}")
     if low.startswith(("http://", "https://")):
+        # A userinfo URL states a credential in the
+        # launch target itself (prod22-d); the shown
+        # target redacts it, but ShellExecute would
+        # hand it to the browser/handler verbatim.
+        from urllib.parse import urlparse as _urlparse
+        _parsed = _urlparse(target)
+        if _parsed.username or _parsed.password:
+            raise SurfaceUnavailable(
+                "refusing launch target with URL "
+                f"userinfo: {_shown_target(target)!r}")
         from friday.human.surfaces import ssrf_refusal
         refusal = ssrf_refusal(target)
         if refusal:
@@ -727,11 +743,29 @@ def validate_launch_target(target: str, *,
         # ending in a dot/space is stripped by
         # Windows to a different component than the
         # one spelled (notes.\file.txt, notes \x).
-        _stem = _part.split(".", 1)[0].strip().upper()
+        if _part == "..":
+            # A parent-traversal component launches a
+            # different object than the spelled path
+            # names (prod22-d), exactly like the
+            # trailing-dot component below; callers
+            # spell the resolved document.
+            raise SurfaceUnavailable(
+                "refusing launch target with parent-"
+                f"traversal component: "
+                f"{_shown_target(target)!r}")
+        # NFKC folds the superscript device spellings
+        # (COM\u00b2/LPT\u00b3) to COM2/LPT3, and
+        # COM0/LPT0 are reserved exactly like COM1
+        # (prod22-d; the subprocess lane already
+        # refused both).
+        import unicodedata as _ud
+        _stem = _ud.normalize(
+            "NFKC", _part.split(".", 1)[0]
+        ).strip().upper()
         if _stem in (
                 "CON", "PRN", "AUX", "NUL", "CONIN$",
                 "CONOUT$", "CLOCK$") or re.fullmatch(
-                r"(?:COM|LPT)[1-9]", _stem):
+                r"(?:COM|LPT)[0-9]", _stem):
             raise SurfaceUnavailable(
                 "refusing reserved-device launch "
                 f"target: {_shown_target(target)!r}")
@@ -822,6 +856,53 @@ def validate_launch_target(target: str, *,
                     "refusing secret-bearing launch "
                     f"target under 8.3 ancestor: "
                     f"{_shown_target(target)!r}")
+    # An ancestor junction/symlink (prod22-d) is the
+    # same reparse traversal one level up: a document
+    # spelled through a linked folder whose resolved
+    # target is an executable or a secret-named store
+    # launches that object, not the spelled document.
+    # A linked folder to an ordinary document (the
+    # OneDrive spelling) stays launchable.
+    try:
+        _parts = _candidate.parts
+        _linked_ancestor = False
+        for _i in range(1, len(_parts)):
+            _prefix = Path(*_parts[:_i])
+            _is_junction = getattr(
+                _prefix, "is_junction", None)
+            if _prefix.is_symlink() or (
+                    callable(_is_junction)
+                    and _is_junction()):
+                _linked_ancestor = True
+                break
+        if _linked_ancestor and (
+                _candidate.exists()
+                or _candidate.is_symlink()):
+            _resolved = _candidate.resolve()
+            _resolved_segments = {
+                seg for part in _resolved.parts
+                for seg in re.split(
+                    r"[^a-z0-9]+", part.lower()) if seg}
+            if _resolved.suffix.lower() in \
+                    EXECUTABLE_EXTS or (
+                    _resolved_segments & {
+                        "credential", "credentials",
+                        "secret", "secrets", "password",
+                        "passwd", "token", "keychain",
+                        "keyring", "wallet", "vault",
+                        "ssh", "gnupg"}) and not (
+                    approved_target is not None
+                    and approved_target.strip()
+                    == target):
+                raise SurfaceUnavailable(
+                    "refusing to launch through a "
+                    "linked folder to an executable/"
+                    "secret store without exact "
+                    "approval")
+    except SurfaceUnavailable:
+        raise
+    except OSError:
+        pass
     if _candidate.is_symlink():
         _resolved_ext = _candidate.resolve().suffix.lower()
         if _resolved_ext in EXECUTABLE_EXTS and not (

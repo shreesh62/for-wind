@@ -1150,6 +1150,20 @@ _UNEXPECTED_PHRASES = (
         "temporary outage", "system unavailable",
         "portal unavailable", "सेवा तात्पुरती बंद",
         "देखभाल उद्या",
+        # prod22-b: server/database/website
+        # maintenance, planned downtime, degraded/
+        # partial/major outage, gateway/UPI down,
+        # force-update and login-expired walls and
+        # Devanagari system/network/update walls
+        # typed behind.
+        "server maintenance", "planned downtime",
+        "service degraded", "partial outage",
+        "major outage", "database maintenance",
+        "payment gateway down", "upi down",
+        "website maintenance", "app update required",
+        "force update", "version outdated",
+        "login expired", "प्रणाली देखभाल",
+        "नेटवर्क बंद", "अॅप अपडेट आवश्यक",
         "site is down", "temporarily unavailable",
         "payment failed", "transaction failed",
         "payment declined", "card declined",
@@ -1661,6 +1675,14 @@ def unexpected_screen(text, *, title="", goal="",
                 r"vip|exclusive|special|sale|emi|"
                 r"credit|wallet|super|mega|points|"
                 r"coins|bachat|labh|jama|"
+                # prod22-b: rewards/festive/voucher/
+                # coupon/Indic amount prompt beside a
+                # dismiss.
+                r"rewards|festive|clearance|only|"
+                r"just|upto|starting|voucher|coupon|"
+                r"sasta|kimat|daam|dhamaka|loot|"
+                r"bumper|bachao|kamai|inaam|tohfa|"
+                r"बचत|लाभ|जमा|मिळवा|कॅशबॅक|बोनस|"
                 r"offer|confirm payment)\b"
                 r"[^?\n]{0,24}[\u20b9$\u20ac\u00a3]\s*\d", hay)
                 or _re_core.search(
@@ -1747,6 +1769,30 @@ def unexpected_screen(text, *, title="", goal="",
                     r"\bdisable mfa\b|"
                     r"\bend sale\b|"
                     r"\bmodify flight\b|"
+                    # prod22-b: stop-SIP/block-card/
+                    # delete-branch/cancel-mandate/
+                    # switch-fund/pause-store/release-
+                    # payout/disable-biometrics/drain-
+                    # queue/kill-process/end-listing/
+                    # accept-return/change-payout/
+                    # apply-ration/update-bank/use-gift
+                    # prompts beside a dismiss.
+                    r"\bstop sip\b|\bblock card\b|"
+                    r"\bdelete branch\b|"
+                    r"\bcancel mandate\b|"
+                    r"\bswitch fund\b|\bpause store\b|"
+                    r"\brelease payout\b|"
+                    r"\bdisable biometrics\b|"
+                    r"\bdisable sso\b|"
+                    r"\bdrain queue\b|"
+                    r"\bkill process\b|"
+                    r"\bend listing\b|"
+                    r"\baccept return\b|"
+                    r"\bchange payout\b|"
+                    r"\bapply for ration\b|"
+                    r"\bupdate bank details\b|"
+                    r"\buse gift card\b|"
+                    r"\bclose credit card\b|"
                     r"\badd money\b", hay)) \
                 and _re_core.search(
                     r"\b(?:dismiss|not now|no thanks)\b",
@@ -1916,7 +1962,24 @@ def unexpected_screen(text, *, title="", goal="",
             "personalise your feed",
             "allow ad tracking", "use precise location",
             "ब्लूटूथ परवानगी", "संपर्क परवानगी",
-            "कॅलेंडर सिंक")) \
+            "कॅलेंडर सिंक",
+            # prod22-b: photos/files/diagnostics/
+            # crash-reports/face/fingerprint/call-
+            # logs/SMS/messages/overlay/unknown-apps/
+            # background-data and Devanagari photo/
+            # health/notification/location/contacts
+            # consent walls typed behind.
+            "access photos", "access files",
+            "share diagnostics", "send crash reports",
+            "use face recognition", "scan fingerprint",
+            "access call logs", "access sms",
+            "read messages", "allow overlay",
+            "draw over other apps",
+            "install unknown apps",
+            "allow background data",
+            "फोटो परवानगी", "आरोग्य माहिती शेअर",
+            "सूचना परवानगी", "स्थान परवानगी",
+            "संपर्क प्रवेश")) \
             and any(w in hay for w in (
                 "accept", "reject", "decline", "allow",
                 # prod20-b: Enable/Turn-on/Sync are the
@@ -1925,6 +1988,9 @@ def unexpected_screen(text, *, title="", goal="",
                 # prod21-b: Import/Personalize are the
                 # consent verb on those walls.
                 "import", "personalize", "personalise",
+                # prod22-b: Send/Scan/Install are the
+                # consent verb on those walls.
+                "send", "scan", "install",
                 # prod18-b: a Share/Cancel contacts
                 # consent wall carries no accept/allow
                 # control; Share is its consent verb.

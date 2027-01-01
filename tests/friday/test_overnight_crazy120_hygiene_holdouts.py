@@ -78,15 +78,19 @@ def test_module_matrix_unchanged_328_313_15_0():
         "friday.benchmarks.__main__", "friday.benchmarks.speed",
         "friday.hardening.doctor", "friday.overlay.harness",
         "friday.motor.harness", "scripts.build_installer"])
-    assert len(prod) == 328, len(prod)
-    assert len(reach & prod) == 313, len(reach & prod)
+    # Suite58 re-derivation: 329 prod / 314 reachable /
+    # 15 CLI-only, zero unreachable (friday.voice.tinyasr
+    # landed after the 328/313 prod3 count and is
+    # reachable; function name keeps its historical id).
+    assert len(prod) == 329, len(prod)
+    assert len(reach & prod) == 314, len(reach & prod)
     assert (cli - reach) & prod == guard.CLI_ONLY
     assert len(guard.CLI_ONLY) == 15
     assert prod - reach - (cli - reach) == set()
     for doc in ("docs/legacy-quarantine.md",
                 "docs/spec-compliance.md"):
         text = (ROOT / doc).read_text(encoding="utf-8")
-        assert "328" in text and "313" in text, doc
+        assert "329" in text and "314" in text, doc
 
 
 def test_dead_defs_inventory_still_empty():

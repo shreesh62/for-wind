@@ -496,7 +496,8 @@ def test_concurrent_process_writers_exactly_once(tmp_path):
     procs = [subprocess.Popen(
         [sys.executable, "-c", code, str(tmp_path), str(i)],
         cwd=root, env=env, stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE, text=True)
+        stderr=subprocess.PIPE, text=True,
+        encoding="utf-8", errors="replace")
         for i in range(6)]
     for proc in procs:
         _out, err = proc.communicate(timeout=60)

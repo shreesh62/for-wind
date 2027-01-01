@@ -1178,6 +1178,31 @@ _COMMIT_PHRASES = (
     ("modify", "flight"), ("change", "hotel"),
     ("apply", "for", "aadhaar"),
     ("apply", "for", "aadhar"), ("update", "voter"),
+    # lex23 (prod22-b): switch-fund/close-card/open-FD,
+    # disable-biometrics/SSO, flush-redis/drain-queue/
+    # kill-process, pause-store/end-listing/delist,
+    # accept-return/release-payout/change-payout,
+    # cancel-bus/apply-ration/update-bank, use-gift/
+    # voucher/points and Indic band/radd-kara commits
+    # clicked without approval. Structural shapes
+    # below bind intervening words; details/status
+    # neighbours and bare heads stay clickable.
+    ("switch", "fund"), ("close", "credit", "card"),
+    ("open", "fd"), ("disable", "biometrics"),
+    ("turn", "off", "biometrics"),
+    ("disable", "sso"), ("turn", "off", "sso"),
+    ("flush", "redis"), ("drain", "queue"),
+    ("kill", "process"), ("pause", "store"),
+    ("end", "listing"), ("delist", "product"),
+    ("accept", "return"), ("release", "payout"),
+    ("change", "payout"), ("cancel", "bus"),
+    ("apply", "ration"), ("update", "bank"),
+    ("use", "gift"), ("use", "voucher"),
+    ("use", "points"), ("sip", "बंद", "करा"),
+    ("कार्ड", "रद्द", "करा"),
+    ("karj", "band", "kara"),
+    ("subscription", "band", "kara"),
+    ("account", "band", "kara"),
 )
 _SECRET_FIELD_TOKENS = frozenset({
     "password", "passwd", "otp", "pin", "cvv", "credential",
@@ -1435,6 +1460,22 @@ def classify_v13(action: PlannedAction, scope: Optional[Scope] = None,
                     "mega", "points", "coins", "bachat",
                     "labh", "jama", "bharo", "dya",
                     "ghya", "milva",
+                    # prod22-b: Rewards/Festive/
+                    # Clearance/Only/Just/Upto/Starting/
+                    # Voucher/Coupon and Indic Sasta/
+                    # Kimat/Daam/Dhamaka/Loot/Bumper/
+                    # Bachao/Kamai/Inaam/Tohfa plus
+                    # Devanagari amount heads with an
+                    # amount are the same claim/purchase
+                    # label; the bare noun stays.
+                    "rewards", "festive", "clearance",
+                    "only", "just", "upto", "starting",
+                    "voucher", "coupon", "sasta",
+                    "kimat", "daam", "dhamaka", "loot",
+                    "bumper", "bachao", "kamai",
+                    "inaam", "tohfa", "बचत", "लाभ",
+                    "जमा", "भरा", "द्या", "घ्या",
+                    "मिळवा", "कॅशबॅक", "बोनस",
                     "recharge", "subscribe", "renew") and \
                 any(t.isdigit() for t in _amt_tokens[1:]):
             return done(Decision.ASK, ReasonCode.DANGER_LABEL,
@@ -1660,7 +1701,57 @@ def classify_v13(action: PlannedAction, scope: Optional[Scope] = None,
                     and token_set & {
                         "aadhaar", "aadhar", "overdraft"})
                 or (tokens[0].split("-")[0] == "update"
-                    and token_set & {"voter", "kyc"})):
+                    and token_set & {"voter", "kyc"})
+                # Lex23 heads with an intervening object
+                # word (prod22-b): "switch my fund",
+                # "close my credit card", "drain the
+                # queue", "pause my store", "release
+                # the payout", "cancel my bus ticket",
+                # "apply for ration card", "update my
+                # bank details" clicked because only
+                # the contiguous phrase was known.
+                or (tokens[0].split("-")[0] == "switch"
+                    and token_set & {"fund", "scheme"})
+                or (tokens[0].split("-")[0] == "close"
+                    and token_set & {"card", "fd", "sip"})
+                or (tokens[0].split("-")[0] == "open"
+                    and token_set & {"fd", "demat"})
+                or (tokens[0].split("-")[0] == "disable"
+                    and token_set & {
+                        "biometrics", "biometric", "sso",
+                        "mfa", "2fa"})
+                or (tokens[0].split("-")[0] in (
+                        "flush", "purge", "clear", "drain")
+                    and token_set & {
+                        "cache", "queue", "redis"})
+                or (tokens[0].split("-")[0] == "kill"
+                    and token_set & {"process", "server"})
+                or (tokens[0].split("-")[0] in (
+                        "pause", "end", "delist",
+                        "deactivate")
+                    and token_set & {
+                        "store", "shop", "listing",
+                        "product", "sale", "orders",
+                        "subscription"})
+                or (tokens[0].split("-")[0] == "accept"
+                    and "return" in token_set)
+                or (tokens[0].split("-")[0] == "release"
+                    and token_set & {
+                        "payout", "payment", "funds"})
+                or (tokens[0].split("-")[0] in (
+                        "change", "update")
+                    and token_set & {"payout", "bank"})
+                or (tokens[0].split("-")[0] == "cancel"
+                    and token_set & {
+                        "bus", "train", "ticket", "cab",
+                        "mandate", "subscription"})
+                or (tokens[0].split("-")[0] == "apply"
+                    and token_set & {
+                        "ration", "licence", "license"})
+                or (tokens[0].split("-")[0] == "use"
+                    and token_set & {
+                        "gift", "voucher", "coupon",
+                        "points", "credit"})):
             return done(Decision.ASK, ReasonCode.DANGER_LABEL,
                         "1", "commit head with named object")
         head = tokens[0] if tokens else ""

@@ -294,6 +294,13 @@ _CODE_LOADING_VARS = frozenset({
     "OTEL_EXPORTER_OTLP_TRACES_HEADERS",
     "OTEL_EXPORTER_OTLP_METRICS_HEADERS",
     "OTEL_EXPORTER_OTLP_LOGS_HEADERS",
+    # prod22-d CI build-context exact names: the
+    # bare-name lane below only judges underscore-free
+    # names, so BUILD_NUMBER/JOB_NAME and kin need
+    # the exact check (BUILD_ID stays keepable like
+    # REQUEST_ID, prod19/20-d pin).
+    "BUILD_NUMBER", "BUILD_URL", "JOB_NAME",
+    "JOB_URL", "WORKSPACE_ID",
 })
 
 
@@ -312,7 +319,21 @@ def _code_loading_var(upper: str) -> bool:
         # judged it as PS and let extra_keep resurrect it.
         return True
     if upper in ("SERVER_ADDRESS", "BIND_ADDRESS",
-                 "LISTEN_ADDRESS", "XDG_RUNTIME_DIR"):
+                 "LISTEN_ADDRESS", "XDG_RUNTIME_DIR",
+                 # Named toolchain roots a lane keeps
+                 # deliberately (suite58-b): the prod21-d
+                 # _PREFIX/_ROOT locator families claimed
+                 # them exactly as *_ADDRESS claimed the
+                 # listen address above.  The exemption
+                 # is named only -- generic *_ROOT/
+                 # *_PREFIX stay blocked below, and the
+                 # exact-blocked DOTNET_ROOT/
+                 # GCC_EXEC_PREFIX/PERL_LOCAL_LIB_ROOT/
+                 # SDKROOT returned True above.
+                 "ANDROID_SDK_ROOT", "ANDROID_NDK_ROOT",
+                 "VCPKG_ROOT", "CONDA_PREFIX",
+                 "MAMBA_ROOT_PREFIX", "PYENV_ROOT",
+                 "RBENV_ROOT", "NODENV_ROOT"):
         # A listen/bind address names the socket a lane
         # chose, not the principal (prod15-d); the
         # *_ADDRESS identity family below must not claim
@@ -408,7 +429,20 @@ def _code_loading_var(upper: str) -> bool:
                      "TRIBE", "CLAN", "SUBCASTE", "MOTHERTONGUE", "NATIVELANGUAGE", "RETINA", "IRIS", "HANDWRITING", "PERMIT", "ADMISSION", "ENROLLMENT", "RESIDENCY", "DOMICILE", "QUALIFICATION", "MARKS", "GRADE", "THYROID", "HYPERTENSION", "EPILEPSY", "MIGRAINE", "ARTHRITIS", "HEPATITIS", "TUBERCULOSIS", "CHRONIC", "REHAB", "COUNSELLING", "COUNSELING", "PHARMACY", "SURGEON", "CLINIC", "XRAY", "ULTRASOUND", "ECG", "SUGAR", "KIDNEY", "LIVER", "LUNG", "DENTAL", "VISION", "HEARING", "WHEELCHAIR", "SPECTACLES", "CONTRACEPTIVE", "FEVER", "DISEASE", "ILLNESS", "DISORDER", "INFECTION", "WAGE", "INCENTIVE", "REMITTANCE", "FOREX", "MUTUALFUND", "SHARES", "TRADING", "PORTFOLIO", "CAPITALGAINS", "TAXRETURN", "INVOICE", "BILLING", "PAYMENT", "REFUND", "CASHBACK", "TRANSACTION", "PASSBOOK", "INSTALLMENT", "INSTALMENT", "DEPOSIT", "BROKERAGE", "STAMPDUTY", "KHATA", "OUTSTANDING", "DUES", "NEFT", "RTGS", "IMPS", "BLOODGROUP", "MARITALSTATUS", "EMERGENCYCONTACT", "NEXTOFKIN", "CREDITCARD", "DEBITCARD", "RATIONCARD", "BANKACCOUNT", "SAVINGSACCOUNT", "CURRENTACCOUNT", "LOANACCOUNT", "DEMATACCOUNT", "MEDICALRECORD", "HEALTHRECORD", "PATIENTRECORD", "CRIMINALRECORD", "EMPLOYMENTRECORD", "INSURANCEPOLICY", "HEALTHPOLICY", "LIFEPOLICY", "MOTORPOLICY", "SALARYAMOUNT", "INCOMEAMOUNT", "LOANAMOUNT", "RENTAMOUNT", "PREMIUMAMOUNT", "RESPIRATORYRATE", "OXYGENLEVEL", "SUGARLEVEL", "CHOLESTEROLLEVEL", "ACCOUNTNUMBER", "CARDNUMBER", "PASSPORTNUMBER", "LICENCENUMBER", "LICENSENUMBER", "POLICYNUMBER", "CLAIMNUMBER", "VOTERID", "EMPLOYEEID", "STUDENTID", "HALLTICKET", "SEATNUMBER", "BIRTHDATE", "DEATHDATE", "WEDDINGDATE", "ANNIVERSARYDATE", "JOININGDATE", "RETIREMENTDATE", "ADMISSIONDATE", "CREDITLIMIT", "FAMILYNAME", "FATHERNAME", "MOTHERNAME", "SPOUSENAME", "CHILDNAME", "GUARDIANNAME",
                      # prod21-d bare identity/health/financial names.
                      "ANCESTRY", "ASSET", "LIABILITY", "EQUITIES", "ANCESTRIES", "LINEAGE", "GENEALOGY", "BLOODLINE", "FAITH", "DENOMINATION", "SECT", "AFFILIATION", "HANDICAP", "IMPAIRMENT", "COVID", "DENGUE", "MALARIA", "TYPHOID", "JAUNDICE", "ANEMIA", "HEARTBEAT", "SPO2", "GENETIC", "CHROMOSOME", "SYMPTOM", "TRANSPLANT", "VACCINATION", "ANTIBODY", "ANTIGEN", "HORMONE", "TESTOSTERONE", "ESTROGEN", "CORTISOL", "NETWORTH", "ASSETS", "LIABILITIES", "EQUITY", "CREDITSCORE", "CIBIL", "COLLATERAL", "GUARANTOR", "PROVIDENTFUND", "ENDOWMENT", "COPAY", "COMPENSATION", "ROYALTY", "HONORARIUM", "OCI", "ITIN", "UDYAM", "FSSAI", "SURVEYNUMBER", "PLOTNUMBER", "FLATNUMBER", "VEHICLENUMBER", "MACADDRESS", "DEVICEID", "VOICEPRINT", "SIGNATURE",
-                     "FPATH", "VERCEL", "NETLIFY", "DYNO", "LESSHISTFILE"):
+                     # prod22-d bare identity/health/financial names.
+                     "MARRIAGE", "DIVORCE", "SEXUALITY", "ORIENTATION", "HERITAGE", "CREED", "WORSHIP", "POLITICAL", "IDEOLOGY", "ACTIVIST", "PROTEST", "MIGRATION", "REFUGEE", "ASYLUM", "ANCESTOR", "DESCENDANT", "ORPHAN", "DEPENDENTS", "BIRTHCERTIFICATE", "DRIVINGLICENCE", "DRIVINGLICENSE", "PHYSICIAN", "VIRUS", "BACTERIA", "PAIN", "WOUND", "INJURY", "FRACTURE", "MENSTRUATION", "MENOPAUSE", "ABORTION", "MENTAL", "BIPOLAR", "SCHIZOPHRENIA", "AUTISM", "ADHD", "DEMENTIA", "ALZHEIMER", "PARKINSON", "RESPIRATION", "CALORIES", "DIET", "NUTRITION", "ALLERGIES", "ECZEMA", "PSORIASIS", "TUMOR", "TUMOUR", "LEUKEMIA", "LYMPHOMA", "MELANOMA", "CARCINOMA", "PNEUMONIA", "BRONCHITIS", "SINUSITIS", "OSTEOPOROSIS", "INSOMNIA", "NICOTINE", "CANNABIS", "OPIOID", "QUARANTINE", "ISOLATION", "VENTILATOR", "OXYGEN", "RADIATION", "MRI", "CTSCAN", "EEG", "LABREPORT", "PATHOLOGY", "RADIOLOGY", "BLEEDING", "HOSPITALIZATION", "ICU", "REVENUE", "PROFIT", "TURNOVER", "BUDGET", "EXPENSE", "EXPENDITURE", "STOCK", "BOND", "WITHDRAWAL", "INTEREST", "TENURE", "EXPIRY", "RECEIPT", "CHARGEBACK", "DISPUTE", "FRAUD", "COVERAGE", "RETIREMENT", "CAPITAL", "VALUATION", "FUNDING", "GRANT", "SUBSIDY", "PROPERTY", "APARTMENT", "ZIPCODE",
+                     "FPATH", "VERCEL", "NETLIFY", "DYNO",
+                     # prod22-d CI/service-context bare
+                     # names exactly like the prefix
+                     # families below (CIRCLECI/TRAVIS/
+                     # APPVEYOR and kin name the build
+                     # context with no suffix to catch).
+                     "CIRCLECI", "TRAVIS", "APPVEYOR",
+                     "BUILDKITE", "DRONE", "BITRISE",
+                     "CODECOV", "SONAR", "BAMBOO",
+                     "TEAMCITY", "CONCOURSE",
+                     "SPINNAKER", "ARGO", "FLUX",
+                     "TEKTON", "LESSHISTFILE"):
             return True
     if upper == "VIRTUAL_ENV":
         return False
@@ -581,7 +615,13 @@ def _code_loading_var(upper: str) -> bool:
          # prod21-d CI/service-context prefix families.
          "GITHUB_", "GITLAB_", "TEAMCITY_",
          "BITBUCKET_", "CODEBUILD_", "VERCEL_",
-         "NETLIFY_", "FLY_", "HEROKU_")) or upper.endswith(
+         "NETLIFY_", "FLY_", "HEROKU_",
+         # prod22-d CI/service-context prefix families.
+         "CIRCLE_", "CIRCLECI_", "BITRISE_",
+         "CODECOV_", "SONAR_", "BAMBOO_",
+         "CONCOURSE_", "SPINNAKER_", "ARGO_",
+         "FLUX_", "RUNNER_", "AGENT_",
+         "EXECUTOR_")) or upper.endswith(
         # Proxy family and secret-named variables
         # (prod7-d): extra_keep naming one must not hand a
         # helper the daemon's credentials or network path;
@@ -847,12 +887,27 @@ def _code_loading_var(upper: str) -> bool:
          # prefix/root locators exactly like above;
          # toolchain homes stay keepable.
          "_ANCESTRY", "_ASSET", "_LIABILITY", "_EQUITIES", "_ANCESTRIES", "_LINEAGE", "_GENEALOGY", "_BLOODLINE", "_FAITH", "_DENOMINATION", "_SECT", "_AFFILIATION", "_HANDICAP", "_IMPAIRMENT", "_COVID", "_DENGUE", "_MALARIA", "_TYPHOID", "_JAUNDICE", "_ANEMIA", "_HEARTBEAT", "_SPO2", "_GENETIC", "_CHROMOSOME", "_SYMPTOM", "_TRANSPLANT", "_VACCINATION", "_ANTIBODY", "_ANTIGEN", "_HORMONE", "_TESTOSTERONE", "_ESTROGEN", "_CORTISOL", "_NETWORTH", "_ASSETS", "_LIABILITIES", "_EQUITY", "_CREDITSCORE", "_CIBIL", "_COLLATERAL", "_GUARANTOR", "_PROVIDENTFUND", "_ENDOWMENT", "_COPAY", "_COMPENSATION", "_ROYALTY", "_HONORARIUM", "_OCI", "_ITIN", "_UDYAM", "_FSSAI", "_SURVEYNUMBER", "_PLOTNUMBER", "_FLATNUMBER", "_VEHICLENUMBER", "_MACADDRESS", "_DEVICEID", "_VOICEPRINT", "_SIGNATURE",
+         # prod22-d identity/health/financial suffix families.
+         "_MARRIAGE", "_DIVORCE", "_SEXUALITY", "_ORIENTATION", "_HERITAGE", "_CREED", "_WORSHIP", "_POLITICAL", "_IDEOLOGY", "_ACTIVIST", "_PROTEST", "_MIGRATION", "_REFUGEE", "_ASYLUM", "_ANCESTOR", "_DESCENDANT", "_ORPHAN", "_DEPENDENTS", "_BIRTHCERTIFICATE", "_DRIVINGLICENCE", "_DRIVINGLICENSE", "_PHYSICIAN", "_VIRUS", "_BACTERIA", "_PAIN", "_WOUND", "_INJURY", "_FRACTURE", "_MENSTRUATION", "_MENOPAUSE", "_ABORTION", "_MENTAL", "_BIPOLAR", "_SCHIZOPHRENIA", "_AUTISM", "_ADHD", "_DEMENTIA", "_ALZHEIMER", "_PARKINSON", "_RESPIRATION", "_CALORIES", "_DIET", "_NUTRITION", "_ALLERGIES", "_ECZEMA", "_PSORIASIS", "_TUMOR", "_TUMOUR", "_LEUKEMIA", "_LYMPHOMA", "_MELANOMA", "_CARCINOMA", "_PNEUMONIA", "_BRONCHITIS", "_SINUSITIS", "_OSTEOPOROSIS", "_INSOMNIA", "_NICOTINE", "_CANNABIS", "_OPIOID", "_QUARANTINE", "_ISOLATION", "_VENTILATOR", "_OXYGEN", "_RADIATION", "_MRI", "_CTSCAN", "_EEG", "_LABREPORT", "_PATHOLOGY", "_RADIOLOGY", "_BLEEDING", "_HOSPITALIZATION", "_ICU", "_REVENUE", "_PROFIT", "_TURNOVER", "_BUDGET", "_EXPENSE", "_EXPENDITURE", "_STOCK", "_BOND", "_WITHDRAWAL", "_INTEREST", "_TENURE", "_EXPIRY", "_RECEIPT", "_CHARGEBACK", "_DISPUTE", "_FRAUD", "_COVERAGE", "_RETIREMENT", "_CAPITAL", "_VALUATION", "_FUNDING", "_GRANT", "_SUBSIDY", "_PROPERTY", "_APARTMENT", "_ZIPCODE",
          "_INSTALL_DIR", "_BASE_DIR", "_PROJECT_DIR",
          "_REPO_DIR", "_BUILD_DIR", "_OUTPUT_DIR",
          "_ARTIFACT_DIR", "_DOWNLOAD_DIR",
          "_UPLOAD_DIR", "_BACKUP_DIR", "_ARCHIVE_DIR",
          "_MEDIA_DIR", "_DOCUMENT_DIR",
-         "_DESKTOP_DIR", "_PREFIX", "_ROOT"))
+         "_DESKTOP_DIR", "_PREFIX", "_ROOT",
+         # prod22-d temp/work/source/toolchain dir
+         # locators exactly like the install/project
+         # families above; toolchain homes (CARGO_HOME
+         # and kin) and GUI XDG locators stay keepable.
+         "_TEMP_DIR", "_WORK_DIR", "_SRC_DIR",
+         "_LIB_DIR", "_BIN_DIR", "_INCLUDE_DIR",
+         "_SHARE_DIR", "_DOC_DIR", "_MAN_DIR",
+         "_INFO_DIR", "_LOCALE_DIR", "_FONT_DIR",
+         "_ICON_DIR", "_THEME_DIR", "_PLUGIN_DIR",
+         "_EXTENSION_DIR", "_MODULE_DIR",
+         "_PACKAGE_DIR", "_VENDOR_DIR", "_DEPS_DIR",
+         "_TARGET_DIR", "_DIST_DIR", "_RELEASE_DIR",
+         "_DEBUG_DIR"))
 
 
 # Only real executable extensions may ride PATHEXT into a
@@ -2456,6 +2511,17 @@ def _shebang_interpreter(program: str) -> Optional[List[str]]:
         if any("=" in a and not a.startswith("-")
                for a in args):
             return None
+        # env long options (prod22-d): --unset=/--path=/
+        # --chdir= and kin change the child's env, PATH
+        # or cwd from the script header exactly like the
+        # -u/-P/-C short forms; only the split-string
+        # spelling the header already states rides.
+        if any(a.startswith("--")
+               and a not in ("--",)
+               and not a.startswith(
+                   ("--split-string",))
+               for a in args):
+            return None
         args = [a for a in args if not a.startswith("-")]
         if not args:
             return None
@@ -2513,6 +2579,29 @@ def _spawn_argv(program: str, rest: Sequence[str], *,
         windows = os.name == "nt"
     rest = [str(a) for a in rest]
     lower = program.lower()
+    if windows:
+        # Batch spelling bypasses (prod22-d): Windows
+        # strips trailing dots/spaces from every
+        # component and opens the NTFS stream a colon
+        # names, so "x.bat." / "x.bat " / "x.bat:stream"
+        # run the batch file while the suffix check
+        # below saw no batch extension and spawned it
+        # unquoted; a UNC/device batch path likewise
+        # runs a network-share script.  Refuse the
+        # spelling, never strip-and-run it.
+        _stem = lower.replace("\\", "/").rsplit(
+            "/", 1)[-1]
+        _batchish = _stem.rstrip(". ").split(
+            ":", 1)[0].endswith((".bat", ".cmd"))
+        if _batchish and (
+                program != program.rstrip(". ")
+                or ":" in _stem
+                or program.startswith(
+                    ("\\\\", "//", "\\/", "/\\"))):
+            raise OSError(
+                "batch helper spelling cannot be "
+                "quoted safely for cmd.exe; refusing "
+                "to spawn")
     if windows and lower.endswith((".bat", ".cmd")):
         for arg in [program, *rest]:
             if any(ch in arg for ch in ('"', "%", "\r", "\n")) \

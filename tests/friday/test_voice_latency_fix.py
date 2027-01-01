@@ -62,6 +62,7 @@ def _fake_models(tmp_path):
         (tmp_path / name).write_bytes(gzip.compress(b"x"))
     (tmp_path / "tinyasr").mkdir()
     (tmp_path / "tinyasr" / "tinyasr-shim").write_bytes(b"x")
+    (tmp_path / "tinyasr" / "tinyasr-shim").chmod(0o755)
     return tmp_path
 
 

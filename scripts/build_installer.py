@@ -751,7 +751,20 @@ _FORBIDDEN_SHIPPED_SUFFIXES = (
     # content-scanned payload.
     ".frm", ".ibd", ".sdf", ".pgdump", ".rdb",
     ".aof", ".trace", ".jfr",
-    ".ancestry", ".asset", ".liability", ".equities", ".ancestries", ".lineage", ".genealogy", ".bloodline", ".faith", ".denomination", ".sect", ".affiliation", ".handicap", ".impairment", ".covid", ".dengue", ".malaria", ".typhoid", ".jaundice", ".anemia", ".heartbeat", ".spo2", ".genetic", ".chromosome", ".symptom", ".transplant", ".vaccination", ".antibody", ".antigen", ".hormone", ".testosterone", ".estrogen", ".cortisol", ".networth", ".assets", ".liabilities", ".equity", ".creditscore", ".cibil", ".collateral", ".guarantor", ".providentfund", ".endowment", ".copay", ".compensation", ".royalty", ".honorarium", ".oci", ".itin", ".udyam", ".fssai", ".surveynumber", ".plotnumber", ".flatnumber", ".vehiclenumber", ".macaddress", ".deviceid", ".voiceprint", ".signature",
+    ".ancestry", ".asset", ".liability", ".equities", ".ancestries", ".lineage", ".genealogy", ".bloodline", ".faith", ".denomination", ".sect", ".affiliation", ".handicap", ".impairment", ".covid", ".dengue", ".malaria", ".typhoid", ".jaundice", ".anemia", ".heartbeat", ".spo2", ".genetic", ".chromosome", ".symptom", ".transplant", ".vaccination", ".antibody", ".antigen", ".hormone", ".testosterone", ".estrogen", ".cortisol", ".networth", ".assets", ".liabilities", ".equity", ".creditscore", ".cibil", ".collateral", ".guarantor", ".providentfund", ".endowment", ".copay", ".compensation", ".royalty", ".honorarium", ".itin", ".udyam", ".fssai", ".surveynumber", ".plotnumber", ".flatnumber", ".vehiclenumber", ".macaddress", ".deviceid", ".voiceprint", ".signature",
+    # prod22-d identity/health/financial spellings
+    # under a suffixed name, plus store families:
+    # 1Password export, Kerberos cache, terraform
+    # plan, history/cookie/token stores, SQL Server
+    # secondary/log files, capture and crash stores.
+    ".marriage", ".divorce", ".sexuality", ".orientation", ".heritage", ".creed", ".worship", ".political", ".ideology", ".activist", ".protest", ".migration", ".refugee", ".asylum", ".ancestor", ".descendant", ".orphan", ".dependents", ".birthcertificate", ".drivinglicence", ".drivinglicense", ".physician", ".virus", ".bacteria", ".pain", ".wound", ".injury", ".fracture", ".menstruation", ".menopause", ".abortion", ".mental", ".bipolar", ".schizophrenia", ".autism", ".adhd", ".dementia", ".alzheimer", ".parkinson", ".respiration", ".calories", ".diet", ".nutrition", ".allergies", ".eczema", ".psoriasis", ".tumor", ".tumour", ".leukemia", ".lymphoma", ".melanoma", ".carcinoma", ".pneumonia", ".bronchitis", ".sinusitis", ".osteoporosis", ".insomnia", ".nicotine", ".cannabis", ".opioid", ".quarantine", ".isolation", ".ventilator", ".oxygen", ".radiation", ".mri", ".ctscan", ".eeg", ".labreport", ".pathology", ".radiology", ".bleeding", ".hospitalization", ".icu", ".revenue", ".profit", ".turnover", ".budget", ".expense", ".expenditure", ".stock", ".bond", ".withdrawal", ".interest", ".tenure", ".expiry", ".receipt", ".chargeback", ".dispute", ".fraud", ".coverage", ".retirement", ".capital", ".valuation", ".funding", ".grant", ".subsidy", ".property", ".apartment", ".zipcode",
+    ".1pux", ".keyfile", ".krb5cc", ".tfplan",
+    ".git-credentials", ".password-store", ".lesshst",
+    ".viminfo", ".wget-hsts", ".curlrc", ".cookies",
+    ".vault-token", ".consul-token", ".nomad-token",
+    ".s3cfg", ".boto", ".my.cnf", ".stackdump",
+    ".wer", ".crash", ".abbu", ".wab", ".ndf", ".ldf",
+    ".cap",
 )
 _FORBIDDEN_SHIPPED_TOP_DIRS = {"memory", "kernel-memory",
                                "profiles", "daemon",
@@ -903,7 +916,10 @@ _FORBIDDEN_SHIPPED_TOP_DIRS = {"memory", "kernel-memory",
                                # prod21-d identity/health/
                                # financial state dirs, like
                                # the tool-state dirs above.
-                               ".ancestry", ".lineage", ".genealogy", ".bloodline", ".faith", ".denomination", ".sect", ".affiliation", ".handicap", ".impairment", ".covid", ".dengue", ".malaria", ".typhoid", ".jaundice", ".anemia", ".heartbeat", ".spo2", ".genetic", ".chromosome", ".symptom", ".transplant", ".vaccination", ".antibody", ".antigen", ".hormone", ".testosterone", ".estrogen", ".cortisol", ".networth", ".assets", ".asset", ".liabilities", ".liability", ".equity", ".equities", ".creditscore", ".cibil", ".collateral", ".guarantor", ".providentfund", ".endowment", ".copay", ".compensation", ".royalty", ".honorarium", ".oci", ".itin", ".udyam", ".fssai", ".surveynumber", ".plotnumber", ".flatnumber", ".vehiclenumber", ".macaddress", ".deviceid", ".voiceprint", ".signature"}
+                               ".ancestry", ".lineage", ".genealogy", ".bloodline", ".faith", ".denomination", ".sect", ".affiliation", ".handicap", ".impairment", ".covid", ".dengue", ".malaria", ".typhoid", ".jaundice", ".anemia", ".heartbeat", ".spo2", ".genetic", ".chromosome", ".symptom", ".transplant", ".vaccination", ".antibody", ".antigen", ".hormone", ".testosterone", ".estrogen", ".cortisol", ".networth", ".assets", ".asset", ".liabilities", ".liability", ".equity", ".equities", ".creditscore", ".cibil", ".collateral", ".guarantor", ".providentfund", ".endowment", ".copay", ".compensation", ".royalty", ".honorarium", ".itin", ".udyam", ".fssai", ".surveynumber", ".plotnumber", ".flatnumber", ".vehiclenumber", ".macaddress", ".deviceid", ".voiceprint", ".signature",
+                               # prod22-d identity/health/
+                               # financial state dirs.
+                               ".marriage", ".divorce", ".sexuality", ".orientation", ".heritage", ".creed", ".worship", ".political", ".ideology", ".activist", ".protest", ".migration", ".refugee", ".asylum", ".ancestor", ".descendant", ".orphan", ".dependents", ".birthcertificate", ".drivinglicence", ".drivinglicense", ".physician", ".virus", ".bacteria", ".pain", ".wound", ".injury", ".fracture", ".menstruation", ".menopause", ".abortion", ".mental", ".bipolar", ".schizophrenia", ".autism", ".adhd", ".dementia", ".alzheimer", ".parkinson", ".respiration", ".calories", ".diet", ".nutrition", ".allergies", ".eczema", ".psoriasis", ".tumor", ".tumour", ".leukemia", ".lymphoma", ".melanoma", ".carcinoma", ".pneumonia", ".bronchitis", ".sinusitis", ".osteoporosis", ".insomnia", ".nicotine", ".cannabis", ".opioid", ".quarantine", ".isolation", ".ventilator", ".oxygen", ".radiation", ".mri", ".ctscan", ".eeg", ".labreport", ".pathology", ".radiology", ".bleeding", ".hospitalization", ".icu", ".revenue", ".profit", ".turnover", ".budget", ".expense", ".expenditure", ".stock", ".bond", ".withdrawal", ".interest", ".tenure", ".expiry", ".receipt", ".chargeback", ".dispute", ".fraud", ".coverage", ".retirement", ".capital", ".valuation", ".funding", ".grant", ".subsidy", ".property", ".apartment", ".zipcode"}
 # Text payloads whose CONTENTS are secret-scanned (below).
 # Code payloads get only the bare high-confidence key-shape
 # scan: panel.html / pattern tables legitimately contain
@@ -982,6 +998,25 @@ def _forbidden_shipped(rel_parts) -> bool:
     # Windows strips trailing dots/spaces from each path
     # component (prod7-d): ".env ", "prod.env." and a
     # "memory." dir are the forbidden names they spell.
+    # Reserved-device / trailing-dot-space / ADS
+    # components (prod22-d): "CON.txt", "notes.txt.",
+    # "notes.txt " and "notes.txt:stream" extract on
+    # Windows to the device / stripped name / stream
+    # they spell, not the payload name judged below;
+    # a clean stream or stripped twin shipped beside
+    # the real file.  Any component, not just leaf.
+    for _part in rel_parts:
+        _stem = _part.split(".", 1)[0].strip().upper()
+        import unicodedata as _ud
+        _stem = _ud.normalize("NFKC", _stem)
+        if _stem in ("CON", "PRN", "AUX", "NUL",
+                     "CONIN$", "CONOUT$", "CLOCK$") \
+                or (len(_stem) == 4
+                    and _stem[:3] in ("COM", "LPT")
+                    and _stem[3].isdigit()) \
+                or _part != _part.rstrip(". ") \
+                or ":" in _part:
+            return True
     lowered = [part.lower().strip().rstrip(".")
                for part in rel_parts]
     name = lowered[-1]
@@ -1122,7 +1157,9 @@ def _forbidden_shipped(rel_parts) -> bool:
                 # exactly like salary/passport above.
                 "tribe", "clan", "subcaste", "mothertongue", "nativelanguage", "retina", "iris", "handwriting", "permit", "admission", "enrollment", "residency", "domicile", "qualification", "marks", "grade", "thyroid", "hypertension", "epilepsy", "migraine", "arthritis", "hepatitis", "tuberculosis", "chronic", "rehab", "counselling", "counseling", "pharmacy", "surgeon", "clinic", "xray", "ultrasound", "ecg", "sugar", "kidney", "liver", "lung", "dental", "vision", "hearing", "wheelchair", "spectacles", "contraceptive", "fever", "disease", "illness", "disorder", "infection", "wage", "incentive", "remittance", "forex", "mutualfund", "shares", "trading", "portfolio", "capitalgains", "taxreturn", "refund", "cashback", "passbook", "installment", "instalment", "deposit", "brokerage", "stampduty", "khata", "outstanding", "dues", "neft", "rtgs", "imps", "bloodgroup", "maritalstatus", "emergencycontact", "nextofkin", "creditcard", "debitcard", "bankaccount", "medicalrecord", "insurancepolicy", "salaryamount", "accountnumber", "voterid", "employeeid", "hallticket", "birthdate", "creditlimit",
                 # prod21-d identity/health/financial stems.
-                "ancestry", "asset", "liability", "equities", "ancestries", "lineage", "genealogy", "bloodline", "faith", "denomination", "sect", "affiliation", "handicap", "impairment", "covid", "dengue", "malaria", "typhoid", "jaundice", "anemia", "heartbeat", "spo2", "genetic", "chromosome", "symptom", "transplant", "vaccination", "antibody", "antigen", "hormone", "testosterone", "estrogen", "cortisol", "networth", "assets", "liabilities", "equity", "creditscore", "cibil", "collateral", "guarantor", "providentfund", "endowment", "copay", "compensation", "royalty", "honorarium", "oci", "itin", "udyam", "fssai", "surveynumber", "plotnumber", "flatnumber", "vehiclenumber", "macaddress", "deviceid", "voiceprint", "signature") \
+                "ancestry", "asset", "liability", "equities", "ancestries", "lineage", "genealogy", "bloodline", "faith", "denomination", "sect", "affiliation", "handicap", "impairment", "covid", "dengue", "malaria", "typhoid", "jaundice", "anemia", "heartbeat", "spo2", "genetic", "chromosome", "symptom", "transplant", "vaccination", "antibody", "antigen", "hormone", "testosterone", "estrogen", "cortisol", "networth", "assets", "liabilities", "equity", "creditscore", "cibil", "collateral", "guarantor", "providentfund", "endowment", "copay", "compensation", "royalty", "honorarium", "oci", "itin", "udyam", "fssai", "surveynumber", "plotnumber", "flatnumber", "vehiclenumber", "macaddress", "deviceid", "voiceprint", "signature",
+                # prod22-d identity/health/financial stems.
+                "marriage", "divorce", "sexuality", "orientation", "heritage", "creed", "worship", "political", "ideology", "activist", "protest", "migration", "refugee", "asylum", "ancestor", "descendant", "orphan", "dependents", "birthcertificate", "drivinglicence", "drivinglicense", "physician", "virus", "bacteria", "pain", "wound", "injury", "fracture", "menstruation", "menopause", "abortion", "mental", "bipolar", "schizophrenia", "autism", "adhd", "dementia", "alzheimer", "parkinson", "respiration", "calories", "diet", "nutrition", "allergies", "eczema", "psoriasis", "tumor", "tumour", "leukemia", "lymphoma", "melanoma", "carcinoma", "pneumonia", "bronchitis", "sinusitis", "osteoporosis", "insomnia", "nicotine", "cannabis", "opioid", "quarantine", "isolation", "ventilator", "oxygen", "radiation", "mri", "ctscan", "eeg", "labreport", "pathology", "radiology", "bleeding", "hospitalization", "icu", "revenue", "profit", "turnover", "budget", "expense", "expenditure", "stock", "bond", "withdrawal", "interest", "tenure", "expiry", "receipt", "chargeback", "dispute", "fraud", "coverage", "retirement", "capital", "valuation", "funding", "grant", "subsidy", "property", "apartment", "zipcode") \
                 and _suffix not in (
                     "py", "js", "ts", "html", "htm",
                     "c", "h", "cpp", "java", "rs", "go") \
@@ -1597,7 +1634,22 @@ def _window_has_secret(window, _depth=0):
             b"Rar!\x1a\x07", b"\x28\xb5\x2f\xfd")):
         return _embedded_compressed_has_secret(
             window, _depth=_depth + 1)
-    return False
+    # A plain zlib stream nested in the decompressed
+    # output (prod22-d) carries no magic above: a
+    # plausible zlib header (CMF low nibble 8, FCHECK
+    # divisible by 31) is the same trigger the
+    # embedded lane itself scans for, depth-capped.
+    _pos = 0
+    while True:
+        _at = window.find(b"\x78", _pos)
+        if _at < 0 or _at + 1 >= len(window):
+            return False
+        _pos = _at + 1
+        if window[_at] & 0x0F == 8 and (
+                window[_at] * 256
+                + window[_at + 1]) % 31 == 0:
+            return _embedded_compressed_has_secret(
+                window, _depth=_depth + 1)
 
 
 def _zlib_windows_has_secret(chunks, cap,
@@ -1812,7 +1864,9 @@ def _stream_windows_has_secret(decompressor, chunks,
 
 
 def _embedded_compressed_has_secret(raw: bytes,
-                                    _depth=0) -> bool:
+                                    _depth=0,
+                                    own_executable=False
+                                    ) -> bool:
     """Compressed metadata next formats (prod18-d).
 
     A bz2/xz stream embedded in a media payload
@@ -1874,7 +1928,9 @@ def _embedded_compressed_has_secret(raw: bytes,
                 [view[at:]], 4_000_000, _depth=_depth,
                 _fail_closed_incomplete=_validated):
             return True
-    return _embedded_nomagic_has_secret(raw, _depth=_depth)
+    return _embedded_nomagic_has_secret(
+        raw, _depth=_depth,
+        own_executable=own_executable)
 
 
 def _woff2_has_secret(raw: bytes) -> bool:
@@ -2025,7 +2081,9 @@ _LZMA_ALONE_HEADER = re.compile(
 
 
 def _embedded_nomagic_has_secret(raw: bytes,
-                                 _depth=0) -> bool:
+                                 _depth=0,
+                                 own_executable=False
+                                 ) -> bool:
     """Brotli/raw-deflate/LZMA-alone embedded in
     media (prod19-d), the prod18-d residuals.
 
@@ -2035,7 +2093,23 @@ def _embedded_nomagic_has_secret(raw: bytes,
     magic and are judged at container-boundary
     candidate starts.  A snappy-framing or lzop
     frame has no stdlib reader and fails closed
-    exactly like zstd/lz4 above."""
+    exactly like zstd/lz4 above.
+
+    own_executable (suite58-b) is set only by the
+    unparseable PE/ELF/Mach-O whole-payload lanes:
+    the payload's own header magic at offset 0 is
+    the executable itself, not an embedded polyglot,
+    so that one occurrence is ignored; the same
+    magic at any later offset is a second embedded
+    executable and fails closed.  Media, archive and
+    overlay lanes never set it."""
+    def _embedded_magic(magic: bytes) -> bool:
+        at = raw.find(magic)
+        if at < 0:
+            return False
+        if at > 0 or not own_executable:
+            return True
+        return raw.find(magic, 1) >= 0
     if b"\xff\x06\x00\x00sNaPpY" in raw or \
             b"\x89LZO\x00\r\n\x1a\n" in raw:
         return True  # snappy/lzop frame: unprovable
@@ -2047,7 +2121,7 @@ def _embedded_nomagic_has_secret(raw: bytes,
     # magics are the families' own distinctive
     # headers (CAB reserved zeros, ARJ header size,
     # ZOO magic word), not bare substrings.
-    if any(magic in raw for magic in (
+    if any(_embedded_magic(magic) for magic in (
             b"7z\xbc\xaf\x27\x1c",
             b"Rar!\x1a\x07\x00",
             b"Rar!\x1a\x07\x01\x00",
@@ -2092,7 +2166,29 @@ def _embedded_nomagic_has_secret(raw: bytes,
             b"ITOLITLS", b"AT&TFORM", b"gimp xcf",
             b"%!PS-AdobeFont", b"ustar\x0000",
             b"ustar  \x00", b"\x01CD001\x01",
-            b"koly\x00\x00\x00\x04\x00\x00\x02\x00")):
+            b"koly\x00\x00\x00\x04\x00\x00\x02\x00",
+            # prod22-d embedded container/store magics:
+            # a truncated/polyglot zip signature, lzfse
+            # v2/lzvn blocks, binary cpio, VDI/Parallels/
+            # Bochs disk images, JKS keystore, age
+            # header, Avro object container, pcap/pcapng
+            # captures, Unreal/Godot/Figma packages,
+            # OSTree repo, cramfs/romfs/UDF images and
+            # the short OLE signature are unprovable
+            # exactly like the families above.
+            b"PK\x03\x04", b"PK\x05\x06",
+            b"PK\x07\x08", b"bvx2", b"bvxn",
+            b"\x71\xc7", b"\xc7\x71",
+            b"<<< Oracle VM VirtualBox Disk Image >>>",
+            b"WithoutFreeSpace", b"Redolog",
+            b"\xfe\xed\xfe\xed",
+            b"age-encryption.org", b"Obj\x01",
+            b"\xd4\xc3\xb2\xa1", b"\xa1\xb2\xc3\xd4",
+            b"\x0a\x0d\x0d\x0a",
+            b"\xc1\x83\x2a\x9e", b"GDPC",
+            b"fig-kiwi", b"OSTREE",
+            b"\x45\x3d\xcd\x28", b"-rom1fs-",
+            b"NSR02", b"NSR03")):
         return True  # archive magic: unprovable
     if re.search(rb"\x60\xea(?:[\x1e-\xff]\x00|"
                  rb"[\x00-\xff][\x01-\x0a])", raw):
@@ -2102,13 +2198,18 @@ def _embedded_nomagic_has_secret(raw: bytes,
     # executable inside media, unprovable exactly
     # like ELF/Mach-O above; a bare MZ coincidence
     # in entropy data has no such pointer/signature
-    # pair and stays clean.
+    # pair and stays clean.  On the own-executable
+    # lane the MZ/PE header at offset 0 is the
+    # payload itself (suite58-b); a later MZ/PE
+    # pair is a second executable and fails closed.
     _pos = 0
     for _ in range(2048):
         _at = raw.find(b"MZ", _pos)
         if _at < 0 or _at + 64 > len(raw):
             break
         _pos = _at + 1
+        if own_executable and _at == 0:
+            continue
         _pe = int.from_bytes(
             raw[_at + 0x3C:_at + 0x40], "little")
         if 64 <= _pe <= 4096 and raw[
@@ -2315,13 +2416,16 @@ def _overlay_regions(start, sig_start, sig_end, total):
 def _exec_overlay_bytes_has_secret(raw: bytes) -> bool:
     """ELF/Mach-O overlay scan (prod19-d); an image
     that does not parse is judged whole by the media
-    metadata scan, never waved by its magic."""
+    metadata scan, never waved by its magic.  Its
+    own header magic at offset 0 is not an embedded
+    polyglot (suite58-b); a later one fails closed."""
     if raw.startswith(b"\x7fELF"):
         bounds = _elf_overlay_range(raw, len(raw))
     else:
         bounds = _macho_overlay_range(raw, len(raw))
     if bounds is None:
-        return _media_metadata_has_secret(raw)
+        return _media_metadata_has_secret(
+            raw, own_executable=True)
     return any(
         _media_metadata_has_secret(raw[a:b])
         for a, b in _overlay_regions(
@@ -2351,7 +2455,11 @@ def _exec_overlay_file_has_secret(path) -> bool:
                     bounds = _macho_overlay_range(
                         head, size)
             if bounds is None:
-                return _media_file_has_secret(path)
+                # Unparseable ELF/Mach-O judged whole,
+                # streamed, like the bytes lane; own
+                # header magic only (suite58-b).
+                return _media_file_has_secret(
+                    path, own_executable=True)
             for region_start, region_end in \
                     _overlay_regions(
                         bounds[0], bounds[1],
@@ -2453,7 +2561,11 @@ def _pe_overlay_bytes_has_secret(raw: bytes) -> bool:
         # is judged by the media metadata scan rather
         # than waved by its magic; label prose
         # ("password field required") still ships.
-        return _media_metadata_has_secret(raw)
+        # Its own MZ/PE header at offset 0 is not an
+        # embedded polyglot (suite58-b); a later
+        # MZ/PE pair fails closed.
+        return _media_metadata_has_secret(
+            raw, own_executable=True)
     start, cert_start, cert_end = bounds
     pieces = []
     if cert_start is not None and \
@@ -2488,8 +2600,10 @@ def _pe_overlay_file_has_secret(path) -> bool:
                         head, size)
             if bounds is None:
                 # Unparseable MZ (prod19-d): judged
-                # whole, streamed, like the bytes lane.
-                return _media_file_has_secret(path)
+                # whole, streamed, like the bytes lane;
+                # own MZ/PE header only (suite58-b).
+                return _media_file_has_secret(
+                    path, own_executable=True)
             start, cert_start, cert_end = bounds
             regions = [(start, size)]
             if cert_start is not None and \
@@ -2834,10 +2948,13 @@ def _pdf_file_metadata_has_secret(fh) -> bool:
     return True  # streams past proof bound
 
 
-def _media_metadata_has_secret(raw: bytes) -> bool:
+def _media_metadata_has_secret(raw: bytes,
+                               own_executable=False
+                               ) -> bool:
     if _compressed_metadata_has_secret(raw):
         return True
-    if _embedded_compressed_has_secret(raw):
+    if _embedded_compressed_has_secret(
+            raw, own_executable=own_executable):
         return True
     if _woff2_has_secret(raw):
         return True
@@ -2920,17 +3037,31 @@ def _wasm_has_secret(raw: bytes) -> bool:
     section by section and ships."""
     if len(raw) < 8 or not raw.startswith(b"\x00asm"):
         return True
+    # A bad version word (prod22-d) is not a module
+    # any engine loads: the payload past it is
+    # unprovable, exactly like a truncated section.
+    if raw[4:8] not in (b"\x01\x00\x00\x00",
+                        b"\x0d\x00\x00\x00"):
+        return True
     pos = 8
     while pos < len(raw):
         section = raw[pos]
+        # Section ids past the known range (0-13) are
+        # not a module spelling either (prod22-d).
+        if section > 13:
+            return True
         size, pos = _wasm_leb128(raw, pos + 1)
         if size is None or pos + size > len(raw):
             return True
         payload = raw[pos:pos + size]
-        if section in (0, 11) and (
-                _prose_has_secret(payload)
-                or _embedded_compressed_has_secret(
-                    payload)):
+        # Every section payload is judged (prod22-d):
+        # import/export/name string tables ride in
+        # sections 2/7 exactly like custom/data
+        # strings ride in 0/11, and a secret stated
+        # there shipped under the section exemption.
+        if _prose_has_secret(payload) or \
+                _embedded_compressed_has_secret(
+                    payload):
             return True
         pos += size
     return False
@@ -2945,7 +3076,11 @@ def _wasm_file_has_secret(path) -> bool:
     try:
         total = path.stat().st_size
         with path.open("rb") as fh:
-            if fh.read(8)[:4] != b"\x00asm":
+            _head = fh.read(8)
+            if _head[:4] != b"\x00asm" or \
+                    _head[4:8] not in (
+                        b"\x01\x00\x00\x00",
+                        b"\x0d\x00\x00\x00"):
                 return True
             pos = 8
             while pos < total:
@@ -2953,13 +3088,15 @@ def _wasm_file_has_secret(path) -> bool:
                 if not head:
                     return True
                 section = head[0]
+                if section > 13:
+                    return True
                 size, used = _wasm_leb128(head, 1)
                 if size is None:
                     return True
                 pos += used
                 if pos + size > total:
                     return True
-                if section in (0, 11):
+                if True:
                     if size > 16_000_000:
                         return True
                     fh.seek(pos)
@@ -3024,7 +3161,20 @@ def _renamed_magic_kind(head: bytes, suffix: str):
             # extension package (zip payload behind a
             # Cr24 header the archive scan cannot see)
             # has no legitimate renamed payload.
-            b"Cr24")) \
+            b"Cr24",
+            # prod22-d closed magics renamed to an
+            # innocent suffix, like the families above.
+            b"bvx2", b"bvxn", b"\x71\xc7",
+            b"\xc7\x71",
+            b"<<< Oracle VM VirtualBox Disk Image >>>",
+            b"WithoutFreeSpace", b"Redolog",
+            b"\xfe\xed\xfe\xed",
+            b"age-encryption.org", b"Obj\x01",
+            b"\xd4\xc3\xb2\xa1", b"\xa1\xb2\xc3\xd4",
+            b"\x0a\x0d\x0d\x0a",
+            b"\xc1\x83\x2a\x9e", b"GDPC",
+            b"fig-kiwi", b"OSTREE",
+            b"\x45\x3d\xcd\x28", b"-rom1fs-")) \
             or head[4:8] == b"TFL3" \
             or head[4:19] == b"Standard Jet DB" \
             or head[60:68] == b"BOOKMOBI" \
@@ -3092,23 +3242,32 @@ def _renamed_magic_kind(head: bytes, suffix: str):
     return None
 
 
-def _media_file_has_secret(path: Path) -> bool:
+def _media_file_has_secret(path: Path,
+                           own_executable=False) -> bool:
     """Streamed whole-file media metadata scan: every
     window judged, bounded memory (prod14-d), with the
     compressed chunk/stream bodies fed whole to the
-    decompressor first (prod15-d window fragment)."""
+    decompressor first (prod15-d window fragment).
+    own_executable (suite58-b) applies to the first
+    window only: offset 0 of a later window is not
+    the payload's own header."""
     if _compressed_metadata_file_has_secret(path):
         return True
     try:
         with path.open("rb") as fh:
             overlap = b""
+            first = True
             while True:
                 chunk = fh.read(1048576)
                 if not chunk:
                     return False
                 window = overlap + chunk
-                if _media_metadata_has_secret(window):
+                if _media_metadata_has_secret(
+                        window,
+                        own_executable=own_executable
+                        and first):
                     return True
+                first = False
                 overlap = window[-65536:]
     except OSError:
         return True
@@ -3125,8 +3284,19 @@ def _dmg_trailer(raw: bytes) -> bool:
 def _entry_has_secret(name: str, raw: bytes,
                       depth: int) -> bool:
     """One archive entry judged like a shipped file."""
-    parts = tuple(p for p in name.replace(
-        "\\", "/").split("/") if p not in ("", "."))
+    # A traversal/absolute/drive/UNC/ADS/reserved
+    # entry name (prod22-d) extracts on Windows
+    # outside the bundle or to the device/stream it
+    # spells; the entry is unprovable payload however
+    # clean its content scans.
+    _raw_parts = name.replace("\\", "/").split("/")
+    if name.startswith(("/", "\\")) or any(
+            part == ".." or ":" in part
+            or part != part.rstrip(". ")
+            for part in _raw_parts if part):
+        return True
+    parts = tuple(p for p in _raw_parts
+                  if p not in ("", "."))
     if not parts:
         return False
     if _forbidden_shipped(parts):
@@ -3143,6 +3313,12 @@ def _entry_has_secret(name: str, raw: bytes,
         return True
     if _dmg_trailer(raw):
         return True
+    if Path(name.strip().rstrip(
+            ".")).suffix.lower() in \
+            _MEDIA_METADATA_SUFFIXES and (
+            _archive_magic_kind(raw[:34816])
+            or _is_zip_payload(io.BytesIO(raw))):
+        return True  # media/archive polyglot, above
     if _is_archive_name(name) \
             or _archive_magic_kind(raw[:34816]) \
             or _is_zip_payload(io.BytesIO(raw)):
@@ -3450,6 +3626,16 @@ def _content_has_secret(path: Path) -> bool:
                     return True
     except OSError:
         return True
+    if suffix in _MEDIA_METADATA_SUFFIXES and (
+            _path_archive_magic(path)
+            or _is_zip_payload(path)):
+        # A media payload that is also a readable
+        # archive (prod22-d: an empty-zip EOCD inside
+        # a JPEG) is a polyglot, unprovable exactly
+        # like the embedded container magics; the
+        # archive lane alone judged its entries clean
+        # and shipped the carrier unscanned.
+        return True
     if _is_archive_name(path.name) \
             or _path_archive_magic(path) \
             or _is_zip_payload(path):
@@ -3640,13 +3826,32 @@ def _dist_inventory():
     """
     dist = ROOT / "dist" / "jarvis-daemon"
     hashes, forbidden, symlinks = {}, [], []
-    if not dist.is_dir() or dist.is_symlink():
-        if dist.is_symlink():
+    # A junction at the dist root or its parent
+    # (prod22-d) ships its target exactly like a
+    # symlinked root; is_symlink() is False for it.
+    def _linked(path):
+        _is_junction = getattr(path, "is_junction", None)
+        return path.is_symlink() or (
+            callable(_is_junction) and _is_junction())
+    if not dist.is_dir() or _linked(dist) \
+            or _linked(dist.parent):
+        if _linked(dist) or _linked(dist.parent):
             symlinks.append("dist/jarvis-daemon")
         return hashes, forbidden, symlinks
+    _seen_folded = {}
     for path in sorted(dist.rglob("*")):
         rel = path.relative_to(dist)
         rel_posix = rel.as_posix()
+        # Case-colliding entries (prod22-d): Notes.txt
+        # beside notes.txt extract to one Windows file,
+        # so the hashed inventory cannot describe what
+        # ships; the twin is forbidden, not hashed.
+        _folded = rel_posix.casefold()
+        if _folded in _seen_folded and \
+                _seen_folded[_folded] != rel_posix:
+            forbidden.append(rel_posix)
+            continue
+        _seen_folded[_folded] = rel_posix
         # Junctions ship their target like symlinks but
         # is_symlink() is False for them on Windows.
         is_junction = getattr(path, "is_junction", None)

@@ -1744,14 +1744,45 @@ def chain_health_note(path, label):
             lines = []
         if lines:
             import json
-            try:
-                tail = json.loads(lines[-1])
-            except ValueError:
-                tail = None
+            entries = []
+            for line in lines:
+                try:
+                    entries.append(json.loads(line))
+                except ValueError:
+                    entries.append(None)
+            tail = entries[-1]
             if not isinstance(tail, dict) \
                     or not tail.get("hash"):
                 return (f"{label} tail is corrupt; appends "
                         "refuse until storage is repaired")
+            # Tail linkage (prod22-a): a duplicated or
+            # swapped tail row (restore/merge artefact)
+            # kept a parseable tail and a valid anchor,
+            # so boot surfaced nothing while verify()
+            # was False and every append refused. The
+            # prev/hash links inside the tail window are
+            # cheap proof: each entry must name the
+            # previous entry's hash, and no hash may
+            # repeat inside the window.
+            seen = set()
+            previous = None
+            for entry in entries:
+                if not isinstance(entry, dict):
+                    continue
+                digest = entry.get("hash")
+                prev = entry.get("prev")
+                if not isinstance(digest, str) or not digest \
+                        or not isinstance(prev, str):
+                    continue
+                if digest in seen or (
+                        previous is not None
+                        and prev != previous):
+                    return (
+                        f"{label} chain is forked or "
+                        "duplicated near its tail; appends "
+                        "refuse until storage is repaired")
+                seen.add(digest)
+                previous = digest
     return ""
 
 

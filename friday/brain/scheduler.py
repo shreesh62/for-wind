@@ -2132,7 +2132,9 @@ class Scheduler:
                 (token, until, job.id, now, now + 86400,
                  job.goal, job.toggle, job.kind,
                  job.missed_policy, job.next_run,
-                 job.retry_after, job.watch_state or "",
+                 getattr(job, "_retry_after_as_read",
+                         job.retry_after),
+                 job.watch_state or "",
                  job.watch_path or "", job.daily_time or "",
                  job.weekday, job.month_day,
                  getattr(job, "month", None),
@@ -2400,6 +2402,30 @@ class Scheduler:
         finally:
             self._run_lock.release()
 
+    def _validate_not_stranded(self, job: Job,
+                               now: float) -> None:
+        """Tick-context stranded-row check (prod21-a).
+
+        Separate from _validate_runnable: that seam is
+        row validation with a one-argument contract, and
+        threading the tick's ``now`` through it (prod21)
+        broke every interleave that stands in for it --
+        the stale-tick holdouts crashed with TypeError
+        before the occurrence-exact claim could arbitrate
+        (suite58). The tick applies this check itself,
+        in the same quarantine path."""
+        if job.kind not in ("once", "watch_file") \
+                and isinstance(job.next_run, (int, float)) \
+                and not isinstance(job.next_run, bool) \
+                and job.next_run > now + 366 * 86400:
+            # A recurring job's next occurrence is at
+            # most one period (<=366d, the snooze cap)
+            # out; further is clock-skew/corruption
+            # stranding it silently for years. A once
+            # job may legitimately be years out.
+            raise ValueError(
+                "recurring job next_run implausibly far")
+
     def _validate_runnable(self, job: Job,
                            now: float = None) -> None:
         """Full validation for a persisted row about to run,
@@ -2412,15 +2438,8 @@ class Scheduler:
             if job.next_run is None:
                 raise ValueError("timed job has no next_run")
             _check_epoch(job.next_run, "job next_run")
-            if now is not None and job.kind != "once" \
-                    and job.next_run > now + 366 * 86400:
-                # A recurring job's next occurrence is at
-                # most one period (<=366d, the snooze cap)
-                # out; further is clock-skew/corruption
-                # stranding it silently for years. A once
-                # job may legitimately be years out.
-                raise ValueError(
-                    "recurring job next_run implausibly far")
+            if now is not None:
+                self._validate_not_stranded(job, now)
         # Dry-run the recurrence so _advance cannot fail after
         # the runner already executed.
         if job.kind == "daily":
@@ -2538,8 +2557,31 @@ class Scheduler:
             if handled >= _MAX_JOBS_PER_TICK:
                 deferred = True
                 break
+            # Corrupt/absurd backoff (prod22-a): retry_after
+            # is transient state minted at <=3600s, never
+            # part of the schedule's identity. A finite
+            # years-out value already reset visibly and ran
+            # (prod21-a), but inf/text/negative quarantined
+            # and cancelled the whole job, and a watcher
+            # with an absurd finite value stranded silently
+            # (its branch only ever waited). Normalise all
+            # of them to the same reset-and-run; the value
+            # as read is kept for the occurrence-exact
+            # claim guard, and the clear+notice happen
+            # after the claim, exactly once.
+            _retry = job.retry_after
+            if _retry is not None and (
+                    isinstance(_retry, bool)
+                    or not isinstance(_retry, (int, float))
+                    or not _is_finite_number(_retry)
+                    or _retry < _EPOCH_MIN
+                    or _retry > now + 7 * 86400):
+                job._retry_after_as_read = _retry  # type: ignore[attr-defined]
+                job.retry_after = None
+                job._clear_retry_after = True  # type: ignore[attr-defined]
             try:
-                self._validate_runnable(job, now)
+                self._validate_runnable(job)
+                self._validate_not_stranded(job, now)
             except ValueError as exc:
                 _unknown = self._prior_attempt_unknown(
                     job, now, orphan_counts=True)

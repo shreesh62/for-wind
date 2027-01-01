@@ -14,11 +14,11 @@ production wiring.
 
 Entrypoints: main.py, start_jarvis.py, python -m friday.api.server,
 python -m jarvis.api.server, python -m friday.daemon.
-328 production modules (friday/ + jarvis/) **as of 2026-12-30
-(prod3 re-derivation; friday.bounded_subprocess, the shared
-bounded helper-subprocess semantics, landed after the
-run32-fix count of 327)**:
-313 reachable from production entrypoints, 15
+329 production modules (friday/ + jarvis/) **as of 2027-01-01
+(suite58 re-derivation; friday.voice.tinyasr, the TinyASR
+speech-to-text tier, landed after the prod3 count of 328
+and is reachable from production entrypoints)**:
+314 reachable from production entrypoints, 15
 explicit CLI/packaging-only (benchmarks including
 first-action latency, shell validation,
 overlay/motor evidence harnesses), **zero

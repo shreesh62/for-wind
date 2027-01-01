@@ -545,13 +545,22 @@ class ToastLane:
         return "moved"
 
     def _load_queue(self) -> None:
+        # Boot load is not under the interprocess lock, so a
+        # peer can persist between parse and signature
+        # capture: recording the newer file's signature
+        # against the older parsed snapshot made refresh
+        # trust stale memory and the next persist erase
+        # the peer's held toast (prod22-a, concurrent
+        # writers). Record the pre-parse signature: if the
+        # file moved during the parse, refresh re-parses.
+        sig = None
         for _attempt in range(3):
             sig = self._queue_sig()
             try:
                 (entries, overflow, overflow_keys,
                  saturated) = self._parse_queue()
             except FileNotFoundError:
-                self._queue_signature = self._queue_sig()
+                self._queue_signature = sig
                 return
             except Exception as exc:  # noqa: BLE001
                 # Corrupt/unreadable queue: quarantine the
@@ -567,9 +576,9 @@ class ToastLane:
             self._deferred_overflow = overflow
             self._deferred_overflow_keys = overflow_keys
             self._deferred_overflow_saturated = saturated
-            self._queue_signature = self._queue_sig()
+            self._queue_signature = sig
             return
-        self._queue_signature = self._queue_sig()
+        self._queue_signature = sig
 
     def _refresh_queue_locked(self) -> None:
         """Pick up the other instance's queue writes; caller
@@ -600,7 +609,9 @@ class ToastLane:
                 continue
             break
         else:
-            self._queue_signature = self._queue_sig()
+            # Never claim the current file's signature for
+            # a snapshot that was not parsed from it.
+            self._queue_signature = sig
             return
         if self._queue_dirty:
             keys = set(self._deferred_overflow_keys) \
@@ -646,7 +657,10 @@ class ToastLane:
             self._deferred_overflow = overflow
             self._deferred_overflow_keys = overflow_keys
             self._deferred_overflow_saturated = saturated
-        self._queue_signature = self._queue_sig()
+        # Pre-parse signature (prod22-a): an external write
+        # during the parse must re-trigger refresh, not be
+        # claimed as already-seen.
+        self._queue_signature = sig
 
     def _persist_queue_locked(self) -> None:
         """Persist held queue; caller holds _lock (+ the
