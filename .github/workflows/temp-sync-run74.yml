@@ -1,0 +1,52 @@
+name: temp-sync-run74
+on:
+  push:
+    branches: [temp-run74]
+    paths: [jarvis-candidate-686d89f7.zip]
+permissions:
+  contents: write
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: temp-run74
+          fetch-depth: 0
+      - name: Unpack and sync to jarvis-complete-v1
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          ls -lh jarvis-candidate-686d89f7.zip
+          sha256sum jarvis-candidate-686d89f7.zip
+          rm -rf /tmp/candidate && mkdir -p /tmp/candidate
+          unzip -q jarvis-candidate-686d89f7.zip -d /tmp/candidate
+          echo "=== candidate top-level ==="
+          ls -la /tmp/candidate | head -n 100
+          if [ "$(find /tmp/candidate -mindepth 1 -maxdepth 1 -type d | wc -l)" = "1" ] && [ "$(find /tmp/candidate -mindepth 1 -maxdepth 1 | wc -l)" = "1" ]; then
+            SRC="$(find /tmp/candidate -mindepth 1 -maxdepth 1 -type d)"
+          else
+            SRC=/tmp/candidate
+          fi
+          echo "SRC=$SRC"
+          find "$SRC" -type f | wc -l
+          git fetch origin jarvis-complete-v1
+          git checkout -B jarvis-complete-v1 origin/jarvis-complete-v1
+          rsync -a --delete --exclude='.git/' --exclude='.github/workflows/temp-*' "$SRC"/ ./
+          rm -f jarvis-candidate-686d89f7.zip
+          rm -f .github/workflows/temp-*.yml
+          diff -qr --exclude=.git "$SRC" . && echo EXACT_MATCH
+          git add -A
+          echo "=== tracked count ==="
+          COUNT=$(git ls-files | wc -l)
+          echo "tracked=$COUNT"
+          test "$COUNT" = "1997"
+          echo "=== status short (head) ==="
+          git status --short | head -n 200
+          if git diff --cached --quiet; then echo "NO_CHANGES"; exit 0; fi
+          git commit -m "JARVIS candidate 686d89f7 (windows proof run74)"
+          git push origin jarvis-complete-v1
+          echo "PUSHED $(git rev-parse HEAD)"
