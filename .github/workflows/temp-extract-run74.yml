@@ -13,45 +13,43 @@ jobs:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       RUN_ID: "53304998900"
     steps:
-      - name: Refresh run77 shard totals aggregate FAILED verbatim
+      - name: Refresh run77 shard totals aggregate FAILED verbatim verify exist
         run: |
           set -uo pipefail
           mkdir -p /tmp/art && cd /tmp/art
           gh run download "$RUN_ID" --repo "$GITHUB_REPOSITORY" || true
           echo "=== artifacts exist ==="
-          ls -d windows-probe windows-shard-* 2>&1
+          ls -d windows-probe windows-shard-* 2>&1 || true
           python3 - <<'PY'
-          import os, re, glob
+          import re, glob
           import xml.etree.ElementTree as ET
           agg=dict(tests=0,failures=0,errors=0,skipped=0)
           for shard in range(8):
               xmls=glob.glob(f"windows-shard-{shard}/**/*.xml",recursive=True)
               logs=glob.glob(f"windows-shard-{shard}/**/*.log",recursive=True)
               txt=""
-              for f in logs:
-                  txt+=open(f,errors="ignore").read()+"\n"
+              for f in logs: txt+=open(f,errors="ignore").read()+"\n"
               summ=[l.strip() for l in txt.splitlines() if re.search(r"\b(passed|failed)\b.* in [\d.]+s",l)]
-              print(f"SHARD {shard} summaries={summ[-3:]}")
+              print(f"SHARD {shard} summaries={summ[-1:]}")
               for x in xmls:
-                  try:
-                      r=ET.parse(x).getroot()
-                      suites=[r] if r.tag=="testsuite" else list(r.iter("testsuite"))
-                      for s in suites:
-                          vals={k:int(float(s.get(k,0) or 0)) for k in agg}
-                          print(f"SHARD {shard} junit {x} {vals}")
-                          for k in agg: agg[k]+=vals[k]
-                  except Exception as e:
-                      print(f"SHARD {shard} junit_parse_error {x} {e}")
+                  r=ET.parse(x).getroot()
+                  suites=[r] if r.tag=="testsuite" else list(r.iter("testsuite"))
+                  for s in suites:
+                      vals={k:int(float(s.get(k,0) or 0)) for k in agg}
+                      print(f"SHARD {shard} junit {vals}")
+                      for k in agg: agg[k]+=vals[k]
               if not xmls: print(f"SHARD {shard} NO_JUNIT")
-              if not logs: print(f"SHARD {shard} NO_LOG files={glob.glob(f'windows-shard-{shard}/**',recursive=True)}")
+              if not logs: print(f"SHARD {shard} NO_LOG")
               for line in txt.splitlines():
-                  if line.startswith("FAILED ") or line.startswith("ERROR "):
-                      print(line.strip())
+                  if line.startswith("FAILED "): print(line.strip())
           print("AGGREGATE_JUNIT " + " ".join(f"{k}={v}" for k,v in agg.items()) + f" passed_derived={agg['tests']-agg['failures']-agg['errors']-agg['skipped']}")
           PY
-          echo "=== shard1 log tail ==="
-          tail -n 80 windows-shard-1/shard-1.log 2>&1 || true
           echo "=== shard7 files ==="
-          find windows-shard-7 -type f -exec ls -l {} \; 2>&1; cat windows-shard-7/shard-7-files.txt 2>&1 | head -n 20
+          find windows-shard-7 -type f -exec ls -l {} \; || true
+          head -n 5 windows-shard-7/shard-files.txt || true
           echo "=== probe exist ==="
-          find windows-probe -type f | sort; ls -l windows-probe/probe.json windows-probe/collect-only.txt 2>&1; head -c 2000 windows-probe/probe.json 2>&1; echo
+          find windows-probe -type f | sort || true
+          ls -l windows-probe/probe.json windows-probe/collect-only.txt || true
+          head -c 2000 windows-probe/probe.json || true
+          echo
+          echo EXTRACT_DONE
