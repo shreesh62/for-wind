@@ -19,8 +19,25 @@ jobs:
           gh run download "$RUN_ID" --repo shreesh62/for-wind --dir artifacts || true
           echo "=== artifacts tree ==="
           find artifacts -type f | sort
-          echo "=== shard totals ==="
-          grep -RhoE 'TOTAL[^\n]*|passed[^\n]*|failed[^\n]*' artifacts 2>/dev/null | head -n 200 || true
-          for f in $(find artifacts -type f | sort); do echo "--- $f"; tail -n 20 "$f"; done
+          echo "=== shard totals (junit xml) ==="
+          python3 - <<'PY'
+          import glob, xml.etree.ElementTree as ET
+          agg=dict(tests=0,failures=0,errors=0,skipped=0)
+          for i in range(1,9):
+              fs=glob.glob(f'artifacts/windows-shard-{i}/shard-{i}.xml')
+              if not fs:
+                  print(f'shard-{i}: MISSING_XML')
+                  continue
+              r=ET.parse(fs[0]).getroot()
+              suites=[r] if r.tag=='testsuite' else list(r.iter('testsuite'))
+              vals={k:sum(int(float(s.get(k,0))) for s in suites) for k in agg}
+              for k in agg: agg[k]+=vals[k]
+              print(f"shard-{i}: tests={vals['tests']} failures={vals['failures']} errors={vals['errors']} skipped={vals['skipped']} passed={vals['tests']-vals['failures']-vals['errors']-vals['skipped']}")
+          print(f"AGGREGATE: tests={agg['tests']} failures={agg['failures']} errors={agg['errors']} skipped={agg['skipped']} passed={agg['tests']-agg['failures']-agg['errors']-agg['skipped']}")
+          PY
+          echo "=== log summary lines ==="
+          for f in artifacts/windows-shard-*/shard-*.log; do echo "--- $f"; grep -E 'passed|failed|error' "$f" | tail -n 5; done
           echo "=== FAILED lines (verbatim) ==="
-          grep -Rh 'FAILED' artifacts 2>/dev/null | sort -u | head -n 300 || true
+          grep -Rh '^FAILED' artifacts/windows-shard-*/shard-*.log 2>/dev/null | sort -u || true
+          echo "=== FAILED count ==="
+          grep -Rh '^FAILED' artifacts/windows-shard-*/shard-*.log 2>/dev/null | sort -u | wc -l
