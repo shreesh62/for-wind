@@ -20,6 +20,15 @@ An already-dead child is never tree-killed by pid, because
 the pid may already have been reused by someone else, and a
 child sharing our own process group is never group-killed,
 because that group includes us.
+
+A helper that escaped into its own session (``setsid``)
+survives a process-group kill while the outcome claimed
+the tree was dead (run70 orphan probe).  On POSIX with
+``/proc`` the descendant set is therefore enumerated
+(ppid chain, start-time pinned against pid reuse) before
+the group kill and each descendant is hard-killed
+individually as well; a descendant that cannot be killed
+makes the tree verdict honestly False.
 """
 from __future__ import annotations
 
@@ -153,6 +162,54 @@ def _kill_group_step(pgid):
     return None
 
 
+def _proc_stat(pid):
+    """(ppid, starttime) from /proc, or None."""
+    try:
+        with open(f"/proc/{pid}/stat", encoding="utf-8",
+                  errors="replace") as fh:
+            text = fh.read()
+        # comm may contain spaces/parens; fields after the
+        # final ')' start at field 3 (state).
+        rest = text[text.rindex(")") + 2:].split()
+        return int(rest[1]), int(rest[19])
+    except Exception:  # noqa: BLE001 - unreadable = unknown
+        return None
+
+
+def _descendants(root_pid, *, cap=512):
+    """[(pid, starttime)] deepest-first via /proc ppid
+    chain, or [] where /proc is unavailable.  Bounded."""
+    try:
+        entries = os.listdir("/proc")
+    except Exception:  # noqa: BLE001
+        return []
+    children = {}
+    starts = {}
+    for name in entries:
+        if not name.isdigit():
+            continue
+        pid = int(name)
+        stat = _proc_stat(pid)
+        if stat is None:
+            continue
+        ppid, starttime = stat
+        starts[pid] = starttime
+        children.setdefault(ppid, []).append(pid)
+    found = []
+    stack = [(root_pid, 0)]
+    seen = {root_pid, os.getpid()}
+    while stack and len(found) < cap:
+        parent, depth = stack.pop()
+        for pid in children.get(parent, []):
+            if pid in seen or pid <= 1:
+                continue
+            seen.add(pid)
+            found.append((pid, starts[pid], depth + 1))
+            stack.append((pid, depth + 1))
+    found.sort(key=lambda item: -item[2])
+    return [(pid, start) for pid, start, _d in found]
+
+
 def _kill_tree_step(pid: int, proc, timeout: float):
     """Tree/group kill only.  None = delivered, else a note."""
     if os.name == "nt":
@@ -247,13 +304,28 @@ def _kill_tree_step(pid: int, proc, timeout: float):
     sigkill = getattr(signal, "SIGKILL", None)
     if killpg is None or sigkill is None:
         return "no process-group kill on this platform"
+    # Enumerate descendants BEFORE the group kill: once the
+    # leader dies they reparent and the ppid chain is gone,
+    # and a setsid escapee is not in the group at all.
+    descendants = _descendants(pid)
     try:
         killpg(pgid, sigkill)
     except ProcessLookupError:
         returncode, _ = _poll(proc)
-        if returncode is not None:
-            return None
-        return "killpg: process group already gone"
+        if returncode is None:
+            return "killpg: process group already gone"
     except Exception as exc:  # noqa: BLE001
         return "killpg: " + exc_note(exc)
-    return None
+    errors = []
+    for dpid, starttime in descendants:
+        current = _proc_stat(dpid)
+        if current is None or current[1] != starttime:
+            continue  # gone, or pid reused: not ours to kill
+        try:
+            os.kill(dpid, sigkill)
+        except ProcessLookupError:
+            continue
+        except Exception as exc:  # noqa: BLE001
+            errors.append(f"descendant {dpid}: "
+                          + exc_note(exc))
+    return "; ".join(errors) if errors else None

@@ -752,9 +752,13 @@ def animate_pointer(get, set_, target, *, fps: float = 60.0,
     Jiwa glide mechanism (MIT, see NOTICE.md): straight-line
     minimum-jerk, at most 198 ms, segment-contained (never
     overshoots into a neighbouring control), abort checked before
-    every frame, late frames skipped rather than queued.  Returns
-    frame positions used; an abort returns the positions so far
-    and never forces the final set.  Background lanes must never
+    every frame, late frames skipped rather than queued.  A
+    human grab mid-glide (pointer suddenly somewhere neither
+    the last commanded frame nor the start) yields instantly:
+    the glide stops and never forces the target out of the
+    user's hand.  Returns frame positions used; an abort or
+    yield returns the positions so far.  Background lanes
+    must never
     call this; they use the virtual cursor alone.  Failures to
     read the current position degrade to a direct set.
     """
@@ -790,6 +794,29 @@ def animate_pointer(get, set_, target, *, fps: float = 60.0,
                         reduced_motion=reduced_motion)
     positions = []
     t0 = now()
+    last_commanded = tuple(start)
+
+    def _user_grabbed() -> bool:
+        # Static/non-tracking getters (simulated surfaces)
+        # keep reporting the start; that is not a grab.
+        # A live pointer elsewhere than both the start and
+        # the last commanded frame was moved by a hand (or
+        # an app warp) -- either way, do not fight it.
+        try:
+            current = PointerReturn._valid(get())
+        except Exception as exc:
+            globals()["LAST_POINTER_ERROR"] = (
+                "animate takeover check failed: "
+                + _exc_note(exc))
+            return True  # unknown: yield, never seize blind
+        if current is None:
+            return True
+        def _near(a, b):
+            return (abs(a[0] - b[0]) <= 6
+                    and abs(a[1] - b[1]) <= 6)
+        return not _near(current, last_commanded) \
+            and not _near(current, start)
+
     for frame in frames:
         if callable(abort) and abort() is True:
             return positions
@@ -801,10 +828,19 @@ def animate_pointer(get, set_, target, *, fps: float = 60.0,
             continue  # late frame: skip, never queue a backlog
         if callable(abort) and abort() is True:
             return positions
+        if _user_grabbed():
+            return positions
         point = (round(frame.x), round(frame.y))
         set_(point)
         positions.append(point)
+        last_commanded = point
     if not positions or positions[-1] != tuple(target):
+        # The final forced set is still input: an abort or
+        # grab landing during the last frame wins over it.
+        if callable(abort) and abort() is True:
+            return positions
+        if _user_grabbed():
+            return positions
         set_(target)
         positions.append(tuple(target))
     return positions

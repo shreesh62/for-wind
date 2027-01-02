@@ -4020,6 +4020,16 @@ class AuditTrail:
             return list(cache[1])
         from friday.bounded_io import iter_lines_capped
         hashes = []
+        # Chain intactness rides the same signature-cached
+        # scan (prod27-a, TaskLedger parity): anchor checks
+        # alone let record() append onto a duplicated/
+        # forked/swapped trail whenever the anchor was
+        # absent or named a prefix before the damage,
+        # reporting success on a chain verify() rejects
+        # forever. Linkage, entry shape and hash recompute
+        # mirror _verify_locked exactly.
+        intact = True
+        prev = "genesis"
         if self.path.is_file():
             for line in iter_lines_capped(self.path):
                 if not line.strip():
@@ -4029,14 +4039,50 @@ class AuditTrail:
                     digest = parsed.get("hash") \
                         if isinstance(parsed, dict) else None
                 except ValueError:
+                    parsed = None
                     digest = None
                 hashes.append(
                     digest if isinstance(digest, str) else "")
+                if intact:
+                    _ts = parsed.get("ts") \
+                        if isinstance(parsed, dict) else None
+                    _event = parsed.get("event") \
+                        if isinstance(parsed, dict) else None
+                    if not isinstance(parsed, dict) \
+                            or parsed.get("prev") != prev \
+                            or not isinstance(_ts, (int, float)) \
+                            or isinstance(_ts, bool) \
+                            or not math.isfinite(_ts) \
+                            or _ts < 0 \
+                            or not isinstance(_event, str) \
+                            or not _event.strip():
+                        intact = False
+                    else:
+                        body = {k: v for k, v in parsed.items()
+                                if k != "hash"}
+                        if digest != _sha(json.dumps(
+                                body, sort_keys=True,
+                                default=str).encode())[:24]:
+                            intact = False
+                        else:
+                            prev = digest
         if sig is not None and file_signature(self.path) == sig:
-            self._chain_cache = (sig, tuple(hashes))
+            self._chain_cache = (sig, tuple(hashes), intact)
         else:
             self._chain_cache = None
         return hashes
+
+    def _chain_intact(self) -> bool:
+        """Whole-chain verdict for the exact bytes record()
+        is about to extend (see TaskLedger). Caller holds
+        the locks; empty is intact, uncacheable fails
+        closed."""
+        hashes = self._chain_hashes()
+        if not hashes:
+            return True
+        cache = self._chain_cache
+        return bool(cache is not None and len(cache) > 2
+                    and cache[2])
 
     def _note_chain_appended(self, base_count: int,
                              digest: str) -> None:
@@ -4053,7 +4099,7 @@ class AuditTrail:
             self._chain_cache = None
             return
         sig = file_signature(self.path)
-        self._chain_cache = (sig, hashes) \
+        self._chain_cache = (sig, hashes, True) \
             if sig is not None else None
 
     def record(self, event: str, **fields: Any) -> dict:
@@ -4179,6 +4225,11 @@ class AuditTrail:
                         "audit trail was truncated or "
                         "forked since its last committed "
                         "append; refusing to append")
+            if not self._chain_intact():
+                raise ValueError(
+                    "audit trail chain is forked, duplicated "
+                    "or corrupt; refusing to append onto a "
+                    "chain that does not verify")
             entry = {"ts": _now(),
                      "event": _redact(event, 200), **safe_fields,
                      "prev": prev}

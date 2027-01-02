@@ -1815,7 +1815,23 @@ def read_chain_anchor(path):
     try:
         import json
         from friday.bounded_io import decode_state_text
-        data = json.loads(decode_state_text(raw))
+
+        def _no_dupes(pairs):
+            # Duplicate keys last-wins (prod27-a): an
+            # anchor carrying two count/head pairs read
+            # as whichever pair came last, blessing a
+            # chain length the first pair contradicted.
+            obj = {}
+            for key, value in pairs:
+                if key in obj:
+                    raise ValueError(
+                        "duplicate JSON key in chain anchor")
+                obj[key] = value
+            return obj
+
+        data = json.loads(
+            decode_state_text(raw),
+            object_pairs_hook=_no_dupes)
     except (ValueError, UnicodeDecodeError):
         return False
     if not isinstance(data, dict):

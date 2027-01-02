@@ -441,7 +441,53 @@ class RoutineStore:
                     "to load routines from outside the "
                     "profile")
             from friday.bounded_io import read_text_capped
-            data = json.loads(read_text_capped(self.path, 4194304))
+
+            class _DupDict(dict):
+                """Object carrying duplicate keys (prod27-a):
+                plain json.loads last-wins silently, so a
+                merge/restore duplicate could resurrect an
+                invalidated routine (valid:false then a
+                second "valid":true) or swap its steps,
+                with no notice -- every other state loader
+                already refuses duplicate keys. Flag the
+                object and let per-routine salvage drop
+                exactly the poisoned entry."""
+                dup_keys = frozenset()
+
+            def _pairs(pairs):
+                obj = _DupDict()
+                seen = set()
+                dups = set()
+                for k, v in pairs:
+                    if k in seen:
+                        dups.add(k)
+                    seen.add(k)
+                    obj[k] = v
+                obj.dup_keys = frozenset(dups)
+                return obj
+
+            def _has_dup(value, depth=0):
+                if depth > 32:
+                    return True
+                if isinstance(value, _DupDict) \
+                        and value.dup_keys:
+                    return True
+                if isinstance(value, dict):
+                    return any(
+                        _has_dup(v, depth + 1)
+                        for v in value.values())
+                if isinstance(value, list):
+                    return any(
+                        _has_dup(v, depth + 1) for v in value)
+                return False
+
+            data = json.loads(
+                read_text_capped(self.path, 4194304),
+                object_pairs_hook=_pairs)
+            self._dup_routine_keys = frozenset(
+                getattr(data, "dup_keys", ())) \
+                if isinstance(data, dict) else frozenset()
+            self._routine_has_dup = _has_dup
         except (ValueError, KeyError, TypeError, OSError) as exc:
             if not self._quarantine_corrupt(exc, sig) \
                     and _attempt < 2:
@@ -460,6 +506,10 @@ class RoutineStore:
         routines: Dict[str, Routine] = {}
         dropped = 0
         for key, value in list(data.items())[:1000]:
+            if key in self._dup_routine_keys \
+                    or self._routine_has_dup(value):
+                dropped += 1
+                continue  # duplicate-key entry: ambiguous
             try:
                 routine = Routine.from_dict(value)
             except (ValueError, KeyError, TypeError):

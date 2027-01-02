@@ -878,19 +878,33 @@ def _install_check(install: dict) -> dict:
                   f"({notice_total} notice(s)): ")
         shown = []
         used = len(header)
+        # Per-notice cap scales with the budget and the
+        # notice count (suite63): a fixed 110-char cap
+        # middle-truncated a lone 112-char notice
+        # ("...discovery failed (RuntimeError: discove…
+        # exploded); provider key states...") even though
+        # the whole detail budget was 400 and nothing else
+        # competed for it. One notice may use the budget;
+        # a few share it; many keep the 110 floor and the
+        # exact not-shown tail below.
+        _cap = max(110, (budget - len(header)
+                         - (70 if junk_notices else 0))
+                   // max(1, len(notices)))
         for entry in notices:
             # Redact a bounded window first so bounding
             # cannot cut a secret label off its value.
             text = _redact(entry[:4000])
-            if len(text) > 110:
+            if len(text) > _cap:
                 # Middle-truncate (run69): head-only
                 # truncation dropped the predicate of
                 # any notice that starts with a long
                 # Windows path ("profile folder C:\..."
                 # never reached "does not exist").
                 # Keep both ends inside the same cap.
-                text = (text[:54].rstrip() + "\u2026"
-                        + text[-54:].lstrip())
+                _head = (_cap - 1) // 2
+                _tail = _cap - 1 - _head
+                text = (text[:_head].rstrip() + "\u2026"
+                        + text[-_tail:].lstrip())
             reserve = 90  # room for the not-shown tail
             if shown and used + 2 + len(text) + reserve \
                     > budget:
@@ -1431,12 +1445,17 @@ def _profile_facts(profile_dir: Path) -> dict:
             "profile settings could not be read")
     elif profile_file.is_file():
         try:
-            import tomllib
+            from friday.bounded_io import (
+                loads_state_toml, read_bytes_capped)
             from friday.profile.model import TOGGLES, Profile
             if profile_file.stat().st_size > 1_000_000:
                 raise ValueError("profile.toml too large")
-            data = tomllib.loads(
-                profile_file.read_text(encoding="utf-8"))
+            # Same salvage as the profile loader (prod27-a):
+            # a UTF-16/CR-only profile the panel loads fine
+            # must not read corrupt here, or doctor reports
+            # toggles unknown for a healthy profile.
+            data = loads_state_toml(
+                read_bytes_capped(profile_file, 1_000_000))
             profile = Profile.from_dict(data)
             facts["toggles"] = {
                 key: profile.is_enabled(key) for key in TOGGLES}

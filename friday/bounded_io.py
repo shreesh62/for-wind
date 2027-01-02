@@ -124,6 +124,33 @@ def decode_state_text(raw: bytes) -> str:
     return raw.decode("utf-8")
 
 
+def normalize_line_endings(text: str) -> str:
+    """CRLF and lone CR become LF (prod27-a).
+
+    Every JSON state file tolerates all three endings as
+    whitespace and the JSONL readers split on all three,
+    but tomllib accepts only LF/CRLF: a profile.toml
+    restored through a CR-only editor (or a mixed-ending
+    merge) read as corrupt and boot quarantined/reset a
+    byte-for-byte valid profile. Normalising before the
+    TOML parse changes nothing for files that already
+    parse: multiline strings already normalise CRLF to
+    LF, an escaped \\r is two characters and untouched,
+    and a literal CR inside a single-line string was
+    invalid before and stays invalid as LF.
+    """
+    return text.replace("\r\n", "\n").replace("\r", "\n")
+
+
+def loads_state_toml(raw: bytes) -> dict:
+    """tomllib over editor-saved state bytes: any BOM/
+    UTF-16/32 encoding decode_state_text salvages, any
+    line ending. Raises exactly as tomllib/decode do."""
+    import tomllib
+    return tomllib.loads(
+        normalize_line_endings(decode_state_text(raw)))
+
+
 def read_text_capped(path: PathLike, max_bytes: int,
                      encoding: str = "utf-8",
                      errors: str = "strict") -> str:

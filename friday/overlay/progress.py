@@ -1254,17 +1254,37 @@ class ProgressTracker:
         cards keep their first outcome.
         """
         killed = 0
-        with self._guard():
-            for tid in list(self._order):
-                task = self._tasks.get(tid)
-                if task is None or task.terminal:
-                    continue
+        # Passes, not one snapshot: listener dispatch runs
+        # after the guard exits, and a listener (or a racing
+        # executor) can create a fresh active card while the
+        # first pass kills.  Stop-all must stop those too,
+        # bounded so a spawner that creates work per kill
+        # cannot pin the kill route forever; any remainder
+        # stays visibly active for the caller to report.
+        for _pass in range(64):
+            with self._guard():
+                active = [tid for tid in list(self._order)
+                          if (task := self._tasks.get(tid))
+                          is not None and not task.terminal]
+            if not active:
+                break
+            for tid in active:
+                with self._guard():
+                    task = self._tasks.get(tid)
                 self.task_error(
                     tid, error="kill switch tripped",
                     state="killed")
-                if task.state == "killed":
+                # Object ref, not a re-lookup: pruning may
+                # already have dropped the killed card.
+                if task is not None and task.state == "killed":
                     killed += 1
         return killed
+
+    def active_count(self) -> int:
+        """Non-terminal cards right now (kill verification)."""
+        with self._guard():
+            return sum(1 for task in self._tasks.values()
+                       if not task.terminal)
 
     # ------------------------------------------------------------- reads
     def events_since(self, since_seq: int = 0, *,

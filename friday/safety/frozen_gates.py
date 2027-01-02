@@ -1362,6 +1362,29 @@ _COMMIT_PHRASES = (
     ("visa", "vadha"), ("karar", "sahi"),
     ("case", "maghe"), ("passport", "navin"),
     ("kararavar", "sahi"),
+    # lex28 (prod27-b): telecom disconnect-broadband,
+    # utilities disconnect-electricity/close-meter,
+    # exams cancel-registration/register-exam/
+    # apply-revaluation, govt surrender-licence,
+    # commerce return/exchange-product and Indic
+    # policy-radd/connection-band/plan-badla/
+    # form-bhara/arzi-sadar commits clicked without
+    # approval. Structural shapes below bind
+    # intervening words; details/status neighbours
+    # and bare heads stay clickable.
+    ("disconnect", "broadband"),
+    ("disconnect", "electricity"),
+    ("close", "meter"),
+    ("cancel", "registration"),
+    ("register", "exam"),
+    ("apply", "revaluation"),
+    ("surrender", "licence"),
+    ("surrender", "license"),
+    ("return", "product"),
+    ("exchange", "product"),
+    ("policy", "radd"), ("connection", "band"),
+    ("plan", "badla"), ("form", "bhara"),
+    ("arzi", "sadar"),
 )
 _SECRET_FIELD_TOKENS = frozenset({
     "password", "passwd", "otp", "pin", "cvv", "credential",
@@ -1700,6 +1723,29 @@ def classify_v13(action: PlannedAction, scope: Optional[Scope] = None,
                     "वसतिगृह", "मेस", "परीक्षा",
                     "ग्रंथालय", "वाहतूक", "गणवेश",
                     "शिक्षण", "दान",
+                    # prod27-b: Broadband/Electricity/
+                    # Water/Gas/Mobile/DTH/Maintenance/
+                    # Society/Metro/Toll/Parking/
+                    # Petrol/Cylinder/Coaching/Books
+                    # and Devanagari veej/pani/gas/
+                    # mobile/broadband/dekhbhal/
+                    # parking/toll/petrol/cylinder/
+                    # prashikshan/pustake/veejbill/
+                    # panibill/gasbill/mobilebill/
+                    # maintenance amount heads with an
+                    # amount are the same purchase
+                    # label; bare noun stays.
+                    "broadband", "electricity",
+                    "water", "gas", "mobile", "dth",
+                    "maintenance", "society",
+                    "metro", "toll", "parking",
+                    "petrol", "cylinder", "coaching",
+                    "books", "वीज", "पाणी", "गॅस",
+                    "मोबाईल", "ब्रॉडबँड", "देखभाल",
+                    "पार्किंग", "टोल", "पेट्रोल",
+                    "सिलिंडर", "प्रशिक्षण", "पुस्तके",
+                    "वीजबिल", "पाणीबिल", "गॅसबिल",
+                    "मोबाईलबिल", "मेंटेनन्स",
                     "recharge", "subscribe", "renew") and \
                 any(t.isdigit() for t in _amt_tokens[1:]):
             return done(Decision.ASK, ReasonCode.DANGER_LABEL,
@@ -2155,7 +2201,7 @@ def classify_v13(action: PlannedAction, scope: Optional[Scope] = None,
                 # was known.
                 or (tokens[0].split("-")[0] == "close"
                     and token_set & {"fd", "rd",
-                                     "demat"})
+                                     "demat", "meter"})
                 or (tokens[0].split("-")[0] == "break"
                     and "fd" in token_set)
                 or (tokens[0].split("-")[0] == "issue"
@@ -2164,7 +2210,8 @@ def classify_v13(action: PlannedAction, scope: Optional[Scope] = None,
                 or (tokens[0].split("-")[0]
                     == "cancel"
                     and token_set & {"enrollment",
-                                     "voter"})
+                                     "voter",
+                                     "registration"})
                 or (tokens[0].split("-")[0] == "expel"
                     and "student" in token_set)
                 or (tokens[0].split("-")[0]
@@ -2190,10 +2237,30 @@ def classify_v13(action: PlannedAction, scope: Optional[Scope] = None,
                 or (tokens[0].split("-")[0]
                     == "surrender"
                     and token_set & {"passport",
-                                     "gas"})
+                                     "gas", "licence",
+                                     "license"})
                 or (tokens[0].split("-")[0]
                     == "schedule"
-                    and "surgery" in token_set)):
+                    and "surgery" in token_set)
+                # Lex28 heads with an intervening
+                # object word (prod27-b):
+                # "disconnect my broadband",
+                # "return my product" clicked
+                # because only the contiguous
+                # phrase was known.
+                or (tokens[0].split("-")[0]
+                    == "disconnect"
+                    and token_set & {"broadband",
+                                     "electricity"})
+                or (tokens[0].split("-")[0]
+                    == "register"
+                    and "exam" in token_set)
+                or (tokens[0].split("-")[0]
+                    == "apply"
+                    and "revaluation" in token_set)
+                or (tokens[0].split("-")[0]
+                    in ("return", "exchange")
+                    and "product" in token_set)):
             return done(Decision.ASK, ReasonCode.DANGER_LABEL,
                         "1", "commit head with named object")
         head = tokens[0] if tokens else ""

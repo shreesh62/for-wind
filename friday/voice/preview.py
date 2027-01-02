@@ -153,23 +153,33 @@ def cancel_preview(panel, interrupt=None) -> bool:
     return coordinator.cancel(interrupt=interrupt)
 
 
-def speaker_interrupt(panel):
+def speaker_interrupt(panel, *, preview_only: bool = True):
     """Best-effort interrupt callable for preview audio.
 
-    Prefers the interruptible speaker (cuts queued + current
-    chunk); falls back to the pipeline's on_interrupt hook.
-    Returns None when neither is wired (fake play callables in
-    tests simply never get interrupted, generation fencing
-    still applies).
+    Preview cancel/supersede is selective (run70): it cuts
+    only the preview lane, never queued pipeline speech
+    sharing the speaker.  ``preview_only=False`` is the
+    kill/stop-all lane and cuts the whole speaker.  Returns
+    None when no suitable hook is wired; generation fencing
+    still applies, and a whole-speaker hook is never
+    substituted for a selective one.
     """
     try:
         speaker = getattr(
             getattr(panel, "voice_loop", None), "speaker", None)
+        if preview_only:
+            interrupt_tag = getattr(
+                speaker, "interrupt_tag", None)
+            if callable(interrupt_tag):
+                return lambda: interrupt_tag("preview")
+            return None
         interrupt = getattr(speaker, "interrupt", None)
         if callable(interrupt):
             return interrupt
     except Exception:
         pass
+    if preview_only:
+        return None
     try:
         hook = getattr(getattr(panel, "voice", None),
                        "on_interrupt", None)
@@ -178,3 +188,19 @@ def speaker_interrupt(panel):
     except Exception:
         pass
     return None
+
+
+def interrupt_speaker(panel) -> bool:
+    """Cut all speaker audio now (kill lane), whether or
+    not a preview was active.  Preview cancellation alone
+    is gated on a preview existing, so a kill that only
+    cancelled the preview left a playing pipeline chunk
+    sounding until cleanup stopped the voice loop."""
+    interrupt = speaker_interrupt(panel, preview_only=False)
+    if not callable(interrupt):
+        return False
+    try:
+        interrupt()
+    except Exception:
+        return False
+    return True

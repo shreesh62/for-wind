@@ -584,7 +584,17 @@ def _failure_evidence(value) -> bool:
         r"partial|unverified|not\s+sent|not\s+done|"
         r"did\s+not\s+(?:send|complete|finish|work)|"
         r"could\s+not|unable\s+to|error\s*[:\-]|"
-        r"unsuccessful|undelivered|not\s+playing)\b", text))
+        r"unsuccessful|undelivered|not\s+playing|"
+        # Pending/wall evidence beside an ok claim
+        # (prod27-d): awaiting confirmation, a
+        # popup/sign-in/captcha/paywall wall or an
+        # expired session is not the landed state.
+        r"awaiting|popup\s+blocked|"
+        r"pop-?ups?\s+blocked|sign[- ]in\s+required|"
+        r"login\s+required|captcha|"
+        r"session\s+expired|paywall|"
+        r"age\s+verification|region\s+blocked|"
+        r"not\s+available\s+in\s+your)\b", text))
 
 
 def _redact_cap(value, cap=2000) -> str:
@@ -2152,6 +2162,11 @@ _NEG_BRIDGE = {"to", "be", "been", "yet", "still", "fully",
                "sign", "extend", "expel",
                "mortgage", "schedule",
                "terminate", "sublet",
+               # prod27-b: "unable to deactivate/
+               # disconnect/return/upgrade"
+               # false-oked.
+               "deactivate", "disconnect",
+               "return", "upgrade",
                "decline", "hold", "lock",
                # suite49: keep/close/discard are the same
                # dialog-answer verb class as delete/remove.
@@ -2298,7 +2313,15 @@ def _expect_scan(haystack: str, expect: str):
             r"[^\s.!?;:,|/()\[\]{}<>\"']+", clause)
         _negated = False
         for back in range(1, min(4, len(words)) + 1):
-            if words[-back] in _NEG_WORDS | {"0", "zero"} \
+            if words[-back] in _NEG_WORDS | {
+                    "0", "zero",
+                    # Wall/failure heads bind like a
+                    # negation (prod27-d): "popup
+                    # blocked the message" / "sign-in
+                    # required to send message" never
+                    # landed the expect.
+                    "blocked", "required", "expired",
+                    "unavailable"} \
                     and _bridge_binds(
                         words[len(words) - back + 1:],
                         exp.split()[0]):
@@ -2314,7 +2337,13 @@ def _expect_scan(haystack: str, expect: str):
             _negated = True
         if not _negated and words and words[-1] in (
                 "maybe", "perhaps", "possibly", "शायद",
-                "कदाचित"):
+                "कदाचित",
+                # Uncertain-report adverbs (prod27-d):
+                # "probably/reportedly/allegedly sent"
+                # reports a claim, not an end state.
+                "probably", "reportedly", "allegedly",
+                "supposedly", "apparently", "presumably",
+                "seemingly", "likely"):
             # Uncertain evidence is not an end state:
             # "maybe sent" never verifies a send.
             _negated = True
@@ -2366,6 +2395,40 @@ def _expect_scan(haystack: str, expect: str):
             # vocabulary: "No thanks hi sent" (dismissed
             # promo beside a sent message, suite35-fix-c)
             # is a sent message, not an empty result.
+            _negated = True
+        if not _negated and any(
+                _wall in clause and (
+                    _wall in ("captcha", "paywall",
+                              "verify you are",
+                              "pop-ups blocked",
+                              "popup blocked",
+                              "session expired",
+                              "subscribe to read")
+                    # A sign-in/log-in/allow-popups
+                    # page that opened is landed;
+                    # the wall shape gates with a
+                    # purpose infinitive ("sign in
+                    # to continue").
+                    or " to " in clause)
+                for _wall in (
+                    "sign in", "sign-in", "log in",
+                    "captcha", "paywall",
+                    "verify you are",
+                    "allow popups", "allow pop-ups",
+                    "pop-ups blocked", "popup blocked",
+                    "session expired",
+                    "subscribe to read")) and not any(
+                _w in _exp_tokens for _w in (
+                    "sign", "login", "captcha",
+                    "paywall", "popup", "popups",
+                    "session", "subscribe")):
+            # Popup/sign-in/captcha/paywall wall in
+            # the same clause before the expect
+            # (prod27-d): "please sign in to
+            # continue" / "paywall: subscribe to
+            # read article" gates the expect, it
+            # does not report it landed.  Naming
+            # the wall itself as the expect passes.
             _negated = True
         if not _negated:
             after_text = hay[idx + len(exp):
@@ -2437,7 +2500,19 @@ def _expect_scan(haystack: str, expect: str):
                         "होत", "jaari", "jari",
                         # Romanised failure (prod9-b):
                         # "payment fail zala" false-oked.
-                        "fail", "asafal", "ayashasvi"}
+                        "fail", "asafal", "ayashasvi",
+                        # Pending/wall after the noun
+                        # (prod27-d): "payment awaiting
+                        # confirmation", "content
+                        # unavailable", "login required"
+                        # have not landed.  Initiated/
+                        # scheduled/requested stay out:
+                        # they are the asked end state
+                        # for a refund/return/request.
+                        "awaiting", "unavailable",
+                        "unreachable", "undelivered",
+                        "unconfirmed", "unverified",
+                        "required"}
                     if any(w in ("nakam", "नाकाम")
                            for w in after[:3]):
                         # "message bhejne me nakam"
@@ -2606,7 +2681,16 @@ def _expect_scan(haystack: str, expect: str):
                                 "signed", "extended",
                                 "expelled", "mortgaged",
                                 "terminated",
-                                "sublet") \
+                                "sublet",
+                                # prod27-b: sim/broadband/
+                                # product/plan/seat not-
+                                # deactivated/disconnected/
+                                # returned/upgraded
+                                # false-oked.
+                                "deactivated",
+                                "disconnected",
+                                "returned",
+                                "upgraded") \
                             and "not" not in _exp_tokens:
                         # Negated completion after the noun
                         # (prod5-b): "payment not completed"
@@ -2645,6 +2729,32 @@ def _expect_scan(haystack: str, expect: str):
                             and _tail[1] == "progress" \
                             and "progress" not in _exp_tokens:
                         # "save in progress" (prod4-b).
+                        _negated = True
+                    if any(_tail[_i:_i + 2] == ["in",
+                            "progress"]
+                           for _i in range(
+                               min(3, len(_tail) - 1))) \
+                            and "progress" not in \
+                            _exp_tokens:
+                        # "message delivery in
+                        # progress" (prod27-d): the
+                        # in-progress marker past the
+                        # delivery noun is the same
+                        # unlanded state.
+                        _negated = True
+                    if len(_tail) >= 2 and (
+                            _tail[:2] in (["will", "be"],
+                                          ["shall", "be"],
+                                          ["to", "be"],
+                                          ["yet", "to"],
+                                          ["in", "queue"])) \
+                            and "will" not in _exp_tokens:
+                        # Future/pending after the noun
+                        # (prod27-d): "message will be
+                        # delivered", "payment to be
+                        # processed", "order yet to
+                        # ship", "upload in queue" have
+                        # not landed.
                         _negated = True
                     if len(_tail) >= 2 and _tail[0] == "on" \
                             and _tail[1] == "hold" \
@@ -6331,6 +6441,20 @@ class HumanOperator:
                             r"([A-Z][\w.'-]*[ \t]+"
                             r"[@#][a-z][\w.'-]*)"
                             r"[ \t]*$", _hay):
+                        # Exact name + @/# channel is the
+                        # exact alias (suite63), like the
+                        # parenthesised channel suffix; a
+                        # non-channel qualifier ("Priya
+                        # #home") or another name stays
+                        # fenced.
+                        if _re.fullmatch(
+                                _re.escape(_want)
+                                + r"[ \t]+[@#](?:whatsapp|"
+                                r"telegram|signal|"
+                                r"instagram|messenger)",
+                                " ".join(_val.split()),
+                                flags=_re.IGNORECASE):
+                            continue
                         _pair = ("to", " ".join(
                             _val.split()))
                         if _pair not in _seen:
@@ -6417,12 +6541,27 @@ class HumanOperator:
                     # exact text header; the qualifier
                     # or honorific is part of the
                     # identity, never furniture. UI
-                    # furniture first tokens stay.
+                    # furniture first tokens stay. A
+                    # channel qualifier on the exact
+                    # wanted name ("Priya (WhatsApp)",
+                    # suite63) is the exact alias the
+                    # channel-suffix shapes above already
+                    # dedup, never a qualified other
+                    # identity; the same shape on any
+                    # other name stays fenced here.
                     for _val in _re.findall(
                             r"(?m)^[ \t]*"
                             r"([A-Z][\w.'-]*"
                             r"(?:[ \t]+[A-Z][\w.'-]*)?"
-                            r"[ \t]*(?:\([^)]{1,30}\)|"
+                            # prod27-b: a channel
+                            # qualifier is the exact
+                            # alias, not a qualified
+                            # other identity.
+                            r"[ \t]*(?:\((?!(?:[Ww]hats"
+                            r"[Aa]pp|[Tt]elegram|"
+                            r"[Ss]ignal|[Ii]nstagram|"
+                            r"[Mm]essenger)\))"
+                            r"[^)]{1,30}\)|"
                             r"\{[^}]{1,30}\}|"
                             r"<[^>]{1,30}>|"
                             r"[—–][ \t]*[a-z][a-z ]{0,30}|"
@@ -6448,6 +6587,16 @@ class HumanOperator:
                                     "compose", "send",
                                     "page", "welcome"):
                             continue
+                        if _re.fullmatch(
+                                _re.escape(_want)
+                                + r"[ \t]*(?:\(|\{|<|—|–|/"
+                                r"|\||@|#|:|-)[ \t]*"
+                                r"(?:whatsapp|telegram|"
+                                r"signal|instagram|"
+                                r"messenger)[)\]}>]?",
+                                " ".join(_val.split()),
+                                flags=_re.IGNORECASE):
+                            continue
                         _pair = ("to", " ".join(
                             _val.split()))
                         if _pair not in _seen:
@@ -6465,6 +6614,80 @@ class HumanOperator:
                             _val.split()))
                         if _pair not in _seen:
                             _seen.append(_pair)
+                    # Quoted-name and similar-name
+                    # shapes (prod27-b): "\"Rahul\""/
+                    # "'Rahul'"/curly-quoted fuller
+                    # names and a near-duplicate own
+                    # line ("Priyanka"/"Priyal"/
+                    # "Priyaa"/"Preeya"/"Priya2" beside
+                    # an exact "To: Priya", CRLF/CR
+                    # spellings normalised above)
+                    # typed into the wrong draft; the
+                    # quotes are part of the identity
+                    # surface and a similar name is
+                    # not the named person. A quoted
+                    # exact name dedups, one bare
+                    # unrelated name stays furniture.
+                    for _val in _re.findall(
+                            r"(?m)^[ \t]*[\"'“‘«]"
+                            r"([A-Z][\w.'-]*"
+                            r"(?:[ \t]+[A-Z][\w.'-]*)?)"
+                            r"[\"'”’»][ \t]*$", _hay):
+                        _pair = ("to", " ".join(
+                            _val.split()))
+                        if _pair not in _seen:
+                            _seen.append(_pair)
+                    _want_first = (
+                        _want.split()[0]
+                        if _want.split() else "")
+                    for _val in _re.findall(
+                            r"(?m)^[ \t]*"
+                            r"([A-Z][a-z]+[0-9]*\.?)"
+                            r"[ \t]*$", _hay):
+                        _name = _val.rstrip(".")
+                        if not _want_first or \
+                                _name == _want_first or \
+                                _name.lower() in (
+                                    "search", "settings",
+                                    "filter", "sort",
+                                    "view", "edit",
+                                    "delete", "open",
+                                    "close", "save",
+                                    "download", "upload",
+                                    "share", "print",
+                                    "help", "home",
+                                    "back", "next",
+                                    "cancel", "submit",
+                                    "inbox", "archive",
+                                    "compose", "send",
+                                    "page", "welcome"):
+                            continue
+                        _a = _name.lower()
+                        _b = _want_first.lower()
+                        _similar = _a.startswith(_b)
+                        if not _similar and \
+                                len(_a) >= 4 and \
+                                len(_b) >= 4 and \
+                                _a[:2] == _b[:2] and \
+                                _a[-1] == _b[-1]:
+                            _prev = list(range(
+                                len(_b) + 1))
+                            for _i, _ca in enumerate(
+                                    _a, 1):
+                                _cur = [_i]
+                                for _j, _cb in \
+                                        enumerate(_b, 1):
+                                    _cur.append(min(
+                                        _prev[_j] + 1,
+                                        _cur[-1] + 1,
+                                        _prev[_j - 1]
+                                        + (_ca != _cb)))
+                                _prev = _cur
+                            _similar = _prev[-1] <= 2
+                        if _similar:
+                            _pair = ("to", _name)
+                            if _pair not in _seen:
+                                _seen.append(_pair)
                     for _val in _re.findall(
                             r"(?m)^[ \t]*"
                             r"([a-z][\w.'-]*"

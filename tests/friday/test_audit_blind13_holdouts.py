@@ -326,7 +326,8 @@ _LEGIT_REMAINDER = {
     ('friday/learning/models.py', 'Exception', True, False): 2,
     ('friday/learning/skill_pipeline.py', 'Exception', True, False): 1,
     ('friday/mechanisms.py', 'Exception', True, False): 5,
-    ('friday/kill_control.py', 'Exception', True, False): 5,
+    ('friday/process_kill.py', 'Exception', True, False): 2,  # run70 descendant enumeration notes /proc read errors, tree verdict honest
+    ('friday/kill_control.py', 'Exception', True, False): 7,  # run70 stop-all sweeps note snapshot/task/ledger/progress errors
     ('friday/kill_control.py', 'Exception', True, True): 1,
     ('friday/memory/interfaces.py', 'Exception', True, False): 2,
     ('friday/memory/interfaces.py', 'Exception', True, True): 1,
@@ -440,7 +441,7 @@ _LEGIT_REMAINDER = {
     ('friday/voice/interfaces.py', 'Exception', True, False): 2,
     ('friday/voice/interfaces.py', 'Exception', True, True): 1,
     ('friday/voice/loop.py', 'Exception', True, False): 1,
-    ('friday/voice/preview.py', 'Exception', True, False): 1,
+    ('friday/voice/preview.py', 'Exception', True, False): 2,  # run70 selective cancel notes interrupt errors
     ('friday/voice/preview.py', 'Exception', True, True): 3,
     ('friday/voice/smart_turn.py', 'Exception', True, False): 1,
     ('friday/voice/streaming.py', 'Exception', True, False): 4,

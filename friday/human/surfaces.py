@@ -20260,6 +20260,16 @@ class DesktopSurface:
             if not callable(fn):
                 rungs.append(f"{method}:unsupported")
                 continue
+            if method in ("click_input",
+                          "double_click_input"):
+                # Takeover/cancel landing during a slow
+                # earlier rung wins over the coordinate rung:
+                # never seize the pointer the user just took.
+                self._check_cancelled()
+                if self._pointer_user_active():
+                    rungs.append(
+                        f"{method}:yielded-user-active")
+                    continue
             try:
                 fn()
             except Exception as exc:
@@ -22281,6 +22291,13 @@ class DesktopSurface:
         # click its observed bounds centre via the real pointer
         # (foreground lane owns this; pointer restored after).
         if _source in ("ocr", "vision") and element.bounds:
+            if self._pointer_user_active():
+                # Coordinate-only lane: yield entirely
+                # instead of clicking through the user's
+                # hand on the mouse.
+                raise SurfaceUnavailable(
+                    "yielded to user pointer activity; "
+                    "coordinate click not delivered")
             bx, by, bw, bh = element.bounds
             cx, cy = bx + bw / 2, by + bh / 2
             # No focus restore: the click may intentionally
@@ -22342,7 +22359,8 @@ class DesktopSurface:
             # Foreground sync: the real pointer travels the same
             # eased path the virtual cursor draws, then clicks,
             # then PointerReturn restores the user's position.
-            if element.bounds:
+            _user_active = self._pointer_user_active()
+            if element.bounds and not _user_active:
                 from friday.human.pointer_layout import animate_pointer
                 bx, by, bw, bh = element.bounds
                 if _get() is not None:
@@ -22366,10 +22384,14 @@ class DesktopSurface:
             # other activation: known-absent patterns never
             # called, failures named, uncertain dispatch not
             # repeated with a coordinate click on top.
+            # Re-check after the glide: a grab during it
+            # restricts delivery to pointer-free patterns.
+            _methods = ("invoke", "select", "toggle") \
+                if (_user_active
+                    or self._pointer_user_active()) else \
+                ("invoke", "select", "toggle", "click_input")
             acted = self._dispatch_activation(
-                matches[0],
-                ("invoke", "select", "toggle", "click_input"),
-                guard=guard)
+                matches[0], _methods, guard=guard)
             if not acted:
                 delivery = getattr(self, "last_delivery", {})
                 raise SurfaceUnavailable(

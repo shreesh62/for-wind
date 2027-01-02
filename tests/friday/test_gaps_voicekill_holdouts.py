@@ -213,8 +213,10 @@ def test_preview_play_failure_interrupts_and_is_honest(tmp_path):
     tts.release.set()
     panel = _preview_panel(tmp_path, tts, None)
     interrupted = []
-    panel.voice_loop.speaker.interrupt = \
-        lambda: interrupted.append(True)
+    # Run70 selectivity: preview failure cuts only the
+    # preview lane, never the whole speaker.
+    panel.voice_loop.speaker.interrupt_tag = \
+        lambda tag: interrupted.append(tag)
 
     def boom(audio):
         raise RuntimeError("speaker died")
@@ -222,7 +224,7 @@ def test_preview_play_failure_interrupts_and_is_honest(tmp_path):
     panel.voice.play = boom
     with client_for(panel) as c:
         r = c.post("/api/panel/voice/preview", json={})
-        assert interrupted == [True]
+        assert interrupted == ["preview"]
     assert r.status_code == 409, r.text
     assert "preview stopped" in r.json()["detail"]
 

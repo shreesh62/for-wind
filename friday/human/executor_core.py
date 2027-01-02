@@ -1765,6 +1765,19 @@ def unexpected_screen(text, *, title="", goal="",
                 r"uniform|हप्ता|शुल्क|दंड|कर|"
                 r"विमा|देणगी|वर्गणी|नूतनीकरण|"
                 r"प्रवेश|वसतिगृह|"
+                # prod27-b: broadband/electricity/
+                # water/gas/mobile/maintenance/
+                # society/metro/toll/parking/petrol/
+                # cylinder/coaching/books and
+                # Devanagari veej/pani/gas/mobile/
+                # broadband/dekhbhal amount prompt
+                # beside a dismiss.
+                r"broadband|electricity|water|"
+                r"gas|mobile|maintenance|society|"
+                r"metro|toll|parking|petrol|"
+                r"cylinder|coaching|books|"
+                r"वीज|पाणी|गॅस|मोबाईल|ब्रॉडबँड|"
+                r"देखभाल|"
                 # prod23-b: a Devanagari amount head
                 # ending in a vowel sign (फायदा/योजना)
                 # has no \b after it; a Latin-letter
@@ -1933,6 +1946,19 @@ def unexpected_screen(text, *, title="", goal="",
                     r"\bsettle dispute\b|"
                     r"\bmortgage property\b|"
                     r"\bexpel student\b|"
+                    # prod27-b: port-number/
+                    # reschedule-flight/disconnect-
+                    # broadband/cancel-registration/
+                    # return-product/surrender-
+                    # licence/policy-radd prompts
+                    # beside a dismiss.
+                    r"\bport number\b|"
+                    r"\breschedule flight\b|"
+                    r"\bdisconnect broadband\b|"
+                    r"\bcancel registration\b|"
+                    r"\breturn product\b|"
+                    r"\bsurrender licence\b|"
+                    r"\bpolicy radd\b|"
                     r"\badd money\b", hay)) \
                 and _re_core.search(
                     r"\b(?:dismiss|not now|no thanks)\b",
@@ -2197,7 +2223,15 @@ def unexpected_screen(text, *, title="", goal="",
             # behind.
             "enable wifi", "files permission",
             "sms permission", "call log permission",
-            "फाइल प्रवेश", "संदेश प्रवेश")
+            "फाइल प्रवेश", "संदेश प्रवेश",
+            # prod27-b: notifications permission,
+            # turn-on bluetooth/location and
+            # Devanagari notification consent
+            # walls typed behind.
+            "notifications permission",
+            "turn on bluetooth",
+            "turn on location",
+            "सूचना प्रवेश")
     if any(_phrase_live(hay, p)
            for p in _consent_phrases) \
             and _target not in _consent_phrases \

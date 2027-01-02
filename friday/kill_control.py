@@ -277,9 +277,13 @@ def begin_kill(panel) -> dict:
             "clear it")
     try:
         from friday.voice.preview import (
-            cancel_preview, speaker_interrupt)
+            cancel_preview, interrupt_speaker,
+            speaker_interrupt)
         cancel_preview(panel,
                        interrupt=speaker_interrupt(panel))
+        # Stop-all means all audio: pipeline speech sounds
+        # even when no preview was active to cancel.
+        interrupt_speaker(panel)
     except Exception as exc:  # noqa: BLE001
         _note(errors, "kill voice preview cancel", exc)
     _set_orb(panel, "ERROR", errors)
@@ -332,54 +336,82 @@ def finish_kill(panel, verdict: Optional[dict] = None) -> dict:
     strings, durable detail appended last when present)."""
     verdict = dict(verdict or {})
     errors = list(verdict.get("errors") or [])
-    # Snapshot first: a finishing executor mutating the dict
-    # during iteration must not crash cleanup, and no cap may
-    # leave the tail running while status says killed.
-    try:
-        with _task_lock(panel):
-            tasks = list(panel.tasks.values())
-    except Exception as exc:  # noqa: BLE001
-        _note(errors, "kill task snapshot", exc)
-        tasks = []
     progress = getattr(panel, "progress", None)
-    for task in tasks:
-        claimed = False
+    # Sweep passes: work created while cleanup runs (a
+    # racing executor, a progress listener) is still work
+    # the kill claims to stop.  Bounded; a remainder after
+    # the cap is reported, never silently left running
+    # under a killed verdict.
+    for _sweep in range(8):
+        # Snapshot first: a finishing executor mutating the
+        # dict during iteration must not crash cleanup, and
+        # no cap may leave the tail running while status
+        # says killed.
         try:
-            # Same transition lock the panel claim uses: a
-            # task that reached a terminal state first keeps
-            # it; an active task becomes killed and no
-            # finishing executor overwrites it.
             with _task_lock(panel):
-                if getattr(task, "status", None) in \
-                        ACTIVE_TASK_STATUSES:
-                    task.status = "killed"
-                    task.result = "kill switch tripped"
-                    claimed = True
+                tasks = list(panel.tasks.values())
         except Exception as exc:  # noqa: BLE001
-            _note(errors, "kill task", exc)
-            continue
-        if not claimed:
-            continue
+            _note(errors, "kill task snapshot", exc)
+            tasks = []
+        for task in tasks:
+            claimed = False
+            try:
+                # Same transition lock the panel claim uses:
+                # a task that reached a terminal state first
+                # keeps it; an active task becomes killed
+                # and no finishing executor overwrites it.
+                with _task_lock(panel):
+                    if getattr(task, "status", None) in \
+                            ACTIVE_TASK_STATUSES:
+                        task.status = "killed"
+                        task.result = "kill switch tripped"
+                        claimed = True
+            except Exception as exc:  # noqa: BLE001
+                _note(errors, "kill task", exc)
+                continue
+            if not claimed:
+                continue
+            try:
+                panel.task_ledger.record(task.id, "killed")
+            except Exception as exc:  # noqa: BLE001
+                _note(errors, "kill task ledger", exc)
+            try:
+                if progress is not None:
+                    progress.task_error(
+                        task.id, error="kill switch tripped",
+                        state="killed")
+            except Exception as exc:  # noqa: BLE001
+                _note(errors, "kill progress state", exc)
         try:
-            panel.task_ledger.record(task.id, "killed")
+            # Progress-only cards (no panel task row) are
+            # active work too: left running, they resurrect
+            # as acting after a kill reset.
+            kill_all = getattr(progress, "kill_all_active",
+                               None)
+            if callable(kill_all):
+                kill_all()
         except Exception as exc:  # noqa: BLE001
-            _note(errors, "kill task ledger", exc)
+            _note(errors, "kill progress cards", exc)
         try:
-            if progress is not None:
-                progress.task_error(
-                    task.id, error="kill switch tripped",
-                    state="killed")
-        except Exception as exc:  # noqa: BLE001
-            _note(errors, "kill progress state", exc)
-    try:
-        # Progress-only cards (no panel task row) are active
-        # work too: left running, they resurrect as acting
-        # after a kill reset.
-        kill_all = getattr(progress, "kill_all_active", None)
-        if callable(kill_all):
-            kill_all()
-    except Exception as exc:  # noqa: BLE001
-        _note(errors, "kill progress cards", exc)
+            with _task_lock(panel):
+                remaining = sum(
+                    1 for task in panel.tasks.values()
+                    if getattr(task, "status", None)
+                    in ACTIVE_TASK_STATUSES)
+        except Exception:  # noqa: BLE001
+            remaining = 0
+        active_cards = 0
+        counter = getattr(progress, "active_count", None)
+        if callable(counter):
+            try:
+                active_cards = counter()
+            except Exception:  # noqa: BLE001
+                active_cards = 0
+        if not remaining and not active_cards:
+            break
+    else:
+        _note(errors, "kill incomplete", RuntimeError(
+            "active work remained after kill sweeps"))
     try:
         # Killed tasks must stay killed across a restart:
         # without persisting, the inbox reload resurrects

@@ -221,6 +221,10 @@ class InterruptibleSpeaker:
         self._interrupted_tags: list = []
         self._thread: Optional[threading.Thread] = None
         self._generation = 0  # interrupt fencing
+        # Per-lane fencing: cancelling one tagged lane
+        # (preview) must not drop another lane's queued
+        # speech sharing this speaker (run70 selectivity).
+        self._tag_generations: dict = {}
         self.errors: List[str] = []
         self.last_queue_error = ""
 
@@ -304,6 +308,7 @@ class InterruptibleSpeaker:
             self._interrupted_tags = []
             self._interrupted_at = None
             generation = self._generation
+            tag_generation = self._tag_generations.get(tag, 0)
             # Enqueue under the same lock that shutdown() and
             # interrupt() mutate state under. Putting after
             # releasing it let a shutdown drain + sentinel land
@@ -315,7 +320,8 @@ class InterruptibleSpeaker:
             # interrupt must not play after it.
             try:
                 self._queue.put_nowait(
-                    (generation, token, text, tag))
+                    (generation, token, text, tag,
+                     tag_generation))
             except queue.Full:
                 self._pending = [entry for entry in self._pending
                                  if entry[0] != token]
@@ -395,6 +401,46 @@ class InterruptibleSpeaker:
                 break
         return rest
 
+    def interrupt_tag(self, tag) -> List[str]:
+        """Cut only one tagged lane (e.g. preview).
+
+        Queued items of other lanes keep their place and a
+        currently-playing item of another lane is not
+        stopped: cancelling a preview must not silence an
+        unrelated reply sharing the speaker.  Returns the
+        dropped items of this lane; they are not resumable
+        (a deliberate cancel is not a false interruption).
+        """
+        if not isinstance(tag, str) or not tag \
+                or len(tag) > 32:
+            return []
+        with self._lock:
+            self._tag_generations[tag] = \
+                self._tag_generations.get(tag, 0) + 1
+            dropped = [item for _t, item, tg in self._pending
+                       if tg == tag]
+            self._pending = [entry for entry in self._pending
+                             if entry[2] != tag]
+            current_matches = bool(
+                self._current and self._current[2] == tag)
+            if current_matches:
+                dropped = [self._current[1]] + dropped
+            # A cancelled lane must not resurrect through a
+            # pending false-interruption resume either.
+            if self._interrupted_rest:
+                kept = [(item, tg) for item, tg in zip(
+                    self._interrupted_rest,
+                    self._interrupted_tags
+                    + [None] * len(self._interrupted_rest))
+                    if tg != tag]
+                self._interrupted_rest = [i for i, _ in kept]
+                self._interrupted_tags = [t for _, t in kept]
+                if not self._interrupted_rest:
+                    self._interrupted_at = None
+        if current_matches:
+            self._stop_current.set()
+        return dropped
+
     def maybe_resume(self) -> bool:
         """False interruption (cough/echo, no utterance followed):
         resume the unheard remainder inside the window."""
@@ -458,9 +504,11 @@ class InterruptibleSpeaker:
             item = self._queue.get()
             if item is None:
                 return
-            generation, token, text, tag = item
+            generation, token, text, tag, tag_gen = item
             with self._lock:
-                if generation != self._generation:
+                if generation != self._generation or \
+                        tag_gen != self._tag_generations.get(
+                            tag, 0):
                     continue  # interrupted before dequeue: never play
                 self._pending = [entry for entry in self._pending
                                  if entry[0] != token]
@@ -468,13 +516,17 @@ class InterruptibleSpeaker:
             stop = threading.Event()
             self._stop_current = stop
             with self._lock:
-                if generation != self._generation:
+                if generation != self._generation or \
+                        tag_gen != self._tag_generations.get(
+                            tag, 0):
                     stop.set()  # interrupted pre-play
             played = False
             try:
                 audio = self._synthesize(text)
                 with self._lock:
-                    stale = generation != self._generation
+                    stale = generation != self._generation or \
+                        tag_gen != self._tag_generations.get(
+                            tag, 0)
                 if not stop.is_set() and not stale:
                     if not isinstance(audio, (bytes, bytearray,
                                               memoryview)) \
@@ -500,7 +552,9 @@ class InterruptibleSpeaker:
                 # Heard means actually played: a failed/empty
                 # synthesis must not enter heard_text.
                 if played and not stop.is_set() and \
-                        generation == self._generation:
+                        generation == self._generation and \
+                        tag_gen == self._tag_generations.get(
+                            tag, 0):
                     self._heard.append(text)
                     del self._heard[:-50]
                 if self._current is not None \

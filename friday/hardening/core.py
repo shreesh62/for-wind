@@ -706,12 +706,11 @@ def _stripped_profile_toml(folder: Path):
     if not target.is_file() or target.is_symlink():
         return None, None
     try:
-        import tomllib
-        from friday.bounded_io import read_bytes_capped
+        from friday.bounded_io import (
+            loads_state_toml, read_bytes_capped)
         from friday.profile.store import _strip_secrets, dumps_toml
         raw = read_bytes_capped(target, 1024 * 1024)
-        from friday.bounded_io import decode_state_text
-        data = tomllib.loads(decode_state_text(raw))
+        data = loads_state_toml(raw)
         identity = data.get("identity")
         name = (identity or {}).get("user_name") \
             if isinstance(identity, dict) else None

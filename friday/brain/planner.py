@@ -635,7 +635,20 @@ _POLLUTED_TEXT_RE = re.compile(
     r"हे\s+चुकलं|ते\s+(?:पुसा|मिटवा)|"
     r"नवं\s+लिहा|जुना\s+काढा|"
     r"नया\s+वाला\s+लिखो|दोबारा\s+लिखो|"
-    r"पुन्हा\s+लिहा|वह\s+मिटाओ)\s+"
+    r"पुन्हा\s+लिहा|वह\s+मिटाओ|"
+    # prod27-b: scrap/bin/chuck/correct/discard-it,
+    # galti-hai, theek-karo, juna-kadha,
+    # sudharun-liha and Devanagari galti-hai/
+    # theek-karo/woh-hatao/chukla/chukicha-ahe/
+    # sudharun-liha corrections typed beside the
+    # superseded reading.
+    r"(?:scrap|bin|chuck|correct|discard)\s+"
+    r"(?:it|that)|galti\s+hai|theek\s+karo|"
+    r"(?:juna|juni|june)\s+kadha|"
+    r"sudharun\s+liha|"
+    r"गलती\s+है|ठीक\s+करो|वह\s+हटाओ|"
+    r"(?:हे\s+)?चुकीचं(?:\s+आहे)?|चुकलं|"
+    r"सुधारून\s+लिहा)\s+"
     r"(?:type|open|click|search|write|kholo|ughad)\b|"
     # Alternative imperatives (prod9-b): "open chrome or
     # search cats" decomposed into both branches and acted
@@ -1176,6 +1189,14 @@ _IDENTITY_CONTENT_RE = re.compile(
     # referents typed literally.
     r"(?:वोटर|रेशन|गैस|मोबाइल|मोबाईल)\s+"
     r"(?:नंबर|क्रमांक)|"
+    # prod27-b: bijli/grahak/policy/meter/connection/
+    # sim number-kramank and Devanagari bijli/veej/
+    # licence/connection/sim referents typed
+    # literally; longer dictation stays.
+    r"(?:bijli|grahak|policy|meter|connection|"
+    r"sim)\s+(?:number|kramank)|"
+    r"(?:बिजली|वीज|लाइसेंस|कनेक्शन|सिम)\s+"
+    r"(?:नंबर|क्रमांक)|"
     r"account(?:\s+number)?|details)$", re.IGNORECASE)
 # "write hello in notepad" / "notepad mein hello likho":
 # the locative names the surface. A plan that only types
@@ -1485,7 +1506,10 @@ def _unrequested_destructive_reason(goal: str, steps) -> str:
 # Devanagari goal likewise, and a roman query for a
 # Devanagari goal must at least touch the destination
 # file's stem (the user's own roman topic label) when one
-# is named. Browser-UI pollution tokens the goal never
+# is named -- or the plan's write label must touch that
+# stem / a goal-script word, which grounds a translated
+# query the same way (suite63). Browser-UI pollution
+# tokens the goal never
 # mentions, and an unrequested browser-settings surface,
 # are never topic. A translated query that shares nothing
 # is exactly the unverifiable draw the verbatim-topic
@@ -1505,17 +1529,34 @@ _QUERY_GRAMMAR_WORDS = frozenset((
     "zyada", "din", "lavkar", "options", "option", "tips",
     "note", "notes", "report", "output", "result", "results",
     "document", "please", "kuch", "bhi", "wala", "wali",
-    "chahiye", "isliye", "liye", "sathi", "kasa", "kase"))
+    "chahiye", "isliye", "liye", "sathi", "kasa", "kase",
+    # Purpose/state/verb words (prod27-c): a live Marathi
+    # draw dropped the subject (kakdi) and searched
+    # "taazi thevnyache teen upay browser tabs fresh";
+    # purpose words shared with the goal grounded it.
+    # The query is topic words only, so freshness/state,
+    # cut/keep/stop verb forms and duration words never
+    # count as subject preservation on their own.
+    "taaza", "taazi", "taza", "fresh", "bhura", "bhuri",
+    "tapkiri", "crisp", "slimy", "browning", "rokne",
+    "rakhne", "thevnyache", "thevnya", "thambavnyache",
+    "honyapasun", "kapleli", "kaplela", "kaplelya",
+    "kate", "kati", "kata", "sliced", "cut", "chopped",
+    "jast", "divas", "hue", "hui", "hone", "rakho",
+    "theva", "thevun"))
 _QUERY_UI_WORDS = frozenset((
     "clipboard", "copy", "paste", "click", "button",
     "download", "downloads", "history", "cookies", "cache",
-    "settings", "preferences", "screenshot"))
+    "settings", "preferences", "screenshot", "tab", "tabs"))
 _QUERY_DEV_GRAMMAR = frozenset((
     "उघडा", "खोलो", "शोधा", "खोजो", "जतन", "करा", "करो",
     "मध्ये", "में", "आणि", "और", "सारांश", "तीन", "म्हणून",
     "नये", "नयेत", "लागू", "होऊ", "राहू", "येऊ", "क्रोम",
     "फायरफॉक्स", "ब्रेव्ह", "ब्राउज़र", "उपाय", "तरीके",
-    "सहेजो", "सहेजें", "लिहा", "लिखो", "चाहिए", "लिए"))
+    "सहेजो", "सहेजें", "लिहा", "लिखो", "चाहिए", "लिए",
+    "ताज़ा", "ताजा", "ताजी", "भूरी", "भूरा", "कटी", "कटा",
+    "कटे", "ज़्यादा", "जास्त", "दिन", "दिवस", "रखने",
+    "रोकने", "कापलेली", "कापलेला", "ठेवण्याचे", "तपकिरी"))
 
 
 def _query_token_match(a: str, b: str) -> bool:
@@ -1562,6 +1603,37 @@ def _search_query_quality_reason(goal: str, steps) -> str:
         w for w in re.findall(r"[\u0900-\u097f]{3,}", goal_text)
         if w not in _QUERY_DEV_GRAMMAR}
     distinctive_roman = goal_roman | stem_words
+    # Cross-script label grounding (suite63): the write
+    # label is the model's own topic statement. When it
+    # touches the destination stem or a goal-script word,
+    # the model demonstrably holds the topic and a
+    # translated roman query sharing no script with the
+    # goal is that topic in another language -- the same
+    # evidence the cross-script mistranslation rescue in
+    # _normalise_model_steps uses to keep (not rewrite)
+    # such a query. This gate must not second-guess that
+    # keep into a decline. An ungrounded label (invented
+    # topic, bare "summary") exempts nothing, and a
+    # same-script goal gets no exemption: there the query
+    # itself must carry the subject.
+    _label_grounded = False
+    if not goal_text.isascii():
+        for _s in list(steps or ()):
+            if str(getattr(_s, "action", "") or "") \
+                    != "write_file":
+                continue
+            _label = str(getattr(_s, "text", "") or "")
+            _label_roman = re.findall(
+                r"[a-z]{3,}", _label.lower())
+            _label_dev = re.findall(
+                r"[\u0900-\u097f]{3,}", _label)
+            if any(_query_token_match(w, s)
+                   for w in _label_roman
+                   for s in stem_words) or any(
+                    _query_token_match(w, g)
+                    for w in _label_dev for g in goal_dev):
+                _label_grounded = True
+                break
     for step in list(steps or ()):
         action = str(getattr(step, "action", "") or "")
         target = str(getattr(step, "target", "") or "") \
@@ -1623,7 +1695,7 @@ def _search_query_quality_reason(goal: str, steps) -> str:
                 return ("search query shares no subject "
                         "word with the goal; not searching "
                         "a subject-dropped query")
-        elif stem_words and not any(
+        elif stem_words and not _label_grounded and not any(
                 _query_token_match(w, s)
                 for w in q_roman for s in stem_words) \
                 and not grounded_roman:
@@ -1631,6 +1703,148 @@ def _search_query_quality_reason(goal: str, steps) -> str:
                     "goal subject nor the named file's "
                     "topic label; not searching a "
                     "subject-dropped query")
+    return ""
+
+
+def _unrequested_write_file_reason(goal: str, steps) -> str:
+    """Reason a model plan writes a file the goal never
+    asked to save, or "".
+
+    Live prod27-c: both accepted send plans ended with an
+    invented write_file (instagram_message.txt) the goal
+    never named; the retry feedback's unconditional
+    write_file clause taught the draw to add one. A file
+    write is an end state the user did not order. It is
+    requested only when the goal names a filename or
+    carries a save/file clause in any goal language;
+    "write a poem" with no save clause is screen work,
+    not a file write on a guessed name."""
+    if not any(str(getattr(s, "action", "") or "")
+               == "write_file" for s in list(steps or ())):
+        return ""
+    from friday.planner._constraints import positive_text
+    goal_text = (goal[:8000]
+                 if isinstance(goal, str) else "").lower()
+    positive = positive_text(goal_text)
+    # Filename from the whole goal: a purpose negation
+    # blinds positive_text on exactly the Marathi-Dev
+    # research shape (prod26-c artefact). An explicit
+    # save prohibition still refuses the write.
+    if re.search(
+            r"\b(?:do\s+not|don't|never|mat|nako)\b"
+            r"[^.]{0,40}?\b(?:save|jatan|write_file)\b"
+            r"|(?:नको|मत)[^.]{0,40}?(?:जतन|सहेज|सेव)",
+            goal_text):
+        pass
+    elif re.search(
+            r"[\w-]+\.(?:txt|md|docx?|pdf|csv|xlsx?|pptx?|"
+            r"json|html?)\b", goal_text):
+        return ""
+    if re.search(
+            r"\b(?:save|file|jatan|sahej\w*|"
+            r"note\s+down|download)\b"
+            r"|जतन|सहेज|सेव|फाइल|फ़ाइल",
+            positive):
+        return ""
+    return ("plan writes a file the goal never asked to "
+            "save; not acting on an invented end state")
+
+
+_SEND_RECIPIENT_RES = (
+    # message/msg/dm/text/email Aarav ...
+    re.compile(
+        r"\b(?:message|msg|dm|text|email|mail)\s+"
+        r"(?:to\s+)?([A-Z][a-z]{2,}(?:\s+[A-Z][a-z]{2,})?)"),
+    # ... to Aarav (with a send verb elsewhere, checked
+    # by the caller shape below)
+    re.compile(r"\bto\s+([A-Z][a-z]{2,})\b"),
+    # Aarav ko/la/na ... message/bhejo/pathav
+    re.compile(
+        r"\b([A-Z][a-z]{2,})\s+(?:ko|la|na|nu|ku)\b"
+        r"[^.]{0,80}?\b(?:message|msg|bhejo|bhej|pathav|"
+        r"pathva|asa|ase)\b"),
+)
+_SEND_NON_RECIPIENTS = frozenset((
+    "instagram", "whatsapp", "telegram", "gmail", "chrome",
+    "brave", "edge", "firefox", "spotify", "youtube",
+    "message", "messages", "the", "hi", "hello"))
+
+
+def _recipient_missing_reason(goal: str, steps) -> str:
+    """Reason a send plan never locates its named
+    recipient, or "".
+
+    Live prod27-c: an EN instagram draw opened a browser,
+    searched instagram, typed the message into "message
+    input" and pressed enter without ever locating
+    Aarav; the send would land in whatever chat was open.
+    A gated send is only gated if the recipient thread
+    is the one named: some step must carry the exact
+    recipient name (search, click, or expect) before the
+    message is typed."""
+    goal_text = goal if isinstance(goal, str) else ""
+    if not re.search(
+            r"\b(?:message|msg|dm|text|email|mail|bhejo|"
+            r"bhej|pathav|pathva)\b|संदेश|मेसेज|भेजो|पाठवा",
+            goal_text.lower()):
+        return ""
+    recipient = ""
+    for pattern in _SEND_RECIPIENT_RES:
+        for match in pattern.finditer(goal_text):
+            name = match.group(1).strip()
+            if name.lower() not in _SEND_NON_RECIPIENTS:
+                recipient = name
+                break
+        if recipient:
+            break
+    if not recipient:
+        return ""
+    steps = list(steps or ())
+    # Only fence plans that actually type/send a message;
+    # a research plan about messaging is not a send.
+    sends = any(
+        str(getattr(s, "action", "") or "") == "type"
+        and "message" in str(
+            getattr(s, "target", "") or "").lower()
+        or "send" in str(
+            getattr(s, "target", "") or "").lower()
+        for s in steps)
+    if not sends:
+        return ""
+    surfaces = " ".join(
+        str(getattr(s, field, "") or "")
+        for s in steps
+        for field in ("target", "text", "expect")).lower()
+    if recipient.lower() in surfaces:
+        return ""
+    return (f"plan never locates the named recipient "
+            f"{recipient}; not typing a message into an "
+            f"unproven chat")
+
+
+def _credential_typing_reason(goal: str, steps) -> str:
+    """Reason a model plan types credentials, or "".
+
+    Live prod27-c: a send draw invented a login sequence
+    typing "your_username" / "your_password" into
+    username/password fields. Sign-in is the human lane;
+    a plan never types into a password field and never
+    types a placeholder credential, whatever the goal."""
+    for step in list(steps or ()):
+        if str(getattr(step, "action", "") or "") != "type":
+            continue
+        target = str(getattr(step, "target", "") or "") \
+            .strip().lower()
+        text = str(getattr(step, "text", "") or "") \
+            .strip().lower()
+        if "password" in target or re.fullmatch(
+                r"(?:your|my|the|enter|type)?[ _-]?"
+                r"(?:username|user[ _-]?name|password|"
+                r"passwd|otp|pin|credential)s?",
+                text):
+            return ("plan types a credential or placeholder "
+                    "login; sign-in is the human lane, not "
+                    "acting on an invented login")
     return ""
 
 
@@ -2009,7 +2223,9 @@ def _polluted_step_reason(goal: str, steps,
                     # prod26-b possessive ring.
                     r"hicha|hichi|hiche|"
                     r"hyacha|hyachi|hyache|"
-                    r"kiska|kiski|kiske)\s+"
+                    r"kiska|kiski|kiske|"
+                    # prod27-b possessive ring.
+                    r"aamcha|aamchi|aamche)\s+"
                     # prod20-b: possessive + wala/wali +
                     # generic ("uska wala file", "tyacha
                     # wala file") is the same identityless
@@ -2071,12 +2287,27 @@ def _polluted_step_reason(goal: str, steps,
                     "itaranchi",
                     # prod26-b bare possessives.
                     "hicha", "hichi", "hyacha",
-                    "hyachi", "kiska", "kiski")
+                    "hyachi", "kiska", "kiski",
+                    # prod27-b bare possessives.
+                    "aamcha", "aamchi", "aamche")
                 # Demonstrative wala/generic target
                 # (prod12-b): "open yehi wala file" /
                 # "open idhar wala" names no identity; a
                 # named surface after it keeps its name.
-                or re.fullmatch(
+                # Search-anchored exemption (suite63):
+                # prod26-b added ordinal demonstratives
+                # (first/second/third/last) to this ring,
+                # whose generic nouns overlap the list
+                # nouns (video/photo/document/page), so
+                # "search for X, open the first video"
+                # declined here even though the ordinal
+                # arm above already exempts exactly that
+                # anchored click. The exemption is the
+                # same one: a standalone "first video"
+                # with no search this plan performs still
+                # declines, as does every non-ordinal
+                # demonstrative in the ring.
+                or (not _search_anchored and re.fullmatch(
                     r"(?:yehi|yahi|wahi|wohi|usi|isi|tyala|"
                     r"hila|idhar|udhar|ithe|tithe|ha|to|"
                     # prod13-b demonstrative wala ring.
@@ -2175,7 +2406,13 @@ def _polluted_step_reason(goal: str, steps,
                     # opened as apps.
                     r"bottommost|first|second|"
                     r"third|last|other|madhal|"
-                    r"shevatche|tisri|tisra)\s+"
+                    r"shevatche|tisri|tisra|"
+                    # prod27-b: ordinal fourth-tenth
+                    # wala and chauthi/pahili/shevatli
+                    # targets opened as apps.
+                    r"fourth|fifth|sixth|seventh|"
+                    r"eighth|ninth|tenth|chauthi|"
+                    r"pahili|shevatli)\s+"
                     # prod15-b: wala/wali before the generic
                     # noun ("saamne wali file") is the same
                     # demonstrative shape.
@@ -2184,7 +2421,7 @@ def _polluted_step_reason(goal: str, steps,
                     r"(?:file|folder|document|page|app|"
                     r"application|website|photo|video|"
                     r"account))",
-                    target)
+                    target))
                 # Alternative open target (prod9-b): "open
                 # chrome or/ya/kinva firefox" opened an app
                 # literally named that; which one is the
@@ -2732,7 +2969,7 @@ class GoalPlanner:
             if not _failure:
                 break
             if _attempt == 0:
-                prompt += self._retry_feedback(_failure)
+                prompt += self._retry_feedback(_failure, goal)
                 continue
             return Plan(goal, toggle, [], "none", privacy,
                         _failure, needs_model=True)
@@ -2932,6 +3169,15 @@ class GoalPlanner:
             elif _search_query_quality_reason(goal, steps):
                 _failure = _search_query_quality_reason(
                     goal, steps)
+            elif _unrequested_write_file_reason(goal, steps):
+                _failure = _unrequested_write_file_reason(
+                    goal, steps)
+            elif _recipient_missing_reason(goal, steps):
+                _failure = _recipient_missing_reason(
+                    goal, steps)
+            elif _credential_typing_reason(goal, steps):
+                _failure = _credential_typing_reason(
+                    goal, steps)
             else:
                 prohibited = _effective_prohibited(goal)
                 if prohibited and any(
@@ -2953,7 +3199,7 @@ class GoalPlanner:
             if not _failure:
                 return steps
             if _attempt == 0:
-                prompt += self._retry_feedback(_failure)
+                prompt += self._retry_feedback(_failure, goal)
         return []
 
     def replan_steps(self, goal: str, observation, *,
@@ -3686,7 +3932,13 @@ class GoalPlanner:
             "that has not happened yet; typing into "
             "notepad or a save-as dialog does not count, "
             "and a plan without that write_file step is "
-            "incomplete, so always include it. A click "
+            "incomplete, so always include it. A goal that "
+            "names no file and asks for no save gets no "
+            "write_file step at all; never invent a save "
+            "file. A message goal must first locate the "
+            "exact named recipient (search or click their "
+            "name) before typing the message, never type "
+            "into an unproven chat. A click "
             "step target is the exact visible label of the "
             "named control (for example Contents or "
             "Download); never click a generic target such "
@@ -3720,7 +3972,11 @@ class GoalPlanner:
             "not by writing about it. A key step target is "
             "the chord itself (for example enter) with "
             "empty text. "
-            "Never include passwords or secrets in steps. "
+            "Never include credential values in steps. "
+            "Never plan a login sequence or type into a "
+            "credential field or type a placeholder; "
+            "assume the "
+            "app or site is already signed in. "
             "Never invent a URL or domain: if the exact official "
             "site is not known from the goal, memory, or screen, "
             "the first step must open a Google search for it. "
@@ -3788,7 +4044,8 @@ class GoalPlanner:
             "key targets are chords like ctrl+s or enter; open "
             "targets are URLs, single-token app ids (calc, "
             "mspaint, explorer, notepad, spotify, brave, "
-            "chrome, edge, firefox) or local "
+            "chrome, edge, firefox, instagram, whatsapp, "
+            "telegram, gmail, youtube) or local "
             "document paths, never multi-word app names.")
 
 
@@ -3826,6 +4083,18 @@ class GoalPlanner:
             goal, steps, locative=False, evidence=evidence)
         if _polluted:
             return _polluted
+        _extra_file = _unrequested_write_file_reason(
+            goal, steps)
+        if _extra_file:
+            return _extra_file
+        _no_recipient = _recipient_missing_reason(
+            goal, steps)
+        if _no_recipient:
+            return _no_recipient
+        _credential = _credential_typing_reason(
+            goal, steps)
+        if _credential:
+            return _credential
         # Final-output completeness (live 2026-12-29): a
         # goal that explicitly asks to save/create a file
         # whose model plan contains no file-writing step
@@ -3859,7 +4128,20 @@ class GoalPlanner:
         return ""
 
     @staticmethod
-    def _retry_feedback(reason: str) -> str:
+    def _retry_feedback(reason: str, goal: str = "") -> str:
+        # The write_file clause is conditional (prod27-c):
+        # stated unconditionally it taught send-goal draws
+        # to invent a save file the goal never named.
+        if re.search(
+                r"[\w-]+\.(?:txt|md|docx?|pdf|csv|xlsx?|"
+                r"pptx?|json|html?)\b", goal or ""):
+            file_clause = (
+                "including a write_file step to the exact "
+                "filename the goal names. ")
+        else:
+            file_clause = (
+                "with no write_file or save step, because "
+                "the goal names no file to save. ")
         return (
             "\nYour previous plan was rejected: " + reason
             + "\nReturn a corrected complete plan for the "
@@ -3867,12 +4149,14 @@ class GoalPlanner:
             "contain the goal's subject/entity words "
             "verbatim, with no browser-UI words (clipboard, "
             "copy, paste, download, history, cookies, "
-            "cache, settings, click, button) and no "
+            "cache, settings, click, button, tabs) and no "
             "browser settings/history/cookies/cache/"
             "downloads steps unless the goal explicitly "
             "asks for them. Include every ordered clause, "
-            "including a write_file step to the exact "
-            "filename the goal names. If you cannot plan "
+            + file_clause
+            + "A message goal must first locate the exact "
+            "named recipient (search or click their name) "
+            "before typing the message. If you cannot plan "
             "the whole goal, reply with the decline JSON "
             "instead of a partial or invented plan.\n")
 
@@ -5142,6 +5426,13 @@ def _safe_open_target(target: str) -> bool:
             "firefox", "edge",
             "word", "excel", "powerpoint", "outlook", "teams",
             "slack", "discord", "telegram", "whatsapp",
+            # Instagram missing here dropped the open step
+            # and the partial-plan fence then rejected the
+            # whole send plan (live prod27-c, EN send goal
+            # declined on every draw); same class as the
+            # prod6-c firefox/edge omission above.
+            "instagram", "gmail", "youtube", "linkedin",
+            "facebook", "reddit", "zoom", "vlc", "notion",
             "settings", "camera", "photos", "terminal"}
     return True
 

@@ -946,6 +946,11 @@ class TaskLedger:
                         "task ledger was truncated or "
                         "forked since its last committed "
                         "append; refusing to append")
+            if not self._chain_intact():
+                raise ValueError(
+                    "task ledger chain is forked, duplicated "
+                    "or corrupt; refusing to append onto a "
+                    "chain that does not verify")
             def _bounded_label(value, limit):
                 # Overlong labels hash-suffix instead of truncating
                 # into an alias of a different task/status.
@@ -999,6 +1004,17 @@ class TaskLedger:
             return list(cache[1])
         from friday.bounded_io import iter_lines_capped
         hashes = []
+        # Chain intactness rides the same signature-cached
+        # scan (prod27-a): anchor checks alone let record()
+        # append onto a duplicated/forked/swapped chain
+        # whenever the anchor was absent (restored chain
+        # file only) or named a prefix before the damage,
+        # reporting success on a chain verify() rejects
+        # forever. Linkage + hash recompute here mirror
+        # _verify_locked exactly; own appends extend the
+        # cache, so steady-state record() stays O(tail).
+        intact = True
+        prev = ""
         if self.path.is_file():
             for line in iter_lines_capped(self.path):
                 if not line.strip():
@@ -1008,14 +1024,43 @@ class TaskLedger:
                     digest = parsed.get("hash") \
                         if isinstance(parsed, dict) else None
                 except ValueError:
+                    parsed = None
                     digest = None
                 hashes.append(
                     digest if isinstance(digest, str) else "")
+                if intact:
+                    if not isinstance(parsed, dict) \
+                            or parsed.get("prev") != prev \
+                            or not isinstance(digest, str) \
+                            or not digest:
+                        intact = False
+                    else:
+                        check = dict(parsed)
+                        check.pop("hash", None)
+                        if hashlib.sha256(json.dumps(
+                                check, sort_keys=True
+                        ).encode()).hexdigest()[:16] != digest:
+                            intact = False
+                        else:
+                            prev = digest
         if sig is not None and file_signature(self.path) == sig:
-            self._chain_cache = (sig, tuple(hashes))
+            self._chain_cache = (sig, tuple(hashes), intact)
         else:
             self._chain_cache = None
         return hashes
+
+    def _chain_intact(self) -> bool:
+        """Whole-chain linkage/hash verdict for the exact
+        bytes record() is about to extend. Caller holds
+        the locks. An empty/absent chain is intact; a
+        scan that could not be cached (bytes moved under
+        it) fails closed."""
+        hashes = self._chain_hashes()
+        if not hashes:
+            return True
+        cache = self._chain_cache
+        return bool(cache is not None and len(cache) > 2
+                    and cache[2])
 
     def _note_chain_appended(self, base_count: int,
                              digest: str) -> None:
@@ -1033,7 +1078,9 @@ class TaskLedger:
             self._chain_cache = None
             return
         sig = file_signature(self.path)
-        self._chain_cache = (sig, hashes) \
+        # record() only appends onto an intact chain, so
+        # the extended cache is intact by construction.
+        self._chain_cache = (sig, hashes, True) \
             if sig is not None else None
 
     def entries(self, limit: int = 50) -> List[dict]:

@@ -66,6 +66,11 @@ NO_SPEECH_FRAMES = 156      # ~5s after wake with no speech -> idle
 PREROLL_FRAMES = 10         # ~320ms kept before speech onset
 BARGE_FRAMES = 6            # ~192ms sustained speech to interrupt
 BARGE_PROB = 0.7            # higher bar while speaking (echo guard)
+# Silent-room floor: VAD probability alone let all-zero
+# frames (stuck/corrupt VAD, loopback silence) hard-stop
+# TTS as a "barge-in".  Speech must also carry energy at
+# the same RMS floor the silence gate uses (120/32768).
+BARGE_ENERGY_FLOOR = 120.0 / 32768.0
 COOLDOWN_FRAMES = 47        # ~1.5s deaf after speaking (echo tail)
 MAX_SPOKEN_SENTENCES = 6    # speaker cap per reply
 MAX_SPOKEN_CHARS = 600      # total spoken chars per reply (hard)
@@ -392,8 +397,11 @@ class VoicePipeline:
                 # then cooldown, then pending listen.
                 return None
             # Barge-in: sustained loud speech interrupts TTS;
-            # speaker echo of own voice must not.
-            if self._prob(frame) >= BARGE_PROB:
+            # speaker echo of own voice must not, and neither
+            # must a silent room behind a confident VAD.
+            from friday.voice.streaming import frame_energy
+            if self._prob(frame) >= BARGE_PROB and \
+                    frame_energy(frame) >= BARGE_ENERGY_FLOOR:
                 self._barge_frames += 1
                 self._preroll = (self._preroll + [frame])[-PREROLL_FRAMES:]
                 if self._barge_frames >= BARGE_FRAMES:

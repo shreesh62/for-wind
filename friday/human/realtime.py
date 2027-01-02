@@ -770,6 +770,23 @@ class RealtimeLoop:
                 intent = self.policy.decide(frame)
                 if not isinstance(intent, Intent):
                     intent = Intent()
+                # Slow perceive/decide (CPU saturation) must
+                # not deliver stale input: kill, takeover and
+                # the deadline are re-checked at delivery
+                # time, not only at the top of the frame.
+                if self.clock() - start > self.deadline_s:
+                    detail = ("deadline reached during a slow "
+                              "frame; stale input not delivered")
+                    break
+                if self.killed is not None and self.killed():
+                    detail = "kill switch tripped"
+                    break
+                if self.user_active is not None \
+                        and self.user_active():
+                    detail = ("yielded to the user's own input; "
+                              "realtime control handed back")
+                    yielded = True
+                    break
                 # Held-key diffing: press once, release when the
                 # policy no longer wants the key held.
                 for key in sorted(held - set(intent.keys)):
