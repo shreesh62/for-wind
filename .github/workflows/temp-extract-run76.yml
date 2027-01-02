@@ -1,0 +1,26 @@
+name: temp-extract-run76
+on:
+  push:
+    branches: [temp-run76]
+    paths: [.github/workflows/temp-extract-run76.yml]
+permissions:
+  actions: read
+jobs:
+  extract:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Extract shard totals and FAILED lines
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RUN_ID: "53340022815"
+        run: |
+          set -uo pipefail
+          rm -rf artifacts && mkdir artifacts
+          gh run download "$RUN_ID" --repo shreesh62/for-wind --dir artifacts || true
+          echo "=== artifacts tree ==="
+          find artifacts -type f | sort
+          echo "=== shard totals ==="
+          grep -RhoE 'TOTAL[^\n]*|passed[^\n]*|failed[^\n]*' artifacts 2>/dev/null | head -n 200 || true
+          for f in $(find artifacts -type f | sort); do echo "--- $f"; tail -n 20 "$f"; done
+          echo "=== FAILED lines (verbatim) ==="
+          grep -Rh 'FAILED' artifacts 2>/dev/null | sort -u | head -n 300 || true
