@@ -17,7 +17,7 @@ jobs:
         run: |
           set -u
           mkdir -p /tmp/art && cd /tmp/art
-          gh run download "$RUN_ID" --repo shreesh62/for-wind --pattern 'full-suite-shard-*' || true
+          gh run download "$RUN_ID" --repo shreesh62/for-wind --pattern 'windows-shard-*'
           echo "=== artifacts tree ==="
           find . -type f | sort | head -n 100
           python3 - <<'PY'
@@ -25,7 +25,7 @@ jobs:
           totals=collections.Counter()
           per={}
           failed=[]
-          for d in sorted(glob.glob('full-suite-shard-*')):
+          for d in sorted(glob.glob('windows-shard-*')):
               c=collections.Counter()
               for f in glob.glob(d+'/**/*.xml', recursive=True):
                   try:
@@ -54,4 +54,4 @@ jobs:
           for x in failed: print(' | '.join(str(i) for i in x))
           PY
           echo "=== shard summary txts ==="
-          for f in full-suite-shard-*/*.txt; do [ -f "$f" ] && { echo "--- $f"; cat "$f"; }; done
+          for f in windows-shard-*/*.txt; do [ -f "$f" ] && { echo "--- $f"; cat "$f"; }; done
