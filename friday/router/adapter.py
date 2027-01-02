@@ -43,7 +43,12 @@ _CREDENTIAL_QUERY_KEYS = frozenset({
     "api_key", "apikey", "api-key", "key", "token",
     "access_token", "auth_token", "authorization", "auth",
     "secret", "password", "credential", "credentials",
-    "session", "sig", "signature", "x-api-key"})
+    "session", "sig", "signature", "x-api-key",
+    # Prod32-d exact spellings: a bare pass/psk
+    # param is the password/pre-shared key; the
+    # token rule below would also claim
+    # pass-through kin, so these stay exact.
+    "pass", "psk"})
 # Prod30-d: credential query names under their
 # camel/snake/kebab spellings (apiKey, access-token,
 # client_secret, refresh_token, private_key,
@@ -87,7 +92,18 @@ _CREDENTIAL_QUERY_TOKENS = frozenset({
     "passcode", "cookie", "webhook", "nonce",
     "salt", "hmac", "fingerprint", "pem",
     "keystore", "truststore", "magiclink",
-    "webhookurl", "2fa", "twofactor"})
+    "webhookurl", "2fa", "twofactor",
+    # Prod32-d: two-factor/verify/login/
+    # security/confirm/access/sms/email/
+    # one-time code spellings and recovery/
+    # backup phrase, db-pass compact forms
+    # put a credential in the URL exactly
+    # like the otp/recovery code forms above;
+    # scale_factor/factor/two stay usable.
+    "twofactorcode", "verifycode", "logincode",
+    "securitycode", "confirmcode", "accesscode",
+    "smscode", "emailcode", "onetimecode",
+    "recoveryphrase", "backupphrase", "dbpass"})
 # Pagination continuation names are the one ``*token``
 # family that is not a credential (suite67-a): the
 # catalogue pager itself emits pageToken/page_token/

@@ -74,6 +74,17 @@ def _config_path(environ: Optional[Mapping[str, str]] = None,
 def _load(environ: Optional[Mapping[str, str]] = None,
           config_dir: Optional[Union[str, Path]] = None) -> dict:
     p = _config_path(environ, config_dir)
+    # A linked config is a foreign selection, never ours
+    # (prod32-a): symlink/hardlink to a regular file was
+    # followed, so a planted config silently chose a
+    # different real Chrome profile/user-data dir, and
+    # every setter then wedged on the lock/writer link
+    # refusal. Reads refuse it as corrupt (unknown
+    # selection); setters quarantine it aside first.
+    from friday.atomic_io import (
+        is_hardlinked_file, is_link_like)
+    if is_link_like(p) or is_hardlinked_file(p):
+        raise _CorruptConfig("browser config corrupt: linked")
     if p.is_symlink() and not p.is_file():
         # Broken symlink: a configured selection exists but is
         # unreadable -- unknown, never "nothing configured".
@@ -98,6 +109,20 @@ def _load(environ: Optional[Mapping[str, str]] = None,
             raise _CorruptConfig("browser config corrupt: not a dict")
         return data
     return {}
+
+
+def _recover_config(environ=None, config_dir=None) -> None:
+    """Quarantine a linked/wrong-type config aside
+    (prod32-a) before a setter locks/loads: the lock
+    refuses a hardlinked leaf and resolves through a
+    symlink to a foreign sidecar, and _load refuses the
+    foreign selection. The link's target/other name is
+    untouched; the setter then writes only its own
+    selection into a fresh regular file."""
+    from friday.atomic_io import \
+        recover_linked_or_wrong_type_state_file
+    recover_linked_or_wrong_type_state_file(
+        _config_path(environ, config_dir))
 
 
 def _save(data: dict,
@@ -156,6 +181,7 @@ def set_configured_profile(
     # or a concurrent user-data-dir setter's write (panel +
     # CLI) silently erased the profile selection.
     from friday.atomic_io import interprocess_lock
+    _recover_config(environ, config_dir)
     with interprocess_lock(_config_path(environ, config_dir)):
         data = _load(environ, config_dir)
         data["chrome_profile"] = selection.strip()
@@ -198,6 +224,7 @@ def set_configured_user_data_dir(
             or len(path) > 2000 or any(ord(c) < 0x20 or ord(c) == 0x7f for c in path):
         raise ValueError("user data dir must be a clean string")
     from friday.atomic_io import interprocess_lock
+    _recover_config(environ, config_dir)
     with interprocess_lock(_config_path(environ, config_dir)):
         data = _load(environ, config_dir)
         data["chrome_user_data_dir"] = path.strip()

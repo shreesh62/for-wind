@@ -6124,21 +6124,85 @@ class DesktopSurface:
             return
         try:
             import json as _json
+            import re as _re
             from pathlib import Path as _Path
-            data = _json.loads(
-                _Path(path).expanduser().read_text(
-                    encoding="utf-8"))
-            for entry in data.get("files", []):
-                key = str(entry.get("path", "")).replace(
-                    "\\", "/").lower()
-                if key and key not in self._jarvis_files:
-                    self._jarvis_files[key] = {
-                        "path": entry.get("path", ""),
-                        "content": None,
-                        "sha256": entry.get("sha256", ""),
-                    }
+            target = _Path(path).expanduser()
+            # A linked/wrong-type registry is foreign
+            # ownership proof, never ours (prod32-a): a
+            # planted entry naming a user file with its
+            # computable hash made that file cleanable/
+            # deletable, and every save then wedged on
+            # the atomic writer's link refusal. Quarantine
+            # the entry itself aside (target/other name
+            # untouched), prove nothing, restart empty.
+            from friday.atomic_io import \
+                recover_linked_or_wrong_type_state_file
+            dest = recover_linked_or_wrong_type_state_file(
+                target)
+            if dest is not None:
+                self.last_registry_error = (
+                    "registry was not a regular file; "
+                    f"quarantined to {dest.name} (contents "
+                    "preserved; a link's target is "
+                    "untouched) and restarted empty")
+                return
+            from friday.bounded_io import (
+                decode_state_text, read_bytes_capped)
+
+            def _no_dupes(pairs):
+                obj = {}
+                for k, v in pairs:
+                    if k in obj:
+                        raise ValueError(
+                            "duplicate registry key")
+                    obj[k] = v
+                return obj
+            data = _json.loads(decode_state_text(
+                read_bytes_capped(target, 1048576)),
+                object_pairs_hook=_no_dupes)
+            # All-or-nothing validation: a corrupt tail
+            # used to keep the entries before it as proof
+            # (partial foreign/corrupt inventory), and
+            # wrong-type path/sha values imported as
+            # proof with a non-string identity.
+            if not isinstance(data, dict) or not isinstance(
+                    data.get("files"), list) or len(
+                    data["files"]) > 500:
+                raise ValueError("registry shape corrupt")
+            clean = {}
+            for entry in data["files"]:
+                if not isinstance(entry, dict):
+                    raise ValueError("registry entry corrupt")
+                raw_path = entry.get("path")
+                sha = entry.get("sha256", "")
+                if not isinstance(raw_path, str) or not \
+                        raw_path.strip() or len(raw_path) > 4096 \
+                        or any(ord(c) < 0x20 or ord(c) == 0x7f
+                               for c in raw_path) or not \
+                        isinstance(sha, str) or not (
+                            sha == "" or _re.fullmatch(
+                                r"[0-9a-fA-F]{64}", sha)):
+                    raise ValueError("registry entry corrupt")
+                key = raw_path.replace("\\", "/").lower()
+                prior = clean.get(key)
+                if prior is not None and prior["sha256"] \
+                        != sha.lower():
+                    # Duplicate identity, conflicting hash:
+                    # proves neither.
+                    raise ValueError(
+                        "registry duplicate corrupt")
+                clean[key] = {
+                    "path": raw_path, "content": None,
+                    "sha256": sha.lower()}
+            for key, record in clean.items():
+                if key not in self._jarvis_files:
+                    self._jarvis_files[key] = record
+        except FileNotFoundError:
+            # First run: no registry yet is clean absence,
+            # not damage.
+            self.last_registry_error = ""
         except Exception as exc:
-            # Corrupt/absent registry: session-only proof
+            # Corrupt registry: session-only proof
             # (fail-closed: no ownership is invented), but
             # the reason is kept, not erased.
             self.last_registry_error = (
@@ -6181,6 +6245,13 @@ class DesktopSurface:
             from pathlib import Path as _Path
             target = _Path(path).expanduser()
             target.parent.mkdir(parents=True, exist_ok=True)
+            # Heal a linked/wrong-type registry standing
+            # in the way (prod32-a) instead of wedging
+            # every save on the writer's link refusal;
+            # only this session's records are written.
+            from friday.atomic_io import \
+                recover_linked_or_wrong_type_state_file
+            recover_linked_or_wrong_type_state_file(target)
             entries = [{
                 "path": record["path"],
                 "sha256": record.get("sha256", ""),
@@ -7825,7 +7896,14 @@ class DesktopSurface:
             from pathlib import Path as _Path
             target = _Path(path).expanduser().parent \
                 / "desktop-inventory.json"
-            from friday.atomic_io import write_text_atomic
+            from friday.atomic_io import (
+                recover_linked_or_wrong_type_state_file,
+                write_text_atomic)
+            # Derived write-only state: a linked/wrong-
+            # type inventory wedged every persist on the
+            # writer's refusal (prod32-a); quarantine the
+            # entry aside and write ours.
+            recover_linked_or_wrong_type_state_file(target)
             write_text_atomic(target, _json.dumps(
                 inventory.persisted()))
         except Exception as exc:

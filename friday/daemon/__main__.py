@@ -49,8 +49,21 @@ def _resolve_state_dir(
         with_heartbeat = []
         for candidate in candidates[:200]:
             try:
-                mtime = (candidate / "heartbeat.json").stat(
-                ).st_mtime
+                # A linked heartbeat is a foreign record
+                # (prod32-a): its target's fresh mtime
+                # must not make this profile look like the
+                # live daemon's and attract control
+                # commands meant for another profile.
+                import stat as _stat
+                hb = candidate / "heartbeat.json"
+                lst = hb.lstat()
+                if not _stat.S_ISREG(lst.st_mode) or \
+                        lst.st_nlink > 1:
+                    continue
+                from friday.atomic_io import is_link_like
+                if is_link_like(hb, lst):
+                    continue
+                mtime = lst.st_mtime
             except OSError:
                 continue
             with_heartbeat.append((mtime, candidate))
@@ -102,7 +115,9 @@ def _heartbeat_assessment(state_dir: Path) -> Tuple[dict, int, str]:
     """
     from friday.daemon.core import JarvisDaemon, _safe_value
     path = state_dir / "heartbeat.json"
-    if not path.exists():
+    # lexists: a broken-link heartbeat is present-but-
+    # corrupt, never clean absence (prod32-a).
+    if not os.path.lexists(path):
         return ({"state": "stopped",
                  "detail": f"no heartbeat in {state_dir}",
                  "stale": None}, 1, "absent")

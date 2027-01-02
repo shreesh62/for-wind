@@ -1888,6 +1888,8 @@ def unexpected_screen(text, *, title="", goal="",
                 r"ਕਿਰਾਣਾ|ਕਿਤਾਬ|ਕੱਪੜੇ|ਪੈਟਰੋਲ|"
                 r"ਡਾਕਟਰ|ମୁଦି|ବହି|ଲୁଗା|"
                 r"ପେଟ୍ରୋଲ|ଡାକ୍ତର|"
+                # prod32-b amount prompt heads beside a dismiss (see frozen_gates lex33).
+                r"diamond|mechanic|lawyer|architect|photographer|contractor|builder|broker|vendor|supplier|logistics|warehouse|storage|renovation|construction|ferry|cruise|tour|holiday|resort|homestay|theatre|cinema|exhibition|museum|wedding|birthday|party|event|school|college|university|academy|therapy|surgery|treatment|ambulance|computer|tablet|camera|fridge|inverter|battery|solar|scooter|motorcycle|truck|tractor|cycle|सोने|चांदी|घड्याळ|बॅग|चष्मा|सायकल|स्कूटर|ट्रक|ट्रॅक्टर|संगणक|कॅमेरा|फ्रीज|बॅटरी|शाळा|कॉलेज|विद्यापीठ|वह्या|लग्न|वाढदिवस|पार्टी|कार्यक्रम|मेकॅनिक|वकील|फोटोग्राफर|कंत्राटदार|স্কুল|কলেজ|সোনা|বিয়ে|ক্যামেরা|কম্পিউটার|স্কুটার|উকিল|பள்ளி|கல்லூரி|தங்கம்|திருமணம்|கேமரா|கணினி|ஸ்கூட்டர்|வழக்கறிஞர்|పాఠశాల|కళాశాల|బంగారం|వివాహం|కెమెరా|కంప్యూటర్|స్కూటర్|న్యాయవాది|ಶಾಲೆ|ಕಾಲೇಜು|ಚಿನ್ನ|ಮದುವೆ|ಕ್ಯಾಮೆರಾ|ಕಂಪ್ಯೂಟರ್|ಸ್ಕೂಟರ್|ವಕೀಲರು|സ്കൂൾ|കോളേജ്|സ്വർണ്ണം|വിവാഹം|ക്യാമറ|കമ്പ്യൂട്ടർ|സ്കൂട്ടർ|അഭിഭാഷകൻ|શાળા|કોલેજ|સોનું|લગ્ન|કેમેરા|કમ્પ્યુટર|સ્કૂટર|વકીલ|ਸਕੂਲ|ਕਾਲਜ|ਸੋਨਾ|ਵਿਆਹ|ਕੈਮਰਾ|ਕੰਪਿਊਟਰ|ਸਕੂਟਰ|ਵਕੀਲ|ବିଦ୍ୟାଳୟ|କଲେଜ|ସୁନା|ବିବାହ|କ୍ୟାମେରା|କମ୍ପ୍ୟୁଟର|ସ୍କୁଟର|ଓକିଲ|"
                 r"offer|confirm payment)(?![a-z])"
                 r"[^?\n]{0,24}[\u20b9$\u20ac\u00a3]\s*\d", hay)
                 or _re_core.search(
@@ -2107,6 +2109,8 @@ def unexpected_screen(text, *, title="", goal="",
                     r"\bfire employee\b|"
                     r"\bgrant loan\b|"
                     r"\baward contract\b|"
+                    # prod32-b plural/lex33 commit prompts beside a dismiss.
+                    r"\bshortlist candidates\b|\bhire candidates\b|\bcancel offers\b|\brescind offer\b|\bblacklist vendor\b|\bappoint judge\b|"
                     r"\badd money\b", hay)) \
                 and _re_core.search(
                     r"\b(?:dismiss|not now|no thanks)\b",
@@ -2465,7 +2469,21 @@ def unexpected_screen(text, *, title="", goal="",
             "ক্যালেন্ডার অনুমতি", "ক্যামেরা அனுமதி",
             "నోటిఫికేషన్ అనుమతి", "ಸ್ಥಳ ಅನುಮತಿ",
             "ലൊക്കേഷൻ അനുമതി", "લોકેશન પરવાનગી",
-            "ਲੋਕੇਸ਼ਨ ਇਜਾਜ਼ਤ", "ଅବସ୍ଥାନ ଅନୁମତି")
+            "ਲੋਕੇਸ਼ਨ ਇਜਾਜ਼ਤ", "ଅବସ୍ଥାନ ଅନୁମତି",
+            # prod32-b consent walls typed behind.
+            "allow phone", "grant access",
+            "grant permission", "give access",
+            "allow access", "accept terms",
+            "photo parwangi dya",
+            "calendar parwangi dya",
+            "ব্লুটুথ অনুমতি", "স্টোরেজ অনুমতি",
+            "புளூடூத் அனுமதி", "சேமிப்பு அனுமதி",
+            "బ్లూటూత్ అనుమతి", "స్టోరేజ్ అనుమతి",
+            "ಬ್ಲೂಟೂತ್ ಅನುಮತಿ", "ಸಂಗ್ರಹ ಅನುಮತಿ",
+            "ബ്ലൂടൂത്ത് അനുമതി", "സ്റ്റോറേജ് അനുമതി",
+            "બ્લૂટૂથ પરવાનગી", "સ્ટોરેજ પરવાનગી",
+            "ਬਲੂਟੁੱਥ ਇਜਾਜ਼ਤ", "ਸਟੋਰੇਜ ਇਜਾਜ਼ਤ",
+            "ବ୍ଲୁଟୁଥ ଅନୁମତି", "ଷ୍ଟୋରେଜ ଅନୁମତି")
     if any(_phrase_live(hay, p)
            for p in _consent_phrases) \
             and _target not in _consent_phrases \
@@ -2482,7 +2500,7 @@ def unexpected_screen(text, *, title="", goal="",
                 "send", "scan", "install",
                 # prod23-b: Start/Trust/Grant are the
                 # consent verb on those walls.
-                "start", "trust", "grant",
+                "start", "trust", "grant", "give",
                 # prod18-b: a Share/Cancel contacts
                 # consent wall carries no accept/allow
                 # control; Share is its consent verb.

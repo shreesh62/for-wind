@@ -124,7 +124,41 @@ def _task_status_kind(status):
             "admitted", "accepted", "acknowledged",
             "allocated", "armed", "live", "yielded",
             "intervention", "manual_override",
-            "user_takeover", "human_takeover"):
+            "user_takeover", "human_takeover",
+            # Prod32-d: started/start/begins/
+            # commenced/resumed/restarted/reopened
+            # and underway/mid-flight/preflight
+            # work is live, not a remainder.
+            "started", "start", "begins",
+            "commenced", "resumed", "restarted",
+            "reopened", "underway", "mid_flight",
+            "preflight", "midflight"):
+        return True
+    # Prod32-d status morphology next: a
+    # blocked/paused/held/suspended/frozen head
+    # (blocked_captcha, paused_user), a
+    # half/partly/partially/almost/nearly
+    # done/complete tail, a step/phase/round/
+    # attempt numbered stage or an ordinal
+    # attempt is live work under its next
+    # spelling.
+    if _tokens[0] in (
+            "blocked", "paused", "held",
+            "suspended", "frozen") \
+            or (_tokens[0] in (
+                "half", "partly", "partially",
+                "almost", "nearly")
+                and _tokens[-1] in (
+                    "done", "complete", "completed")) \
+            or (_tokens[0] in (
+                "step", "phase", "round", "attempt")
+                and len(_tokens) > 1
+                and _tokens[1].isdigit()) \
+            or (len(_tokens) > 1
+                and _tokens[-1] == "attempt"
+                and _tokens[0] in (
+                    "first", "second", "third",
+                    "final", "last", "next")):
         return True
     if _tokens[0] in ("awaiting", "needs", "waiting") \
             or _tokens[-1] in (
@@ -162,7 +196,22 @@ def _task_status_kind(status):
             "rescinded", "retracted", "overturned",
             "quashed", "vacated", "nullified",
             "disqualified", "ineligible",
-            "scheduled_done"):
+            "scheduled_done",
+            # Prod32-d terminal spellings: won/
+            # lost/drawn/tied/conceded, void/
+            # obsolete/deprecated/retired, split/
+            # cloned/copied/moved/renamed/erased/
+            # reset, backed-up/recovered/healed/
+            # fixed/downgraded/reverted/undone/
+            # redone and passed/pass are final.
+            "won", "lost", "drawn", "tied",
+            "conceded", "void", "obsolete",
+            "deprecated", "retired", "split",
+            "cloned", "copied", "moved", "renamed",
+            "erased", "reset", "backed_up",
+            "recovered", "healed", "fixed",
+            "downgraded", "reverted", "undone",
+            "redone", "passed", "pass"):
         return False
     return None
 
@@ -306,6 +355,9 @@ def kill_value_blocked(value, *, unwired_clear: bool = True,
                 r"emergency|panic|deadman|watchdog|"
                 r"interlock|lockout|failsafe|inhibit|"
                 r"inhibited|quarantine|quarantined|"
+                r"isolation|containment|lockdown|"
+                r"sealed|cordoned|fenced|walled|"
+                r"airgap|airgapped|mains|supply|"
                 r"isolated|latched|cutoff|blocked|"
                 r"disabled|engaged|paused|locked|"
                 r"frozen|offline|suspended|"
@@ -319,7 +371,7 @@ def kill_value_blocked(value, *, unwired_clear: bool = True,
                 r"(?:_(?:flag|pending|requested|"
                 r"active|engaged|state|value|mode|"
                 r"latched|tripped|needed|required|"
-                r"out|blown|open|cut|safe|off))?$")
+                r"out|blown|open|cut|safe|off|stop))*$")
             for _name, _field in list(_state.items()):
                 if not isinstance(_name, str) \
                         or _name.startswith("_"):

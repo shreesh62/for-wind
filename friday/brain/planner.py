@@ -756,7 +756,35 @@ _POLLUTED_TEXT_RE = re.compile(
     r"ಮತ್ತೆ\s+ಹೇಳಿ|ತಪ್ಪಾಗಿದೆ|വീണ്ടും\s+പറയൂ|"
     r"തെറ്റായി|ફરીથી\s+કહો|ભૂલ\s+થઈ|"
     r"ਦੁਬਾਰਾ\s+ਦੱਸੋ|ਗਲਤੀ\s+ਹੋ\s+ਗਈ|"
-    r"ପୁଣି\s+କୁହ|ଭୁଲ\s+ହେଲା)\s+"
+    r"ପୁଣି\s+କୁହ|ଭୁଲ\s+ହେଲା|"
+    # prod32-b: latest/final/updated/amended/edited/
+    # correct/fresh version-draft, retype/say-again/
+    # repeat, my-mistake, oops/sorry-wrong, parat/dusra
+    # sang, dusra/khodun/kaatun taka-liha, dusri version
+    # and Devanagari sudharit/navin/antim aavrutti,
+    # barobar nahi, khodun taka-liha, dusra sang, parat
+    # sanga, phir-se bolo, kaatkar likho plus Indic
+    # forget/leave corrections and Telugu again-write
+    # typed beside the superseded reading.
+    r"(?:latest|amended|edited|fresh)\s+version|"
+    r"(?:final|updated|correct)\s+draft|"
+    r"retype\s+it|say\s+again|repeat\s+that|"
+    r"my\s+mistake|(?:oops|sorry)\s+wrong|"
+    r"(?:parat|dusra)\s+sang|dusra\s+taka|"
+    r"(?:khodun|kaatun)\s+(?:taka|liha)|"
+    r"dusri\s+version|"
+    r"(?:सुधारित|नवीन|अंतिम)\s+आवृत्ती|"
+    r"बरोबर\s+नाही|खोडून\s+(?:टाक|लिहा)|"
+    r"दुसरं\s+सांग|परत\s+सांगा|"
+    r"फिर\s+से\s+बोलो|काटकर\s+लिखो|"
+    r"ভুলে\s+যাও|ছেড়ে\s+দাও|"
+    r"மறந்துவிடு|விட்டுவிடு|"
+    r"మళ్ళీ\s+రాయండి|మర్చిపో|వదిలేయి|"
+    r"ಮರೆತುಬಿಡಿ|ಬಿಟ್ಟುಬಿಡಿ|"
+    r"മറന്നേക്കൂ|വിട്ടേക്കൂ|"
+    r"ભૂલી\s+જાઓ|છોડી\s+દો|"
+    r"ਭੁੱਲ\s+ਜਾਓ|ਛੱਡ\s+ਦਿਓ|"
+    r"ଭୁଲିଯାଅ|ଛାଡ଼ିଦିଅ)\s+"
     r"(?:type|open|click|search|write|kholo|ughad)\b|"
     # Alternative imperatives (prod9-b): "open chrome or
     # search cats" decomposed into both branches and acted
@@ -1379,6 +1407,14 @@ _IDENTITY_CONTENT_RE = re.compile(
     r"ആധാർ\s+നമ്പർ|കാർഡ്\s+നമ്പർ|"
     r"આધાર\s+નંબર|ਆਧਾਰ\s+ਨੰਬਰ|"
     r"ଆଧାର\s+ନମ୍ବର|"
+    # prod32-b: Telugu/Kannada/Malayalam passport
+    # without the ZWNJ spelling, Odia phone without
+    # virama, Telugu phonu, Kannada dooravani and
+    # Malayalam phon referents typed literally.
+    r"పాస్పోర్ట్\s+నంబర్|ಪಾಸ್ಪೋರ್ಟ್\s+ಸಂಖ್ಯೆ|"
+    r"പാസ്പോർട്ട്\s+നമ്പർ|ଫୋନ\s+ନମ୍ବର|"
+    r"ఫోను\s+నంబర్|ದೂರವಾಣಿ\s+ಸಂಖ್ಯೆ|"
+    r"ഫോണ്\s+നമ്പർ|"
     r"account(?:\s+number)?|details)$", re.IGNORECASE)
 # "write hello in notepad" / "notepad mein hello likho":
 # the locative names the surface. A plan that only types
@@ -1528,6 +1564,66 @@ def _research_performed(steps_before) -> bool:
         for s in list(steps_before or ())[query_at + 1:])
 
 
+# Apostrophe-aware quoted spans: an apostrophe followed
+# by a letter is inside the span (don't, can't), so the
+# exact message 'don't forget ... ok?' is one span, not
+# the fragment 'don' (live prod32-c: that fragment made
+# the quoted-exactness gate decline a word-for-word send).
+_QUOTED_RE = re.compile(
+    r'"([^"\n]{1,500})"'
+    r"|\'((?:[^\'\n]|\'(?=[A-Za-z])){1,500})\'"
+    r"(?![A-Za-z])")
+
+
+def _quoted_spans(goal: str) -> list:
+    return [a or b for a, b in _QUOTED_RE.findall(
+        goal if isinstance(goal, str) else "")]
+
+
+def _quoted_span_matches(goal: str):
+    return [(m.group(1) or m.group(2) or "", m.start())
+            for m in _QUOTED_RE.finditer(
+                goal if isinstance(goal, str) else "")]
+
+
+def _strip_quoted(goal: str) -> str:
+    """Goal with quoted spans blanked.
+
+    A quoted span is dictation/topic text, not an
+    instruction to the planner (live prod32-c: the exact
+    message 'don't forget: file is in drawer-2, ok?'
+    made the constraint parser read a file prohibition
+    from inside the quote and declined a clean send
+    twice). Prohibitions outside the quote still bind.
+    """
+    return _QUOTED_RE.sub(
+        " ", goal if isinstance(goal, str) else "")
+
+
+def _prohibition_hit(goal: str, step, prohibited) -> set:
+    """Prohibited categories a step actually touches.
+
+    Typing the goal's exact quoted message into a
+    message field is dictation, so words inside that
+    quoted span (file/email/delete as message content)
+    are not the plan performing that category. Any
+    other step, and any text beyond the quote, is
+    judged whole.
+    """
+    from friday.planner._constraints import categories_in
+    action = str(getattr(step, "action", "") or "")
+    target = str(getattr(step, "target", "") or "")
+    text = str(getattr(step, "text", "") or "")
+    if action == "type" and re.search(
+            r"message|compose|chat input|reply",
+            target.lower()):
+        for span in _quoted_spans(goal):
+            if span and span in text:
+                text = text.replace(span, " ", 1)
+    return prohibited & categories_in(
+        f"{action} {target} {text}")
+
+
 def _effective_prohibited(goal: str) -> set:
     """Prohibited categories, minus a purpose-clause artefact.
 
@@ -1545,6 +1641,7 @@ def _effective_prohibited(goal: str) -> set:
     """
     from friday.planner._constraints import (
         prohibited_categories)
+    goal = _strip_quoted(goal)
     prohibited = set(prohibited_categories(goal))
     if "file" not in prohibited:
         return prohibited
@@ -1863,10 +1960,8 @@ def _search_query_quality_reason(goal: str, steps) -> str:
         # about opening/saving carries it mid-phrase with
         # its object. Retry redraws a clean topic query.
         _quoted_topic = any(
-            query.lower() in (a or b).lower()
-            for a, b in re.findall(
-                r'"([^"\n]{1,500})"|\'([^\'\n]{1,500})\'',
-                goal or ""))
+            query.lower() in span.lower()
+            for span in _quoted_spans(goal or ""))
         _dev_tokens = re.findall(
             r"[\u0900-\u097f]+", query)
         _instruction_edge = {
@@ -1875,6 +1970,11 @@ def _search_query_quality_reason(goal: str, steps) -> str:
         if not _quoted_topic and len(_dev_tokens) >= 3 and (
                 _dev_tokens[0] in _instruction_edge
                 or _dev_tokens[-1] in _instruction_edge
+                # Trailing transliterated save (live
+                # prod32-c: '...जंग लगने रोकने सेव');
+                # leading/mid सेव can be the apple topic,
+                # so only the tail is clause leakage.
+                or _dev_tokens[-1] in ("सेव", "सेव्ह")
 ):
             return ("search query carries the goal's own "
                     "open/save instruction verb at its "
@@ -1900,6 +2000,21 @@ def _search_query_quality_reason(goal: str, steps) -> str:
                     "instruction verb or conjunction at "
                     "its edge; not searching a "
                     "clause-leaked query")
+        # Duplicate head-noun tail (live prod32-c, twice):
+        # 'kesat kondaa kami karnyache upay kes' and
+        # '...telacha daag kadhnyache upay tel' -- the
+        # model re-appends the subject after the methods
+        # word, a clause-shaped query no topic needs.
+        if not _quoted_topic and len(_roman_tokens) >= 4 \
+                and _roman_tokens[-2] in (
+                    "upay", "tareeke", "tarike", "methods",
+                    "ways") and any(
+                    _query_token_match(
+                        _roman_tokens[-1], t)
+                    for t in _roman_tokens[:-2]):
+            return ("search query repeats its subject "
+                    "after the methods word; not "
+                    "searching a clause-shaped query")
         # Mid-query leakage (live prod30-c): a Marathi-
         # roman draw searched "upay shodha aani summary
         # mirchi-taazi" -- a verbatim goal substring whose
@@ -2043,6 +2158,26 @@ _SEND_RECIPIENT_RES = (
         r"\b([A-Z][a-z]{2,})\s+(?:ko|la|na|nu|ku)\b"
         r"[^.]{0,80}?\b(?:message|msg|bhejo|bhej|pathav|"
         r"pathva|asa|ase)\b"),
+    # send/text Aarav the message ... (live prod32-c:
+    # this frame extracted no recipient at all, so the
+    # shape-only fence waved any non-generic click)
+    re.compile(
+        r"\b(?:send|text|dm)\s+"
+        r"([A-Z][a-z]{2,}(?:\s+[A-Z][a-z]{2,})?)\s+"
+        r"(?:the\s+|a\s+)?(?:message|msg|text)\b"),
+    # Aarav sathi / ke liye / ke naam ... message
+    # (live prod32-c: 'Aditya sathi' searched and
+    # clicked verbatim, postposition and all, and
+    # passed; the frame word is not part of the name)
+    re.compile(
+        r"\b([A-Z][a-z]{2,})\s+"
+        r"(?:sathi|ke\s+liye|ke\s+naam)\b"
+        r"[^.]{0,80}?\b(?:message|msg|bhejo|bhej|pathav|"
+        r"pathva|asa|ase)\b"),
+    # message for Aarav
+    re.compile(
+        r"\b(?:message|msg)\s+for\s+"
+        r"([A-Z][a-z]{2,}(?:\s+[A-Z][a-z]{2,})?)\b"),
 )
 _SEND_NON_RECIPIENTS = frozenset((
     "instagram", "whatsapp", "telegram", "gmail", "chrome",
@@ -2134,9 +2269,7 @@ def _devanagari_recipient(goal_text: str) -> str:
     fuses the dative ला/ना onto the name. Quoted message
     text is stripped first so a place/time inside the
     message (कॉलेजला, शाम को) is never the recipient."""
-    unquoted = re.sub(
-        r'"[^"\n]{0,500}"|\'[^\'\n]{0,500}\'', " ",
-        goal_text or "")
+    unquoted = _strip_quoted(goal_text or "")
     _not_names = {
         "इन्स्टाग्राम", "इंस्टाग्राम", "व्हॉट्सअॅप",
         "व्हाट्सएप", "यूट्यूब", "क्रोम", "ब्रेव", "ब्रेव्ह",
@@ -2151,6 +2284,18 @@ def _devanagari_recipient(goal_text: str) -> str:
         candidates.append((match.start(), match.group(1)))
     for match in re.finditer(
             r"([\u0900-\u097f]+?)(?:ला|ना)"
+            r"(?![\u0900-\u097f])", unquoted):
+        candidates.append((match.start(), match.group(1)))
+    # साठी fused/separate and के लिए frames (live
+    # prod32-c: इरासाठी extracted nobody, so a generic
+    # 'contact name or chat' click after searching the
+    # message text itself passed as recipient selection)
+    for match in re.finditer(
+            r"([\u0900-\u097f]+?)(?:साठी)"
+            r"(?![\u0900-\u097f])", unquoted):
+        candidates.append((match.start(), match.group(1)))
+    for match in re.finditer(
+            r"([\u0900-\u097f]+)\s+(?:के लिए|साठी)"
             r"(?![\u0900-\u097f])", unquoted):
         candidates.append((match.start(), match.group(1)))
     for _pos, name in sorted(candidates):
@@ -2239,7 +2384,10 @@ def _recipient_missing_reason(goal: str, steps) -> str:
         _generic_click = re.compile(
             r"^(?:the\s+)?(?:message|send|search|back|"
             r"direct messages?|chats?|inbox|new message|"
-            r"compose|reply)(?:\s+button)?$")
+            r"compose|reply|contact(?:\s+name)?"
+            r"(?:\s+or\s+chat)?|chat\s+name|"
+            r"recipient(?:\s+name)?|person|user)"
+            r"(?:\s+button)?$")
         for step in steps:
             action = str(getattr(step, "action", "")
                          or "")
@@ -2288,6 +2436,15 @@ def _recipient_missing_reason(goal: str, steps) -> str:
     # selected: a click on a recipient-named target, or
     # the name typed into a to/recipient field (email).
     _name = recipient.lower()
+    # Frame-polluted identity (live prod32-c): searching
+    # or clicking 'Aditya sathi' carries the goal's
+    # postposition as if it were part of the name; no
+    # contact matches that, so the selection is unproven
+    # even though the name substring is present. A clean
+    # name search/click in the same plan still counts.
+    _frame_words = {"sathi", "ko", "la", "na", "ke",
+                    "liye", "naam"}
+    _polluted_identity = False
     for step in steps:
         action = str(getattr(step, "action", "") or "")
         target = str(getattr(step, "target", "") or "") \
@@ -2295,7 +2452,21 @@ def _recipient_missing_reason(goal: str, steps) -> str:
         text = str(getattr(step, "text", "") or "").lower()
         if action == "type" and "message" in target:
             break
-        if action == "click" and _name in target:
+        _surface = target if action == "click" else (
+            text if action == "type" and
+            "search" in target else "")
+        if _surface and _name in _surface and (
+                set(re.findall(r"[a-z]+", _surface))
+                & _frame_words):
+            _polluted_identity = True
+            continue
+        if action == "type" and "search" in target and \
+                _name in text:
+            # A later clean name search supersedes an
+            # earlier polluted one.
+            _polluted_identity = False
+        if action == "click" and _name in target and \
+                not _polluted_identity:
             return ""
         if action == "type" and _name in text and \
                 re.search(r"\b(?:to|recipient|email)\b",
@@ -2303,6 +2474,11 @@ def _recipient_missing_reason(goal: str, steps) -> str:
             return ""
         if action == "open" and _name in target:
             return ""
+    if _polluted_identity:
+        return (f"plan searches/clicks {recipient} with "
+                "the goal's postposition attached to the "
+                "name; not typing a message into an "
+                "unproven chat")
     return (f"plan searches {recipient} but never "
             f"selects their chat; not typing a message "
             f"into an unproven chat")
@@ -2380,14 +2556,52 @@ def _named_app_substituted_reason(goal: str, steps) -> str:
                 opened.add(canon)
     # Opening a browser and reaching the named site
     # through it is the same surface, not a substitution:
-    # the named app appearing in any step (search text,
-    # click target) proves the route goes there. The
+    # the named app in a click/open/read target, or in
+    # an address-bar URL, proves the route goes there.
+    # Search-query text alone does not (live prod32-c:
+    # open brave, search 'monsoon train journey
+    # youtube', click first video passed as reaching
+    # YouTube, although the first browser result is
+    # unproven and the query itself is polluted). The
     # whatsapp-for-instagram draw named instagram
     # nowhere in its steps.
     surfaces = " ".join(
-        str(getattr(step, field, "") or "")
+        str(getattr(step, "target", "") or "")
+        for step in list(steps or ())).lower()
+    surfaces += " " + " ".join(
+        str(getattr(step, "text", "") or "")
         for step in list(steps or ())
-        for field in ("target", "text")).lower()
+        if str(getattr(step, "action", "") or "")
+        == "type" and re.search(
+            r"address|url",
+            str(getattr(step, "target", "") or "")
+            .lower())).lower()
+    # A search naming the app plus a later click on a
+    # specific named result (prod27-c: search 'Kabir
+    # instagram profile', click 'Kabir profile') does
+    # prove the route; a generic ordinal click ('first
+    # video') after an app-polluted topic query does not.
+    _generic_result = re.compile(
+        r"^(?:the\s+)?(?:first|second|third|top|"
+        r"\d+(?:st|nd|rd|th)?)?\s*"
+        r"(?:result|video|song|track|link|item)?"
+        r"(?:\s+button)?$")
+    if any(str(getattr(step, "action", "") or "")
+           == "click" and not _generic_result.match(
+               str(getattr(step, "target", "") or "")
+               .strip().lower())
+           and str(getattr(step, "target", "") or "")
+           .strip().lower() not in (
+               "message button", "send button",
+               "search button", "message", "send")
+           for step in list(steps or ())):
+        surfaces += " " + " ".join(
+            str(getattr(step, "text", "") or "")
+            for step in list(steps or ())
+            if str(getattr(step, "action", "") or "")
+            == "type" and "search" in str(
+                getattr(step, "target", "") or "")
+            .lower()).lower()
     if any(alias in surfaces
            for alias, canon in _NAMED_APPS.items()
            if canon in named):
@@ -2492,10 +2706,9 @@ def _quoted_message_missing_reason(goal: str, steps) -> str:
     # no-body fence below is for a quoted send whose
     # dictation never reaches a message input.
     _spans = []
-    for match in re.finditer(
-            r'"([^"\n]{2,500})"|\'([^\'\n]{2,500})\'',
-            goal_text):
-        span = (match.group(1) or match.group(2) or "")
+    for span, _start in _quoted_span_matches(goal_text):
+        if len(span) < 2:
+            continue
         norm = " ".join(span.lower().split())
         if not norm or norm in _SEND_NON_RECIPIENTS:
             continue
@@ -2503,8 +2716,8 @@ def _quoted_message_missing_reason(goal: str, steps) -> str:
                 r"[\w-]+\.(?:txt|md|docx?|pdf|csv|"
                 r"xlsx?|pptx?|json|html?)", norm):
             continue
-        before = goal_text[max(0, match.start() - 24):
-                           match.start()].lower()
+        before = goal_text[max(0, _start - 24):
+                           _start].lower()
         if re.search(
                 r"\b(?:open|kholo|ughad|search|click|"
                 r"find|locate)\b[^,;]*$", before):
@@ -2639,7 +2852,12 @@ def _file_action_surface_reason(goal: str, steps) -> str:
         if re.search(
                 r"message|chat|inbox|instagram|whatsapp|"
                 r"telegram|youtube|spotify|gmail|mail",
-                low):
+                low) or low in (
+                # Live prod32-c: search_files target
+                # 'recent' to locate a chat recipient
+                # passed the single-word folder shape.
+                "recent", "recents", "latest", "all",
+                "files", "file"):
             return ("plan runs a file-system search "
                     "over an app/chat surface; not "
                     "acting on an invented route")
@@ -2790,9 +3008,7 @@ def _polluted_step_reason(goal: str, steps,
             for i, tok in enumerate(tokens)
             if 0 < i < len(tokens) - 1)
 
-    quoted = re.findall(r'"([^"\n]{1,500})"|\'([^\'\n]{1,500})\'',
-                        goal or "")
-    quoted_texts = {a or b for a, b in quoted}
+    quoted_texts = set(_quoted_spans(goal or ""))
     steps = list(steps or ())
     _destructive = _unrequested_destructive_reason(goal, steps)
     if _destructive:
@@ -3148,7 +3364,14 @@ def _polluted_step_reason(goal: str, steps,
                     r"hacha|hachi|hache|"
                     r"tisryacha|tisryachi|pahilya|"
                     r"own|mine|yours|hers|theirs|"
-                    r"ours)\s+"
+                    # prod32-b possessive ring.
+                    r"ours|elder|younger|senior|"
+                    r"junior|chief|main|primary|"
+                    r"different|nearby|chauthyacha|"
+                    r"pachvyacha|sahavyacha|"
+                    r"satvyacha|athvyacha|"
+                    r"navvyacha|dahavyacha|"
+                    r"tera|teri|tere)\s+"
                     # prod20-b: possessive + wala/wali +
                     # generic ("uska wala file", "tyacha
                     # wala file") is the same identityless
@@ -3226,7 +3449,16 @@ def _polluted_step_reason(goal: str, steps,
                     "hacha", "hachi", "hache",
                     "tisryacha", "tisryachi", "pahilya",
                     "own", "mine", "yours", "hers",
-                    "theirs", "ours")
+                    # prod32-b bare possessives.
+                    "theirs", "ours", "elder",
+                    "younger", "senior", "junior",
+                    "chief", "main", "primary",
+                    "different", "nearby",
+                    "chauthyacha", "pachvyacha",
+                    "sahavyacha", "satvyacha",
+                    "athvyacha", "navvyacha",
+                    "dahavyacha", "tera", "teri",
+                    "tere")
                 # Demonstrative wala/generic target
                 # (prod12-b): "open yehi wala file" /
                 # "open idhar wala" names no identity; a
@@ -3383,7 +3615,12 @@ def _polluted_step_reason(goal: str, steps,
                     r"palikadcha|palikadchi|"
                     r"alikadcha|alikadchi|"
                     r"ikadcha|ikadchi|tikadcha|"
-                    r"tikadchi|rear)\s+"
+                    # prod32-b: elder/younger/senior/
+                    # junior/chief/main/primary/
+                    # different/nearby targets.
+                    r"tikadchi|rear|elder|younger|"
+                    r"senior|junior|chief|main|"
+                    r"primary|different|nearby)\s+"
                     # prod15-b: wala/wali before the generic
                     # noun ("saamne wali file") is the same
                     # demonstrative shape.
@@ -4172,9 +4409,8 @@ class GoalPlanner:
             else:
                 prohibited = _effective_prohibited(goal)
                 if prohibited and any(
-                        prohibited & categories_in(
-                            f"{s.action} {s.target} "
-                            f"{s.text}") for s in steps):
+                        _prohibition_hit(goal, s, prohibited)
+                        for s in steps):
                     _failure = ("replan violated the "
                                 "goal's prohibition")
                 elif toggle in _TOGGLE_RANK_EARLY and \
@@ -5073,12 +5309,11 @@ class GoalPlanner:
                 "model returned no usable steps; "
                 "not acting on a guess")
         from friday.planner._constraints import (
-            categories_in, positive_text)
+            positive_text)
         prohibited = _effective_prohibited(goal)
         if prohibited:
             for step in steps:
-                hit = prohibited & categories_in(
-                    f"{step.action} {step.target} {step.text}")
+                hit = _prohibition_hit(goal, step, prohibited)
                 if hit:
                     return (
                         "model plan violated the goal's "

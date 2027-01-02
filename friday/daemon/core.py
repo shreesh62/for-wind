@@ -2335,6 +2335,19 @@ class JarvisDaemon:
     def read_heartbeat(state_dir: Path) -> Optional[dict]:
         path = Path(state_dir) / "heartbeat.json"
         try:
+            # A linked/wrong-type heartbeat is a foreign
+            # record, never this daemon's (prod32-a): the
+            # write side already quarantines it aside
+            # (prod30-a), but readers followed the link,
+            # so a planted fresh "running" heartbeat read
+            # as a live daemon. Refuse it as corrupt;
+            # the owner's next write heals the path.
+            from friday.atomic_io import (
+                is_hardlinked_file, is_link_like)
+            if is_link_like(path) or is_hardlinked_file(path):
+                logger.warning(
+                    "heartbeat read failed: linked heartbeat")
+                return None
             from friday.bounded_io import read_text_capped
             def _no_dupes(pairs):
                 obj = {}

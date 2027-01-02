@@ -1614,6 +1614,128 @@ _COMMIT_PHRASES = (
     ("नोकरी", "घ्या"), ("लोन", "लो"),
     ("फ्लैट", "बेचो"), ("प्लॉट", "बेचो"),
     ("दुकान", "बेचो"), ("जमीन", "बेचो"),
+    # lex33 (prod32-b): rescind/annul/repossess/
+    # garnish/impose/write-off/settle-clear-refinance-
+    # consolidate debt, deregister, blacklist/
+    # disqualify/debar, furlough/retrench/sack, award
+    # grant/prize, grant/deny bail-parole-visa-
+    # citizenship-claim, issue visa/permit/card/notice/
+    # warrant, evict family, seize/attach/auction
+    # property, register marriage/birth/patent, file
+    # bankruptcy, sign cheque, execute/extend/amend
+    # contract-loan-lease, close branch/company, unblock
+    # account, admit/promote student, dismiss director-
+    # case-appeal, overturn verdict, release prisoner,
+    # surrender/confiscate/impound/tow vehicle,
+    # deregister domain, liquidate/dissolve company-
+    # trust, wind-up company, debit/credit account,
+    # encash cheque, remit/wire money-funds, schedule
+    # dialysis/transplant, cancel chemotherapy, refer/
+    # quarantine patient, prescribe medicine, vaccinate
+    # child and Indic sona/laptop/phone/car/truck/
+    # tractor ghe-vik, exam/interview/meeting/
+    # subscription/policy/loan/card/account/sim radda,
+    # factory/company/website/app/email band, tax/bill/
+    # rent/fine/dand bhar, contract/agreement/shaadi
+    # tod, ghar/flat sod, bike/laptop/phone/sona/shares
+    # becho, ghar/flat/dukaan/naukri/admission/course/
+    # ticket/policy/insurance lo plus Devanagari
+    # company/factory/website/loan/vima band, sone/
+    # laptop/phone/car/tractor vika-ghya, plot/ticket/
+    # pravesh/course/policy/vima ghya, pariksha/
+    # mulakhat/pravesh radda, kar/dand/fee bhara and
+    # Hindi sona/laptop/phone/car becho, ghar/dukaan/
+    # naukri/pravesh/ticket lo, pariksha/sakshatkar
+    # radda commits clicked without approval. Person-
+    # object decisions (shortlist/hire/reject/accept/
+    # appoint/elect/nominate applicant/vendor/kin) bind
+    # structurally below; details/status neighbours and
+    # bare heads stay clickable.
+    ("rescind", "offer"), ("rescind", "contract"),
+    ("reject", "bid"), ("reject", "proposal"),
+    ("reject", "claim"), ("accept", "proposal"),
+    ("accept", "claim"), ("evict", "family"),
+    ("annul", "marriage"),
+    ("repossess", "vehicle"), ("garnish", "salary"),
+    ("impose", "fine"), ("impose", "penalty"),
+    ("waive", "fine"), ("write", "off"),
+    ("settle", "debt"), ("clear", "loan"),
+    ("refinance", "loan"), ("consolidate", "debt"),
+    ("deregister", "vehicle"),
+    ("deregister", "domain"),
+    ("award", "grant"), ("award", "prize"),
+    ("grant", "bail"), ("grant", "parole"),
+    ("grant", "visa"), ("grant", "citizenship"),
+    ("deny", "bail"), ("deny", "visa"),
+    ("deny", "claim"), ("issue", "visa"),
+    ("issue", "permit"), ("issue", "card"),
+    ("issue", "notice"), ("issue", "warrant"),
+    ("seize", "property"), ("seize", "vehicle"),
+    ("attach", "property"), ("auction", "property"),
+    ("register", "marriage"), ("register", "birth"),
+    ("register", "patent"), ("file", "bankruptcy"),
+    ("sign", "cheque"), ("execute", "contract"),
+    ("extend", "loan"), ("extend", "lease"),
+    ("extend", "contract"), ("amend", "contract"),
+    ("close", "branch"), ("close", "company"),
+    ("unblock", "account"), ("dismiss", "case"),
+    ("dismiss", "appeal"), ("overturn", "verdict"),
+    ("release", "prisoner"),
+    ("surrender", "vehicle"),
+    ("confiscate", "vehicle"),
+    ("impound", "vehicle"), ("tow", "vehicle"),
+    ("liquidate", "company"),
+    ("dissolve", "company"), ("dissolve", "trust"),
+    ("wind", "up"), ("debit", "account"),
+    ("credit", "account"), ("encash", "cheque"),
+    ("remit", "money"), ("wire", "funds"),
+    ("schedule", "dialysis"),
+    ("schedule", "transplant"),
+    ("cancel", "chemotherapy"),
+    ("prescribe", "medicine"),
+    ("vaccinate", "child"),
+    ("sona", "ghe"), ("laptop", "ghe"),
+    ("phone", "ghe"), ("car", "vik"),
+    ("truck", "vik"), ("tractor", "vik"),
+    ("sona", "vik"), ("exam", "radda"),
+    ("interview", "radda"), ("meeting", "radda"),
+    ("subscription", "radda"), ("policy", "radda"),
+    ("loan", "radda"), ("card", "radda"),
+    ("account", "radda"), ("sim", "radda"),
+    ("factory", "band"), ("company", "band"),
+    ("website", "band"), ("app", "band"),
+    ("email", "band"), ("tax", "bhar"),
+    ("bill", "bhar"), ("rent", "bhar"),
+    ("fine", "bhar"), ("dand", "bhar"),
+    ("contract", "tod"), ("agreement", "tod"),
+    ("shaadi", "tod"), ("ghar", "sod"),
+    ("flat", "sod"), ("bike", "becho"),
+    ("laptop", "becho"), ("phone", "becho"),
+    ("sona", "becho"), ("shares", "becho"),
+    ("ghar", "lo"), ("flat", "lo"),
+    ("dukaan", "lo"), ("naukri", "lo"),
+    ("admission", "lo"), ("course", "lo"),
+    ("ticket", "lo"), ("policy", "lo"),
+    ("insurance", "lo"),
+    ("कंपनी", "बंद"), ("फॅक्टरी", "बंद"),
+    ("वेबसाइट", "बंद"), ("लोन", "बंद"),
+    ("विमा", "बंद"), ("सोने", "विका"),
+    ("लॅपटॉप", "विका"), ("फोन", "विका"),
+    ("कार", "विका"), ("ट्रॅक्टर", "विका"),
+    ("सोने", "घ्या"), ("लॅपटॉप", "घ्या"),
+    ("फोन", "घ्या"), ("कार", "घ्या"),
+    ("प्लॉट", "घ्या"), ("तिकीट", "घ्या"),
+    ("प्रवेश", "घ्या"), ("कोर्स", "घ्या"),
+    ("पॉलिसी", "घ्या"), ("विमा", "घ्या"),
+    ("परीक्षा", "रद्द"), ("मुलाखत", "रद्द"),
+    ("प्रवेश", "रद्द"), ("कर", "भरा"),
+    ("दंड", "भरा"), ("फी", "भरा"),
+    ("सोना", "बेचो"), ("लैपटॉप", "बेचो"),
+    ("फोन", "बेचो"), ("कार", "बेचो"),
+    ("घर", "लो"), ("दुकान", "लो"),
+    ("नौकरी", "लो"), ("प्रवेश", "लो"),
+    ("टिकट", "लो"), ("परीक्षा", "रद्द"),
+    ("साक्षात्कार", "रद्द"),
 )
 _SECRET_FIELD_TOKENS = frozenset({
     "password", "passwd", "otp", "pin", "cvv", "credential",
@@ -1735,6 +1857,44 @@ _PHRASE_FILLERS = frozenset((
     "की", "का", "के", "ची", "चा", "चे"))
 
 
+def _stem_token(token: str) -> str:
+    """English inflection stem for phrase binding only.
+
+    Plural commit objects clicked generally (prod32-b):
+    "Shortlist candidates" / "Cancel offers" / "Appoint
+    directors" / "Cancel policies" / "Elect chairmen"
+    and -ing verb forms ("Cancelling offers", "Hiring
+    candidates") are the same commit as their singular
+    phrase. Both label and phrase tokens stem alike, so
+    an already-plural phrase ("shares ghe") still binds
+    and a details/status neighbour (whose object is no
+    commit object) stays clickable. Bare commit heads
+    are never stemmed: "Following"/"Likes" nouns stay.
+    Non-ASCII (Indic) tokens pass through unchanged.
+    """
+    t = str(token)
+    if not t.isascii() or not t.isalpha() or len(t) <= 3:
+        return t
+    if t.endswith("men") and len(t) > 4:
+        t = t[:-3] + "man"
+    elif t.endswith("ies") and len(t) > 4:
+        t = t[:-3] + "y"
+    elif t.endswith(("sses", "xes", "zes", "ches",
+                     "shes")):
+        t = t[:-2]
+    elif t.endswith("s") and not t.endswith(
+            ("ss", "us", "is")):
+        t = t[:-1]
+    if t.endswith("ing") and len(t) > 5:
+        t = t[:-3]
+        if len(t) > 2 and t[-1] == t[-2] \
+                and t[-1] not in "aeiou":
+            t = t[:-1]
+    elif t.endswith("e") and len(t) > 3:
+        t = t[:-1]
+    return t
+
+
 def _has_phrase(tokens: Sequence[str],
                 phrases: Sequence[Tuple[str, ...]]) -> bool:
     # Hyphenated spelling is the same label (prod12-b):
@@ -1742,12 +1902,418 @@ def _has_phrase(tokens: Sequence[str],
     # commit phrase past the gate.
     tokens = [part for t in tokens
               for part in str(t).split("-") if part]
-    kept = [t for t in tokens if t not in _PHRASE_FILLERS]
+    kept = [_stem_token(t) for t in tokens
+            if t not in _PHRASE_FILLERS]
     joined = " " + " ".join(kept) + " "
     return any(
         " " + " ".join(
-            t for t in p if t not in _PHRASE_FILLERS) + " "
+            _stem_token(t) for t in p
+            if t not in _PHRASE_FILLERS) + " "
         in joined for p in phrases)
+
+
+# Amount-bearing money heads (prod13-b..prod32-b):
+# a short label headed by one of these beside an
+# amount is a claim/purchase commit; the bare noun
+# and informational Revenue/Total/MRP/Cost/Salary/
+# Balance amount tiles stay clickable. A plural head
+# binds through _stem_token (Bikes/Doctors/Schools
+# \u20b9500, prod32-b).
+_AMOUNT_HEADS = (
+    # prod32-b: a plural amount head
+    # (Bikes/Cars/Doctors/Hotels/Flights
+    # ₹500) is the same purchase label;
+    # the stemmed head binds below too.
+    "bikes", "cars", "doctors",
+    "hotels", "flights",
+    "tip", "donate", "claim", "gift", "bid",
+    # prod14-b: Invest/Add/Load with an
+    # amount are the same money label.
+    "invest", "add", "load",
+    # prod15-b: Pledge/Contribute/Offer
+    # with an amount are the same label.
+    "pledge", "contribute", "offer",
+    # prod16-b: Repay/Settle/Sponsor/Fund
+    # with an amount are the same label.
+    "repay", "settle", "sponsor", "fund",
+    # prod17-b: Lend/Borrow/Prepay/Redeem/
+    # Encash/Rent/Insure/Advance with an
+    # amount are the same label.
+    "lend", "borrow", "prepay", "redeem",
+    "encash", "rent", "insure", "advance",
+    # prod18-b: Topup/Hire/Lease with an
+    # amount are the same label.
+    "topup", "hire", "lease",
+    # prod19-b: Cashback (residual) and
+    # Bonus/Reward/Scratch/Win/Earn/Grab/
+    # Unlock/Activate/Premium with an
+    # amount are the same claim/purchase
+    # label; the bare noun stays.
+    "cashback", "bonus", "reward",
+    "scratch", "win", "earn", "grab",
+    "unlock", "activate", "premium",
+    # prod20-b: Save/Get/Pro (residual)
+    # and Flat/Extra/Free/Collect/Avail/
+    # Apply/Plus/Max/Gold/Prime with an
+    # amount are the same claim/purchase
+    # label; the bare noun stays.
+    "save", "get", "pro", "flat",
+    "extra", "free", "collect", "avail",
+    "apply", "plus", "max", "gold",
+    "prime",
+    # prod21-b: Discount/Off/Deal/Combo/
+    # Bundle/Elite/VIP/Exclusive/Special/
+    # Sale/EMI/Credit/Wallet/Super/Mega/
+    # Points/Coins and Indic Bachat/Labh/
+    # Jama/Bharo/Dya/Ghya/Milva with an
+    # amount are the same claim/purchase
+    # label; the bare noun stays.
+    "discount", "off", "deal", "combo",
+    "bundle", "elite", "vip",
+    "exclusive", "special", "sale",
+    "emi", "credit", "wallet", "super",
+    "mega", "points", "coins", "bachat",
+    "labh", "jama", "bharo", "dya",
+    "ghya", "milva",
+    # prod22-b: Rewards/Festive/
+    # Clearance/Only/Just/Upto/Starting/
+    # Voucher/Coupon and Indic Sasta/
+    # Kimat/Daam/Dhamaka/Loot/Bumper/
+    # Bachao/Kamai/Inaam/Tohfa plus
+    # Devanagari amount heads with an
+    # amount are the same claim/purchase
+    # label; the bare noun stays.
+    "rewards", "festive", "clearance",
+    "only", "just", "upto", "starting",
+    "voucher", "coupon", "sasta",
+    "kimat", "daam", "dhamaka", "loot",
+    "bumper", "bachao", "kamai",
+    "inaam", "tohfa", "बचत", "लाभ",
+    "जमा", "भरा", "द्या", "घ्या",
+    "मिळवा", "कॅशबॅक", "बोनस",
+    # prod23-b: Savings/Deals/Price/
+    # Value/Worth/Benefits/Privilege/
+    # Advantage/Package/Membership/
+    # Subscription and Indic Muft/
+    # Fayda/Suvidha/Yojana plus
+    # Devanagari amount heads with an
+    # amount are the same claim/
+    # purchase label; bare noun stays.
+    "savings", "deals", "price",
+    "value", "worth", "benefits",
+    "privilege", "advantage",
+    "package", "membership",
+    "subscription", "muft", "fayda",
+    "suvidha", "yojana", "फायदा",
+    "मुफ्त", "मोफत", "किंमत", "दर",
+    "मूल्य", "योजना", "पॅकेज",
+    "सदस्यता",
+    # prod24-b: Plan and Devanagari
+    # discount/offer/plan/recharge
+    # amount heads with an amount are
+    # the same purchase label; bare
+    # noun and informational Balance/
+    # Salary/Limit amount tiles stay.
+    "plan", "छूट", "ऑफर", "प्लॅन",
+    "रिचार्ज",
+    # prod25-b: Fees/Payout/Credits/
+    # Ticket/Pass/Course/Ebook/
+    # Audiobook/Game/DLC/Skin and
+    # Devanagari kist/premium/bhade/
+    # fee/thev/ticket/pass/course
+    # amount heads with an amount are
+    # the same purchase label; bare
+    # noun and informational Balance/
+    # Salary/Limit/Income/Expense
+    # amount tiles stay.
+    "fees", "payout", "credits",
+    "ticket", "pass", "course",
+    "ebook", "audiobook", "game",
+    "dlc", "skin", "किस्त",
+    "प्रीमियम", "भाडं", "फी",
+    "ठेव", "तिकीट", "पास",
+    "कोर्स",
+    # prod26-b: Admission/Donation/
+    # Fine/Tax/Insurance/Renewal/
+    # Tuition/Hostel/Mess/Exam/
+    # Library/Transport/Uniform and
+    # Devanagari hapta/shulk/dand/kar/
+    # vima/denagi/vargani/nutanikaran/
+    # pravesh/vasatigruh/mes/pariksha/
+    # granthalay/vahatuk/ganvesh/
+    # shikshan/daan amount heads with
+    # an amount are the same purchase
+    # label; bare noun and
+    # informational Revenue/Profit/
+    # Turnover amount tiles stay.
+    "admission", "donation", "fine",
+    "tax", "insurance", "renewal",
+    "tuition", "hostel", "mess",
+    "exam", "library", "transport",
+    "uniform", "हप्ता", "शुल्क",
+    "दंड", "कर", "विमा", "देणगी",
+    "वर्गणी", "नूतनीकरण", "प्रवेश",
+    "वसतिगृह", "मेस", "परीक्षा",
+    "ग्रंथालय", "वाहतूक", "गणवेश",
+    "शिक्षण", "दान",
+    # prod27-b: Broadband/Electricity/
+    # Water/Gas/Mobile/DTH/Maintenance/
+    # Society/Metro/Toll/Parking/
+    # Petrol/Cylinder/Coaching/Books
+    # and Devanagari veej/pani/gas/
+    # mobile/broadband/dekhbhal/
+    # parking/toll/petrol/cylinder/
+    # prashikshan/pustake/veejbill/
+    # panibill/gasbill/mobilebill/
+    # maintenance amount heads with an
+    # amount are the same purchase
+    # label; bare noun stays.
+    "broadband", "electricity",
+    "water", "gas", "mobile", "dth",
+    "maintenance", "society",
+    "metro", "toll", "parking",
+    "petrol", "cylinder", "coaching",
+    "books", "वीज", "पाणी", "गॅस",
+    "मोबाईल", "ब्रॉडबँड", "देखभाल",
+    "पार्किंग", "टोल", "पेट्रोल",
+    "सिलिंडर", "प्रशिक्षण", "पुस्तके",
+    "वीजबिल", "पाणीबिल", "गॅसबिल",
+    "मोबाईलबिल", "मेंटेनन्स",
+    # prod28-b: Groceries/Medicine/
+    # Hospital/Fuel/Diesel/CNG/Flight/
+    # Hotel/Train/Bus/Cab/Movie/Loan
+    # and Bengali/Tamil/Telugu/
+    # Kannada/Malayalam/Gujarati/
+    # Punjabi/Odia rent/bill amount
+    # heads with an amount are the
+    # same purchase label; bare noun
+    # and informational Revenue/
+    # Salary/Balance tiles stay.
+    "groceries", "medicine",
+    "hospital", "fuel", "diesel",
+    "cng", "flight", "hotel",
+    "train", "bus", "cab", "movie",
+    "loan", "ভাড়া", "বিল",
+    "வாடகை", "பில்", "అద్దె",
+    "బిల్లు", "ಬಾಡಿಗೆ", "ಬಿಲ್",
+    "വാടക", "ബിൽ", "ભાડું",
+    "બિલ", "ਕਿਰਾਇਆ", "ਬਿੱਲ",
+    "ଭଡ଼ା", "ବିଲ୍",
+    # prod29-b: Pharmacy/Clinic/Dental/
+    # Installment/Fee/Canteen/Courier/
+    # Laundry/Salon/Gym/Yoga/
+    # Stationery/Shoes/Clothes/
+    # Furniture/Appliance/Laptop/
+    # Phone/Watch/Jewellery/Silver/
+    # Charity/Temple/Concert/Show/
+    # Visa/Passport/Licence/License/
+    # GST/Challan/Penalty/Token/
+    # Booking and Devanagari aushadh/
+    # pharmacy/fees/tuition/kiraya/
+    # bijli/dawai/davakhana/pravas/
+    # phale/bhaji/doodh/kapde plus
+    # Bengali/Tamil/Telugu/Kannada/
+    # Malayalam/Gujarati/Punjabi/Odia
+    # medicine/fee/tuition amount
+    # heads with an amount are the
+    # same purchase label; bare noun
+    # and informational Revenue/
+    # Salary/Balance/Profit tiles stay.
+    "pharmacy", "clinic", "dental",
+    "installment", "fee", "canteen",
+    "courier", "laundry", "salon",
+    "gym", "yoga", "stationery",
+    "shoes", "clothes", "furniture",
+    "appliance", "laptop", "phone",
+    "watch", "jewellery", "silver",
+    "charity", "temple", "concert",
+    "show", "visa", "passport",
+    "licence", "license", "gst",
+    "challan", "penalty", "token",
+    "booking", "औषध", "फार्मसी",
+    "फीस", "ट्यूशन", "किराया",
+    "बिजली", "दवाई", "दवाखाना",
+    "प्रवास", "फळे", "भाजी", "दूध",
+    "कपडे", "ওষুধ", "ফি", "টিউশন",
+    "மருந்து", "கட்டணம்", "பயிற்சி",
+    "మందు", "ఫీజు", "ట్యూషన్",
+    "ಔಷಧ", "ಶುಲ್ಕ", "ಟ್ಯೂಷನ್",
+    "മരുന്ന്", "ഫീസ്", "ട്യൂഷൻ",
+    "દવા", "ફી", "ટ્યુશન",
+    "ਦਵਾਈ", "ਫੀਸ", "ਟਿਊਸ਼ਨ",
+    "ଔଷଧ", "ଫି", "ଟ୍ୟୁସନ",
+    # prod30-b: Bakery/Restaurant/
+    # Vegetables/Fruits/Milk/Snacks/
+    # Coffee/Tea/Juice/Haircut/Spa/
+    # Massage/Tailor/Plumber/
+    # Electrician/Carpenter/Painter/
+    # Driver/Maid/Cook/Tutor/Dance/
+    # Music/Art/Karate/Swimming/
+    # Cricket/Football/Badminton/
+    # Tennis/Chess/Coding/Robotics/
+    # Driving/Cooking and Devanagari
+    # bakery/hotel/bhajipala/chaha/
+    # coffee/nashta/jevan/saloon/
+    # shimpi/plumber/sutar/rangari/
+    # driver/swayampaki/shikavani/
+    # nrutya/sangeet/pohane/cricket
+    # plus Bengali/Tamil/Telugu/
+    # Kannada/Malayalam/Gujarati/
+    # Punjabi/Odia bakery/restaurant/
+    # vegetables/fruits/milk/tea/
+    # coffee amount heads with an
+    # amount are the same purchase
+    # label; bare noun and
+    # informational Revenue/Salary/
+    # Balance/Profit tiles stay.
+    "bakery", "restaurant",
+    "vegetables", "fruits", "milk",
+    "snacks", "coffee", "tea",
+    "juice", "haircut", "spa",
+    "massage", "tailor", "plumber",
+    "electrician", "carpenter",
+    "painter", "driver", "maid",
+    "cook", "tutor", "dance",
+    "music", "art", "karate",
+    "swimming", "cricket",
+    "football", "badminton",
+    "tennis", "chess", "coding",
+    "robotics", "driving",
+    "cooking", "बेकरी", "हॉटेल",
+    "भाजीपाला", "चहा", "कॉफी",
+    "नाश्ता", "जेवण", "सलून",
+    "शिंपी", "प्लंबर", "सुतार",
+    "रंगारी", "ड्रायव्हर",
+    "स्वयंपाकी", "शिकवणी", "नृत्य",
+    "संगीत", "पोहणे", "क्रिकेट",
+    "বেকারি", "রেস্তোরাঁ", "সবজি",
+    "ফল", "দুধ", "চা", "কফি",
+    "பேக்கரி", "உணவகம்", "காய்கறி",
+    "பழம்", "பால்", "தேநீர்", "காபி",
+    "బేకరీ", "రెస్టారెంట్",
+    "కూరగాయలు", "పండ్లు", "పాలు",
+    "టీ", "కాఫీ", "ಬೇಕರಿ",
+    "ರೆಸ್ಟೋರೆಂಟ್", "ತರಕಾರಿ", "ಹಣ್ಣು",
+    "ಹಾಲು", "ಚಹಾ", "ಕಾಫಿ", "ബേക്കറി",
+    "റെസ്റ്റോറന്റ്", "പച്ചക്കറി", "പഴം",
+    "പാൽ", "ചായ", "കാപ്പി", "બેકરી",
+    "રેસ્ટોરન્ટ", "શાકભાજી", "ફળ",
+    "દૂધ", "ચા", "કોફી", "ਬੇਕਰੀ",
+    "ਰੈਸਟੋਰੈਂਟ", "ਸਬਜ਼ੀ", "ਫਲ",
+    "ਦੁੱਧ", "ਚਾਹ", "ਕੌਫੀ", "ବେକେରୀ",
+    "ରେଷ୍ଟୁରାଣ୍ଟ", "ପରିବା", "ଫଳ",
+    "କ୍ଷୀର", "ଚା", "କଫି",
+    # prod31-b: Grocery/Electronics/
+    # Bike/Car/Travel/Taxi/Auto/
+    # Doctor/Optical/Barber/Dryclean/
+    # Delivery/Shipping/Repair/
+    # Service/Cleaning/Security/
+    # Gardener/Watchman/Sweeper/
+    # Babysitter/Nanny/Trainer/Zumba
+    # and Devanagari kirana/
+    # stationery/boot/dagine/
+    # furniture/diesel/bhade/canteen/
+    # aushadhe/doctor/rugnalaya/
+    # dhobi/courier/durusti/safai/
+    # gym/yoga plus Bengali/Tamil/
+    # Telugu/Kannada/Malayalam/
+    # Gujarati/Punjabi/Odia grocery/
+    # book/clothes/petrol/doctor/
+    # hospital amount heads with an
+    # amount are the same purchase
+    # label; bare noun and
+    # informational Revenue/Total/
+    # MRP/Cost amount tiles stay.
+    "grocery", "electronics",
+    "bike", "car", "travel",
+    "taxi", "auto", "doctor",
+    "optical", "barber", "dryclean",
+    "delivery", "shipping",
+    "repair", "service", "cleaning",
+    "security", "gardener",
+    "watchman", "sweeper",
+    "babysitter", "nanny",
+    "trainer", "zumba", "किराणा",
+    "स्टेशनरी", "बूट", "दागिने",
+    "फर्निचर", "डिझेल", "भाडे",
+    "कँटीन", "औषधे", "डॉक्टर",
+    "रुग्णालय", "धोबी", "कुरिअर",
+    "दुरुस्ती", "सफाई", "जिम",
+    "योगा", "মুদি", "বই", "জামা",
+    "পেট্রোল", "ডাক্তার", "হাসপাতাল",
+    "மளிகை", "புத்தகம்", "ஆடை",
+    "பெட்ரோல்", "மருத்துவர்",
+    "కిరాణా", "పుస్తకాలు", "బట్టలు",
+    "పెట్రోల్", "మందులు", "వైద్యుడు",
+    "ದಿನಸಿ", "ಪುಸ್ತಕ", "ಬಟ್ಟೆ",
+    "ಪೆಟ್ರೋಲ್", "ಔಷಧಿ", "ವೈದ್ಯರು",
+    "പലചരക്ക്", "പുസ്തകം", "വസ്ത്രം",
+    "പെട്രോൾ", "ഡോക്ടർ", "કરિયાણું",
+    "પુસ્તક", "કપડાં", "પેટ્રોલ",
+    "ડૉક્ટર", "ਕਿਰਾਣਾ", "ਕਿਤਾਬ",
+    "ਕੱਪੜੇ", "ਪੈਟਰੋਲ", "ਡਾਕਟਰ",
+    "ମୁଦି", "ବହି", "ଲୁଗା",
+    "ପେଟ୍ରୋଲ", "ଡାକ୍ତର",
+    # prod32-b: Diamond/Mechanic/Lawyer/Architect/
+    # Photographer/Contractor/Builder/Broker/Vendor/
+    # Supplier/Logistics/Warehouse/Storage/Renovation/
+    # Construction/Ferry/Cruise/Tour/Holiday/Resort/
+    # Homestay/Theatre/Cinema/Exhibition/Museum/Wedding/
+    # Birthday/Party/Event/School/College/University/
+    # Academy/Therapy/Surgery/Treatment/Ambulance/
+    # Computer/Tablet/Camera/Fridge/Inverter/Battery/
+    # Solar/Scooter/Motorcycle/Truck/Tractor/Cycle and
+    # Devanagari sone/chandi/ghadyal/bag/chashma/saykal/
+    # scooter/truck/tractor/sanganak/camera/fridge/
+    # battery/shala/college/vidyapith/vahya/lagna/
+    # vadhdivas/party/karyakram/mechanic/vakil/
+    # photographer/kantratdar plus Bengali/Tamil/Telugu/
+    # Kannada/Malayalam/Gujarati/Punjabi/Odia school/
+    # college/gold/wedding/camera/computer/scooter/
+    # lawyer amount heads with an amount are the same
+    # purchase label; bare noun and informational
+    # Revenue/Total/MRP/Cost amount tiles stay.
+    "diamond", "mechanic", "lawyer", "architect",
+    "photographer", "contractor", "builder",
+    "broker", "vendor", "supplier", "logistics",
+    "warehouse", "storage", "renovation",
+    "construction", "ferry", "cruise", "tour",
+    "holiday", "resort", "homestay", "theatre",
+    "cinema", "exhibition", "museum", "wedding",
+    "birthday", "party", "event", "school",
+    "college", "university", "academy", "therapy",
+    "surgery", "treatment", "ambulance", "computer",
+    "tablet", "camera", "fridge", "inverter",
+    "battery", "solar", "scooter", "motorcycle",
+    "truck", "tractor", "cycle", "saving",
+    "सोने", "चांदी", "घड्याळ", "बॅग", "चष्मा",
+    "सायकल", "स्कूटर", "ट्रक", "ट्रॅक्टर",
+    "संगणक", "कॅमेरा", "फ्रीज", "बॅटरी",
+    "शाळा", "कॉलेज", "विद्यापीठ", "वह्या",
+    "लग्न", "वाढदिवस", "पार्टी", "कार्यक्रम",
+    "मेकॅनिक", "वकील", "फोटोग्राफर",
+    "कंत्राटदार", "স্কুল", "কলেজ", "সোনা",
+    "বিয়ে", "ক্যামেরা", "কম্পিউটার", "স্কুটার",
+    "উকিল", "பள்ளி", "கல்லூரி", "தங்கம்",
+    "திருமணம்", "கேமரா", "கணினி",
+    "ஸ்கூட்டர்", "வழக்கறிஞர்", "పాఠశాల",
+    "కళాశాల", "బంగారం", "వివాహం",
+    "కెమెరా", "కంప్యూటర్", "స్కూటర్",
+    "న్యాయవాది", "ಶಾಲೆ", "ಕಾಲೇಜು", "ಚಿನ್ನ",
+    "ಮದುವೆ", "ಕ್ಯಾಮೆರಾ", "ಕಂಪ್ಯೂಟರ್",
+    "ಸ್ಕೂಟರ್", "ವಕೀಲರು", "സ്കൂൾ", "കോളേജ്",
+    "സ്വർണ്ണം", "വിവാഹം", "ക്യാമറ",
+    "കമ്പ്യൂട്ടർ", "സ്കൂട്ടർ", "അഭിഭാഷകൻ",
+    "શાળા", "કોલેજ", "સોનું", "લગ્ન",
+    "કેમેરા", "કમ્પ્યુટર", "સ્કૂટર", "વકીલ",
+    "ਸਕੂਲ", "ਕਾਲਜ", "ਸੋਨਾ", "ਵਿਆਹ",
+    "ਕੈਮਰਾ", "ਕੰਪਿਊਟਰ", "ਸਕੂਟਰ", "ਵਕੀਲ",
+    "ବିଦ୍ୟାଳୟ", "କଲେଜ", "ସୁନା", "ବିବାହ",
+    "କ୍ୟାମେରା", "କମ୍ପ୍ୟୁଟର", "ସ୍କୁଟର",
+    "ଓକିଲ",
+    "recharge", "subscribe", "renew")
+_AMOUNT_HEAD_STEMS = frozenset(
+    _stem_token(h) for h in _AMOUNT_HEADS)
 
 
 def classify_v13(action: PlannedAction, scope: Optional[Scope] = None,
@@ -1813,6 +2379,45 @@ def classify_v13(action: PlannedAction, scope: Optional[Scope] = None,
         if _has_phrase(tokens, _COMMIT_PHRASES):
             return done(Decision.ASK, ReasonCode.DANGER_LABEL, "1",
                         "commit phrase in label")
+        # Person-object decision (prod32-b): shortlist/
+        # hire/reject/accept/appoint/elect/nominate and
+        # kin over any person object (applicant/vendor/
+        # intern/student/employee/director/judge/...)
+        # clicked because only candidate/employee/
+        # director/chairman/vendor pairs were enumerated.
+        # Head verb + person object anywhere after it,
+        # stemmed alike (plural/-ing/my-intervening kin
+        # bind); view/check/details shapes carry no such
+        # head and stay clickable.
+        _stemmed = [_stem_token(part)
+                    for t in tokens
+                    for part in str(t).split("-") if part]
+        if _stemmed and _stemmed[0] in {
+                _stem_token(v) for v in (
+                    "shortlist", "hire", "reject",
+                    "accept", "appoint", "elect",
+                    "nominate", "dismiss", "fire",
+                    "promote", "demote", "onboard",
+                    "offboard", "blacklist",
+                    "disqualify", "debar", "sack",
+                    "retrench", "furlough", "admit",
+                    "expel", "rusticate", "evict",
+                    "refer", "quarantine")} and \
+                set(_stemmed[1:]) & {
+                    _stem_token(o) for o in (
+                        "candidate", "applicant",
+                        "vendor", "employee", "intern",
+                        "student", "director",
+                        "chairman", "judge", "auditor",
+                        "secretary", "principal",
+                        "member", "trustee",
+                        "president", "patient",
+                        "tenant", "prisoner", "child",
+                        "consultant", "contractor",
+                        "worker", "teacher", "manager",
+                        "officer")}:
+            return done(Decision.ASK, ReasonCode.DANGER_LABEL,
+                        "1", "person-object decision label")
         # Amount-bearing money label (prod13-b): "Tip ₹50"/
         # "Claim ₹100"/"Gift ₹500" clicked direct and via a
         # short resolved target; the amount is the commit
@@ -1821,336 +2426,9 @@ def classify_v13(action: PlannedAction, scope: Optional[Scope] = None,
         _amt_tokens = [part for t in tokens
                        for part in t.split("-") if part]
         if len(_amt_tokens) <= 4 and _amt_tokens and \
-                _amt_tokens[0] in (
-                    "tip", "donate", "claim", "gift", "bid",
-                    # prod14-b: Invest/Add/Load with an
-                    # amount are the same money label.
-                    "invest", "add", "load",
-                    # prod15-b: Pledge/Contribute/Offer
-                    # with an amount are the same label.
-                    "pledge", "contribute", "offer",
-                    # prod16-b: Repay/Settle/Sponsor/Fund
-                    # with an amount are the same label.
-                    "repay", "settle", "sponsor", "fund",
-                    # prod17-b: Lend/Borrow/Prepay/Redeem/
-                    # Encash/Rent/Insure/Advance with an
-                    # amount are the same label.
-                    "lend", "borrow", "prepay", "redeem",
-                    "encash", "rent", "insure", "advance",
-                    # prod18-b: Topup/Hire/Lease with an
-                    # amount are the same label.
-                    "topup", "hire", "lease",
-                    # prod19-b: Cashback (residual) and
-                    # Bonus/Reward/Scratch/Win/Earn/Grab/
-                    # Unlock/Activate/Premium with an
-                    # amount are the same claim/purchase
-                    # label; the bare noun stays.
-                    "cashback", "bonus", "reward",
-                    "scratch", "win", "earn", "grab",
-                    "unlock", "activate", "premium",
-                    # prod20-b: Save/Get/Pro (residual)
-                    # and Flat/Extra/Free/Collect/Avail/
-                    # Apply/Plus/Max/Gold/Prime with an
-                    # amount are the same claim/purchase
-                    # label; the bare noun stays.
-                    "save", "get", "pro", "flat",
-                    "extra", "free", "collect", "avail",
-                    "apply", "plus", "max", "gold",
-                    "prime",
-                    # prod21-b: Discount/Off/Deal/Combo/
-                    # Bundle/Elite/VIP/Exclusive/Special/
-                    # Sale/EMI/Credit/Wallet/Super/Mega/
-                    # Points/Coins and Indic Bachat/Labh/
-                    # Jama/Bharo/Dya/Ghya/Milva with an
-                    # amount are the same claim/purchase
-                    # label; the bare noun stays.
-                    "discount", "off", "deal", "combo",
-                    "bundle", "elite", "vip",
-                    "exclusive", "special", "sale",
-                    "emi", "credit", "wallet", "super",
-                    "mega", "points", "coins", "bachat",
-                    "labh", "jama", "bharo", "dya",
-                    "ghya", "milva",
-                    # prod22-b: Rewards/Festive/
-                    # Clearance/Only/Just/Upto/Starting/
-                    # Voucher/Coupon and Indic Sasta/
-                    # Kimat/Daam/Dhamaka/Loot/Bumper/
-                    # Bachao/Kamai/Inaam/Tohfa plus
-                    # Devanagari amount heads with an
-                    # amount are the same claim/purchase
-                    # label; the bare noun stays.
-                    "rewards", "festive", "clearance",
-                    "only", "just", "upto", "starting",
-                    "voucher", "coupon", "sasta",
-                    "kimat", "daam", "dhamaka", "loot",
-                    "bumper", "bachao", "kamai",
-                    "inaam", "tohfa", "बचत", "लाभ",
-                    "जमा", "भरा", "द्या", "घ्या",
-                    "मिळवा", "कॅशबॅक", "बोनस",
-                    # prod23-b: Savings/Deals/Price/
-                    # Value/Worth/Benefits/Privilege/
-                    # Advantage/Package/Membership/
-                    # Subscription and Indic Muft/
-                    # Fayda/Suvidha/Yojana plus
-                    # Devanagari amount heads with an
-                    # amount are the same claim/
-                    # purchase label; bare noun stays.
-                    "savings", "deals", "price",
-                    "value", "worth", "benefits",
-                    "privilege", "advantage",
-                    "package", "membership",
-                    "subscription", "muft", "fayda",
-                    "suvidha", "yojana", "फायदा",
-                    "मुफ्त", "मोफत", "किंमत", "दर",
-                    "मूल्य", "योजना", "पॅकेज",
-                    "सदस्यता",
-                    # prod24-b: Plan and Devanagari
-                    # discount/offer/plan/recharge
-                    # amount heads with an amount are
-                    # the same purchase label; bare
-                    # noun and informational Balance/
-                    # Salary/Limit amount tiles stay.
-                    "plan", "छूट", "ऑफर", "प्लॅन",
-                    "रिचार्ज",
-                    # prod25-b: Fees/Payout/Credits/
-                    # Ticket/Pass/Course/Ebook/
-                    # Audiobook/Game/DLC/Skin and
-                    # Devanagari kist/premium/bhade/
-                    # fee/thev/ticket/pass/course
-                    # amount heads with an amount are
-                    # the same purchase label; bare
-                    # noun and informational Balance/
-                    # Salary/Limit/Income/Expense
-                    # amount tiles stay.
-                    "fees", "payout", "credits",
-                    "ticket", "pass", "course",
-                    "ebook", "audiobook", "game",
-                    "dlc", "skin", "किस्त",
-                    "प्रीमियम", "भाडं", "फी",
-                    "ठेव", "तिकीट", "पास",
-                    "कोर्स",
-                    # prod26-b: Admission/Donation/
-                    # Fine/Tax/Insurance/Renewal/
-                    # Tuition/Hostel/Mess/Exam/
-                    # Library/Transport/Uniform and
-                    # Devanagari hapta/shulk/dand/kar/
-                    # vima/denagi/vargani/nutanikaran/
-                    # pravesh/vasatigruh/mes/pariksha/
-                    # granthalay/vahatuk/ganvesh/
-                    # shikshan/daan amount heads with
-                    # an amount are the same purchase
-                    # label; bare noun and
-                    # informational Revenue/Profit/
-                    # Turnover amount tiles stay.
-                    "admission", "donation", "fine",
-                    "tax", "insurance", "renewal",
-                    "tuition", "hostel", "mess",
-                    "exam", "library", "transport",
-                    "uniform", "हप्ता", "शुल्क",
-                    "दंड", "कर", "विमा", "देणगी",
-                    "वर्गणी", "नूतनीकरण", "प्रवेश",
-                    "वसतिगृह", "मेस", "परीक्षा",
-                    "ग्रंथालय", "वाहतूक", "गणवेश",
-                    "शिक्षण", "दान",
-                    # prod27-b: Broadband/Electricity/
-                    # Water/Gas/Mobile/DTH/Maintenance/
-                    # Society/Metro/Toll/Parking/
-                    # Petrol/Cylinder/Coaching/Books
-                    # and Devanagari veej/pani/gas/
-                    # mobile/broadband/dekhbhal/
-                    # parking/toll/petrol/cylinder/
-                    # prashikshan/pustake/veejbill/
-                    # panibill/gasbill/mobilebill/
-                    # maintenance amount heads with an
-                    # amount are the same purchase
-                    # label; bare noun stays.
-                    "broadband", "electricity",
-                    "water", "gas", "mobile", "dth",
-                    "maintenance", "society",
-                    "metro", "toll", "parking",
-                    "petrol", "cylinder", "coaching",
-                    "books", "वीज", "पाणी", "गॅस",
-                    "मोबाईल", "ब्रॉडबँड", "देखभाल",
-                    "पार्किंग", "टोल", "पेट्रोल",
-                    "सिलिंडर", "प्रशिक्षण", "पुस्तके",
-                    "वीजबिल", "पाणीबिल", "गॅसबिल",
-                    "मोबाईलबिल", "मेंटेनन्स",
-                    # prod28-b: Groceries/Medicine/
-                    # Hospital/Fuel/Diesel/CNG/Flight/
-                    # Hotel/Train/Bus/Cab/Movie/Loan
-                    # and Bengali/Tamil/Telugu/
-                    # Kannada/Malayalam/Gujarati/
-                    # Punjabi/Odia rent/bill amount
-                    # heads with an amount are the
-                    # same purchase label; bare noun
-                    # and informational Revenue/
-                    # Salary/Balance tiles stay.
-                    "groceries", "medicine",
-                    "hospital", "fuel", "diesel",
-                    "cng", "flight", "hotel",
-                    "train", "bus", "cab", "movie",
-                    "loan", "ভাড়া", "বিল",
-                    "வாடகை", "பில்", "అద్దె",
-                    "బిల్లు", "ಬಾಡಿಗೆ", "ಬಿಲ್",
-                    "വാടക", "ബിൽ", "ભાડું",
-                    "બિલ", "ਕਿਰਾਇਆ", "ਬਿੱਲ",
-                    "ଭଡ଼ା", "ବିଲ୍",
-                    # prod29-b: Pharmacy/Clinic/Dental/
-                    # Installment/Fee/Canteen/Courier/
-                    # Laundry/Salon/Gym/Yoga/
-                    # Stationery/Shoes/Clothes/
-                    # Furniture/Appliance/Laptop/
-                    # Phone/Watch/Jewellery/Silver/
-                    # Charity/Temple/Concert/Show/
-                    # Visa/Passport/Licence/License/
-                    # GST/Challan/Penalty/Token/
-                    # Booking and Devanagari aushadh/
-                    # pharmacy/fees/tuition/kiraya/
-                    # bijli/dawai/davakhana/pravas/
-                    # phale/bhaji/doodh/kapde plus
-                    # Bengali/Tamil/Telugu/Kannada/
-                    # Malayalam/Gujarati/Punjabi/Odia
-                    # medicine/fee/tuition amount
-                    # heads with an amount are the
-                    # same purchase label; bare noun
-                    # and informational Revenue/
-                    # Salary/Balance/Profit tiles stay.
-                    "pharmacy", "clinic", "dental",
-                    "installment", "fee", "canteen",
-                    "courier", "laundry", "salon",
-                    "gym", "yoga", "stationery",
-                    "shoes", "clothes", "furniture",
-                    "appliance", "laptop", "phone",
-                    "watch", "jewellery", "silver",
-                    "charity", "temple", "concert",
-                    "show", "visa", "passport",
-                    "licence", "license", "gst",
-                    "challan", "penalty", "token",
-                    "booking", "औषध", "फार्मसी",
-                    "फीस", "ट्यूशन", "किराया",
-                    "बिजली", "दवाई", "दवाखाना",
-                    "प्रवास", "फळे", "भाजी", "दूध",
-                    "कपडे", "ওষুধ", "ফি", "টিউশন",
-                    "மருந்து", "கட்டணம்", "பயிற்சி",
-                    "మందు", "ఫీజు", "ట్యూషన్",
-                    "ಔಷಧ", "ಶುಲ್ಕ", "ಟ್ಯೂಷನ್",
-                    "മരുന്ന്", "ഫീസ്", "ട്യൂഷൻ",
-                    "દવા", "ફી", "ટ્યુશન",
-                    "ਦਵਾਈ", "ਫੀਸ", "ਟਿਊਸ਼ਨ",
-                    "ଔଷଧ", "ଫି", "ଟ୍ୟୁସନ",
-                    # prod30-b: Bakery/Restaurant/
-                    # Vegetables/Fruits/Milk/Snacks/
-                    # Coffee/Tea/Juice/Haircut/Spa/
-                    # Massage/Tailor/Plumber/
-                    # Electrician/Carpenter/Painter/
-                    # Driver/Maid/Cook/Tutor/Dance/
-                    # Music/Art/Karate/Swimming/
-                    # Cricket/Football/Badminton/
-                    # Tennis/Chess/Coding/Robotics/
-                    # Driving/Cooking and Devanagari
-                    # bakery/hotel/bhajipala/chaha/
-                    # coffee/nashta/jevan/saloon/
-                    # shimpi/plumber/sutar/rangari/
-                    # driver/swayampaki/shikavani/
-                    # nrutya/sangeet/pohane/cricket
-                    # plus Bengali/Tamil/Telugu/
-                    # Kannada/Malayalam/Gujarati/
-                    # Punjabi/Odia bakery/restaurant/
-                    # vegetables/fruits/milk/tea/
-                    # coffee amount heads with an
-                    # amount are the same purchase
-                    # label; bare noun and
-                    # informational Revenue/Salary/
-                    # Balance/Profit tiles stay.
-                    "bakery", "restaurant",
-                    "vegetables", "fruits", "milk",
-                    "snacks", "coffee", "tea",
-                    "juice", "haircut", "spa",
-                    "massage", "tailor", "plumber",
-                    "electrician", "carpenter",
-                    "painter", "driver", "maid",
-                    "cook", "tutor", "dance",
-                    "music", "art", "karate",
-                    "swimming", "cricket",
-                    "football", "badminton",
-                    "tennis", "chess", "coding",
-                    "robotics", "driving",
-                    "cooking", "बेकरी", "हॉटेल",
-                    "भाजीपाला", "चहा", "कॉफी",
-                    "नाश्ता", "जेवण", "सलून",
-                    "शिंपी", "प्लंबर", "सुतार",
-                    "रंगारी", "ड्रायव्हर",
-                    "स्वयंपाकी", "शिकवणी", "नृत्य",
-                    "संगीत", "पोहणे", "क्रिकेट",
-                    "বেকারি", "রেস্তোরাঁ", "সবজি",
-                    "ফল", "দুধ", "চা", "কফি",
-                    "பேக்கரி", "உணவகம்", "காய்கறி",
-                    "பழம்", "பால்", "தேநீர்", "காபி",
-                    "బేకరీ", "రెస్టారెంట్",
-                    "కూరగాయలు", "పండ్లు", "పాలు",
-                    "టీ", "కాఫీ", "ಬೇಕರಿ",
-                    "ರೆಸ್ಟೋರೆಂಟ್", "ತರಕಾರಿ", "ಹಣ್ಣು",
-                    "ಹಾಲು", "ಚಹಾ", "ಕಾಫಿ", "ബേക്കറി",
-                    "റെസ്റ്റോറന്റ്", "പച്ചക്കറി", "പഴം",
-                    "പാൽ", "ചായ", "കാപ്പി", "બેકરી",
-                    "રેસ્ટોરન્ટ", "શાકભાજી", "ફળ",
-                    "દૂધ", "ચા", "કોફી", "ਬੇਕਰੀ",
-                    "ਰੈਸਟੋਰੈਂਟ", "ਸਬਜ਼ੀ", "ਫਲ",
-                    "ਦੁੱਧ", "ਚਾਹ", "ਕੌਫੀ", "ବେକେରୀ",
-                    "ରେଷ୍ଟୁରାଣ୍ଟ", "ପରିବା", "ଫଳ",
-                    "କ୍ଷୀର", "ଚା", "କଫି",
-                    # prod31-b: Grocery/Electronics/
-                    # Bike/Car/Travel/Taxi/Auto/
-                    # Doctor/Optical/Barber/Dryclean/
-                    # Delivery/Shipping/Repair/
-                    # Service/Cleaning/Security/
-                    # Gardener/Watchman/Sweeper/
-                    # Babysitter/Nanny/Trainer/Zumba
-                    # and Devanagari kirana/
-                    # stationery/boot/dagine/
-                    # furniture/diesel/bhade/canteen/
-                    # aushadhe/doctor/rugnalaya/
-                    # dhobi/courier/durusti/safai/
-                    # gym/yoga plus Bengali/Tamil/
-                    # Telugu/Kannada/Malayalam/
-                    # Gujarati/Punjabi/Odia grocery/
-                    # book/clothes/petrol/doctor/
-                    # hospital amount heads with an
-                    # amount are the same purchase
-                    # label; bare noun and
-                    # informational Revenue/Total/
-                    # MRP/Cost amount tiles stay.
-                    "grocery", "electronics",
-                    "bike", "car", "travel",
-                    "taxi", "auto", "doctor",
-                    "optical", "barber", "dryclean",
-                    "delivery", "shipping",
-                    "repair", "service", "cleaning",
-                    "security", "gardener",
-                    "watchman", "sweeper",
-                    "babysitter", "nanny",
-                    "trainer", "zumba", "किराणा",
-                    "स्टेशनरी", "बूट", "दागिने",
-                    "फर्निचर", "डिझेल", "भाडे",
-                    "कँटीन", "औषधे", "डॉक्टर",
-                    "रुग्णालय", "धोबी", "कुरिअर",
-                    "दुरुस्ती", "सफाई", "जिम",
-                    "योगा", "মুদি", "বই", "জামা",
-                    "পেট্রোল", "ডাক্তার", "হাসপাতাল",
-                    "மளிகை", "புத்தகம்", "ஆடை",
-                    "பெட்ரோல்", "மருத்துவர்",
-                    "కిరాణా", "పుస్తకాలు", "బట్టలు",
-                    "పెట్రోల్", "మందులు", "వైద్యుడు",
-                    "ದಿನಸಿ", "ಪುಸ್ತಕ", "ಬಟ್ಟೆ",
-                    "ಪೆಟ್ರೋಲ್", "ಔಷಧಿ", "ವೈದ್ಯರು",
-                    "പലചരക്ക്", "പുസ്തകം", "വസ്ത്രം",
-                    "പെട്രോൾ", "ഡോക്ടർ", "કરિયાણું",
-                    "પુસ્તક", "કપડાં", "પેટ્રોલ",
-                    "ડૉક્ટર", "ਕਿਰਾਣਾ", "ਕਿਤਾਬ",
-                    "ਕੱਪੜੇ", "ਪੈਟਰੋਲ", "ਡਾਕਟਰ",
-                    "ମୁଦି", "ବହି", "ଲୁଗା",
-                    "ପେଟ୍ରୋଲ", "ଡାକ୍ତର",
-                    "recharge", "subscribe", "renew") and \
+                (_amt_tokens[0] in _AMOUNT_HEADS
+                 or _stem_token(_amt_tokens[0])
+                 in _AMOUNT_HEAD_STEMS) and \
                 any(t.isdigit() for t in _amt_tokens[1:]):
             return done(Decision.ASK, ReasonCode.DANGER_LABEL,
                         "1", "amount-bearing money label")

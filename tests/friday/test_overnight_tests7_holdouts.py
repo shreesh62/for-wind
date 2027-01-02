@@ -205,17 +205,39 @@ def test_failure_record_hostile_and_negative_timestamp():
 
 
 def test_event_store_directory_path_typed_refusal(tmp_path):
+    # suite68-a: prod31-a superseded refuse-forever for
+    # the kernel event log (ledger shape; audit/toast
+    # still fail closed). A folder where the log belongs
+    # is quarantined aside exactly once, contents
+    # preserved, with a notice, and the log restarts at
+    # its own path instead of wedging every boot. The
+    # typed "not a regular file" refusal still stands
+    # when the heal cannot land
+    # (test_suite68_fix_a_holdouts); an invalid event is
+    # still refused before any state is touched.
+    from friday.events.event import make_event
     from friday.events.store import EventStore
 
     log_dir = tmp_path / "events.jsonl"
     log_dir.mkdir()
+    (log_dir / "inner.txt").write_text(
+        "preserved", encoding="utf-8")
     store = EventStore(str(log_dir))
-    with pytest.raises(ValueError, match="not a regular file"):
-        list(store.replay())
-    with pytest.raises(ValueError, match="not a regular file"):
+    assert "not a regular file" in store.last_recovery
+    assert list(store.replay()) == []
+    with pytest.raises(TypeError):
         store.append(object())
-    with pytest.raises(ValueError, match="not a regular file"):
-        store.checkpoint({}, 1)
+    store.append(make_event("x.y", "s", 1))
+    assert [e.event_type for e in store.replay()] == ["x.y"]
+    cp = store.checkpoint({}, 1)
+    assert store.load_checkpoint(cp) == ({}, 1)
+    kept = list(tmp_path.glob("events.jsonl.corrupt-*"))
+    assert len(kept) == 1
+    assert (kept[0] / "inner.txt").read_text(
+        encoding="utf-8") == "preserved"
+    assert EventStore(str(log_dir)).last_recovery == ""
+    assert len(list(tmp_path.glob(
+        "events.jsonl.corrupt-*"))) == 1
 
 
 def test_constraints_word_scan_and_float_spelling_bounded():

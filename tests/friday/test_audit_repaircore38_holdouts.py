@@ -289,10 +289,23 @@ def test_event_store_append_symlink_refused(tmp_path):
         link.symlink_to(victim)
     except OSError:
         pytest.skip("symlinks unavailable")
+    # suite68-a: prod31-a superseded refuse-forever for
+    # the kernel event log (ledger shape; audit/toast
+    # still fail closed). The symlink is refused as the
+    # log and quarantined aside exactly once with a
+    # notice; the append lands only in the store's own
+    # file and the target is never written through. An
+    # unhealable link still refuses typed
+    # (test_suite68_fix_a_holdouts).
     store = EventStore(str(link))
-    with pytest.raises(ValueError):
-        store.append(make_event("x.y", "test", 1, {}))
+    assert "not a regular file" in store.last_recovery
+    store.append(make_event("x.y", "test", 1, {}))
     assert victim.read_text(encoding="utf-8") == "keep"
+    assert not link.is_symlink()
+    assert [e.event_type for e in store.replay()] == ["x.y"]
+    assert len(list(tmp_path.glob("e.jsonl.corrupt-*"))) == 1
+    assert EventStore(str(link)).last_recovery == ""
+    assert len(list(tmp_path.glob("e.jsonl.corrupt-*"))) == 1
 
 
 def test_event_bus_explicit_failure_not_delivered():

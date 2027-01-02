@@ -298,18 +298,47 @@ def test_event_surrogate_and_total_payload_bounded():
 
 
 def test_store_replay_and_checkpoint_linked_refused(tmp_path):
+    # suite68-a: prod31-a superseded refuse-forever for
+    # the kernel event log (ledger shape; audit/toast
+    # still fail closed). A linked log path is refused as
+    # a source: it is quarantined aside exactly once with
+    # a notice and replay imports none of the foreign
+    # rows; checkpoint then mints against the store's own
+    # restarted log. Explicit restore through a linked
+    # checkpoint still refuses (next test), as does any
+    # operation when the heal cannot land
+    # (test_suite68_fix_a_holdouts).
     from friday.events.event import make_event
     from friday.events.store import EventStore
     store = EventStore(str(tmp_path / "ev.jsonl"))
     store.append(make_event("x.y", "s", 1))
+    before = (tmp_path / "ev.jsonl").read_bytes()
     link = tmp_path / "link.jsonl"
     link.symlink_to(tmp_path / "ev.jsonl")
-    with pytest.raises(ValueError):
-        list(EventStore(str(link)).replay())
+    linked = EventStore(str(link))
+    assert "not a regular file" in linked.last_recovery
+    assert list(linked.replay()) == []
+    cp = linked.checkpoint({"x": 1}, 1)
+    assert linked.load_checkpoint(cp) == ({"x": 1}, 1)
     hard = tmp_path / "hard.jsonl"
     os.link(tmp_path / "ev.jsonl", hard)
-    with pytest.raises(ValueError):
-        list(EventStore(str(hard)).replay())
+    aliased = EventStore(str(hard))
+    assert "not a regular file" in aliased.last_recovery
+    assert list(aliased.replay()) == []
+    # Foreign log's bytes untouched at its own name. (The
+    # quarantined alias is still a hardlink to that inode,
+    # so the original name now also reads as linked and
+    # would heal aside with its own notice on next use --
+    # the shared ledger-shape recovery; history is
+    # preserved in the quarantine, never silently lost
+    # or imported here.)
+    assert (tmp_path / "ev.jsonl").read_bytes() == before
+    assert len(list(tmp_path.glob(
+        "link.jsonl.corrupt-*"))) == 1
+    assert len(list(tmp_path.glob(
+        "hard.jsonl.corrupt-*"))) == 1
+    assert EventStore(str(link)).last_recovery == ""
+    assert EventStore(str(hard)).last_recovery == ""
 
 
 def test_load_checkpoint_noncanonical_refused(tmp_path):

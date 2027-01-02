@@ -247,6 +247,16 @@ def test_event_checkpoint_refuses_noncanonical_state(tmp_path):
 
 
 def test_event_store_append_refuses_hardlink(tmp_path):
+    # suite68-a: prod31-a deliberately superseded the
+    # refuse-forever contract this test pinned. The kernel
+    # event log is not evidence like the audit trail/toast
+    # queue (those still fail closed, suite66); it heals
+    # like the task ledger: the alias is refused as the
+    # log, quarantined aside exactly once with a notice,
+    # and appends land only in the store's own file. The
+    # refusal still stands if the heal cannot land (see
+    # test_suite68_fix_a_holdouts). Name kept for suite
+    # traceability.
     from friday.events.event import make_event
     from friday.events.store import EventStore
     outside = tmp_path / "outside.jsonl"
@@ -254,9 +264,16 @@ def test_event_store_append_refuses_hardlink(tmp_path):
     linked = tmp_path / "events.jsonl"
     os.link(outside, linked)
     store = EventStore(str(linked))
-    with pytest.raises(ValueError):
-        store.append(make_event("x.y", "s", 1))
+    assert "not a regular file" in store.last_recovery
+    store.append(make_event("x.y", "s", 1))
     assert outside.read_text(encoding="utf-8") == ""
+    assert [e.event_type for e in store.replay()] == ["x.y"]
+    assert len(list(tmp_path.glob(
+        "events.jsonl.corrupt-*"))) == 1
+    again = EventStore(str(linked))
+    assert again.last_recovery == ""
+    assert len(list(tmp_path.glob(
+        "events.jsonl.corrupt-*"))) == 1
 
 
 # ---------------------------------------------------------- backup/restore

@@ -272,6 +272,9 @@ class CleanupLedger:
         self._signature = None
         self._dirty = False
         self._quarantine_failed = False
+        # Name of a linked/wrong-type ledger quarantined
+        # aside by _recover_linked (prod32-a), "" if none.
+        self.recovered = ""
 
     # -- persistence ------------------------------------------------
     def _sig(self):
@@ -288,12 +291,52 @@ class CleanupLedger:
             with ExitStack() as stack:
                 stack.enter_context(self._lock)
                 if self._path is not None:
+                    # Before the lock: it refuses a hardlinked
+                    # leaf and resolves through a symlink to
+                    # a foreign sidecar (prod32-a).
+                    self._recover_linked()
                     from friday.atomic_io import \
                         interprocess_lock
                     stack.enter_context(
                         interprocess_lock(self._path))
                 yield
         return _held()
+
+    def _recover_linked(self) -> None:
+        """Quarantine a link/wrong-type entry standing
+        where the ledger belongs (prod32-a).
+
+        A symlinked/hardlinked ledger imported a foreign
+        file's entries as ownership proof -- a planted
+        entry naming a user file with its (computable)
+        hash made that file deletable/closable -- and
+        then wedged every save against the atomic
+        writer's link refusal (symlink) or crashed the
+        mutation on the lock's hardlink refusal. Moving
+        the entry itself aside preserves it and its
+        target/other name untouched; the ledger restarts
+        empty at its own path, proving nothing, exactly
+        once via the shared recovery. Caller holds
+        ``self._lock`` and NOT the interprocess lock."""
+        if self._path is None:
+            return
+        from friday.atomic_io import \
+            recover_linked_or_wrong_type_state_file
+        try:
+            dest = recover_linked_or_wrong_type_state_file(
+                self._path)
+        except OSError:
+            # Unmovable blocker: load() reads it as corrupt
+            # (proves nothing) and quarantine_copy keeps
+            # saves from overwriting the only copy.
+            return
+        if dest is not None:
+            self.recovered = dest.name
+            self.corrupt = True
+            # The file we had loaded (if any) is gone from
+            # our path: force the next load to re-read
+            # instead of trusting the stale signature.
+            self._signature = object()
 
     def _quarantine_copy(self) -> bool:
         """Preserve the original bytes beside the cache.
@@ -312,17 +355,36 @@ class CleanupLedger:
             if self._path is None:
                 self._loaded = True
                 return
+            # A linked/wrong-type ledger is foreign proof,
+            # never ours (prod32-a): quarantine it aside
+            # before any read, even when the signature
+            # still matches a snapshot taken through it.
+            recovered_before = self.recovered
+            self._recover_linked()
             if self._loaded and self._sig() == self._signature:
                 return
             first = not self._loaded
             self._loaded = True
             memory = list(self.entries)
             was_dirty = self._dirty
-            corrupt = False
+            # A just-quarantined link reads as absent below;
+            # that absence is damage noticed, not a clean
+            # empty ledger.
+            corrupt = self.recovered != recovered_before
             try:
                 from friday.bounded_io import read_text_capped
+
+                def _no_dupes(pairs):
+                    obj = {}
+                    for k, v in pairs:
+                        if k in obj:
+                            raise ValueError(
+                                "duplicate ledger key")
+                        obj[k] = v
+                    return obj
                 data = json.loads(read_text_capped(
-                    self._path, 1048576))
+                    self._path, 1048576),
+                    object_pairs_hook=_no_dupes)
                 if not isinstance(data, dict):
                     raise ValueError("ledger not an object")
                 raw = data.get("entries", [])

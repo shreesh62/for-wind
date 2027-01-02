@@ -303,7 +303,33 @@ def _validate_base_url(url: Any, *, field_name: str = "base_url"):
         "consumersecret", "subscriptionkey",
         "csrf", "xsrf", "nonce", "salt", "seed",
         "mnemonic", "recoverycode", "backupcode",
-        "verificationcode", "otpcode"}
+        "verificationcode", "otpcode",
+        # Prod32-d: two-factor/code, app/api/
+        # signing-secret, ssh/gpg/jwt/bearer/
+        # csrf, magic-link/reset/verify/invite
+        # token, passphrase/seed/recovery
+        # phrase, keystore/truststore/
+        # certificate/pfx/pkcs12, cookie-value/
+        # set-cookie, private-token/wallet-seed,
+        # database/db/smtp/wifi password and
+        # totp/otp/mfa/authenticator secret,
+        # shared-key labels name the same key
+        # in the path.
+        "twofactor", "twofactorcode", "2facode",
+        "totpcode", "authcode", "logincode",
+        "securitycode", "resetcode", "onetimecode",
+        "apppassword", "apisecret", "signingsecret",
+        "sshkey", "gpgkey", "jwttoken",
+        "bearertoken", "csrftoken", "magiclink",
+        "resettoken", "verifytoken", "invitetoken",
+        "passphrase", "seedphrase", "recoveryphrase",
+        "keystore", "truststore", "certificate",
+        "pfx", "pkcs12", "cookievalue", "setcookie",
+        "privatetoken", "walletseed",
+        "databasepassword", "dbpassword",
+        "smtppassword", "wifipassword",
+        "totpsecret", "otpsecret", "mfasecret",
+        "authenticatorsecret", "sharedkey"}
     _cred_labels = {
         _label.replace("_", "").replace("-", "")
         for _label in _cred_labels}
@@ -311,8 +337,30 @@ def _validate_base_url(url: Any, *, field_name: str = "base_url"):
     for _i, _seg in enumerate(_segments):
         _low = _seg.lower().replace(
             "_", "").replace("-", "")
-        if _low in _cred_labels and _i + 1 < len(
-                _segments):
+        # Prod32-d tokenisation: a hyphen/
+        # underscore/camel credential label
+        # (database-password, totpSecret,
+        # magic-link) tokenises to a credential
+        # noun exactly like the compact
+        # spellings above; a bare endpoint
+        # segment (/auth/v1, /models, /token
+        # with no value after it) stays usable.
+        _seg_tokens = {
+            _tok for _tok in re.split(
+                r"[^a-z0-9]+",
+                re.sub(r"(?<=[a-z0-9])(?=[A-Z])",
+                       "-", _seg).lower()) if _tok}
+        if _i + 1 < len(_segments) and (
+                _low in _cred_labels
+                or _seg_tokens & {
+                    "password", "passwd", "secret",
+                    "token", "key", "code", "phrase",
+                    "seed", "cookie", "credential",
+                    "credentials", "passphrase",
+                    "keystore", "truststore",
+                    "certificate", "pfx", "pkcs12",
+                    "magiclink", "twofactor",
+                    "authenticator"}):
             raise ValueError(
                 f"{field_name} path carries a credential")
         if ";" in _seg and any(

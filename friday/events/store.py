@@ -275,6 +275,26 @@ class EventStore:
                 "event store path is not a regular file; "
                 "refusing to use it as an event log")
 
+    def _refuse_linked(self, action: str) -> None:
+        # Post-heal fail-closed (suite68-a): the heal above
+        # quarantines a link/wrong-type entry aside exactly
+        # once with a notice (prod31-a, ledger shape; the
+        # audit trail/toast queue fail closed instead
+        # because a linked chain/queue is evidence). If the
+        # heal could not land, the link still stands and
+        # every operation refuses typed rather than follow
+        # it: append/replay never write/read through a
+        # foreign alias, and checkpoint must not mint state
+        # against a foreign log (its lock sidecar resolved
+        # through the symlink into the victim's folder).
+        if self._path.is_symlink() or (
+                self._path.exists()
+                and self._path.is_file()
+                and self._path.stat().st_nlink > 1):
+            raise ValueError(
+                "event store path is linked; refusing to "
+                f"{action} through a link")
+
     @property
     def append_count(self) -> int:
         with self._lock:
@@ -302,13 +322,7 @@ class EventStore:
         # refused event never mutates state.
         self._heal_linked_or_wrong_type()
         self._refuse_non_file()
-        if self._path.is_symlink() or (
-                self._path.exists()
-                and self._path.is_file()
-                and self._path.stat().st_nlink > 1):
-            raise ValueError(
-                "event store path is linked; refusing to "
-                "append through a link")
+        self._refuse_linked("append")
         # Cross-process (prod8-a): two kernels on one log
         # could interleave the torn-tail newline + line
         # writes and fuse/corrupt events; serialise append
@@ -443,16 +457,10 @@ class EventStore:
         threshold = from_logical_time
         self._heal_linked_or_wrong_type()
         self._refuse_non_file()
-        if self._path.is_symlink() or (
-                self._path.exists()
-                and self._path.is_file()
-                and self._path.stat().st_nlink > 1):
-            # Append refuses linked paths; replay reading
-            # through one presented another file's events as
-            # this store's history.
-            raise ValueError(
-                "event store path is linked; refusing to "
-                "replay through a link")
+        # Replay reading through an unhealed link would
+        # present another file's events as this store's
+        # history.
+        self._refuse_linked("replay")
         events = list(self._iter_events(threshold))
         # Eager snapshot: as a generator, validation and the
         # skipped count were deferred until first iteration,
@@ -469,9 +477,10 @@ class EventStore:
         count nobody read at boot: the kernel started over
         a damaged log and health said ok. Streaming scan
         with the exact replay parse rules; sets
-        ``last_replay_skipped`` and returns it. Raises the
-        same typed refusal as replay for a linked /
-        wrong-type log so the caller can degrade visibly.
+        ``last_replay_skipped`` and returns it. A linked /
+        wrong-type log heals aside first (prod31-a); one
+        that cannot heal raises the same typed refusal as
+        replay so the caller can degrade visibly.
         """
         self._heal_linked_or_wrong_type()
         for _event in self._iter_events(-1):
@@ -480,13 +489,7 @@ class EventStore:
 
     def _iter_events(self, threshold):
         self._refuse_non_file()
-        if self._path.is_symlink() or (
-                self._path.exists()
-                and self._path.is_file()
-                and self._path.stat().st_nlink > 1):
-            raise ValueError(
-                "event store path is linked; refusing to "
-                "replay through a link")
+        self._refuse_linked("replay")
         skipped = 0
         seen_ids = set()
         from contextlib import ExitStack
@@ -570,6 +573,7 @@ class EventStore:
             raise ValueError("checkpoint state too large")
         self._heal_linked_or_wrong_type()
         self._refuse_non_file()
+        self._refuse_linked("checkpoint")
         with self._lock:
             from friday.atomic_io import (
                 interprocess_lock, write_text_atomic)
