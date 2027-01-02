@@ -1,0 +1,21 @@
+name: temp-dispatch-run75
+on:
+  push:
+    branches: [temp-run75]
+    paths: [.github/workflows/temp-dispatch-run75.yml]
+permissions:
+  actions: write
+  contents: read
+jobs:
+  dispatch:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Dispatch windows-proof on jarvis-complete-v1
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          gh workflow run windows-proof.yml --repo "$GITHUB_REPOSITORY" --ref jarvis-complete-v1
+          echo DISPATCHED
+          sleep 10
+          gh run list --repo "$GITHUB_REPOSITORY" --workflow windows-proof.yml --limit 5
