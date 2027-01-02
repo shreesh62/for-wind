@@ -1,0 +1,19 @@
+name: temp-dispatch-run72
+on:
+  push:
+    branches: [temp-run72]
+    paths:
+      - '.github/workflows/temp-dispatch-run72.yml'
+permissions:
+  actions: write
+  contents: read
+jobs:
+  dispatch:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Dispatch windows-proof on jarvis-complete-v1
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh workflow run windows-proof.yml --repo shreesh62/for-wind --ref jarvis-complete-v1
+          echo "dispatched windows-proof.yml on jarvis-complete-v1"
