@@ -1,0 +1,57 @@
+name: temp-extract-run73
+on:
+  push:
+    branches: [temp-run73]
+    paths: [.github/workflows/temp-extract-run73.yml]
+permissions:
+  actions: read
+  contents: read
+jobs:
+  extract:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Extract shard results from run76
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RUN_ID: '53294533738'
+        run: |
+          set -u
+          mkdir -p /tmp/art && cd /tmp/art
+          gh run download "$RUN_ID" --repo shreesh62/for-wind --pattern 'full-suite-shard-*' || true
+          echo "=== artifacts tree ==="
+          find . -type f | sort | head -n 100
+          python3 - <<'PY'
+          import os, re, glob, xml.etree.ElementTree as ET, collections
+          totals=collections.Counter()
+          per={}
+          failed=[]
+          for d in sorted(glob.glob('full-suite-shard-*')):
+              c=collections.Counter()
+              for f in glob.glob(d+'/**/*.xml', recursive=True):
+                  try:
+                      root=ET.parse(f).getroot()
+                  except Exception as e:
+                      print(d, f, 'PARSE_ERROR', e); continue
+                  suites=[root] if root.tag=='testsuite' else root.findall('.//testsuite')
+                  for s in suites:
+                      for k in ('tests','failures','errors','skipped'):
+                          c[k]+=int(float(s.get(k,0) or 0))
+                  for tc in root.findall('.//testcase'):
+                      for tag in ('failure','error'):
+                          el=tc.find(tag)
+                          if el is not None:
+                              msg=(el.get('message') or '').strip().splitlines()
+                              failed.append((d, tc.get('classname'), tc.get('name'), tag, msg[0][:300] if msg else ''))
+              per[d]=dict(c)
+              totals.update(c)
+          print('=== PER SHARD ===')
+          for d in sorted(per): print(d, per[d])
+          print('=== TOTALS ===')
+          print(dict(totals))
+          passed=totals['tests']-totals['failures']-totals['errors']-totals['skipped']
+          print(f"passed={passed} failed={totals['failures']} errors={totals['errors']} skipped={totals['skipped']} total={totals['tests']}")
+          print(f"=== FAILED/ERROR TESTCASES ({len(failed)}) ===")
+          for x in failed: print(' | '.join(str(i) for i in x))
+          PY
+          echo "=== shard summary txts ==="
+          for f in full-suite-shard-*/*.txt; do [ -f "$f" ] && { echo "--- $f"; cat "$f"; }; done
