@@ -1,0 +1,19 @@
+name: temp-dispatch-run76
+on:
+  push:
+    branches: [temp-run76]
+    paths: [.github/workflows/temp-dispatch-run76.yml]
+permissions:
+  actions: write
+jobs:
+  dispatch:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Dispatch windows-proof on jarvis-complete-v1
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euxo pipefail
+          gh workflow run windows-proof.yml --repo shreesh62/for-wind --ref jarvis-complete-v1
+          sleep 10
+          gh run list --repo shreesh62/for-wind --workflow windows-proof.yml --branch jarvis-complete-v1 --limit 5
