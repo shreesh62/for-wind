@@ -4,7 +4,7 @@ on:
     branches: [temp-run73]
     paths: [.github/workflows/temp-extract-run73.yml]
 permissions:
-  actions: read
+  actions: write
   contents: read
 jobs:
   extract:
