@@ -705,6 +705,12 @@ def _stripped_profile_toml(folder: Path):
     target = folder / "profile.toml"
     if not target.is_file() or target.is_symlink():
         return None, None
+    from friday.atomic_io import is_hardlinked_file
+    if is_hardlinked_file(target):
+        # Hardlinked profile.toml aliases a foreign
+        # identity (prod29-a); backup excludes
+        # hardlinks, profile.toml included.
+        return None, None
     try:
         from friday.bounded_io import (
             loads_state_toml, read_bytes_capped)

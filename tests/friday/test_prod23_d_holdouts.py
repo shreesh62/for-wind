@@ -774,13 +774,24 @@ def test_dist_inventory_next_shapes(tmp_path,
     (dist / "jarvis-daemon.exe").write_bytes(_pe())
     (dist / "notes.txt").write_text(
         "hello", encoding="utf-8")
+    # CON / trailing dot / trailing space cannot be
+    # created on Windows at all (run72: mkdir raised
+    # FileExistsError after Win32 stripped the name);
+    # plant what the host allows and judge the rest by
+    # the same forbidden-name predicate inventory uses.
+    planted = []
     for dirname in (".ssh", "memory", "CON", "vault",
                     "dir.", "dir "):
-        (dist / dirname).mkdir()
+        try:
+            (dist / dirname).mkdir()
+        except OSError:
+            assert bi._forbidden_shipped(
+                (dirname, "x")), dirname
+        else:
+            planted.append(dirname)
     monkeypatch.setattr(bi, "ROOT", tmp_path)
     hashes, forbidden, symlinks = bi._dist_inventory()
-    for dirname in (".ssh", "memory", "CON", "vault",
-                    "dir.", "dir "):
+    for dirname in planted:
         assert dirname in forbidden, dirname
     assert set(hashes) == {
         "jarvis-daemon.exe", "notes.txt"}

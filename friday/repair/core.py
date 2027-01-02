@@ -3872,37 +3872,14 @@ class AuditTrail:
                 "fail until storage is repaired")
 
     def _recover_wrong_type(self) -> None:
-        """Quarantine a wrong-type trail/anchor pair
+        """Quarantine a wrong-type/linked trail pair
         (contents preserved, link target untouched,
-        exactly once); a corrupt regular anchor and a
-        link to a regular trail still fail closed."""
-        from friday.atomic_io import (
-            chain_anchor_path, quarantine_move,
-            recover_wrong_type_state_file)
-        notes = []
-        dest = recover_wrong_type_state_file(self.path)
-        if dest is not None:
-            notes.append(
-                "audit trail was not a regular file; "
-                f"quarantined to {dest.name} (contents "
-                "preserved) and restarted empty")
-            anchor = chain_anchor_path(self.path)
-            if os.path.lexists(anchor):
-                kept = quarantine_move(
-                    anchor, allow_symlink=True)
-                if kept is not None:
-                    notes.append(
-                        "its head anchor was quarantined "
-                        f"to {kept.name} with it")
-        else:
-            adest = recover_wrong_type_state_file(
-                chain_anchor_path(self.path))
-            if adest is not None:
-                notes.append(
-                    "audit trail head anchor was not a "
-                    f"regular file; quarantined to "
-                    f"{adest.name} (contents preserved) "
-                    "and rewritten on the next append")
+        exactly once); a corrupt regular anchor still
+        fails closed. A link to a regular trail/anchor
+        heals like the task ledger (prod29-a) instead
+        of wedging every append with no boot notice."""
+        from friday.atomic_io import recover_chain_pair
+        notes = recover_chain_pair(self.path, "audit trail")
         if notes:
             # Accumulate, never overwrite (suite57-a): a
             # second mid-run recovery must not erase the

@@ -394,8 +394,17 @@ def test_dist_inventory_crlf_locked_next(
                "voteridnumber.txt", "notes.txt\r",
                "notes.txt\r\n", "credentials\r.json",
                "notes\t.txt")
+    # Control characters in a filename cannot be
+    # created on Windows (run72); plant what the host
+    # allows, judge the rest by the inventory predicate.
+    planted_ok = []
     for name in planted:
-        (dist / name).write_text("x", encoding="utf-8")
+        try:
+            (dist / name).write_text("x", encoding="utf-8")
+        except OSError:
+            assert bi._forbidden_shipped((name,)), name
+        else:
+            planted_ok.append(name)
     (dist / "crlf.txt").write_bytes(
         ("echo " + V + " |\r\nmutt\r\n").encode())
     (dist / "crlf2.txt").write_bytes(
@@ -415,7 +424,7 @@ def test_dist_inventory_crlf_locked_next(
 
     monkeypatch.setattr(Path, "open", locked_open)
     hashes, forbidden, symlinks = bi._dist_inventory()
-    for name in planted + ("crlf.txt", "crlf2.txt",
+    for name in tuple(planted_ok) + ("crlf.txt", "crlf2.txt",
                            "bundle.zip", "big.dll"):
         assert name in forbidden, name
         assert name not in hashes, name

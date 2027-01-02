@@ -847,6 +847,27 @@ class Scheduler:
             conn.commit()
         self._conn, _q, _p = open_resilient(self.path, _init)
         self.quarantined = getattr(self, 'quarantined', None) or _q
+        # Degraded-store honesty (prod29-a): a linked
+        # brain.db runs on the deterministic recovered
+        # sibling, reused across boots so jobs survive
+        # restart; say where they live instead of the
+        # generic corrupt/unmovable wording alone.
+        self.recovered = ""
+        if _p != self.path:
+            if str(_p) == ":memory:":
+                self.recovered = (
+                    "brain.db could not be opened in "
+                    "place and no recovered sibling was "
+                    "usable; scheduler jobs are in "
+                    "memory only and would not survive "
+                    "a restart (original preserved)")
+            else:
+                self.recovered = (
+                    "brain.db could not be opened in "
+                    "place (linked or unmovable; original "
+                    f"preserved); scheduler jobs are kept "
+                    f"in {_p.name} instead, reused across "
+                    "restarts")
 
     def _now(self, now: Optional[float] = None) -> float:
         """Validated clock read: a NaN/backwards-to-1970 clock

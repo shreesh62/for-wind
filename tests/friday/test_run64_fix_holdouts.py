@@ -145,17 +145,22 @@ def test_audit_broken_link_mid_run_swap_honest_then_recovers(
     assert [e["event"] for e in trail.entries()] == ["two"]
 
 
-def test_ledger_hardlink_verify_and_entries_refused(tmp_path):
+def test_ledger_hardlink_heals_visibly(tmp_path):
+    # prod29-a: a hardlinked ledger heals aside with a
+    # boot notice instead of wedging verify/entries/
+    # record forever; the other name keeps its data.
     path = tmp_path / "ledger.jsonl"
     TaskLedger(path).record("t1", "done")
+    before = path.read_bytes()
     alias = tmp_path / "alias.jsonl"
     os.link(path, alias)
     ledger = TaskLedger(alias)
-    assert ledger.verify() is False
-    assert ledger.entries() == [
-        {"event": "corrupt_line", "status": "corrupt"}]
-    with pytest.raises(ValueError):
-        ledger.record("t2", "done")
+    assert "not a regular file" in ledger.recovered
+    assert ledger.verify() is True
+    assert ledger.entries() == []
+    ledger.record("t2", "done")
+    assert TaskLedger(alias).verify() is True
+    assert path.read_bytes() == before
 
 
 def test_anchor_directory_recovered_visibly(tmp_path):

@@ -46,7 +46,11 @@ def _quarantined(folder, name):
 
 # -- ledger / audit link boundaries -------------------------
 
-def test_link_to_regular_ledger_and_audit_still_refused(tmp_path):
+def test_link_to_regular_ledger_and_audit_heals(tmp_path):
+    # prod29-a: a link to a regular chain heals aside
+    # (target untouched, foreign chain not imported)
+    # with a boot notice, instead of wedging every
+    # append forever with no notice.
     real = tmp_path / "real.jsonl"
     AuditTrail(real).record("one")
     before = real.read_bytes()
@@ -56,14 +60,14 @@ def test_link_to_regular_ledger_and_audit_still_refused(tmp_path):
     except (OSError, NotImplementedError):
         pytest.skip("symlinks unavailable")
     trail = AuditTrail(link)
-    assert trail.recovered == ""
-    assert trail.verify() is False
-    assert trail.entries() == [{"event": "corrupt_line"}]
-    with pytest.raises(ValueError):
-        trail.record("two")
+    assert "not a regular file" in trail.recovered
+    assert trail.verify() is True
+    assert trail.entries() == []
+    trail.record("two")
+    assert AuditTrail(link).verify() is True
     assert real.read_bytes() == before
-    assert link.is_symlink()
-    assert _quarantined(tmp_path, "link.jsonl") == []
+    assert not link.is_symlink()
+    assert len(_quarantined(tmp_path, "link.jsonl")) == 1
 
     led_real = tmp_path / "led.jsonl"
     TaskLedger(led_real).record("t", "done")
@@ -71,12 +75,12 @@ def test_link_to_regular_ledger_and_audit_still_refused(tmp_path):
     led_link = tmp_path / "led-link.jsonl"
     led_link.symlink_to(led_real)
     ledger = TaskLedger(led_link)
-    assert ledger.recovered == ""
-    assert ledger.verify() is False
-    with pytest.raises(ValueError):
-        ledger.record("t2", "done")
+    assert "not a regular file" in ledger.recovered
+    assert ledger.verify() is True
+    ledger.record("t2", "done")
+    assert TaskLedger(led_link).verify() is True
     assert led_real.read_bytes() == led_before
-    assert led_link.is_symlink()
+    assert not led_link.is_symlink()
 
 
 def test_ledger_link_to_directory_target_untouched(tmp_path):

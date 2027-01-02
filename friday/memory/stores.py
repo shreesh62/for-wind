@@ -49,6 +49,60 @@ def _has_lone_surrogate(value, depth=0) -> bool:
     return False
 
 
+def _has_controls(value, depth=0) -> bool:
+    """NUL/ANSI/control characters anywhere in a row.
+
+    A restored row carrying ``a\\u0000b\\u001b[31mred``
+    loaded clean (prod29-a): the NUL/escape survived
+    into retrieval, panel and CLI surfaces as spoofed
+    text, exactly what the ledger/toast cleaners strip.
+    Tab/newline/carriage-return are real memory text
+    and stay.
+    """
+    if depth > 32:
+        return True
+    if isinstance(value, str):
+        return any(
+            (ord(c) < 0x20 and c not in "\t\r\n")
+            or 0x7F <= ord(c) <= 0x9F for c in value)
+    if isinstance(value, dict):
+        return any(_has_controls(k, depth + 1)
+                   or _has_controls(v, depth + 1)
+                   for k, v in value.items())
+    if isinstance(value, (list, tuple)):
+        return any(_has_controls(v, depth + 1)
+                   for v in value)
+    return False
+
+
+def _clean_controls(value, depth=0):
+    """Control characters become spaces, recursively.
+
+    The memory text survives; only the spoofing bytes
+    go. Applied on every prepare (live write and load
+    alike) so no path stores them again.
+    """
+    if depth > 32:
+        return value
+    if isinstance(value, str):
+        return "".join(
+            c if not ((ord(c) < 0x20
+                       and c not in "\t\r\n")
+                      or 0x7F <= ord(c) <= 0x9F)
+            else " " for c in value)
+    if isinstance(value, dict):
+        return {_clean_controls(k, depth + 1):
+                _clean_controls(v, depth + 1)
+                for k, v in value.items()}
+    if isinstance(value, list):
+        return [_clean_controls(v, depth + 1)
+                for v in value]
+    if isinstance(value, tuple):
+        return [_clean_controls(v, depth + 1)
+                for v in value]
+    return value
+
+
 class JSONFileStore(MemoryStore):
     """JSON file-backed memory store. Simple, local, human-readable.
 
@@ -99,7 +153,9 @@ class JSONFileStore(MemoryStore):
         a secret past the screen) without a save.
         """
         from friday.secrets_text import contains_secret, redact_obj
-        content = "" if entry.content is None else str(entry.content)
+        content = _clean_controls(
+            "" if entry.content is None
+            else str(entry.content))
         if contains_secret(content):
             raise ValueError(
                 "secret values are never stored in memory")
@@ -107,7 +163,9 @@ class JSONFileStore(MemoryStore):
             raise ValueError(
                 "memory entry too large (>20000 chars); store a "
                 "summary or a file reference instead")
-        entry_id = "" if entry.entry_id is None else str(entry.entry_id)
+        entry_id = _clean_controls(
+            "" if entry.entry_id is None
+            else str(entry.entry_id))
         if len(entry_id) > 256 or contains_secret(entry_id):
             raise ValueError("memory entry id is not storable")
         # A bare string tag is one tag, not chars; metadata must
@@ -151,8 +209,10 @@ class JSONFileStore(MemoryStore):
             content=content, tier=entry.tier,
             timestamp=_ts,
             relevance_score=entry.relevance_score,
-            tags=redact_obj(list(raw_tags)),
-            metadata=redact_obj(dict(raw_metadata)),
+            tags=redact_obj(_clean_controls(
+                list(raw_tags))),
+            metadata=redact_obj(_clean_controls(
+                dict(raw_metadata))),
             entry_id=entry_id, expires_at=entry.expires_at)
         # Prove the whole row serializes (strict JSON: no NaN,
         # no sets/objects) BEFORE touching live state, so a bad
@@ -706,6 +766,53 @@ class JSONFileStore(MemoryStore):
         # keep any in-memory rows a mid-run swap would
         # otherwise erase, and record the quarantine so
         # the panel surfaces it instead of a silent empty.
+        # One exception (suite65, the prod11-a contract):
+        # a link to a regular file whose contents are
+        # corrupt / wrong-schema / truncated is corrupt
+        # state behind a link, not a foreign store to
+        # recover from -- moving the link strands the
+        # corrupt target and diverges this profile from
+        # it, so link and target stand untouched,
+        # quarantined="unmovable", saves refuse. Only a
+        # link to a readable memory list (a foreign
+        # store) or to a wrong type is recovered below.
+        try:
+            from friday.atomic_io import is_link_like
+            import stat as _stat_link
+            if is_link_like(self._path):
+                _target = self._path.stat()
+                if _stat_link.S_ISREG(_target.st_mode):
+                    from friday.bounded_io import (
+                        read_text_capped as _read_capped)
+                    _peek = _read_capped(
+                        self._path, 67108864)
+                    # Same poisoned-number tolerance as
+                    # the load below: a list with a huge
+                    # int / NaN row is a readable foreign
+                    # store, not corrupt-whole state.
+                    _parsed = json.loads(
+                        _peek,
+                        parse_int=lambda t: int(t)
+                        if len(t.lstrip("-")) <= 19 else 0,
+                        parse_constant=lambda _c: 0)
+                    if not isinstance(_parsed, list):
+                        raise ValueError(
+                            "linked memory is not a list")
+        except Exception:  # noqa: BLE001 - fail closed
+            # Corrupt/unreadable linked state (or a link
+            # whose target cannot even be judged): never
+            # move or diverge it. In-memory rows from a
+            # mid-run swap stand; saves refuse. A broken
+            # link (target gone) is wrong-type recovery
+            # below, not corrupt state to preserve.
+            from friday.atomic_io import is_link_like
+            if is_link_like(self._path) \
+                    and self._path.exists():
+                self.quarantined = "unmovable"
+                self.quarantine_kind = "unmovable"
+                self._quarantine_failed = True
+                self._signature = self._file_signature()
+                return
         try:
             from friday.atomic_io import (
                 recover_wrong_type_state_file)
@@ -883,6 +990,16 @@ class JSONFileStore(MemoryStore):
                     raise
                 data, _complete = salvage_json_array_prefix(
                     _text, **_hooks)
+                if not data and not _complete:
+                    # Zero complete rows salvaged is not
+                    # a truncated store, it is a corrupt
+                    # one ("[not json"): the copy+heal
+                    # salvage path would overwrite the
+                    # live file beside a copy and bypass
+                    # the quarantine-move refusal when
+                    # the move fails (suite65). Whole-file
+                    # quarantine decides, fail-closed.
+                    raise
                 _prefix_salvaged = not _complete
         except Exception:
             # Corrupt store is quarantined, never silently
@@ -954,6 +1071,11 @@ class JSONFileStore(MemoryStore):
             if not isinstance(item, dict) or _has_dupes(item):
                 dropped = True
                 continue
+            if _has_controls(item):
+                # Kept cleaned below; dropped=True only
+                # preserves the original in a quarantine
+                # copy and heals the live file once.
+                dropped = True
             try:
                 tier = MemoryTier(item.get("tier", "working"))
             except ValueError:

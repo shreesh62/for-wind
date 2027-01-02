@@ -588,6 +588,21 @@ def _failure_evidence(value) -> bool:
     text = re.sub(
         r"\brate\s+limit\s+(?:lifted|removed|cleared)\b",
         " ", text)
+    # Resolved-wall shapes next (prod29-d): a solved
+    # captcha, a restored session/connection, a
+    # succeeded retry or an unlocked account beside
+    # the landed state is history, not the verdict.
+    text = re.sub(
+        r"\b(?:captcha|security\s+check)\s+"
+        r"(?:solved|passed|completed|verified)\b",
+        " ", text)
+    text = re.sub(
+        r"\b(?:session|connection|account)\s+"
+        r"(?:restored|unlocked|recovered)\b",
+        " ", text)
+    text = re.sub(
+        r"\bretry\s+(?:succeeded|completed|passed)\b",
+        " ", text)
     text = re.sub(r"\bfailed\s*[:=]\s*0\b", " ", text)
     return bool(re.search(
         r"\b(failed|failure|timed\s+out|timeout|partially|"
@@ -626,8 +641,90 @@ def _failure_evidence(value) -> bool:
         r"(?:message|payment|email|post)\s+"
         r"(?:scheduled|draft)|draft\s+saved|"
         r"(?:seems|appears|looks)\s+(?:\w+\s+)?"
-        r"(?:sent|delivered|complete|completed|done)"
+        r"(?:sent|delivered|complete|completed|done)|"
+        # Next wall/pending family (prod29-d): an
+        # enter-otp/verify-identity/confirm-password
+        # gate, a denied permission, a declined
+        # payment, a restricted/deactivated account,
+        # an unavailable service, a went-wrong or
+        # try-again report, a pending/awaiting
+        # approval or under-review state, a queued/
+        # sending message, a timed-out/offline
+        # connection, an invalid field, a taken
+        # username, a reached limit, a full store,
+        # an expired card/code, a wrong otp, a low
+        # balance or a duplicate entry beside an ok
+        # claim is not the landed state.
+        r"enter\s+(?:the\s+)?otp|"
+        r"verify\s+your\s+identity|"
+        r"confirm\s+your\s+password|"
+        r"are\s+you\s+human|"
+        r"suspicious\s+login|"
+        r"(?:permission|access)\s+denied|"
+        r"(?:payment|card|transaction)\s+declined|"
+        r"account\s+(?:restricted|deactivated)|"
+        r"(?:service|temporarily)\s+unavailable|"
+        r"something\s+went\s+wrong|"
+        r"try\s+again|\bretry\b|"
+        r"(?:pending|awaiting)\s+approval|"
+        r"(?:message|email|post)\s+"
+        r"(?:queued|sending|draft|scheduled)|"
+        r"(?:draft|scheduled)\s+"
+        r"(?:message|email|post)|"
+        r"(?:connection|request)\s+timed\s+out|"
+        r"you\s+are\s+offline|offline\s+mode|"
+        r"invalid\s+(?:email|phone|address|file|"
+        r"format|input|otp|code)|"
+        r"(?:user|username|email|phone|address)\s+"
+        r"not\s+found|username\s+taken|"
+        r"(?:limit|maximum|quota)\s+reached|"
+        r"(?:storage|disk|memory|quota)\s+full|"
+        r"(?:card|otp|code|token|link|password)\s+"
+        r"expired|wrong\s+(?:otp|code)|"
+        r"(?:password|code)\s+incorrect|"
+        r"incorrect\s+(?:password|code)|"
+        r"(?:low|insufficient)\s+(?:balance|credit)|"
+        r"balance\s+low|duplicate\s+entry|"
+        r"already\s+exists|file\s+too\s+large|"
+        r"empty\s+inbox|internal\s+error|"
+        r"user\s+blocked\s+you|"
+        r"looks\s+like\s+it\s+"
+        r"(?:sent|delivered|done)|"
+        r"not\s+sure\s+if\s+"
+        r"(?:sent|delivered|done)|"
+        r"cannot\s+confirm|unable\s+to\s+verify"
         r")\b", text))
+
+
+def _failure_evidence_beside_expect(evidence, expect) -> bool:
+    """_failure_evidence judged against the step's expect.
+
+    Pending/failure wording that is the step's own
+    named end state is success evidence for that step
+    (suite65: a Save-draft step expecting "Draft
+    saved" verified "'Draft saved' present", and the
+    prod28-d draft-saved wall then overturned the
+    whole task to error in progress). The same
+    principle _expect_scan already applies: naming
+    the state itself as the expect passes. Only the
+    named phrase is set aside, and only when the
+    expect itself carries the failure wording and
+    the evidence actually presents it un-negated;
+    any other failure wording in the evidence still
+    fails, and an expect with no failure wording
+    ("sent" beside "not sent" / "draft saved")
+    changes nothing."""
+    if not _failure_evidence(evidence):
+        return False
+    exp = str(expect or "").strip()
+    if not exp or not _failure_evidence(exp):
+        return True
+    if _expect_scan(str(evidence or ""), exp) is not True:
+        return True
+    remainder = re.sub(
+        re.escape(exp), " ", str(evidence or ""),
+        flags=re.IGNORECASE)
+    return _failure_evidence(remainder)
 
 
 def _redact_cap(value, cap=2000) -> str:
@@ -2204,6 +2301,9 @@ _NEG_BRIDGE = {"to", "be", "been", "yet", "still", "fully",
                # harvest/collect/order" false-oked.
                "resign", "harvest", "collect",
                "order",
+               # prod29-b: "unable to execute deed"
+               # / "unable to rent flat" false-oked.
+               "execute", "rent", "lease",
                "decline", "hold", "lock",
                # suite49: keep/close/discard are the same
                # dialog-answer verb class as delete/remove.
@@ -2370,7 +2470,9 @@ def _expect_scan(haystack: str, expect: str, prior: str = ""):
                     # "insufficient funds" / "invalid
                     # credentials" / "wrong password"
                     # gate the expect they precede.
-                    "insufficient", "invalid", "wrong"} \
+                    "insufficient", "invalid", "wrong",
+                    "incorrect", "empty", "duplicate",
+                    "suspicious", "temporarily"} \
                     and _bridge_binds(
                         words[len(words) - back + 1:],
                         exp.split()[0]):
@@ -2410,7 +2512,11 @@ def _expect_scan(haystack: str, expect: str, prior: str = ""):
             for back in range(1, min(4, len(words)) + 1):
                 if words[-back] in (
                         "pending", "processing", "queued",
-                        "will", "shall", "about", "yet") \
+                        "will", "shall", "about", "yet",
+                        "awaiting", "sending",
+                        "uploading", "downloading",
+                        "transferring", "posting",
+                        "publishing", "submitting") \
                         and words[-back] not in _exp_tokens \
                         and _bridge_binds(
                             # "queued for upload" (prod5-b):
@@ -2420,6 +2526,17 @@ def _expect_scan(haystack: str, expect: str, prior: str = ""):
                             exp.split()[0], extra={"for"}):
                     _negated = True
                     break
+        if not _negated and words and words[-1] in (
+                "scheduled", "draft") and \
+                exp.split()[0] in (
+                    "message", "payment", "send",
+                    "delivery", "transfer", "post",
+                    "email") and \
+                words[-1] not in _exp_tokens:
+            # "scheduled/draft message" (prod29-d) is
+            # the unlanded state from the other side;
+            # a scheduled pickup/refund stays asked.
+            _negated = True
         if not _negated and words and words[0] in (
                 "no", "zero", "0",
                 # "nothing found" / "none found" (prod5-b)
@@ -2476,7 +2593,59 @@ def _expect_scan(haystack: str, expect: str, prior: str = ""):
                        "bot detected",
                        "connection lost",
                        "enter code",
-                       "check your email")):
+                       "check your email",
+                       "enter otp",
+                       "verify your identity",
+                       "confirm your password",
+                       "are you human",
+                       "suspicious login",
+                       "permission denied",
+                       "access denied",
+                       "access forbidden",
+                       "user blocked you",
+                       "account restricted",
+                       "account deactivated",
+                       "temporarily unavailable",
+                       "service unavailable",
+                       "internal error",
+                       "something went wrong",
+                       "try again",
+                       "awaiting approval",
+                       "pending approval",
+                       "message sending",
+                       "sending message",
+                       "file uploading",
+                       "draft message",
+                       "scheduled message",
+                       "looks like it sent",
+                       "not sure if sent",
+                       "cannot confirm sent",
+                       "unable to verify sent",
+                       "empty inbox",
+                       "connection timed out",
+                       "request timed out",
+                       "request timeout",
+                       "offline mode",
+                       "you are offline",
+                       "mixed content blocked",
+                       "popup blocked",
+                       "download blocked",
+                       "file too large",
+                       "file type not supported",
+                       "username taken",
+                       "already exists",
+                       "duplicate entry",
+                       "limit reached",
+                       "maximum reached",
+                       "quota full",
+                       "storage full",
+                       "disk full",
+                       "memory full",
+                       "low balance",
+                       "balance low",
+                       "password incorrect",
+                       "incorrect password",
+                       "code incorrect")):
                 _negated = True
         if not _negated and any(
                 _wall in clause
@@ -2529,7 +2698,21 @@ def _expect_scan(haystack: str, expect: str, prior: str = ""):
                     "account locked", "account suspended",
                     "invalid credentials",
                     "wrong password", "bot detected",
-                    "connection lost")) and not any(
+                    "connection lost",
+                    "enter otp",
+                    "verify your identity",
+                    "confirm your password",
+                    "permission denied",
+                    "access denied",
+                    "account restricted",
+                    "service unavailable",
+                    "something went wrong",
+                    "try again",
+                    "awaiting approval",
+                    "connection timed out",
+                    "you are offline",
+                    "limit reached",
+                    "storage full")) and not any(
                 _w in _exp_tokens for _w in (
                     "sign", "login", "captcha",
                     "paywall", "popup", "popups",
@@ -2642,7 +2825,15 @@ def _expect_scan(haystack: str, expect: str, prior: str = ""):
                         # message/payment expects only).
                         "exceeded", "limited", "lost",
                         "locked", "suspended", "disabled",
-                        "detected", "draft", "empty"}
+                        "detected", "draft", "empty",
+                        "restricted", "deactivated",
+                        "incorrect", "taken", "full",
+                        "reached", "offline", "timed",
+                        "wrong", "later", "maybe",
+                        "sending", "uploading",
+                        "downloading", "transferring",
+                        "posting", "publishing",
+                        "submitting", "low"}
                     # Scheduled message/payment, a
                     # payment still pending past the
                     # expect, and a not-shown/empty
@@ -2870,7 +3061,12 @@ def _expect_scan(haystack: str, expect: str, prior: str = ""):
                                 "resigned",
                                 "harvested",
                                 "collected",
-                                "ordered") \
+                                "ordered",
+                                # prod29-b: deed/flat
+                                # not-executed/rented/
+                                # leased false-oked.
+                                "executed", "rented",
+                                "leased") \
                             and "not" not in _exp_tokens:
                         # Negated completion after the noun
                         # (prod5-b): "payment not completed"
@@ -3334,7 +3530,9 @@ class StepResult:
             and _evidence_verdict_ok(self)
             and not (isinstance(self.escalation, str)
                      and self.escalation.strip())
-            and not _failure_evidence(self.evidence)
+            and not _failure_evidence_beside_expect(
+                self.evidence,
+                getattr(self.step, "expect", ""))
             and self.status in ("", "done", "ok", "confirmed"),
             "evidence": _redact_cap(self.evidence, 2000),
             "attempts": _bounded_int(
@@ -6912,7 +7110,13 @@ class HumanOperator:
                         "\u03c0": "n"})
                     _want_fold = _want.casefold()
                     for _line in _hay.split("\n"):
-                        _raw = _line.strip()
+                        # prod29-b: strip only ASCII
+                        # space/tab; a NBSP/thin-space
+                        # padded "Priya" is a
+                        # confusable spelling, and
+                        # str.strip() erased exactly
+                        # that evidence.
+                        _raw = _line.strip(" \t")
                         if not _raw or len(_raw) > 60:
                             continue
                         _spoof = any(
@@ -6988,7 +7192,12 @@ class HumanOperator:
                             r"bhaiya|akka|anna|amma|appa|"
                             r"ben|bai|devi|garu|chechi|"
                             r"ettan|kaka|mama|mausi|"
-                            r"chacha|bua))[ \t]*$",
+                            r"chacha|bua|kaki|mavshi|"
+                            r"aaji|chachi|bhabhi|nani|"
+                            r"dadi|sister|maam|teacher|"
+                            r"boss|office|work|home|"
+                            r"personal|official|backup|"
+                            r"old|new))[ \t]*$",
                             _hay):
                         _pair = ("to", " ".join(
                             _val.split()))
@@ -7034,6 +7243,189 @@ class HumanOperator:
                             _pair = ("to", _val)
                             if _pair not in _seen:
                                 _seen.append(_pair)
+                    # Quoted/bracketed, next
+                    # honorific/group/handle shapes
+                    # (prod29-b): a quoted or
+                    # bracketed group/handle line
+                    # ("Priya and family",
+                    # [priya.sharma], (Priya and
+                    # family)), a Doctor/Shrimati/
+                    # Sri/Miss/Sir/Madam/Engineer/
+                    # Teacher/Coach/Nurse other
+                    # name, an aunty/uncle/behen/
+                    # sakhi/dost/mitra suffix, Priya
+                    # comma-family/and-co/etc/et-al/
+                    # +N, Group/Team Priya (the
+                    # colon header stays the alias)
+                    # and priya-sharma/priya123/
+                    # PriyaSharma handles typed into
+                    # beside an exact text header,
+                    # LF/CRLF/CR alike (line endings
+                    # normalised above). A quoted
+                    # exact name still dedups.
+                    _inner_lines = []
+                    for _line in _hay.split("\n"):
+                        _s = _line.strip(" \t")
+                        if len(_s) >= 2 and (
+                                (_s[0], _s[-1]) in (
+                                    ('"', '"'),
+                                    ("'", "'"),
+                                    ("\u201c", "\u201d"),
+                                    ("\u2018", "\u2019"),
+                                    ("\u00ab", "\u00bb"),
+                                    ("(", ")"),
+                                    ("[", "]"),
+                                    ("{", "}"),
+                                    ("<", ">"))):
+                            _s = _s[1:-1].strip(" \t")
+                        _inner_lines.append(_s)
+                    _inner_hay = "\n".join(
+                        _inner_lines)
+                    for _val in _re.findall(
+                            r"(?m)^[ \t]*((?:Doctor|"
+                            r"Shrimati|Sri|Miss|Sir|"
+                            r"Madam|Engineer|Teacher|"
+                            r"Coach|Nurse)\.?[ \t]+"
+                            r"[A-Z][\w.'-]*"
+                            r"(?:[ \t]+[A-Z][\w.'-]*)?)"
+                            r"[ \t]*$", _inner_hay):
+                        _pair = ("to", " ".join(
+                            _val.split()))
+                        if _pair not in _seen:
+                            _seen.append(_pair)
+                    for _val in _re.findall(
+                            r"(?m)^[ \t]*"
+                            r"([A-Z][\w.'-]*"
+                            r"(?:[ \t]+[A-Z][\w.'-]*)?"
+                            r"[ \t]+(?:aunty|uncle|"
+                            r"behen|sakhi|dost|mitra))"
+                            r"[ \t]*$", _inner_hay):
+                        _pair = ("to", " ".join(
+                            _val.split()))
+                        if _pair not in _seen:
+                            _seen.append(_pair)
+                    for _val in _re.findall(
+                            r"(?m)^[ \t]*("
+                            + _re.escape(_want)
+                            + r"(?:[ \t]*,[ \t]*"
+                            r"(?:family|friends|team|"
+                            r"group)|[ \t]+(?:and|&)"
+                            r"[ \t]+co|[ \t]+etc\.?|"
+                            r"[ \t]+et\.[ \t]*al\.?|"
+                            r"[ \t]*\+\d+|"
+                            r"[ \t]+(?:and|&|with|plus)"
+                            r"[ \t]+(?:family|others|"
+                            r"friends|team|group)|"
+                            r"[ \t]+(?:family|friends|"
+                            r"team|group)|"
+                            r"'s[ \t]+(?:family|group)|"
+                            r"[ \t]+et[ \t]+al|"
+                            r"[ \t]+and[ \t]+\d+"
+                            r"[ \t]+others|"
+                            r"[ \t]+plus[ \t]+"
+                            r"[A-Z][\w.'-]*)|"
+                            r"(?:Group|Team)[ \t]+"
+                            + _re.escape(_want)
+                            + r")[ \t]*$", _inner_hay):
+                        _pair = ("to", " ".join(
+                            _val.split()))
+                        if _pair not in _seen:
+                            _seen.append(_pair)
+                    if _want.split():
+                        for _val in _re.findall(
+                                r"(?im)^[ \t]*("
+                                + _re.escape(
+                                    _want.split()[0])
+                                + r"(?:[-_.][\w.-]+|"
+                                r"\d+))[ \t]*$",
+                                _inner_hay):
+                            _pair = ("to", _val)
+                            if _pair not in _seen:
+                                _seen.append(_pair)
+                        for _val in _re.findall(
+                                r"(?m)^[ \t]*("
+                                + _re.escape(
+                                    _want.split()[0])
+                                + r"[A-Z][a-z]+)"
+                                r"[ \t]*$",
+                                _inner_hay):
+                            _pair = ("to", _val)
+                            if _pair not in _seen:
+                                _seen.append(_pair)
+                    # Contact-label / handle / phone /
+                    # glued shapes next (prod29-d):
+                    # "Priya 2", "Priya #123",
+                    # "Priya-123", a priya@ mailbox, a
+                    # phone-number label, "Priya, Rahul
+                    # and others", a similar first name
+                    # with a surname, and a spaced/
+                    # separated/glued spelling
+                    # (P r i y a, Pri-ya, xPriya) beside
+                    # an exact header typed into a
+                    # different draft.  Exact, quoted,
+                    # @mention and app-alias spellings
+                    # above still dedup.
+                    if _want.split():
+                        _first = _want.split()[0]
+                        for _val in _re.findall(
+                                r"(?im)^[ \t]*("
+                                + _re.escape(_first)
+                                + r"(?:[ \t]+\d+"
+                                r"|[ \t]*#\d+"
+                                r"|-\d+"
+                                r"|[ \t]+\+\d[\d ]*"
+                                r"|[ \t]+\d{5,}"
+                                r"|@[\w.-]*"
+                                r"|[ \t]*,[ \t]*[A-Z]"
+                                r"[\w.'-]*[ \t]+and"
+                                r"[ \t]+others)"
+                                r"|[+\d][\d ]*[ \t]+"
+                                + _re.escape(_first)
+                                + r"|[A-Za-z]+"
+                                + _re.escape(_first)
+                                + r"|\d+"
+                                + _re.escape(_first)
+                                + r")[ \t]*$", _hay):
+                            _pair = ("to", " ".join(
+                                _val.split()))
+                            if _pair not in _seen:
+                                _seen.append(_pair)
+                        for _line in _hay.split("\n"):
+                            _raw = _line.strip()
+                            if not _raw or \
+                                    len(_raw) > 60 or \
+                                    _raw in (
+                                        _want,
+                                        _want + ".",
+                                        "@" + _want):
+                                continue
+                            _folded = " ".join(
+                                _raw.casefold().split())
+                            _squashed = _re.sub(
+                                r"[^a-z0-9]", "",
+                                _folded)
+                            _want_squashed = _re.sub(
+                                r"[^a-z0-9]", "",
+                                _want_fold)
+                            _tokens = _folded.split()
+                            if _squashed == \
+                                    _want_squashed and \
+                                    _folded.strip(
+                                        "\"'\u201c\u201d"
+                                        "\u2018\u2019") \
+                                    != _want_fold:
+                                _pair = ("to", _raw)
+                                if _pair not in _seen:
+                                    _seen.append(_pair)
+                            elif len(_tokens) >= 2 and \
+                                    _tokens[0].startswith(
+                                        _first.casefold()) \
+                                    and _tokens[0] != \
+                                    _first.casefold() and \
+                                    _tokens[1].isalpha():
+                                _pair = ("to", _raw)
+                                if _pair not in _seen:
+                                    _seen.append(_pair)
                     for _val in _re.findall(
                             r"(?m)^[ \t]*"
                             r"([a-z][\w.'-]*"

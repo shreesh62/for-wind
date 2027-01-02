@@ -1434,13 +1434,22 @@ def _profile_facts(profile_dir: Path) -> dict:
             "kind": "source", "degraded_notices": degraded,
             "profile_writable": False}
         return facts
-    if profile_file.is_symlink() or (
+    from friday.atomic_io import is_hardlinked_file
+    _profile_hardlinked = is_hardlinked_file(profile_file)
+    if profile_file.is_symlink() or _profile_hardlinked or (
             profile_file.exists()
             and not profile_file.is_file()):
         # A folder/link where profile.toml belongs read as
         # "no profile, all defaults" before: degraded, and
-        # toggles stay unknown rather than fabricated.
+        # toggles stay unknown rather than fabricated. A
+        # hardlink is the invisible form (prod29-a): it
+        # read a foreign identity as this profile's own
+        # with doctor silent.
         degraded.append(
+            "profile.toml is hardlinked to another file; "
+            "refusing to read a foreign identity as this "
+            "profile's own"
+            if _profile_hardlinked else
             "profile.toml exists but is not a regular file; "
             "profile settings could not be read")
     elif profile_file.is_file():

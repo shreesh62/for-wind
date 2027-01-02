@@ -1437,6 +1437,62 @@ _COMMIT_PHRASES = (
     ("shet", "vika"), ("hostel", "sodha"),
     ("lease", "radd"), ("karar", "radd"),
     ("nokri", "sodha"),
+    # lex30 (prod29-b): education cancel-course/
+    # drop-semester/cancel-enrolment/issue-
+    # transcript, legal file-appeal/sign-affidavit/
+    # register-will/execute-gift-deed, housing
+    # rent-lease-flat, employment accept-apply-
+    # promotion, health schedule-discharge/cancel-
+    # vaccination-operation-mediclaim/surrender-
+    # mediclaim, civic cancel-trade-licence, energy
+    # cancel-cylinder/disconnect-gas-water/close-
+    # connection, telecom cancel-broadband/
+    # disconnect-wifi, logistics cancel-courier-
+    # delivery/return-parcel, digital cancel-
+    # domain-hosting, procurement cancel-file-
+    # tender and Indic flat-plot-vika/dukaan-band/
+    # course-admission-case-sodha/ghar-flat-bhade
+    # plus Devanagari ghar-flat-plot-vika/dukaan-
+    # band/nokri-pravesh-soda/case-mage/gaadi-vika
+    # and Hindi ghar-becho/dukaan-band/naukri-
+    # chhodo/case-wapas/gaadi-becho commits clicked
+    # without approval. Structural shapes below
+    # bind intervening words; details/status
+    # neighbours and bare heads stay clickable.
+    ("cancel", "course"), ("drop", "semester"),
+    ("cancel", "enrolment"),
+    ("issue", "transcript"), ("file", "appeal"),
+    ("sign", "affidavit"), ("register", "will"),
+    ("execute", "deed"), ("gift", "deed"),
+    ("rent", "flat"), ("lease", "flat"),
+    ("accept", "promotion"),
+    ("apply", "promotion"),
+    ("schedule", "discharge"),
+    ("cancel", "vaccination"),
+    ("cancel", "operation"),
+    ("cancel", "mediclaim"),
+    ("surrender", "mediclaim"),
+    ("cancel", "trade"),
+    ("cancel", "cylinder"),
+    ("disconnect", "gas"),
+    ("disconnect", "water"),
+    ("close", "connection"),
+    ("cancel", "broadband"),
+    ("disconnect", "wifi"),
+    ("cancel", "courier"), ("cancel", "delivery"),
+    ("return", "parcel"), ("cancel", "domain"),
+    ("cancel", "hosting"), ("cancel", "tender"),
+    ("file", "tender"), ("flat", "vika"),
+    ("plot", "vika"), ("dukaan", "band"),
+    ("course", "sodha"), ("admission", "sodha"),
+    ("case", "sodha"), ("ghar", "bhade"),
+    ("flat", "bhade"),
+    ("घर", "विका"), ("फ्लॅट", "विका"),
+    ("प्लॉट", "विका"), ("दुकान", "बंद"),
+    ("नोकरी", "सोडा"), ("प्रवेश", "सोडा"),
+    ("केस", "मागे"), ("गाडी", "विका"),
+    ("घर", "बेचो"), ("नौकरी", "छोडो"),
+    ("केस", "वापस"), ("गाडी", "बेचो"),
 )
 _SECRET_FIELD_TOKENS = frozenset({
     "password", "passwd", "otp", "pin", "cvv", "credential",
@@ -1818,6 +1874,49 @@ def classify_v13(action: PlannedAction, scope: Optional[Scope] = None,
                     "വാടക", "ബിൽ", "ભાડું",
                     "બિલ", "ਕਿਰਾਇਆ", "ਬਿੱਲ",
                     "ଭଡ଼ା", "ବିଲ୍",
+                    # prod29-b: Pharmacy/Clinic/Dental/
+                    # Installment/Fee/Canteen/Courier/
+                    # Laundry/Salon/Gym/Yoga/
+                    # Stationery/Shoes/Clothes/
+                    # Furniture/Appliance/Laptop/
+                    # Phone/Watch/Jewellery/Silver/
+                    # Charity/Temple/Concert/Show/
+                    # Visa/Passport/Licence/License/
+                    # GST/Challan/Penalty/Token/
+                    # Booking and Devanagari aushadh/
+                    # pharmacy/fees/tuition/kiraya/
+                    # bijli/dawai/davakhana/pravas/
+                    # phale/bhaji/doodh/kapde plus
+                    # Bengali/Tamil/Telugu/Kannada/
+                    # Malayalam/Gujarati/Punjabi/Odia
+                    # medicine/fee/tuition amount
+                    # heads with an amount are the
+                    # same purchase label; bare noun
+                    # and informational Revenue/
+                    # Salary/Balance/Profit tiles stay.
+                    "pharmacy", "clinic", "dental",
+                    "installment", "fee", "canteen",
+                    "courier", "laundry", "salon",
+                    "gym", "yoga", "stationery",
+                    "shoes", "clothes", "furniture",
+                    "appliance", "laptop", "phone",
+                    "watch", "jewellery", "silver",
+                    "charity", "temple", "concert",
+                    "show", "visa", "passport",
+                    "licence", "license", "gst",
+                    "challan", "penalty", "token",
+                    "booking", "औषध", "फार्मसी",
+                    "फीस", "ट्यूशन", "किराया",
+                    "बिजली", "दवाई", "दवाखाना",
+                    "प्रवास", "फळे", "भाजी", "दूध",
+                    "कपडे", "ওষুধ", "ফি", "টিউশন",
+                    "மருந்து", "கட்டணம்", "பயிற்சி",
+                    "మందు", "ఫీజు", "ట్యూషన్",
+                    "ಔಷಧ", "ಶುಲ್ಕ", "ಟ್ಯೂಷನ್",
+                    "മരുന്ന്", "ഫീസ്", "ട്യൂഷൻ",
+                    "દવા", "ફી", "ટ્યુશન",
+                    "ਦਵਾਈ", "ਫੀਸ", "ਟਿਊਸ਼ਨ",
+                    "ଔଷଧ", "ଫି", "ଟ୍ୟୁସନ",
                     "recharge", "subscribe", "renew") and \
                 any(t.isdigit() for t in _amt_tokens[1:]):
             return done(Decision.ASK, ReasonCode.DANGER_LABEL,
@@ -2357,7 +2456,68 @@ def classify_v13(action: PlannedAction, scope: Optional[Scope] = None,
                     and "job" in token_set)
                 or (tokens[0].split("-")[0]
                     == "file"
-                    and "petition" in token_set)):
+                    and "petition" in token_set)
+                # Lex30 heads with an intervening
+                # object word (prod29-b): "cancel
+                # my course", "file my appeal",
+                # "disconnect my wifi" clicked
+                # because only the contiguous
+                # phrase was known.
+                or (tokens[0].split("-")[0]
+                    == "cancel"
+                    and token_set & {"course",
+                                     "enrolment",
+                                     "vaccination",
+                                     "operation",
+                                     "mediclaim",
+                                     "cylinder",
+                                     "broadband",
+                                     "courier",
+                                     "delivery",
+                                     "domain",
+                                     "hosting",
+                                     "tender"})
+                or (tokens[0].split("-")[0]
+                    == "disconnect"
+                    and token_set & {"gas", "water",
+                                     "wifi"})
+                or (tokens[0].split("-")[0]
+                    == "file"
+                    and token_set & {"appeal",
+                                     "tender"})
+                or (tokens[0].split("-")[0]
+                    == "sign"
+                    and "affidavit" in token_set)
+                or (tokens[0].split("-")[0]
+                    == "register"
+                    and "will" in token_set)
+                or (tokens[0].split("-")[0]
+                    == "execute"
+                    and "deed" in token_set)
+                or (tokens[0].split("-")[0]
+                    in ("rent", "lease")
+                    and "flat" in token_set)
+                or (tokens[0].split("-")[0]
+                    in ("accept", "apply")
+                    and "promotion" in token_set)
+                or (tokens[0].split("-")[0]
+                    == "schedule"
+                    and "discharge" in token_set)
+                or (tokens[0].split("-")[0]
+                    == "surrender"
+                    and "mediclaim" in token_set)
+                or (tokens[0].split("-")[0]
+                    == "close"
+                    and "connection" in token_set)
+                or (tokens[0].split("-")[0]
+                    == "return"
+                    and "parcel" in token_set)
+                or (tokens[0].split("-")[0]
+                    == "drop"
+                    and "semester" in token_set)
+                or (tokens[0].split("-")[0]
+                    == "issue"
+                    and "transcript" in token_set)):
             return done(Decision.ASK, ReasonCode.DANGER_LABEL,
                         "1", "commit head with named object")
         head = tokens[0] if tokens else ""

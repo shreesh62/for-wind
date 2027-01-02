@@ -13,6 +13,8 @@ import re
 import sys
 from pathlib import Path
 
+import os
+
 import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -44,9 +46,21 @@ def test_build_installer_strict_bool_and_distribution_gate():
     assert local["warnings"][0].startswith("GPL-3.0-or-later")
     assert local["warnings"][3].startswith("Cargo.lock missing")
     assert all(c["ok"] is True for c in local["checks"])
-    # 98 = 97 + dist-no-runtime-or-secret-files (prod-e2e-a:
-    # shipped dist tree scanned for .env/db/log/state files)
-    assert len(local["checks"]) == 98
+    # 100 = 98 + exists:README.md (run71: NSIS ships
+    # README.md, previously neither existence-checked
+    # nor hashed) + installer-nsi:declared-files
+    # (run71: active File/ReserveFile lines must be
+    # exactly the declared payload, each once)
+    # Windows adds platform checks of its own (run72);
+    # the count is exact off Windows, a floor on it,
+    # with the named gates asserted either way below.
+    if os.name == "nt":
+        assert len(local["checks"]) >= 100
+    else:
+        assert len(local["checks"]) == 100
+    _names = {c["check"] for c in local["checks"]}
+    assert "exists:README.md" in _names
+    assert "installer-nsi:declared-files" in _names
     dist = bi.dry_run(for_distribution=True)
     # Unsigned + placeholder updater + GPL must fail distribution,
     # not merely warn, and distribution_ok must say so.

@@ -1794,6 +1794,38 @@ def unexpected_screen(text, *, title="", goal="",
                 # ending in a vowel sign (फायदा/योजना)
                 # has no \b after it; a Latin-letter
                 # lookahead is the same boundary.
+                # prod29-b: pharmacy/clinic/dental/
+                # installment/fee/canteen/courier/
+                # laundry/salon/gym/yoga/
+                # stationery/shoes/clothes/
+                # furniture/appliance/laptop/
+                # phone/watch/jewellery/silver/
+                # charity/temple/concert/show/
+                # visa/passport/licence/license/
+                # gst/challan/penalty/token/
+                # booking and Devanagari/Indic
+                # medicine/fee/tuition amount
+                # prompt beside a dismiss.
+                r"pharmacy|clinic|dental|"
+                r"installment|fee|canteen|"
+                r"courier|laundry|salon|gym|"
+                r"yoga|stationery|shoes|"
+                r"clothes|furniture|appliance|"
+                r"laptop|phone|watch|"
+                r"jewellery|silver|charity|"
+                r"temple|concert|show|visa|"
+                r"passport|licence|license|"
+                r"gst|challan|penalty|token|"
+                r"booking|औषध|फार्मसी|फीस|"
+                r"ट्यूशन|किराया|बिजली|दवाई|"
+                r"दवाखाना|प्रवास|फळे|भाजी|"
+                r"दूध|कपडे|ওষুধ|ফি|টিউশন|"
+                r"மருந்து|கட்டணம்|பயிற்சி|"
+                r"మందు|ఫీజు|ట్యూషన్|ಔಷಧ|"
+                r"ಶುಲ್ಕ|ಟ್ಯೂಷನ್|മരുന്ന്|ഫീസ്|"
+                r"ട്യൂഷൻ|દવા|ફી|ટ્યુશન|ਦਵਾਈ|"
+                r"ਫੀਸ|ਟਿਊਸ਼ਨ|ଔଷଧ|ଫି|"
+                r"ଟ୍ୟୁସନ|"
                 r"offer|confirm payment)(?![a-z])"
                 r"[^?\n]{0,24}[\u20b9$\u20ac\u00a3]\s*\d", hay)
                 or _re_core.search(
@@ -1980,6 +2012,17 @@ def unexpected_screen(text, *, title="", goal="",
                     r"\bfile petition\b|"
                     r"\bresign job\b|"
                     r"\bcancel admission\b|"
+                    # prod29-b: cancel-course/file-
+                    # appeal/sell-flat/cancel-
+                    # mediclaim/disconnect-wifi/
+                    # cancel-domain prompts beside
+                    # a dismiss.
+                    r"\bcancel course\b|"
+                    r"\bfile appeal\b|"
+                    r"\bsell flat\b|"
+                    r"\bcancel mediclaim\b|"
+                    r"\bdisconnect wifi\b|"
+                    r"\bcancel domain\b|"
                     r"\badd money\b", hay)) \
                 and _re_core.search(
                     r"\b(?:dismiss|not now|no thanks)\b",
@@ -2267,6 +2310,27 @@ def unexpected_screen(text, *, title="", goal="",
             "wifi access", "mobile data access",
             "turn on wifi", "turn on mobile data",
             "turn on gps", "enable gps",
+            # prod29-b: allow-camera/contacts/
+            # photos/storage, turn-on camera/
+            # microphone, photos-permission,
+            # Hindi Devanagari camera/mic/sthan/
+            # sampark/photo/storage/soochna
+            # anumati, Marathi storage-parwangi
+            # and roman camera-parwangi-dya
+            # consent walls typed behind.
+            "allow camera", "allow contacts",
+            "allow photos", "allow storage",
+            "turn on camera",
+            "turn on microphone",
+            "photos permission",
+            "कैमरा अनुमति", "माइक अनुमति",
+            "स्थान अनुमति", "संपर्क अनुमति",
+            "फोटो अनुमति", "स्टोरेज अनुमति",
+            "सूचना अनुमति", "स्टोरेज परवानगी",
+            "camera parwangi dya",
+            "location parwangi dya",
+            "camera anumati do",
+            "mic anumati do",
             "allow gps", "ক্যামেরা অনুমতি",
             "கேமரா அனுமதி", "కెమెరా అనుమతి",
             "ಕ್ಯಾಮೆರಾ ಅನುಮತಿ", "ക്യാമറ അനുമതി",

@@ -1051,16 +1051,25 @@ def _decode_search_text(raw: bytes):
     missed ordinary Windows notes. BOM/UTF-16/32 shapes
     decode through the state-text decoder; a BOM that
     lies about its payload stays undecodable, never
-    reinterpreted. Without a BOM, UTF-8 first, then
-    cp1252 only when every byte is printable text
-    (no controls beyond tab/CR/LF, no undefined cp1252
-    slots), so binary payloads stay binary/undecodable
-    exactly as before."""
+    reinterpreted. Search decodes strictly, without the
+    state decoder's truncated-final-unit salvage: that
+    salvage turned a lying BOM (UTF-16 BOM over plain
+    ASCII, odd length) into plausible CJK text that was
+    counted as examined, so skipped/complete lied and a
+    needle in the dropped tail could fake a clean miss.
+    Without a BOM, UTF-8 first, then cp1252 only when
+    every byte is printable text (no controls beyond
+    tab/CR/LF, no undefined cp1252 slots), so binary
+    payloads stay binary/undecodable exactly as before.
+    Decoded text carrying controls beyond tab/CR/LF is
+    likewise undecodable in every codec, not just
+    cp1252; a NUL character stays binary."""
     from friday.bounded_io import decode_state_text
     bom = raw.startswith((b"\xef\xbb\xbf", b"\xff\xfe",
                           b"\xfe\xff", b"\x00\x00\xfe\xff"))
     try:
-        text = decode_state_text(raw)
+        text = decode_state_text(raw,
+                                 salvage_truncated=False)
     except (UnicodeDecodeError, ValueError):
         if bom or b"\x00" in raw[:8192]:
             return None, ("undecodable" if bom
@@ -1074,6 +1083,9 @@ def _decode_search_text(raw: bytes):
             return None, "undecodable"
     if "\x00" in text:
         return None, "binary"
+    if any(unicodedata.category(ch) == "Cc"
+           and ch not in "\t\r\n" for ch in text):
+        return None, "undecodable"
     return text, None
 
 

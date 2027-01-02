@@ -58,7 +58,46 @@ from friday.verdict import explicit_failure as _explicit_failure
 
 ACTIVE_TASK_STATUSES = (
     "queued", "running", "waiting_approval", "paused",
-    "blocked", "cancelling")
+    "blocked", "cancelling",
+    # Prod29-d: the same live work under its other
+    # status spellings (pending/scheduled/retrying/
+    # in_progress/executing/active/awaiting-approval
+    # and kin) escaped the sweep and the remainder
+    # read complete while it still ran.
+    "pending", "scheduled", "retrying", "waiting",
+    "awaiting_approval", "awaiting", "needs_approval",
+    "in_progress", "executing", "active", "starting",
+    "resuming", "canceling", "stopping", "aborting",
+    "killing", "terminating", "processing", "working",
+    "busy", "held", "suspended", "interrupted",
+    "restarting", "recovering", "clarify",
+    "needs_choice", "needs_credential", "human_lane")
+_TERMINAL_TASK_STATUSES = frozenset((
+    "done", "completed", "complete", "finished",
+    "failed", "failure", "error", "errored",
+    "cancelled", "canceled", "killed", "refused",
+    "denied", "rejected", "expired", "skipped",
+    "superseded", "partial", "unverified", "unknown",
+    "not_found", "stale", "idle", "ok", "success",
+    "succeeded", "approved", "signed_in"))
+
+
+def _task_status_kind(status):
+    """True active / False terminal / None unknown.
+
+    Case/space/hyphen spellings ("RUNNING",
+    " running ", "in-progress") are the same status;
+    an unrecognised non-empty status is unknown work,
+    never a provably complete remainder (prod29-d)."""
+    if not isinstance(status, str) or not status.strip():
+        return None
+    folded = "_".join(
+        status.strip().lower().replace("-", " ").split())
+    if folded in ACTIVE_TASK_STATUSES:
+        return True
+    if folded in _TERMINAL_TASK_STATUSES:
+        return False
+    return None
 
 
 # -- strict reading ---------------------------------------------------
@@ -154,7 +193,24 @@ def kill_value_blocked(value, *, unwired_clear: bool = True,
                      # (deep-gaps2 C).
                      "emergency_stop", "kill_tripped",
                      "is_tripped", "is_paused", "blocked",
-                     "disabled", "engaged"):
+                     "disabled", "engaged",
+                     # Prod29-d contradictory spellings:
+                     # is_killed/stop_requested/abort/
+                     # terminated beside a clear
+                     # tripped=False read clear.
+                     "is_killed", "kill_switch",
+                     "emergency", "stop_requested",
+                     "abort_requested",
+                     "shutdown_requested",
+                     "cancel_requested", "is_stopped",
+                     "is_halted", "is_cancelled",
+                     "is_canceled", "is_blocked",
+                     "is_disabled", "is_engaged",
+                     "tripped_state", "kill_state",
+                     "stop", "abort", "shutdown",
+                     "terminate", "terminated",
+                     "is_terminated", "dead", "is_dead",
+                     "tripped_flag", "kill_flag"):
             if hasattr(value, attr):
                 seen = True
                 field = getattr(value, attr)
@@ -279,13 +335,24 @@ def begin_kill(panel) -> dict:
         from friday.voice.preview import (
             cancel_preview, interrupt_speaker,
             speaker_interrupt)
-        cancel_preview(panel,
-                       interrupt=speaker_interrupt(panel))
-        # Stop-all means all audio: pipeline speech sounds
-        # even when no preview was active to cancel.
-        interrupt_speaker(panel)
     except Exception as exc:  # noqa: BLE001
         _note(errors, "kill voice preview cancel", exc)
+    else:
+        try:
+            cancel_preview(
+                panel,
+                interrupt=speaker_interrupt(panel))
+        except Exception as exc:  # noqa: BLE001
+            _note(errors, "kill voice preview cancel",
+                  exc)
+        # Stop-all means all audio: pipeline speech
+        # sounds even when no preview was active to
+        # cancel, and a preview-cancel failure must
+        # not skip the cut (prod29-d).
+        try:
+            interrupt_speaker(panel)
+        except Exception as exc:  # noqa: BLE001
+            _note(errors, "kill voice interrupt", exc)
     _set_orb(panel, "ERROR", errors)
     return {"tripped": tripped, "durable": durable,
             "detail": detail, "errors": errors}
@@ -347,10 +414,13 @@ def finish_kill(panel, verdict: Optional[dict] = None) -> dict:
         unknown = False
         try:
             with _task_lock(panel):
-                remaining = sum(
-                    1 for task in panel.tasks.values()
-                    if getattr(task, "status", None)
-                    in ACTIVE_TASK_STATUSES)
+                kinds = [
+                    _task_status_kind(
+                        getattr(task, "status", None))
+                    for task in panel.tasks.values()]
+            remaining = sum(1 for kind in kinds if kind)
+            if any(kind is None for kind in kinds):
+                unknown = True
         except Exception:  # noqa: BLE001
             remaining, unknown = 0, True
         counter = getattr(progress, "active_count", None)
@@ -386,8 +456,8 @@ def finish_kill(panel, verdict: Optional[dict] = None) -> dict:
                 claimed = False
                 try:
                     with _task_lock(panel):
-                        if getattr(task, "status", None) in \
-                                ACTIVE_TASK_STATUSES:
+                        if _task_status_kind(getattr(
+                                task, "status", None)):
                             task.status = "killed"
                             task.result = \
                                 "kill switch tripped"

@@ -121,7 +121,8 @@ def sniff_utf32_nobom(head: bytes):
     return None
 
 
-def _decode_trimmed(raw: bytes, codec: str) -> str:
+def _decode_trimmed(raw: bytes, codec: str,
+                    salvage: bool = True) -> str:
     """Strict decode, salvaging a truncated final unit.
 
     A hard-kill/restore copy can cut the last UTF-8
@@ -132,7 +133,14 @@ def _decode_trimmed(raw: bytes, codec: str) -> str:
     JSON/TOML parse still judges the result, so a file
     truncated mid-value stays corrupt exactly as before.
     Any other decode error re-raises untouched.
+
+    salvage=False is for callers that must account for
+    every byte (content search): a truncated final unit
+    there means the file was not fully examined, so it
+    must fail rather than silently drop the tail.
     """
+    if not salvage:
+        return raw.decode(codec)
     try:
         return raw.decode(codec)
     except UnicodeDecodeError as exc:
@@ -150,7 +158,8 @@ def _decode_trimmed(raw: bytes, codec: str) -> str:
 _STATE_SYNTAX = frozenset('{}[]":,=\n')
 
 
-def _unicode_heavy_candidate(raw: bytes):
+def _unicode_heavy_candidate(raw: bytes,
+                             salvage: bool = True):
     """BOM-less UTF-16/32 whose text is mostly non-ASCII.
 
     The NUL-parity sniffs assume ASCII-dominated state
@@ -177,7 +186,7 @@ def _unicode_heavy_candidate(raw: bytes):
     best = None
     for codec in candidates:
         try:
-            text = _decode_trimmed(raw, codec)
+            text = _decode_trimmed(raw, codec, salvage)
         except (UnicodeDecodeError, ValueError):
             continue
         if len(text) < 4:
@@ -195,19 +204,175 @@ def _unicode_heavy_candidate(raw: bytes):
         # wrong endian still yields ~zero syntax chars.
         if syntax < max(4, len(text) * 0.001):
             continue
-        # State text is BMP in practice; a decode full
-        # of astral codepoints is the wrong width/endian
-        # reading binary, not a salvaged state file.
-        astral = sum(ord(ch) > 0xFFFF for ch in text)
-        if astral > len(text) * 0.01:
+        # Astral-heavy values are real state too
+        # (prod29-a): a name/memory of emoji is mostly
+        # astral codepoints, and the old 1% astral cap
+        # quarantined it exactly like the Devanagari
+        # shape prod28-a fixed. Astral alone is not the
+        # binary signal -- unassigned/private-use/control
+        # codepoints are. The right width/endian yields
+        # assigned printable characters (emoji are So,
+        # astral scripts are Lo) plus surviving syntax;
+        # the wrong width/endian reading binary yields
+        # Cn/Co/Cc soup and no syntax. Require the
+        # assigned-printable shape, not a BMP majority.
+        import unicodedata as _ud
+        bad = sum(
+            _ud.category(ch) in ("Cn", "Co", "Cc", "Cs")
+            and ch not in "\t\r\n" for ch in text)
+        if bad > len(text) * 0.005:
             continue
-        score = (syntax, printable)
+        stripped = text.lstrip(" \t\r\n\ufeff")
+        if not stripped or not (
+                stripped[0] in '{["#'
+                or stripped[0].isascii()
+                and (stripped[0].isalpha()
+                     or stripped[0] == "_")):
+            continue
+        score = (syntax, printable / len(text), -bad)
         if best is None or score > best[0]:
-            best = (score, text)
-    return best[1] if best else None
+            best = (score, text, codec)
+    return (best[1], best[2]) if best else None
 
 
-def decode_state_text(raw: bytes) -> str:
+_BOM_SEQUENCES = (
+    (b"\x00\x00\xfe\xff", "utf-32", "utf-32-be"),
+    (b"\xff\xfe\x00\x00", "utf-32", "utf-32-le"),
+    (b"\xef\xbb\xbf", "utf-8", "utf-8"),
+    (b"\xff\xfe", "utf-16", "utf-16-le"),
+    (b"\xfe\xff", "utf-16", "utf-16-be"))
+
+
+def _cp1252_candidate(raw: bytes):
+    """Tightly scored cp1252 structured state text, or None.
+
+    A profile/queue/memory restored through a legacy
+    Windows editor comes back cp1252: cafe with an acute
+    e and curly quotes are single bytes strict UTF-8
+    rejects, so the valid file quarantined and identity
+    reset (prod29-a). cp1252 decodes almost any byte,
+    so this is structured-text only: no NUL/control/C1
+    bytes, a JSON/TOML opening shape, real syntax
+    density in at least two syntax kinds, an ASCII
+    majority (keys/structure are ASCII; only values
+    carry the accents), and every non-ASCII character
+    an assigned letter/punctuation/symbol. Binary --
+    which carries controls or no structure -- still
+    fails closed, and the caller's JSON/TOML parse
+    judges the salvaged text exactly as before.
+    """
+    if not raw or b"\x00" in raw:
+        return None
+    try:
+        text = raw.decode("cp1252")
+    except UnicodeDecodeError:
+        return None
+    stripped = text.lstrip(" \t\r\n\ufeff")
+    if len(stripped) < 4 or not (
+            stripped[0] in '{["#'
+            or stripped[0].isascii()
+            and (stripped[0].isalpha()
+                 or stripped[0] == "_")):
+        return None
+    import unicodedata as _ud
+    ascii_printable = 0
+    syntax_kinds = set()
+    syntax = 0
+    for ch in text:
+        code = ord(ch)
+        if code < 0x20 and ch not in "\t\r\n":
+            return None
+        if 0x7F <= code <= 0x9F:
+            return None
+        if code < 0x7F:
+            ascii_printable += 1
+        elif _ud.category(ch)[0] not in "LPSZ":
+            return None
+        if ch in _STATE_SYNTAX:
+            syntax += 1
+            syntax_kinds.add(ch)
+    if ascii_printable < len(text) * 0.85:
+        return None
+    if syntax < max(4, len(text) * 0.01) \
+            or len(syntax_kinds) < 2:
+        return None
+    return text
+
+
+def _structured_shape(text: str) -> bool:
+    """JSON/TOML-shaped state text (mismatched-BOM gate)."""
+    stripped = text.lstrip(" \t\r\n\ufeff")
+    if len(stripped) < 4 or not (
+            stripped[0] in '{["#'
+            or stripped[0].isascii()
+            and (stripped[0].isalpha()
+                 or stripped[0] == "_")):
+        return False
+    syntax = 0
+    kinds = set()
+    for ch in text:
+        if (ord(ch) < 0x20 and ch not in "\t\r\n") \
+                or 0x7F <= ord(ch) <= 0x9F:
+            return False
+        if ch in _STATE_SYNTAX:
+            syntax += 1
+            kinds.add(ch)
+    return syntax >= 4 and len(kinds) >= 2
+
+
+def _decode_no_bom(raw: bytes, salvage: bool = True):
+    """(text, encoding family) for a BOM-less body."""
+    utf32 = sniff_utf32_nobom(raw)
+    if utf32 is not None:
+        return _decode_trimmed(raw, utf32, salvage), "utf-32"
+    if len(raw) >= 4 and len(raw) % 2 == 0:
+        sample = raw[:4096]
+        even_nuls = sample[0::2].count(0)
+        odd_nuls = sample[1::2].count(0)
+        pairs = len(sample) // 2
+        # ASCII text in UTF-16: one parity is mostly NUL,
+        # the other almost never. Require both signals so
+        # binary data with incidental NULs is not decoded.
+        if odd_nuls > pairs * 0.3 and even_nuls < pairs * 0.05:
+            return _decode_trimmed(raw, "utf-16-le", salvage), "utf-16"
+        if even_nuls > pairs * 0.3 and odd_nuls < pairs * 0.05:
+            return _decode_trimmed(raw, "utf-16-be", salvage), "utf-16"
+    # NULs present but parity inconclusive: unicode-heavy
+    # BOM-less UTF-16/32 (prod28-a). Plain UTF-8 state
+    # text has no NUL bytes, so this never reinterprets
+    # a file the strict UTF-8 path would have accepted.
+    if b"\x00" in raw[:4096]:
+        salvaged = _unicode_heavy_candidate(raw, salvage)
+        if salvaged is not None:
+            text, codec = salvaged
+            family = "utf-32" if codec.startswith(
+                "utf-32") else "utf-16"
+            return text, family
+    try:
+        return _decode_trimmed(raw, "utf-8", salvage), "utf-8"
+    except UnicodeDecodeError:
+        # Only a strict-UTF-8 failure may be cp1252, and
+        # only in the tightly scored structured shape;
+        # everything else re-raises fail-closed.
+        salvaged = _cp1252_candidate(raw)
+        if salvaged is not None:
+            return salvaged, "cp1252"
+        raise
+
+
+def _ascii_word_run(text: str) -> bool:
+    """A run of 3+ ASCII letters: word-shaped legacy text,
+    unlike isolated letters between UTF-16 high bytes."""
+    run = 0
+    for ch in text:
+        run = run + 1 if ch.isascii() and ch.isalpha() else 0
+        if run >= 3:
+            return True
+    return False
+
+
+def decode_state_text(raw: bytes, *,
+                      salvage_truncated: bool = True) -> str:
     """Decode own-state text saved by any common editor.
 
     JARVIS writes UTF-8, but a profile restored through
@@ -221,38 +386,109 @@ def decode_state_text(raw: bytes) -> str:
     overwhelmingly ASCII), never guessed for arbitrary
     binary. Anything else is strict UTF-8, so genuinely
     corrupt bytes still fail closed exactly as before.
+    salvage_truncated=False keeps every byte accounted
+    for (content search): a truncated final unit fails
+    instead of being dropped (suite65-fix-b).
     """
-    if raw.startswith(b"\xef\xbb\xbf"):
-        return _decode_trimmed(raw, "utf-8-sig")
-    if raw.startswith((b"\xff\xfe\x00\x00",
-                       b"\x00\x00\xfe\xff")):
-        return _decode_trimmed(raw, "utf-32")
-    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
-        return _decode_trimmed(raw, "utf-16")
-    utf32 = sniff_utf32_nobom(raw)
-    if utf32 is not None:
-        return _decode_trimmed(raw, utf32)
-    if len(raw) >= 4 and len(raw) % 2 == 0:
-        sample = raw[:4096]
-        even_nuls = sample[0::2].count(0)
-        odd_nuls = sample[1::2].count(0)
-        pairs = len(sample) // 2
-        # ASCII text in UTF-16: one parity is mostly NUL,
-        # the other almost never. Require both signals so
-        # binary data with incidental NULs is not decoded.
-        if odd_nuls > pairs * 0.3 and even_nuls < pairs * 0.05:
-            return _decode_trimmed(raw, "utf-16-le")
-        if even_nuls > pairs * 0.3 and odd_nuls < pairs * 0.05:
-            return _decode_trimmed(raw, "utf-16-be")
-    # NULs present but parity inconclusive: unicode-heavy
-    # BOM-less UTF-16/32 (prod28-a). Plain UTF-8 state
-    # text has no NUL bytes, so this never reinterprets
-    # a file the strict UTF-8 path would have accepted.
-    if b"\x00" in raw[:4096]:
-        salvaged = _unicode_heavy_candidate(raw)
-        if salvaged is not None:
-            return salvaged
-    return _decode_trimmed(raw, "utf-8")
+    # Double/mismatched BOMs (prod29-a): an editor/merge
+    # stacking a UTF-8 BOM on a UTF-16 body, repeating
+    # the BOM, or labelling a UTF-8/cp1252 body UTF-16
+    # quarantined a valid profile. A BOM is a label, not
+    # content: strip every leading BOM byte sequence
+    # (any order/count) and let the body itself -- NUL
+    # parity, unicode-heavy scoring, strict UTF-8, then
+    # tightly scored cp1252 -- name its real encoding.
+    # A correctly labelled file decodes identically.
+    # A mismatched label salvages structured state
+    # text only: a lying BOM over arbitrary plain text
+    # stays undecodable (file-search honesty, run69),
+    # never guessed into readable content.
+    body = raw
+    bom_kinds = []
+    bom_codecs = []
+    while True:
+        for bom, kind, codec in _BOM_SEQUENCES:
+            if body.startswith(bom):
+                body = body[len(bom):]
+                bom_kinds.append(kind)
+                bom_codecs.append(codec)
+                break
+        else:
+            break
+    if bom_kinds and not body.strip(b" \t\r\n\x00"):
+        return ""
+    if bom_codecs and _cp1252_candidate(body) is None:
+        # A correctly labelled body whose own bytes are
+        # not plain UTF-8 text: honour the label's exact
+        # codec/endian (merge prod29+suite65). Stripping
+        # the BOM and re-sniffing lost that truth -- a
+        # UTF-16 note with one embedded NUL broke the
+        # parity sniff, decoded as control-laden UTF-8,
+        # and read undecodable instead of binary, and a
+        # unicode-only UTF-16 note had no syntax for the
+        # heavy candidate. A lying BOM is still refused:
+        # a plain-UTF-8 body, a cp1252-structured body
+        # (above), or a cp1252 ASCII-majority body whose
+        # labelled reading is ASCII-free CJK pairs all
+        # fall through to the mismatch logic below, and
+        # binary under a BOM fails the assigned-printable
+        # shape exactly as BOM-less binary does.
+        try:
+            plain = body.decode("utf-8")
+        except UnicodeDecodeError:
+            plain = None
+        # Tab on every other byte is a UTF-16 high-byte
+        # pattern, not plain text, however ASCII the
+        # body bytes look (single Devanagari word).
+        if plain is None or plain.count("\t") \
+                > max(2, len(plain) // 10) or any(
+                ord(ch) < 0x20 and ch not in "\t\r\n"
+                or 0x7F <= ord(ch) <= 0x9F
+                for ch in plain):
+            import unicodedata as _ud
+            for codec in dict.fromkeys(bom_codecs):
+                if codec == "utf-8":
+                    continue
+                try:
+                    text = _decode_trimmed(
+                        body, codec, salvage_truncated)
+                except (UnicodeDecodeError, ValueError):
+                    continue
+                if not text:
+                    continue
+                bad = sum(
+                    _ud.category(ch)
+                    in ("Cn", "Co", "Cs")
+                    or (_ud.category(ch) == "Cc"
+                        and ch not in "\t\r\n\x00")
+                    for ch in text)
+                nuls = text.count("\x00")
+                if bad or nuls > max(1, len(text) // 10):
+                    continue
+                ascii_share = sum(
+                    0x20 <= ord(ch) < 0x7F
+                    for ch in text) / len(text)
+                if ascii_share < 0.2:
+                    try:
+                        legacy = body.decode("cp1252")
+                    except UnicodeDecodeError:
+                        legacy = ""
+                    if legacy and sum(
+                            0x20 <= ord(ch) < 0x7F
+                            for ch in legacy) \
+                            >= len(legacy) * 0.85 \
+                            and (any(ord(ch) >= 0x80
+                                     for ch in legacy)
+                                 or _ascii_word_run(legacy)):
+                        continue
+                return text.lstrip("\ufeff")
+    text, family = _decode_no_bom(body, salvage_truncated)
+    if bom_kinds and family not in bom_kinds \
+            and not _structured_shape(text):
+        raise UnicodeDecodeError(
+            "utf-8", raw, 0, len(raw),
+            "BOM label does not match body encoding")
+    return text.lstrip("\ufeff") if bom_kinds else text
 
 
 def normalize_line_endings(text: str) -> str:

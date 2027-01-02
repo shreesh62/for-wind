@@ -285,7 +285,14 @@ def test_unsubmitted_address_query_repaired():
                        "write_file"], actions
 
 
-def test_unsubmitted_query_declined_twice():
+def test_unsubmitted_query_write_repaired():
+    # Suite65 reconciliation: query -> write_file in a
+    # research goal is repaired by inserting submit +
+    # read (the ordered end state completed), not
+    # accepted as-is and not declined whole. The
+    # unsubmitted gate still declines shapes the repair
+    # does not cover (see suite65-fix-a holdouts:
+    # search-then-read with a step between).
     bad_steps = [
         {"action": "open", "target": "edge", "text": "",
          "expect": "edge open"},
@@ -297,8 +304,9 @@ def test_unsubmitted_query_declined_twice():
          "text": "avocado brown",
          "expect": "file saved"},
     ]
-    bad = _steps_json(bad_steps)
-    plan, stub = _plan(EN_GOAL, [bad, bad])
-    assert plan.source != "model"
-    assert plan.steps == []
-    assert "never submits" in plan.rationale
+    plan, stub = _plan(EN_GOAL, [_steps_json(bad_steps)])
+    assert plan.source == "model", plan.rationale
+    assert len(stub.prompts) == 1
+    actions = [s.action for s in plan.steps]
+    assert actions == ["open", "type", "key", "read",
+                       "write_file"], actions

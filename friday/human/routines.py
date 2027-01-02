@@ -530,6 +530,19 @@ class RoutineStore:
                 data, _dups, _complete = \
                     salvage_json_object_prefix(
                         _text, **_hooks)
+                if not data and not _complete:
+                    # Zero complete entries salvaged is
+                    # not a truncated store, it is a
+                    # corrupt one ("{not json"): the
+                    # copy+heal salvage path overwrote
+                    # the live file beside a copy and
+                    # bypassed the quarantine-move
+                    # refusal when the move failed
+                    # (suite65). Whole-file quarantine
+                    # decides, fail-closed: a failed
+                    # move refuses overwrite and the
+                    # corrupt file stands as found.
+                    raise
                 self._dup_routine_keys = frozenset(_dups)
                 self._prefix_salvaged = not _complete
             self._routine_has_dup = _has_dup

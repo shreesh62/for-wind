@@ -231,6 +231,7 @@ _LEGIT_REMAINDER = {
     ('friday/api/routes/panel.py', 'TypeError', False, True): 1,  # run50-b2 slots-only vars probe
     ('friday/api/routes/panel.py', 'OSError', False, True): 1,  # prod23-a notice collect probe
     ('friday/sqlite_guard.py', 'TypeError', False, True): 1,  # run50-b2 slots-only vars probe
+    ('friday/sqlite_guard.py', 'OSError', False, True): 1,  # prod29-a recovered-sibling wrong-type heal best-effort, linked check still refuses
     ('friday/api/routes/status.py', 'Exception', True, False): 1,
     ('friday/api/routes/perception.py', 'Exception', True, False): 1,
     ('friday/api/routes/websocket.py', 'WebSocketDisconnect', False, True): 1,
@@ -333,7 +334,7 @@ _LEGIT_REMAINDER = {
     ('friday/memory/interfaces.py', 'Exception', True, True): 1,
     ('friday/memory/preference_memory.py', 'Exception', True, False): 1,
     ('friday/memory/retrieval_router.py', 'Exception', True, False): 1,
-    ('friday/memory/stores.py', 'Exception', True, False): 7,  # prod28-a wrong-type/hardlink fail-closed, mid-run swap + prefix salvage
+    ('friday/memory/stores.py', 'Exception', True, False): 8,  # prod28-a wrong-type/hardlink fail-closed, mid-run swap + prefix salvage; suite65 corrupt linked state fail-closed unmovable
     ('friday/memory/stores.py', 'Exception', True, True): 1,  # prod24-a exactly-once heal, notice+copy kept
     ('friday/memory_brain/core.py', 'Exception', True, False): 1,
     ('friday/memory_brain/core.py', 'Exception', True, True): 2,

@@ -725,46 +725,19 @@ class TaskLedger:
             self._chain_cache = None
 
     def _recover_wrong_type(self) -> None:
-        """Quarantine a wrong-type ledger/anchor pair.
+        """Quarantine a wrong-type/linked ledger pair.
 
-        A folder/FIFO/link-to-non-file over the ledger
-        is preserved aside together with its head
-        anchor: leaving the anchor naming the lost
-        chain made every later append refuse as a fork
-        forever, so the pair restarts clean with both
-        copies kept. A wrong-type anchor alone is
-        preserved aside and rewritten by the next
-        append (a corrupt regular anchor still fails
-        closed). A link to a regular ledger keeps the
-        existing linked refusal. Exactly once under
-        the ledger lock via the shared recovery."""
-        from friday.atomic_io import (
-            chain_anchor_path, quarantine_move,
-            recover_wrong_type_state_file)
-        notes = []
-        dest = recover_wrong_type_state_file(self.path)
-        if dest is not None:
-            notes.append(
-                "task ledger was not a regular file; "
-                f"quarantined to {dest.name} (contents "
-                "preserved) and restarted empty")
-            anchor = chain_anchor_path(self.path)
-            if os.path.lexists(anchor):
-                kept = quarantine_move(
-                    anchor, allow_symlink=True)
-                if kept is not None:
-                    notes.append(
-                        "its head anchor was quarantined "
-                        f"to {kept.name} with it")
-        else:
-            adest = recover_wrong_type_state_file(
-                chain_anchor_path(self.path))
-            if adest is not None:
-                notes.append(
-                    "task ledger head anchor was not a "
-                    f"regular file; quarantined to "
-                    f"{adest.name} (contents preserved) "
-                    "and rewritten on the next append")
+        A folder/FIFO/link over the ledger is preserved
+        aside together with its head anchor, and a
+        wrong-type/linked anchor alone is preserved
+        aside and rewritten by the next append
+        (prod20-a/prod29-a: a link to a regular ledger
+        or anchor used to wedge every append forever
+        with no boot notice). Exactly once under the
+        shared recovery; a link's target is untouched.
+        """
+        from friday.atomic_io import recover_chain_pair
+        notes = recover_chain_pair(self.path, "task ledger")
         if notes:
             # Accumulate, never overwrite (suite57-a): a
             # second mid-run recovery must not erase the

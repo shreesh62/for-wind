@@ -223,7 +223,12 @@ def test_frozen_probe_placeholder_only_falls_back_to_python(
     from friday.daemon.autostart import default_spec
     (tmp_path / "jarvis-daemon.exe").write_bytes(b"")
     spec = default_spec(tmp_path, python=sys.executable)
-    assert spec.command == sys.executable
+    # Windows swaps python.exe for its pythonw.exe
+    # sibling (no console at logon, run72); either is
+    # the python fallback, never the placeholder exe.
+    assert spec.command in (
+        sys.executable,
+        str(Path(sys.executable).with_name("pythonw.exe")))
     assert spec.arguments.startswith("-m friday.daemon")
 
 
@@ -307,6 +312,11 @@ def _fake_build(tmp_path, monkeypatch, post_ok):
     bi = _load_installer()
     monkeypatch.setattr(bi, "ROOT", tmp_path)
     monkeypatch.setattr(sys, "platform", "win32")
+    # CI Windows python is not a venv; real_build
+    # refuses to pip-install into it (run72). Simulate
+    # the build venv the fake build stands in for.
+    monkeypatch.setattr(sys, "prefix", str(tmp_path / "venv"))
+    monkeypatch.setattr(sys, "base_prefix", str(tmp_path))
     monkeypatch.delenv("FRIDAY_DRY_RUN", raising=False)
     monkeypatch.delenv("JARVIS_DRY_RUN", raising=False)
     manifests = iter([
@@ -378,17 +388,27 @@ def test_shim_stderr_flood_does_not_wedge_request(tmp_path):
     (tmp_path / "silero_vad.onnx").write_bytes(b"vad")
     (tmp_path / "en-ru-uk.tzf").write_bytes(b"pack-en")
     (tmp_path / "hi-mr-ur.tzf").write_bytes(b"pack-hi")
-    shim = tmp_path / "fake-shim"
-    shim.write_text(
-        f"#!{sys.executable}\n"
+    # A shebang script cannot exec on Windows (run72);
+    # there the shim is a .cmd wrapping the same python.
+    body = (
         "import json, sys\n"
         "for line in sys.stdin:\n"
         "    sys.stderr.write('log line\\n' * 40000)\n"
         "    sys.stderr.flush()\n"
         "    print(json.dumps({'text': 'panel kholo'}),"
-        " flush=True)\n",
-        encoding="utf-8")
-    shim.chmod(0o755)
+        " flush=True)\n")
+    if os.name == "nt":
+        script = tmp_path / "fake-shim.py"
+        script.write_text(body, encoding="utf-8")
+        shim = tmp_path / "fake-shim.cmd"
+        shim.write_text(
+            f'@"{sys.executable}" "{script}" %*\r\n',
+            encoding="utf-8")
+    else:
+        shim = tmp_path / "fake-shim"
+        shim.write_text(f"#!{sys.executable}\n" + body,
+                        encoding="utf-8")
+        shim.chmod(0o755)
     stt = TinyAsrSTT(tmp_path, shim=str(shim), timeout=15)
     proc = None
     try:

@@ -809,6 +809,29 @@ def _run_init(conn, init):
         conn.isolation_level = ""
 
 
+def _recovered_sibling(path, index: int = 0) -> Path:
+    """Deterministic recovered sibling (prod29-a).
+
+    A linked/unopenable store degraded to a RANDOM
+    ``<stem>.recovered-<id>.db`` on every boot: jobs
+    written in one boot were lost on the next (a fresh
+    empty sibling each time) and siblings accumulated
+    forever. The recovered store is one named sibling
+    reused across boots, so degraded state survives
+    restart exactly like the real store would; only
+    when that sibling itself is linked/corrupt does
+    the sequence step to ``-2``, ``-3`` -- still
+    deterministic, so the next boot retries the same
+    sequence and lands on the same live sibling.
+    """
+    suffix = path.suffix or ".db"
+    if index <= 0:
+        return path.with_name(
+            f"{path.stem}.recovered{suffix}")
+    return path.with_name(
+        f"{path.stem}.recovered-{index + 1}{suffix}")
+
+
 def open_resilient(path, init):
     """Connect + init(path) a SQLite store, never raising
     DatabaseError for a corrupt/unmovable file.
@@ -818,7 +841,8 @@ def open_resilient(path, init):
     the main file, and the store retries at the same path.
     If that still fails (file locked by another process,
     read-only folder, ...), it falls back to a fresh sibling
-    ``<stem>.recovered-<id>.db`` and finally to ``:memory:``
+    the deterministic ``<stem>.recovered.db`` sibling
+    (reused across boots) and finally to ``:memory:``
     so boot is never bricked; the caller surfaces the
     quarantine as a degraded notice.
     Returns (conn, quarantined_or_None, effective_path)."""
@@ -851,9 +875,7 @@ def open_resilient(path, init):
             "sqlite open refused for linked %s; original "
             "store preserved", path.name)
         quarantined = "unmovable"
-        candidates = [path.with_name(
-            f"{path.stem}.recovered-"
-            f"{uuid.uuid4().hex[:8]}.db")]
+        candidates = [_recovered_sibling(path)]
     else:
         candidates = [path]
     from friday.atomic_io import file_signature
@@ -873,9 +895,21 @@ def open_resilient(path, init):
     quarantine_cycles = 0
     degraded = False
     fallbacks = 0
+    # Next recovered-sibling index to try: the linked
+    # path already queued index 0; a main-path failure
+    # must land on index 0, not skip to -2.
+    _fallback_index = 0 if candidates[0] != path else -1
     for candidate in candidates:
         conn = None
         try:
+            if candidate != path:
+                try:
+                    _recover_wrong_type_db(candidate)
+                except OSError:
+                    pass
+                if _is_linked(candidate):
+                    raise sqlite3.OperationalError(
+                        "recovered sibling is linked")
             conn = sqlite3.connect(str(candidate), timeout=30.0,
                                    check_same_thread=False)
             # Before init: several stores set journal_mode=WAL
@@ -972,9 +1006,9 @@ def open_resilient(path, init):
                 if not quarantined:
                     quarantined = "unmovable"
                 degraded = True
-                candidates.append(path.with_name(
-                    f"{path.stem}.recovered-"
-                    f"{uuid.uuid4().hex[:8]}.db"))
+                _fallback_index += 1
+                candidates.append(_recovered_sibling(
+                    path, _fallback_index))
             elif not degraded:
                 # Recovered sibling (linked original), or
                 # quarantine cycles exhausted with the
@@ -983,14 +1017,14 @@ def open_resilient(path, init):
                 if not quarantined:
                     quarantined = "unmovable"
                 degraded = True
-                candidates.append(path.with_name(
-                    f"{path.stem}.recovered-"
-                    f"{uuid.uuid4().hex[:8]}.db"))
+                _fallback_index += 1
+                candidates.append(_recovered_sibling(
+                    path, _fallback_index))
             else:
                 fallbacks += 1
-                candidates.append(path.with_name(
-                    f"{path.stem}.recovered-"
-                    f"{uuid.uuid4().hex[:8]}.db"))
+                _fallback_index += 1
+                candidates.append(_recovered_sibling(
+                    path, _fallback_index))
                 if fallbacks > 2:
                     break
     conn = sqlite3.connect(":memory:", check_same_thread=False)

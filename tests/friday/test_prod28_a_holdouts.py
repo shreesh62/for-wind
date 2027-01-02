@@ -160,7 +160,7 @@ def _saved_profile(tmp_path, name="Hal"):
 def test_profile_unicode_heavy_bomless_utf16_boots(tmp_path):
     from friday.profile.store import ProfileStore
     root, toml = _saved_profile(tmp_path)
-    text = toml.read_text()
+    text = toml.read_text(encoding="utf-8")
     assert '"Hal"' in text
     text = text.replace('"Hal"', '"' + _HINDI + '"')
     toml.write_bytes(text.encode("utf-16-le"))
@@ -174,7 +174,7 @@ def test_profile_unicode_heavy_bomless_utf16_boots(tmp_path):
 def test_doctor_sees_unicode_heavy_profile(tmp_path):
     from friday.hardening.doctor import _profile_facts
     _root, toml = _saved_profile(tmp_path)
-    text = toml.read_text().replace(
+    text = toml.read_text(encoding="utf-8").replace(
         '"Hal"', '"' + _HINDI + '"')
     toml.write_bytes(text.encode("utf-32-be"))
     facts = _profile_facts(toml.parent)
@@ -211,7 +211,7 @@ def test_memory_fifo_recovers_and_persists(tmp_path):
 def test_memory_symlink_foreign_not_imported(tmp_path):
     outside = tmp_path / "outside.json"
     outside.write_text(json.dumps(
-        [{"content": "foreign memory", "tier": "working"}]))
+        [{"content": "foreign memory", "tier": "working"}]), encoding="utf-8")
     path = tmp_path / "mem.json"
     _link(outside, path)
     store = _memory_store(path)
@@ -219,7 +219,7 @@ def test_memory_symlink_foreign_not_imported(tmp_path):
     assert store.quarantined
     assert _store_row(store, "mine")
     # Target untouched, live store is a real file now.
-    assert "foreign memory" in outside.read_text()
+    assert "foreign memory" in outside.read_text(encoding="utf-8")
     assert not path.is_symlink()
     assert [e.content for e in _memory_store(path)._entries] \
         == ["mine"]
@@ -228,7 +228,7 @@ def test_memory_symlink_foreign_not_imported(tmp_path):
 def test_memory_hardlink_foreign_not_imported(tmp_path):
     outside = tmp_path / "outside.json"
     outside.write_text(json.dumps(
-        [{"content": "foreign memory", "tier": "working"}]))
+        [{"content": "foreign memory", "tier": "working"}]), encoding="utf-8")
     path = tmp_path / "mem.json"
     try:
         os.link(outside, path)
@@ -238,7 +238,7 @@ def test_memory_hardlink_foreign_not_imported(tmp_path):
     assert store._entries == []
     assert "hardlinked" in store.last_recovery
     assert _store_row(store, "mine")
-    assert "foreign memory" in outside.read_text()
+    assert "foreign memory" in outside.read_text(encoding="utf-8")
     assert [e.content for e in _memory_store(path)._entries] \
         == ["mine"]
 
@@ -249,7 +249,7 @@ def test_memory_midrun_symlink_swap_keeps_rows(tmp_path):
     _store_row(store, "keep me")
     outside = tmp_path / "outside.json"
     outside.write_text(json.dumps(
-        [{"content": "foreign memory", "tier": "working"}]))
+        [{"content": "foreign memory", "tier": "working"}]), encoding="utf-8")
     path.unlink()
     _link(outside, path)
     assert store.count() == 1
@@ -265,7 +265,7 @@ def test_memory_truncated_array_salvages_prefix_once(tmp_path):
     rows = [{"content": f"m{i}", "tier": "working",
              "entry_id": str(i)} for i in range(10)]
     raw = json.dumps(rows)
-    path.write_text(raw[:-25])
+    path.write_text(raw[:-25], encoding="utf-8")
     store = _memory_store(path)
     contents = [e.content for e in store._entries]
     assert contents == [f"m{i}" for i in range(len(contents))]
@@ -290,7 +290,7 @@ def test_memory_huge_int_and_deep_rows_drop_only_poisoned(tmp_path):
         '{"content": "bad-deep", "tier": "working",'
         ' "metadata": {"a": ' + deep + '}},'
         '{"content": "good2", "tier": "working",'
-        ' "timestamp": 1e9999}]')
+        ' "timestamp": 1e9999}]', encoding="utf-8")
     store = _memory_store(path)
     assert [e.content for e in store._entries] == ["good"]
 
@@ -299,7 +299,7 @@ def test_memory_huge_store_keeps_newest_cap(tmp_path):
     path = tmp_path / "mem.json"
     rows = [{"content": f"m{i}", "tier": "working",
              "entry_id": str(i)} for i in range(20000)]
-    path.write_text(json.dumps(rows))
+    path.write_text(json.dumps(rows), encoding="utf-8")
     from friday.memory.stores import JSONFileStore
     store = JSONFileStore(str(path), max_entries=100)
     assert len(store._entries) == 100
@@ -316,7 +316,7 @@ def test_memory_newest_duplicate_and_invalid_shadow(tmp_path):
         {"content": "", "tier": "working", "entry_id": "y"},
         {"content": "y-old", "tier": "working",
          "entry_id": "y"},
-    ]))
+    ]), encoding="utf-8")
     # Invalid newest y row is after y-old in file order
     # only if listed last; here y-old is last and wins.
     store = _memory_store(path)
@@ -339,8 +339,8 @@ def _routines_with_two(tmp_path):
 def test_routines_truncated_salvages_prefix_once(tmp_path):
     from friday.human.routines import RoutineStore
     store = _routines_with_two(tmp_path)
-    raw = store.path.read_text()
-    store.path.write_text(raw[:-30])
+    raw = store.path.read_text(encoding="utf-8")
+    store.path.write_text(raw[:-30], encoding="utf-8")
     loaded = RoutineStore(tmp_path)
     assert [r.goal_key for r in loaded.list()] == ["open mail"]
     assert "truncated" in loaded.load_error
@@ -360,7 +360,7 @@ def test_routines_huge_int_drops_only_poisoned(tmp_path):
             + ', "open news": '
             + json.dumps(data["open news"])[:-1]
             + ', "uses": ' + "9" * 5000 + '}}')
-    store.path.write_text(text)
+    store.path.write_text(text, encoding="utf-8")
     loaded = RoutineStore(tmp_path)
     assert [r.goal_key for r in loaded.list()] == ["open mail"]
     assert loaded.load_error
@@ -376,7 +376,7 @@ def test_routines_truncated_duplicate_key_still_dropped(tmp_path):
     text = ('{"open mail": ' + mail + ', "open mail": ' + mail
             + ', "open news": '
             + json.dumps(data["open news"]) + ', "torn": {')
-    store.path.write_text(text)
+    store.path.write_text(text, encoding="utf-8")
     loaded = RoutineStore(tmp_path)
     assert [r.goal_key for r in loaded.list()] == ["open news"]
     assert loaded.load_error
@@ -530,23 +530,23 @@ def test_real_panel_kernel_boot_combined_damage_offline(tmp_path):
     # Combined restore damage: unicode-heavy BOM-less
     # UTF-16 profile, symlinked kernel memory tier,
     # truncated routines, FIFO toast queue.
-    text = toml.read_text().replace(
+    text = toml.read_text(encoding="utf-8").replace(
         '"Hal"', '"' + _HINDI + '"')
     toml.write_bytes(text.encode("utf-16-le"))
     kernel_dir = folder / "kernel-memory"
     kernel_dir.mkdir(exist_ok=True)
     outside = tmp_path / "outside.json"
     outside.write_text(json.dumps(
-        [{"content": "foreign memory", "tier": "working"}]))
+        [{"content": "foreign memory", "tier": "working"}]), encoding="utf-8")
     failure = kernel_dir / "failure_memory.json"
     if failure.exists() or failure.is_symlink():
         failure.unlink()
     _link(outside, failure)
     routines = folder / "routines.json"
     if routines.is_file():
-        raw = routines.read_text()
+        raw = routines.read_text(encoding="utf-8")
         if len(raw) > 40:
-            routines.write_text(raw[:-20])
+            routines.write_text(raw[:-20], encoding="utf-8")
     toast = folder / "deferred-toasts.json"
     if toast.exists() or toast.is_symlink():
         toast.unlink()
@@ -571,11 +571,11 @@ def test_real_panel_kernel_boot_combined_damage_offline(tmp_path):
             panel.close()
     # Foreign memory never imported; the tier is a real
     # file (or absent) after recovery, target untouched.
-    assert "foreign memory" in outside.read_text()
+    assert "foreign memory" in outside.read_text(encoding="utf-8")
     assert not failure.is_symlink()
     if failure.is_file():
         assert "foreign memory" not in failure.read_text(
-            errors="replace")
+            errors="replace", encoding="utf-8")
     # Recovery is exactly-once: boot two mints no fresh
     # quarantine copies for the same damage.
     assert quarantine_counts[1] == quarantine_counts[0]

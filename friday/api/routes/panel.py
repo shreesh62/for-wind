@@ -3366,11 +3366,11 @@ class PanelState:
                 # recreated empty; the corrupt original
                 # is the only copy and still stands.
                 self._add_degraded_notice(
-                    f"{name} was corrupt and could not be "
-                    "moved aside, so it was not "
+                    f"{name} could not be moved aside "
+                    "or opened in place, so it was not "
                     "quarantined or recreated empty; the "
-                    "corrupt original is preserved where "
-                    "it stands and that store runs "
+                    "original is preserved where it "
+                    "stands and that store runs "
                     "degraded rather than overwriting "
                     "the only copy",
                     key=("quarantine-unmovable",

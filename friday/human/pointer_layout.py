@@ -792,7 +792,16 @@ def animate_pointer(get, set_, target, *, fps: float = 60.0,
         if not callable(abort):
             return False
         try:
-            return abort() is True
+            _verdict = abort()
+            if _verdict is True:
+                return True
+            if _verdict is False:
+                return False
+            # A corrupt abort verdict ("true"/1/None)
+            # is unknown, not "not aborted" (prod29-d).
+            globals()["LAST_POINTER_ERROR"] = (
+                "animate abort state unknown")
+            return True
         except Exception as exc:
             globals()["LAST_POINTER_ERROR"] = (
                 "animate abort check failed: "
@@ -801,7 +810,13 @@ def animate_pointer(get, set_, target, *, fps: float = 60.0,
 
     if _aborted():
         return []
-    if start is None or reduced_motion:
+    if start is None:
+        # Unknown pointer position (prod29-d): a
+        # direct set seizes the mouse blind, exactly
+        # the grab this glide yields to mid-frame.
+        # The caller still has its pointer-free rungs.
+        return []
+    if reduced_motion:
         set_(target)
         return [target]
     frames = glide_path(tuple(start), tuple(target), fps=fps,

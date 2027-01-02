@@ -733,13 +733,31 @@ class RealtimeLoop:
                 return ("deadline reached during a slow "
                         "frame; stale input not delivered",
                         False)
-            if self.killed is not None and self.killed():
-                return ("kill switch tripped", False)
-            if self.user_active is not None \
-                    and self.user_active():
-                return ("yielded to the user's own input; "
-                        "realtime control handed back",
-                        True)
+            # A raising kill/takeover check is unknown
+            # state, never "clear" (prod29-d): delivery
+            # and any win claim stop exactly like a
+            # tripped kill / a user grab.
+            try:
+                if self.killed is not None \
+                        and self.killed():
+                    return ("kill switch tripped", False)
+            except Exception as exc:
+                return ("kill state unknown ("
+                        + type(exc).__name__
+                        + "); realtime control "
+                        "handed back", False)
+            try:
+                if self.user_active is not None \
+                        and self.user_active():
+                    return ("yielded to the user's own "
+                            "input; realtime control "
+                            "handed back", True)
+            except Exception as exc:
+                return ("yielded: takeover state "
+                        "unknown ("
+                        + type(exc).__name__
+                        + "); realtime control "
+                        "handed back", True)
             return None
 
         try:
@@ -763,10 +781,11 @@ class RealtimeLoop:
                 # frame with no trustworthy clock cannot prove
                 # the screen is live, so acting on it forever
                 # is acting blind.
-                if isinstance(ft, (int, float)) \
-                        and not isinstance(ft, bool) \
-                        and math.isfinite(float(ft)) \
-                        and (last_t is None or ft > last_t):
+                _fresh = isinstance(ft, (int, float)) \
+                    and not isinstance(ft, bool) \
+                    and math.isfinite(float(ft)) \
+                    and (last_t is None or ft > last_t)
+                if _fresh:
                     stale = 0
                     last_t = float(ft)
                 else:
@@ -784,8 +803,13 @@ class RealtimeLoop:
                     # reached it, not this loop.
                     detail, yielded = _s
                     break
-                if frame.get("won") is True or \
-                        frame.get("goal_reached") is True:
+                if _fresh and (
+                        frame.get("won") is True or
+                        frame.get("goal_reached") is True):
+                    # A won claim on a stale/missing-
+                    # timestamp frame (prod29-d) proves
+                    # nothing about the live screen: it
+                    # is judged stale below, never ok.
                     ok = True
                     detail = "goal reached"
                     break

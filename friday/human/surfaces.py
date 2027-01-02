@@ -20290,6 +20290,11 @@ class DesktopSurface:
                     "dispatch may have acted; not repeated")
                 return False
             rungs.append(f"{method}:done")
+            # Cancel landing during a successful rung
+            # (prod29-d): the action may have landed,
+            # but no ok claim or later step may follow
+            # the user's stop.
+            self._check_cancelled()
             landing = None
             if guard is not None and hasattr(guard,
                                              "note_landing"):

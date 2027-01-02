@@ -684,6 +684,23 @@ def is_link_like(path, result=None) -> bool:
         _NONLINK_REPARSE_TAGS
 
 
+def is_hardlinked_file(path) -> bool:
+    """True for a regular file with another name.
+
+    The invisible alias form (prod29-a): stores that
+    refuse symlinks must refuse hardlinks too, or a
+    foreign file's contents import as their own.
+    Absent/unstatable is False; presence/type checks
+    judge those separately.
+    """
+    import stat as _stat
+    try:
+        st = Path(path).lstat()
+    except OSError:
+        return False
+    return _stat.S_ISREG(st.st_mode) and st.st_nlink > 1
+
+
 def _ipc_leaf_refusal(lock_path, result=None):
     """Refusal reason for a pre-planted lock leaf, or None.
 
@@ -1409,6 +1426,7 @@ def _lstat_identity(path, st=None):
 
 def quarantine_move(path, expected_signature=_QUARANTINE_UNSET,
                     *, allow_symlink: bool = False,
+                    allow_hardlink: bool = False,
                     expected_identity=None):
     """Move a corrupt state file aside; return dest or None.
 
@@ -1473,7 +1491,8 @@ def quarantine_move(path, expected_signature=_QUARANTINE_UNSET,
             raise OSError(
                 f"{path.name} is a symlink; refusing to "
                 "quarantine the link instead of its target")
-        if _stat.S_ISREG(st.st_mode) and st.st_nlink > 1:
+        if _stat.S_ISREG(st.st_mode) and st.st_nlink > 1 \
+                and not allow_hardlink:
             raise OSError(
                 f"{path.name} is hardlinked; refusing to "
                 "quarantine one alias of a state file")
@@ -1714,6 +1733,114 @@ def recover_wrong_type_state_file(
     return None
 
 
+def recover_linked_state_file(path):
+    """Quarantine a link standing where a state file
+    belongs; return the dest or None (prod29-a).
+
+    For stores that refuse to read through a link at
+    all (deferred toast queue, task ledger/audit
+    chain): a symlink/hardlink to a regular file used
+    to wedge them forever -- quarantine refused to
+    move the link, every persist/append refused the
+    alias, held toasts were lost on restart and the
+    ledger never recorded again, with no boot notice
+    for the ledger. Moving the link itself aside is
+    the recovery: a symlink's target is untouched, a
+    hardlink's other name keeps the data (the moved
+    name is one more alias of it, preserved), and the
+    store restarts at its own path. Exactly once: the
+    sibling lock key (the lock itself resolves through
+    a symlink to a foreign sidecar, and refuses a
+    hardlinked leaf) serialises cooperating instances,
+    and the entry is re-judged inside it, so the loser
+    finds the winner's absent/fresh file and moves
+    nothing. Absent and single-link regular files
+    return None; genuine failures raise.
+    """
+    path = Path(path)
+    import stat as _stat
+
+    def _linked() -> bool:
+        try:
+            st = path.lstat()
+        except OSError:
+            return False
+        return is_link_like(path, st) or (
+            _stat.S_ISREG(st.st_mode) and st.st_nlink > 1)
+
+    if not _linked():
+        return None
+    lock_key = path.with_name(path.name + ".ensure-dir")
+    with interprocess_lock(lock_key):
+        if not _linked():
+            return None
+        return _quarantine_rename_no_clobber(path)
+
+
+def recover_chain_pair(path, label):
+    """Heal a JSONL hash chain + head anchor pair.
+
+    Returns the recovery notes (possibly empty). A
+    wrong-type or linked chain is quarantined aside
+    together with its anchor (the anchor names the
+    lost chain; leaving it made every later append
+    refuse as a fork forever), so the pair restarts
+    clean with both copies kept and a link's target
+    untouched. A wrong-type/linked anchor alone is
+    quarantined aside and rewritten by the next
+    append; the chain itself stands. A corrupt
+    regular anchor still fails closed elsewhere.
+    Exactly once via the shared recoveries.
+    """
+    path = Path(path)
+    notes = []
+    dest = recover_linked_state_file(path)
+    if dest is None:
+        dest = recover_wrong_type_state_file(path)
+    if dest is not None:
+        notes.append(
+            f"{label} was not a regular file; "
+            f"quarantined to {dest.name} (contents "
+            "preserved; a link's target is untouched) "
+            "and restarted empty")
+        anchor = chain_anchor_path(path)
+        if os.path.lexists(anchor):
+            try:
+                # Linked/wrong-type anchor heals via the
+                # sibling-lock recovery, never a lock
+                # sidecar resolved into a foreign folder.
+                kept = recover_linked_state_file(anchor)
+                if kept is None:
+                    kept = recover_wrong_type_state_file(
+                        anchor)
+                if kept is None:
+                    kept = quarantine_move(anchor)
+            except OSError as exc:
+                notes.append(
+                    "its head anchor could not be "
+                    f"quarantined ({type(exc).__name__}); "
+                    "appends refuse until storage is "
+                    "repaired")
+                kept = None
+            if kept is not None:
+                notes.append(
+                    "its head anchor was quarantined "
+                    f"to {kept.name} with it")
+        return notes
+    anchor = chain_anchor_path(path)
+    adest = recover_linked_state_file(anchor)
+    if adest is None:
+        adest = recover_wrong_type_state_file(anchor)
+    if adest is not None:
+        notes.append(
+            f"{label} head anchor was not a "
+            f"regular file; quarantined to "
+            f"{adest.name} (contents preserved; a "
+            "link's target is untouched) and "
+            "rewritten on the next append")
+    return notes
+
+
 # -- hash-chain head anchor ------------------------------------------
 # A hash chain alone cannot detect truncation: any valid
 # prefix verifies, and the next append forks silently from
@@ -1934,7 +2061,78 @@ def chain_health_note(path, label):
                         "refuse until storage is repaired")
                 seen.add(digest)
                 previous = digest
+    # Anchor/chain mismatch (prod29-a): an anchor naming
+    # a count/head the chain does not contain (huge or
+    # zero count, a foreign head beside a parseable
+    # tail) made verify() False and every append refuse
+    # as truncated/forked, yet boot surfaced nothing --
+    # the cheap checks above only judged the anchor's
+    # shape and the tail's linkage. Count the chain
+    # (bounded, signature-cached: record() re-asks on
+    # every append) and compare the hash at the
+    # anchored count. An anchor naming a prefix (crash
+    # before its update) still passes; a chain past the
+    # scan bound keeps the cheap verdicts only, never a
+    # guessed mismatch.
+    if anchor is not None and size is not None \
+            and size <= 8 * 1024 * 1024:
+        note = _anchor_mismatch_note(path, label, anchor)
+        if note:
+            return note
+    elif anchor is not None and anchor[0] == 0 and size:
+        return (f"{label} head anchor does not match "
+                "its chain (truncated or forked); "
+                "appends refuse until storage is "
+                "repaired")
     return ""
+
+
+_CHAIN_HEALTH_CACHE: dict = {}
+
+
+def _anchor_mismatch_note(path, label, anchor) -> str:
+    sig = file_signature(path)
+    key = (str(path), sig, anchor)
+    cached = _CHAIN_HEALTH_CACHE.get(key)
+    if cached is not None:
+        return cached
+    note = ""
+    try:
+        from friday.bounded_io import read_bytes_capped
+        raw = read_bytes_capped(path, 8 * 1024 * 1024)
+    except (OSError, ValueError):
+        return ""
+    count = 0
+    anchored_hash = None
+    for line in raw.splitlines():
+        if not line.strip():
+            continue
+        count += 1
+        if count == anchor[0]:
+            try:
+                import json
+                entry = json.loads(
+                    line.decode("utf-8", errors="replace"))
+                anchored_hash = entry.get("hash") \
+                    if isinstance(entry, dict) else None
+            except ValueError:
+                anchored_hash = None
+    if anchor[0] == 0 or count < anchor[0] \
+            or anchored_hash != anchor[1]:
+        # An empty chain beside a positive anchor is
+        # already reported above with its own wording;
+        # here the chain stands but does not contain
+        # the anchored head at the anchored count.
+        if count or anchor[0] == 0:
+            note = (f"{label} head anchor does not "
+                    "match its chain (truncated or "
+                    "forked); appends refuse until "
+                    "storage is repaired")
+    if len(_CHAIN_HEALTH_CACHE) > 128:
+        _CHAIN_HEALTH_CACHE.clear()
+    if sig is not None:
+        _CHAIN_HEALTH_CACHE[key] = note
+    return note
 
 
 def write_chain_anchor(path, count: int, head: str) -> None:

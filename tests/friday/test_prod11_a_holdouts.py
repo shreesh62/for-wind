@@ -202,12 +202,18 @@ def test_symlinked_corrupt_state_not_moved_or_diverged(tmp_path):
         pytest.skip("symlinks unavailable")
     lane = ToastLane(enabled_fn=lambda: True,
                      paused_fn=lambda: True, queue_path=queue)
-    assert queue.is_symlink()
+    # prod29-a: the link heals aside (target untouched,
+    # never imported) instead of wedging the lane and
+    # losing held toasts on restart.
+    assert not queue.is_symlink()
     assert target.read_text(encoding="utf-8") == "{corrupt"
-    assert lane._queue_quarantine_failed is True
+    assert lane._queue_quarantine_failed is False
+    assert "was a link" in lane.persistence_error
+    assert len(list(tmp_path.glob(
+        "toast.json.corrupt-*"))) == 1
     lane.send("Hi", "x")
-    # Persist refuses: link and target stand untouched.
-    assert queue.is_symlink()
+    assert json.loads(queue.read_text(
+        encoding="utf-8"))["entries"] == [["Hi", "x"]]
     assert target.read_text(encoding="utf-8") == "{corrupt"
 
     mem_target = tmp_path / "real-mem.json"
@@ -215,6 +221,13 @@ def test_symlinked_corrupt_state_not_moved_or_diverged(tmp_path):
     mem = tmp_path / "mem.json"
     os.symlink(mem_target, mem)
     store = JSONFileStore(str(mem))
+    # Merge prod29+suite65: toast heals aside above, but
+    # corrupt memory behind a link stands unmovable
+    # (suite65): moving the link would strand the
+    # corrupt target and diverge this profile from it;
+    # link and target untouched, saves refuse. A
+    # readable foreign store behind a link is still
+    # recovered (suite65 holdouts).
     assert mem.is_symlink()
     assert mem_target.read_text(encoding="utf-8") == "{corrupt"
     assert store.quarantined == "unmovable"
@@ -233,13 +246,18 @@ def _held_lane(tmp_path, sent, **kw):
 
 
 def test_toast_flush_claim_persist_failure_no_duplicate(
-        tmp_path):
+        tmp_path, monkeypatch):
     from friday.toast import ToastLane
     sent = []
     queue = _held_lane(tmp_path, sent)
-    # Persist now refuses (hardlinked queue stands in for
-    # disk-full/permission): the claim cannot land.
-    os.link(queue, tmp_path / "alias.json")
+    # Persist now fails (disk-full/permission stand-in;
+    # a hardlinked queue heals since prod29-a): the
+    # claim cannot land.
+    import friday.atomic_io as _atomic_io
+    def _refuse(*args, **kwargs):
+        raise OSError("disk full")
+    monkeypatch.setattr(
+        _atomic_io, "write_text_atomic", _refuse)
     lane = ToastLane(
         enabled_fn=lambda: True, paused_fn=lambda: False,
         backend=lambda t, b, a: sent.append(t)
@@ -247,7 +265,7 @@ def test_toast_flush_claim_persist_failure_no_duplicate(
     results = lane.flush_deferred()
     assert [r.status for r in results] == ["deferred"]
     assert sent == []  # nothing shown without a durable claim
-    os.unlink(tmp_path / "alias.json")
+    monkeypatch.undo()
     # Restart: still held exactly once, then shown once.
     lane2 = ToastLane(
         enabled_fn=lambda: True, paused_fn=lambda: False,
@@ -261,11 +279,15 @@ def test_toast_flush_claim_persist_failure_no_duplicate(
 
 
 def test_toast_toggle_off_drop_persist_failure_stays_held(
-        tmp_path):
+        tmp_path, monkeypatch):
     from friday.toast import ToastLane
     sent = []
     queue = _held_lane(tmp_path, sent)
-    os.link(queue, tmp_path / "alias.json")
+    import friday.atomic_io as _atomic_io
+    def _refuse(*args, **kwargs):
+        raise OSError("disk full")
+    monkeypatch.setattr(
+        _atomic_io, "write_text_atomic", _refuse)
     lane = ToastLane(
         enabled_fn=lambda: False,
         backend=lambda t, b, a: sent.append(t)
@@ -275,7 +297,7 @@ def test_toast_toggle_off_drop_persist_failure_stays_held(
     assert "could not be dropped durably" in results[0].detail
     assert lane.deferred_count == 1
     assert sent == []
-    os.unlink(tmp_path / "alias.json")
+    monkeypatch.undo()
     # Toggle still off and writable now: drop lands and a
     # restart does not resurrect the refused toasts.
     assert [r.status for r in lane.flush_deferred()] == [

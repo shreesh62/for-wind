@@ -1079,11 +1079,25 @@ class ProfileStore:
         # A symlinked profile.toml (or profile folder) can
         # point at another person's profile outside the root:
         # list_profiles already excludes symlinked folders;
-        # loading must not follow them either.
-        if target.is_symlink() or target.parent.is_symlink():
+        # loading must not follow them either. A hardlink
+        # is the same alias without the visible link
+        # (prod29-a): it imported a foreign identity
+        # (preset, toggles, settings) silently, doctor
+        # included, and the next save diverged the two
+        # names. Refuse it exactly like a symlink; boot
+        # quarantines this name aside (the other name
+        # keeps the data) and surfaces a degraded notice.
+        from friday.atomic_io import (
+            is_hardlinked_file, is_link_like)
+        _hardlinked = is_hardlinked_file(target)
+        if is_link_like(target) \
+                or target.parent.is_symlink() \
+                or _hardlinked:
             raise ValueError(
-                "profile.toml is a symlink; refusing to load "
-                "a profile from outside the profiles root")
+                "profile.toml is a "
+                + ("hardlink" if _hardlinked else "symlink")
+                + "; refusing to load a profile from "
+                "outside the profiles root")
         from friday.bounded_io import (
             OversizedFileError, read_bytes_capped)
         try:
