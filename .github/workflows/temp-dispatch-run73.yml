@@ -1,0 +1,25 @@
+name: temp-dispatch-run73
+on:
+  push:
+    branches: [temp-run73]
+    paths: [.github/workflows/temp-dispatch-run73.yml]
+permissions:
+  actions: write
+  contents: read
+jobs:
+  dispatch:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Dispatch windows-proof on jarvis-complete-v1
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          HEAD=$(gh api repos/shreesh62/for-wind/branches/jarvis-complete-v1 --jq '.commit.sha')
+          MSG=$(gh api repos/shreesh62/for-wind/commits/$HEAD --jq '.commit.message')
+          echo "jarvis-complete-v1 HEAD=$HEAD"
+          echo "message=$MSG"
+          case "$MSG" in *51455b2e*) ;; *) echo "HEAD is not candidate 51455b2e"; exit 1;; esac
+          gh workflow run windows-proof.yml --repo shreesh62/for-wind --ref jarvis-complete-v1
+          sleep 8
+          gh run list --repo shreesh62/for-wind --workflow windows-proof.yml --branch jarvis-complete-v1 --limit 3
