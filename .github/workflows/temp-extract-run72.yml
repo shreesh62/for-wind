@@ -1,0 +1,58 @@
+name: temp-extract-run72
+on:
+  push:
+    branches: [temp-run72]
+    paths:
+      - '.github/workflows/temp-extract-run72.yml'
+permissions:
+  actions: read
+  contents: read
+jobs:
+  extract:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: temp-run72
+          fetch-depth: 0
+      - name: Extract shard totals and FAILED ids from run 53277899066 artefacts
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir -p /tmp/art
+          gh run download 53277899066 --repo shreesh62/for-wind --dir /tmp/art
+          find /tmp/art -type f | sort
+          git fetch origin jarvis-complete-v1
+          git ls-tree -r --name-only origin/jarvis-complete-v1 > /tmp/candidate-files.txt
+          wc -l /tmp/candidate-files.txt
+          python3 - <<'PY'
+          import pathlib, re
+          cand=set(pathlib.Path('/tmp/candidate-files.txt').read_text().splitlines())
+          tot={'failed':0,'passed':0,'skipped':0,'warnings':0}
+          allfailed=[]
+          for n in range(8):
+              p=pathlib.Path(f'/tmp/art/windows-shard-{n}/shard-{n}.log')
+              print(f'ARTEFACT shard-{n}.log exists={p.exists()} size={p.stat().st_size if p.exists() else 0}')
+              x=pathlib.Path(f'/tmp/art/windows-shard-{n}/shard-{n}.xml')
+              print(f'ARTEFACT shard-{n}.xml exists={x.exists()} size={x.stat().st_size if x.exists() else 0}')
+              lines=p.read_text(errors='replace').splitlines()
+              failed=[l.strip() for l in lines if l.strip().startswith('FAILED ')]
+              summary=[l.strip() for l in lines if re.search(r'\d+ (failed|passed)',l) and ' in ' in l]
+              print(f'SHARD {n} SUMMARY {summary[-1] if summary else "NONE"}')
+              for f in failed:
+                  print(f'SHARD {n} {f}')
+                  allfailed.append(f)
+              if summary:
+                  s=summary[-1]
+                  for k in tot:
+                      m=re.search(r'(\d+) '+k,s)
+                      if m: tot[k]+=int(m.group(1))
+                      m2=re.search(r'(\d+) warning(?!s)',s)
+                      if k=='warnings' and m2 and not m: tot[k]+=int(m2.group(1))
+          print(f"AGGREGATE failed={tot['failed']} passed={tot['passed']} skipped={tot['skipped']} warnings={tot['warnings']} total={tot['failed']+tot['passed']+tot['skipped']}")
+          print(f'FAILED_COUNT {len(allfailed)}')
+          for f in allfailed:
+              tid=f[len('FAILED '):].split(' - ')[0]
+              path=tid.split('::')[0]
+              print(f"CANDIDATE_FILE {'EXISTS' if path in cand else 'MISSING'} {path} :: {tid}")
+          PY
