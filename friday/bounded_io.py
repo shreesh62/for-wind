@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import os
 import re
+import stat as _stat
 from typing import Iterator, List, Tuple, Union
 
 PathLike = Union[str, os.PathLike]
@@ -35,10 +36,46 @@ def _check_cap(value, name: str, *, minimum: int = 0,
     return value
 
 
+def _open_regular(path: PathLike):
+    """Open a regular file, refusing FIFO/device/socket.
+
+    A wrong-type state file restored over a store (FIFO,
+    device, socket) blocked open()/read() forever in
+    every bounded reader that had no is_file() pre-check
+    of its own -- the memory store hung boot outright
+    (prod28-a), and any future caller would too. The cap
+    contract is about bytes, so a non-regular file is
+    refused here once, generally: O_NONBLOCK makes the
+    open itself non-blocking on POSIX, fstat then judges
+    the opened inode (no stat/open race), and the flag
+    is cleared so reads behave normally. Symlinks to a
+    regular file still follow: per-store link contracts
+    judge those before reading, as before.
+    """
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) \
+        | getattr(os, "O_NONBLOCK", 0)
+    fd = os.open(path, flags)
+    try:
+        st = os.fstat(fd)
+        if not _stat.S_ISREG(st.st_mode):
+            raise OSError(
+                f"{path} is not a regular file; "
+                "refusing to read it")
+        if hasattr(os, "O_NONBLOCK"):
+            import fcntl
+            current = fcntl.fcntl(fd, fcntl.F_GETFL)
+            fcntl.fcntl(fd, fcntl.F_SETFL,
+                        current & ~os.O_NONBLOCK)
+    except BaseException:
+        os.close(fd)
+        raise
+    return os.fdopen(fd, "rb")
+
+
 def read_bytes_capped(path: PathLike, max_bytes: int) -> bytes:
     """Read at most ``max_bytes``; raise OversizedFileError beyond."""
     _check_cap(max_bytes, "max_bytes")
-    with open(path, "rb") as fh:
+    with _open_regular(path) as fh:
         data = fh.read(max_bytes + 1)
     if len(data) > max_bytes:
         raise OversizedFileError(
@@ -84,6 +121,92 @@ def sniff_utf32_nobom(head: bytes):
     return None
 
 
+def _decode_trimmed(raw: bytes, codec: str) -> str:
+    """Strict decode, salvaging a truncated final unit.
+
+    A hard-kill/restore copy can cut the last UTF-8
+    sequence or UTF-16/32 unit in half: strict decode
+    then quarantined a state file whose every complete
+    character was intact (prod28-a). Only an incomplete
+    unit at the very end is dropped; the caller's
+    JSON/TOML parse still judges the result, so a file
+    truncated mid-value stays corrupt exactly as before.
+    Any other decode error re-raises untouched.
+    """
+    try:
+        return raw.decode(codec)
+    except UnicodeDecodeError as exc:
+        # Incomplete sequence reaching EOF: the error
+        # span runs to the end of the input. A corrupt
+        # sequence with bytes after it is not truncation.
+        if exc.end < len(raw):
+            raise
+        trimmed = raw[:exc.start]
+        if not trimmed:
+            raise
+        return trimmed.decode(codec)
+
+
+_STATE_SYNTAX = frozenset('{}[]":,=\n')
+
+
+def _unicode_heavy_candidate(raw: bytes):
+    """BOM-less UTF-16/32 whose text is mostly non-ASCII.
+
+    The NUL-parity sniffs assume ASCII-dominated state
+    text; a memory/profile file whose values are mostly
+    Devanagari (or any script past U+00FF) has a non-NUL
+    high byte on most characters, both sniffs missed,
+    and the valid file read as corrupt and quarantined
+    (prod28-a). Score strict decodes instead: the right
+    endian yields printable text whose JSON/TOML syntax
+    characters survive as themselves, while the wrong
+    endian turns that syntax into CJK codepoints and
+    binary yields controls/private-use. Require near-
+    total printability plus real syntax density, so
+    arbitrary binary is still never guessed into text.
+    """
+    candidates = []
+    # Odd/truncated lengths included: _decode_trimmed
+    # drops only the incomplete final unit, so a copy
+    # cut mid-unit still salvages (prod28-a).
+    if len(raw) >= 8:
+        candidates += ["utf-16-le", "utf-16-be"]
+    if len(raw) >= 16:
+        candidates += ["utf-32-le", "utf-32-be"]
+    best = None
+    for codec in candidates:
+        try:
+            text = _decode_trimmed(raw, codec)
+        except (UnicodeDecodeError, ValueError):
+            continue
+        if len(text) < 4:
+            continue
+        printable = sum(
+            ch.isprintable() or ch in "\t\r\n"
+            for ch in text)
+        if printable < len(text) * 0.98:
+            continue
+        if "\x00" in text:
+            continue
+        syntax = sum(ch in _STATE_SYNTAX for ch in text)
+        # A long unicode value dilutes syntax density
+        # below 1% in a perfectly valid JSON array; the
+        # wrong endian still yields ~zero syntax chars.
+        if syntax < max(4, len(text) * 0.001):
+            continue
+        # State text is BMP in practice; a decode full
+        # of astral codepoints is the wrong width/endian
+        # reading binary, not a salvaged state file.
+        astral = sum(ord(ch) > 0xFFFF for ch in text)
+        if astral > len(text) * 0.01:
+            continue
+        score = (syntax, printable)
+        if best is None or score > best[0]:
+            best = (score, text)
+    return best[1] if best else None
+
+
 def decode_state_text(raw: bytes) -> str:
     """Decode own-state text saved by any common editor.
 
@@ -100,15 +223,15 @@ def decode_state_text(raw: bytes) -> str:
     corrupt bytes still fail closed exactly as before.
     """
     if raw.startswith(b"\xef\xbb\xbf"):
-        return raw.decode("utf-8-sig")
+        return _decode_trimmed(raw, "utf-8-sig")
     if raw.startswith((b"\xff\xfe\x00\x00",
                        b"\x00\x00\xfe\xff")):
-        return raw.decode("utf-32")
+        return _decode_trimmed(raw, "utf-32")
     if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
-        return raw.decode("utf-16")
+        return _decode_trimmed(raw, "utf-16")
     utf32 = sniff_utf32_nobom(raw)
     if utf32 is not None:
-        return raw.decode(utf32)
+        return _decode_trimmed(raw, utf32)
     if len(raw) >= 4 and len(raw) % 2 == 0:
         sample = raw[:4096]
         even_nuls = sample[0::2].count(0)
@@ -118,10 +241,18 @@ def decode_state_text(raw: bytes) -> str:
         # the other almost never. Require both signals so
         # binary data with incidental NULs is not decoded.
         if odd_nuls > pairs * 0.3 and even_nuls < pairs * 0.05:
-            return raw.decode("utf-16-le")
+            return _decode_trimmed(raw, "utf-16-le")
         if even_nuls > pairs * 0.3 and odd_nuls < pairs * 0.05:
-            return raw.decode("utf-16-be")
-    return raw.decode("utf-8")
+            return _decode_trimmed(raw, "utf-16-be")
+    # NULs present but parity inconclusive: unicode-heavy
+    # BOM-less UTF-16/32 (prod28-a). Plain UTF-8 state
+    # text has no NUL bytes, so this never reinterprets
+    # a file the strict UTF-8 path would have accepted.
+    if b"\x00" in raw[:4096]:
+        salvaged = _unicode_heavy_candidate(raw)
+        if salvaged is not None:
+            return salvaged
+    return _decode_trimmed(raw, "utf-8")
 
 
 def normalize_line_endings(text: str) -> str:
@@ -163,7 +294,7 @@ def read_text_capped(path: PathLike, max_bytes: int,
 def read_prefix(path: PathLike, max_bytes: int) -> Tuple[bytes, bool]:
     """(first ``max_bytes`` bytes, truncated?) for display reads."""
     _check_cap(max_bytes, "max_bytes")
-    with open(path, "rb") as fh:
+    with _open_regular(path) as fh:
         data = fh.read(max_bytes + 1)
     return data[:max_bytes], len(data) > max_bytes
 
@@ -200,7 +331,7 @@ def tail_lines(path: PathLike, max_lines: int,
         return []
     size = os.path.getsize(path)
     start = max(0, size - max_bytes)
-    with open(path, "rb") as fh:
+    with _open_regular(path) as fh:
         # A start exactly on a line boundary keeps that complete
         # first line; only a mid-line cut drops the partial.
         # Boundary = previous byte is LF, or CR not followed by
@@ -280,7 +411,7 @@ def _iter_lines_capped(path: PathLike,
     buf = bytearray()
     overlong = False
     pending_cr = False  # CR at chunk end: CRLF or lone CR?
-    with open(path, "rb") as fh:
+    with _open_regular(path) as fh:
         while True:
             chunk = fh.read(65536)
             if not chunk:
@@ -325,3 +456,108 @@ def _iter_lines_capped(path: PathLike,
                     i = j
     if pending_cr or buf or overlong:
         yield _decode(bytes(buf))
+
+
+def salvage_json_array_prefix(text: str, **loads_kwargs):
+    """Complete leading elements of a truncated JSON array.
+
+    A restore/copy truncated mid-element made the whole
+    memory store read corrupt: every complete row before
+    the cut was quarantined with the torn tail
+    (prod28-a). Parse element by element with the
+    caller's hooks (duplicate-key/non-finite marking
+    still applies per row) and stop at the first
+    incomplete/corrupt element. Returns (elements,
+    complete?) -- complete only when the closing bracket
+    and nothing but whitespace follows, so callers can
+    tell a salvaged prefix from a clean parse and keep
+    the original preserved/noticed. Anything that is not
+    an array prefix returns ([], False).
+    """
+    import json as _json
+    decoder = _json.JSONDecoder(**loads_kwargs)
+    stripped = text.lstrip(" \t\r\n\ufeff")
+    if not stripped.startswith("["):
+        return [], False
+    pos = len(text) - len(stripped) + 1
+    elements = []
+    while True:
+        while pos < len(text) and text[pos] in " \t\r\n":
+            pos += 1
+        if pos >= len(text):
+            return elements, False
+        if text[pos] == "]":
+            rest = text[pos + 1:].strip()
+            return elements, not rest
+        try:
+            value, pos = decoder.raw_decode(text, pos)
+        except (ValueError, RecursionError):
+            return elements, False
+        elements.append(value)
+        while pos < len(text) and text[pos] in " \t\r\n":
+            pos += 1
+        if pos < len(text) and text[pos] == ",":
+            pos += 1
+            continue
+        if pos < len(text) and text[pos] == "]":
+            rest = text[pos + 1:].strip()
+            return elements, not rest
+        return elements, False
+
+
+def salvage_json_object_prefix(text: str, **loads_kwargs):
+    """Complete leading entries of a truncated JSON object.
+
+    Same contract as salvage_json_array_prefix for the
+    object-shaped stores (routines): entries before the
+    torn tail survive, the caller notices/preserves the
+    original. Duplicate keys are the caller's hook
+    concern at the top level -- raw_decode per value
+    cannot see them, so pairs are collected and a
+    duplicated key is reported in the returned set for
+    the caller to drop exactly that entry, matching the
+    whole-file duplicate contract. Returns (entries,
+    duplicate_keys, complete?).
+    """
+    import json as _json
+    decoder = _json.JSONDecoder(**loads_kwargs)
+    stripped = text.lstrip(" \t\r\n\ufeff")
+    if not stripped.startswith("{"):
+        return {}, set(), False
+    pos = len(text) - len(stripped) + 1
+    entries = {}
+    duplicates = set()
+    while True:
+        while pos < len(text) and text[pos] in " \t\r\n":
+            pos += 1
+        if pos >= len(text):
+            return entries, duplicates, False
+        if text[pos] == "}":
+            rest = text[pos + 1:].strip()
+            return entries, duplicates, not rest
+        try:
+            key, pos = decoder.raw_decode(text, pos)
+            if not isinstance(key, str):
+                return entries, duplicates, False
+            while pos < len(text) and text[pos] in " \t\r\n":
+                pos += 1
+            if pos >= len(text) or text[pos] != ":":
+                return entries, duplicates, False
+            pos += 1
+            while pos < len(text) and text[pos] in " \t\r\n":
+                pos += 1
+            value, pos = decoder.raw_decode(text, pos)
+        except (ValueError, RecursionError):
+            return entries, duplicates, False
+        if key in entries:
+            duplicates.add(key)
+        entries[key] = value
+        while pos < len(text) and text[pos] in " \t\r\n":
+            pos += 1
+        if pos < len(text) and text[pos] == ",":
+            pos += 1
+            continue
+        if pos < len(text) and text[pos] == "}":
+            rest = text[pos + 1:].strip()
+            return entries, duplicates, not rest
+        return entries, duplicates, False

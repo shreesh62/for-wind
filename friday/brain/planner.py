@@ -648,7 +648,25 @@ _POLLUTED_TEXT_RE = re.compile(
     r"sudharun\s+liha|"
     r"गलती\s+है|ठीक\s+करो|वह\s+हटाओ|"
     r"(?:हे\s+)?चुकीचं(?:\s+आहे)?|चुकलं|"
-    r"सुधारून\s+लिहा)\s+"
+    r"सुधारून\s+लिहा|"
+    # prod28-b: drop/junk/toss/dump/void-it,
+    # cross/strike-it-out, galti-sudharo,
+    # sahi/theek-likho, badal-ke-likho,
+    # chuk-sudhara, barobar-kara, navinane-liha,
+    # dusra-wala-likho and Bengali/Tamil/Telugu/
+    # Kannada/Malayalam/Gujarati/Punjabi/Odia
+    # mistake/fix corrections typed beside the
+    # superseded reading.
+    r"(?:drop|junk|toss|dump|void)\s+"
+    r"(?:it|that)|(?:cross|strike)\s+it\s+out|"
+    r"galti\s+sudharo|(?:sahi|theek)\s+likho|"
+    r"badal\s+ke\s+likho|chuk\s+sudhara|"
+    r"barobar\s+kara|navinane\s+liha|"
+    r"dusra\s+wala\s+likho|"
+    r"ভুল\s+হয়েছে|ঠিক\s+করো|தவறு|சரி\s+செய்|"
+    r"తప్పు|సరిచేయి|ತಪ್ಪು|ಸರಿ\s+ಮಾಡಿ|"
+    r"തെറ്റ്|ശരിയാക്കൂ|ભૂલ\s+છે|સાચું\s+લખો|"
+    r"ਗਲਤੀ\s+ਹੈ|ਠੀਕ\s+ਕਰੋ|ଭୁଲ|ଠିକ୍\s+କର)\s+"
     r"(?:type|open|click|search|write|kholo|ughad)\b|"
     # Alternative imperatives (prod9-b): "open chrome or
     # search cats" decomposed into both branches and acted
@@ -1035,7 +1053,11 @@ _IDENTITY_CONTENT_RE = re.compile(
     r"sab\s+logon\s+(?:ka|ki|ke)|"
     # prod17-b: dusre/dusri-ka referent content typed
     # literally.
-    r"dusre\s+(?:ka|ki|ke)|dusri\s+(?:ka|ki|ke)|the)"
+    r"dusre\s+(?:ka|ki|ke)|dusri\s+(?:ka|ki|ke)|"
+    # prod28-b: Bengali/Tamil/Telugu/Kannada/
+    # Malayalam/Gujarati/Punjabi/Odia possessives
+    # heading a referent typed literally.
+    r"আমার|என்|నా|ನನ್ನ|എന്റെ|મારો|ਮੇਰਾ|ମୋ|the)"
     r"\s+(?:name|naam|nav|address|"
     r"pata|patta|पत्ता|email|phone(?:\s+number)?|number|password|"
     r"जवाब|संदेश|मैसेज|ईमेल|नंबर|पता|नाम|नाव|उत्तर|"
@@ -1197,6 +1219,19 @@ _IDENTITY_CONTENT_RE = re.compile(
     r"sim)\s+(?:number|kramank)|"
     r"(?:बिजली|वीज|लाइसेंस|कनेक्शन|सिम)\s+"
     r"(?:नंबर|क्रमांक)|"
+    # prod28-b: kisan/shetkari/challan/vahan/
+    # ration/voter/hostel/seat/aasan number-
+    # kramank, aadhaar/pan/passport kramank and
+    # Indic-script mobile-number referents typed
+    # literally; longer dictation stays.
+    r"(?:kisan|shetkari|challan|vahan|ration|"
+    r"voter|hostel|seat|aasan)\s+"
+    r"(?:number|kramank)|"
+    r"(?:aadhaar|aadhar|pan|passport)\s+kramank|"
+    r"মোবাইল\s+নম্বর|மொபைல்\s+எண்|"
+    r"మొబైల్\s+నంబర్|ಮೊಬೈಲ್\s+ಸಂಖ್ಯೆ|"
+    r"മൊബൈൽ\s+നമ്പർ|મોબાઈલ\s+નંબર|"
+    r"ਮੋਬਾਈਲ\s+ਨੰਬਰ|ମୋବାଇଲ୍\s+ନମ୍ବର|"
     r"account(?:\s+number)?|details)$", re.IGNORECASE)
 # "write hello in notepad" / "notepad mein hello likho":
 # the locative names the surface. A plan that only types
@@ -1666,6 +1701,27 @@ def _search_query_quality_reason(goal: str, steps) -> str:
             continue
         q_roman = re.findall(r"[a-z]{3,}", query.lower())
         q_dev = re.findall(r"[\u0900-\u097f]{3,}", query)
+        # Clause leakage (live prod28-c): Devanagari draws
+        # searched "कटे हुए प्याज ज़्यादा दिन ताज़ा रखने सहेजो"
+        # and "उघड कापलेली भेंडी जास्त दिवस ताजी ठेवण्याचे"
+        # -- the goal's own open/save instruction verb rode
+        # into the query at its edge. An instruction verb
+        # leading or trailing a multi-word query is the
+        # goal clause leaking, never topic; a topic query
+        # about opening/saving carries it mid-phrase with
+        # its object. Retry redraws a clean topic query.
+        _dev_tokens = re.findall(
+            r"[\u0900-\u097f]+", query)
+        _instruction_edge = {
+            "उघड", "उघडा", "खोलो", "सहेजो", "सहेजें",
+            "जतन", "शोधा", "खोजो", "पाठवा", "भेजो"}
+        if len(_dev_tokens) >= 3 and (
+                _dev_tokens[0] in _instruction_edge
+                or _dev_tokens[-1] in _instruction_edge):
+            return ("search query carries the goal's own "
+                    "open/save instruction verb at its "
+                    "edge; not searching a clause-leaked "
+                    "query")
         ui_hits = {w for w in q_roman
                    if w in _QUERY_UI_WORDS
                    and w not in positive_roman
@@ -1845,6 +1901,136 @@ def _credential_typing_reason(goal: str, steps) -> str:
             return ("plan types a credential or placeholder "
                     "login; sign-in is the human lane, not "
                     "acting on an invented login")
+    return ""
+
+
+def _quoted_message_missing_reason(goal: str, steps) -> str:
+    """Reason a send plan paraphrases the quoted message.
+
+    Live prod28-c: two Marathi-roman draws typed "4th
+    class" for the quoted message 'udya dupari 4 la
+    class la ye' and were accepted; the recipient would
+    receive words the user never wrote. A quoted span in
+    a send goal is dictation, not a topic: some type
+    step must carry it word for word (whitespace/case
+    normalised), never a paraphrase, translation, or
+    summary. Quoted app/recipient/filename spans and
+    spans governed by an open/search verb are not the
+    message body and stay exempt."""
+    goal_text = goal if isinstance(goal, str) else ""
+    if not re.search(
+            r"\b(?:message|msg|dm|text|email|mail|bhejo|"
+            r"bhej|pathav|pathva)\b|संदेश|मेसेज|भेजो|पाठवा",
+            goal_text.lower()):
+        return ""
+    steps = list(steps or ())
+    sends = any(
+        str(getattr(s, "action", "") or "") == "type"
+        and "message" in str(
+            getattr(s, "target", "") or "").lower()
+        or "send" in str(
+            getattr(s, "target", "") or "").lower()
+        for s in steps)
+    if not sends:
+        return ""
+    typed = [" ".join(str(getattr(s, "text", "") or "")
+                      .lower().split())
+             for s in steps
+             if str(getattr(s, "action", "") or "")
+             == "type"]
+    for match in re.finditer(
+            r'"([^"\n]{2,500})"|\'([^\'\n]{2,500})\'',
+            goal_text):
+        span = (match.group(1) or match.group(2) or "")
+        norm = " ".join(span.lower().split())
+        if not norm or norm in _SEND_NON_RECIPIENTS:
+            continue
+        if re.fullmatch(
+                r"[\w-]+\.(?:txt|md|docx?|pdf|csv|"
+                r"xlsx?|pptx?|json|html?)", norm):
+            continue
+        before = goal_text[max(0, match.start() - 24):
+                           match.start()].lower()
+        if re.search(
+                r"\b(?:open|kholo|ughad|search|click|"
+                r"find|locate)\b[^,;]*$", before):
+            continue
+        if any(norm in text for text in typed):
+            continue
+        return ("plan does not type the quoted message "
+                f"{span!r} word for word; not sending a "
+                "paraphrase the user never wrote")
+    return ""
+
+
+def _send_incomplete_reason(goal: str, steps) -> str:
+    """Reason a send plan types but never sends, or "".
+
+    Live prod28-c: a Marathi-roman draw located Sneha,
+    typed the exact quoted message, and stopped -- no
+    enter, no send click -- and was accepted. The end
+    state the goal ordered is a sent message, not text
+    sitting in a compose box. A send plan must carry a
+    send action (enter key or a send-labelled click)
+    after the message is typed."""
+    goal_text = goal if isinstance(goal, str) else ""
+    if not re.search(
+            r"\b(?:message|msg|dm|text|email|mail|bhejo|"
+            r"bhej|pathav|pathva)\b|संदेश|मेसेज|भेजो|पाठवा",
+            goal_text.lower()):
+        return ""
+    steps = list(steps or ())
+    typed_at = [
+        i for i, s in enumerate(steps)
+        if str(getattr(s, "action", "") or "") == "type"
+        and "message" in str(
+            getattr(s, "target", "") or "").lower()]
+    if not typed_at:
+        return ""
+    for step in steps[typed_at[-1] + 1:]:
+        action = str(getattr(step, "action", "") or "")
+        target = str(getattr(step, "target", "") or "") \
+            .strip().lower()
+        if action == "key" and target in (
+                "enter", "return", "ctrl+enter",
+                "control+enter"):
+            return ""
+        if action == "click" and re.search(
+                r"\b(?:send|bhejo|bhej|pathav|pathva)\b"
+                r"|भेजो|पाठवा", target):
+            return ""
+    return ("plan types the message but never sends it; "
+            "not acting on an incomplete send")
+
+
+def _search_unsubmitted_reason(goal: str, steps) -> str:
+    """Reason a plan types a query but never submits it.
+
+    Live prod28-c round 5: an EN draw typed the query
+    into the address bar and went straight to read +
+    write_file with no enter or click; nothing would
+    ever load to read. A typed search/address query
+    must be submitted (enter key or a click) before the
+    plan reads results or writes findings from them."""
+    steps = list(steps or ())
+    for i, step in enumerate(steps):
+        if str(getattr(step, "action", "") or "") != "type":
+            continue
+        target = str(getattr(step, "target", "") or "") \
+            .strip().lower()
+        if "search" not in target and \
+                "address" not in target:
+            continue
+        for later in steps[i + 1:]:
+            action = str(
+                getattr(later, "action", "") or "")
+            if action in ("key", "click"):
+                break
+            if action in ("read", "write_file"):
+                return ("plan types a search query but "
+                        "never submits it before reading "
+                        "or writing; not acting on an "
+                        "incomplete search")
     return ""
 
 
@@ -2225,7 +2411,9 @@ def _polluted_step_reason(goal: str, steps,
                     r"hyacha|hyachi|hyache|"
                     r"kiska|kiski|kiske|"
                     # prod27-b possessive ring.
-                    r"aamcha|aamchi|aamche)\s+"
+                    r"aamcha|aamchi|aamche|"
+                    # prod28-b possessive ring.
+                    r"aamchya)\s+"
                     # prod20-b: possessive + wala/wali +
                     # generic ("uska wala file", "tyacha
                     # wala file") is the same identityless
@@ -2289,7 +2477,9 @@ def _polluted_step_reason(goal: str, steps,
                     "hicha", "hichi", "hyacha",
                     "hyachi", "kiska", "kiski",
                     # prod27-b bare possessives.
-                    "aamcha", "aamchi", "aamche")
+                    "aamcha", "aamchi", "aamche",
+                    # prod28-b bare possessives.
+                    "aamchya")
                 # Demonstrative wala/generic target
                 # (prod12-b): "open yehi wala file" /
                 # "open idhar wala" names no identity; a
@@ -2412,7 +2602,21 @@ def _polluted_step_reason(goal: str, steps,
                     # targets opened as apps.
                     r"fourth|fifth|sixth|seventh|"
                     r"eighth|ninth|tenth|chauthi|"
-                    r"pahili|shevatli)\s+"
+                    r"pahili|shevatli|"
+                    # prod28-b: ordinal eleventh-
+                    # twentieth wala and akherchi/
+                    # madli/varli/samorli/central/
+                    # adjacent/neighbouring/following/
+                    # latter/former/nearer/farther
+                    # targets opened as apps.
+                    r"eleventh|twelfth|thirteenth|"
+                    r"fourteenth|fifteenth|sixteenth|"
+                    r"seventeenth|eighteenth|"
+                    r"nineteenth|twentieth|akherchi|"
+                    r"madli|varli|samorli|central|"
+                    r"adjacent|neighbouring|"
+                    r"neighboring|following|latter|"
+                    r"former|nearer|farther)\s+"
                     # prod15-b: wala/wali before the generic
                     # noun ("saamne wali file") is the same
                     # demonstrative shape.
@@ -3178,6 +3382,16 @@ class GoalPlanner:
             elif _credential_typing_reason(goal, steps):
                 _failure = _credential_typing_reason(
                     goal, steps)
+            elif _quoted_message_missing_reason(
+                    goal, steps):
+                _failure = _quoted_message_missing_reason(
+                    goal, steps)
+            elif _send_incomplete_reason(goal, steps):
+                _failure = _send_incomplete_reason(
+                    goal, steps)
+            elif _search_unsubmitted_reason(goal, steps):
+                _failure = _search_unsubmitted_reason(
+                    goal, steps)
             else:
                 prohibited = _effective_prohibited(goal)
                 if prohibited and any(
@@ -3938,7 +4152,10 @@ class GoalPlanner:
             "file. A message goal must first locate the "
             "exact named recipient (search or click their "
             "name) before typing the message, never type "
-            "into an unproven chat. A click "
+            "into an unproven chat, and type any quoted "
+            "message text exactly as written, word for "
+            "word, never paraphrased, translated, or "
+            "shortened. A click "
             "step target is the exact visible label of the "
             "named control (for example Contents or "
             "Download); never click a generic target such "
@@ -4095,6 +4312,17 @@ class GoalPlanner:
             goal, steps)
         if _credential:
             return _credential
+        _quoted = _quoted_message_missing_reason(
+            goal, steps)
+        if _quoted:
+            return _quoted
+        _unsent = _send_incomplete_reason(goal, steps)
+        if _unsent:
+            return _unsent
+        _unsubmitted = _search_unsubmitted_reason(
+            goal, steps)
+        if _unsubmitted:
+            return _unsubmitted
         # Final-output completeness (live 2026-12-29): a
         # goal that explicitly asks to save/create a file
         # whose model plan contains no file-writing step
@@ -4156,7 +4384,12 @@ class GoalPlanner:
             + file_clause
             + "A message goal must first locate the exact "
             "named recipient (search or click their name) "
-            "before typing the message. If you cannot plan "
+            "before typing the message, and must type any "
+            "quoted message text exactly as written, word "
+            "for word, never paraphrased, translated, or "
+            "shortened, and must end with the send action "
+            "(enter key or send click) after typing it. "
+            "If you cannot plan "
             "the whole goal, reply with the decline JSON "
             "instead of a partial or invented plan.\n")
 
@@ -4639,19 +4872,24 @@ class GoalPlanner:
                     s.text = " ".join(_tokens)
         # Unsubmitted search (prod16-c Hinglish: type into
         # the search box, then read -- no Enter, so the
-        # read sees the unsubmitted page). A research plan
-        # that types a query and next reads results needs
-        # the submit key the prompt already specifies;
-        # inserting it loses nothing. A click or key step
-        # between type and read is the model's own submit
-        # and stays untouched.
+        # read sees the unsubmitted page; prod28-c EN:
+        # same shape into the address bar). A research
+        # plan that types a query and next reads results
+        # needs the submit key the prompt already
+        # specifies; inserting it loses nothing. A click
+        # or key step between type and read is the
+        # model's own submit and stays untouched. Shapes
+        # this repair does not cover (query then straight
+        # to write_file) meet the unsubmitted gate.
         if steps:
             _i = 0
             while _i + 1 < len(steps):
                 _cur, _nxt = steps[_i], steps[_i + 1]
+                _cur_target = str(getattr(
+                    _cur, "target", "") or "").lower()
                 if getattr(_cur, "action", "") == "type" \
-                        and "search" in str(getattr(
-                            _cur, "target", "") or "").lower() \
+                        and ("search" in _cur_target
+                             or "address" in _cur_target) \
                         and getattr(_nxt, "action", "") \
                         == "read":
                     steps.insert(_i + 1, RoutineStep(

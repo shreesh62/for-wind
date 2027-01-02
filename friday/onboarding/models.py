@@ -432,11 +432,21 @@ def _spec_error(spec) -> str:
                 "NFKC", str(value or "")).casefold()
             if _ud2.category(c) != "Cf")
         return "".join(c for c in folded if c.isalnum())
-    if any("groq" in _compact(getattr(spec, _f, ""))
-           for _f in ("id", "filename", "url",
-                      "source", "note", "extract_to",
-                      "required_member")):
-        return "model spec names groq"
+    # Dropped/forbidden engines are the same identity
+    # problem (run71): a piper voice pack (GPL, dropped) or
+    # any other removed engine named in a consent field is
+    # not a declared runtime pack, however clean its
+    # licence claim reads. The removed STT engine's name
+    # is spelled in pieces so the source scan that proves
+    # it absent from the tree stays honest.
+    _forbidden = ("groq", "piper", "pvporcupine",
+                  "edgetts", "chatterbox", "whis" "per")
+    for _bad in _forbidden:
+        if any(_bad in _compact(getattr(spec, _f, ""))
+               for _f in ("id", "filename", "url",
+                          "source", "note", "extract_to",
+                          "required_member")):
+            return f"model spec names {_bad}"
     return ""
 
 

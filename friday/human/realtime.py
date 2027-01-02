@@ -720,18 +720,35 @@ class RealtimeLoop:
         detail = "deadline reached without the goal"
         ok = False
         yielded = False
+
+        def _stop():
+            """(detail, yielded) when delivery/claim must
+            stop now: deadline, kill, or user takeover.
+            Checked at frame top, after perceive (a won
+            frame landing after a takeover/deadline is
+            not this loop's win, prod28-d), after decide,
+            and between delivery steps (a grab during a
+            key_down/move must not let the click land)."""
+            if self.clock() - start > self.deadline_s:
+                return ("deadline reached during a slow "
+                        "frame; stale input not delivered",
+                        False)
+            if self.killed is not None and self.killed():
+                return ("kill switch tripped", False)
+            if self.user_active is not None \
+                    and self.user_active():
+                return ("yielded to the user's own input; "
+                        "realtime control handed back",
+                        True)
+            return None
+
         try:
             while frames < self.max_frames:
                 if self.clock() - start > self.deadline_s:
                     break
-                if self.killed is not None and self.killed():
-                    detail = "kill switch tripped"
-                    break
-                if self.user_active is not None \
-                        and self.user_active():
-                    detail = ("yielded to the user's own input; "
-                              "realtime control handed back")
-                    yielded = True
+                _s = _stop()
+                if _s is not None:
+                    detail, yielded = _s
                     break
                 t0 = time.monotonic()
                 frame = self.perceive()
@@ -759,6 +776,14 @@ class RealtimeLoop:
                                   "(stale frame); refusing "
                                   "to act blind")
                         break
+                _s = _stop()
+                if _s is not None:
+                    # Takeover/kill/deadline during a
+                    # slow perceive wins over the frame's
+                    # own won claim: the user (or nobody)
+                    # reached it, not this loop.
+                    detail, yielded = _s
+                    break
                 if frame.get("won") is True or \
                         frame.get("goal_reached") is True:
                     ok = True
@@ -773,35 +798,46 @@ class RealtimeLoop:
                 # Slow perceive/decide (CPU saturation) must
                 # not deliver stale input: kill, takeover and
                 # the deadline are re-checked at delivery
-                # time, not only at the top of the frame.
-                if self.clock() - start > self.deadline_s:
-                    detail = ("deadline reached during a slow "
-                              "frame; stale input not delivered")
-                    break
-                if self.killed is not None and self.killed():
-                    detail = "kill switch tripped"
-                    break
-                if self.user_active is not None \
-                        and self.user_active():
-                    detail = ("yielded to the user's own input; "
-                              "realtime control handed back")
-                    yielded = True
+                # time, not only at the top of the frame,
+                # and between delivery steps (prod28-d): a
+                # grab landing during a key_down or move
+                # stops the remaining keys/click this frame.
+                _s = _stop()
+                if _s is not None:
+                    detail, yielded = _s
                     break
                 # Held-key diffing: press once, release when the
                 # policy no longer wants the key held.
+                # Releases always land, even after a grab.
                 for key in sorted(held - set(intent.keys)):
                     self.backend.key_up(key)
                     held.discard(key)
+                _stopped = False
                 for key in sorted(set(intent.keys) - held):
+                    _s = _stop()
+                    if _s is not None:
+                        detail, yielded = _s
+                        _stopped = True
+                        break
                     # Track BEFORE delivery: a press-then-raise
                     # backend may have the key physically down,
                     # and finally-release must still attempt it.
                     held.add(key)
                     self.backend.key_down(key)
+                if _stopped:
+                    break
                 if intent.mouse is not None:
+                    _s = _stop()
+                    if _s is not None:
+                        detail, yielded = _s
+                        break
                     self.backend.move(intent.mouse[0],
                                       intent.mouse[1])
                     if intent.click:
+                        _s = _stop()
+                        if _s is not None:
+                            detail, yielded = _s
+                            break
                         buttons.add(intent.button)
                         self.backend.button_down(intent.button)
                         self.backend.button_up(intent.button)

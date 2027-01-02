@@ -20260,12 +20260,16 @@ class DesktopSurface:
             if not callable(fn):
                 rungs.append(f"{method}:unsupported")
                 continue
+            # Cancel/kill landing during a slow earlier
+            # rung wins over every later rung (prod28-d):
+            # a pointer-free invoke/select after cancel
+            # is still the consequential action the user
+            # just stopped.  Takeover alone keeps the
+            # pointer-free rungs (run70) and only yields
+            # the coordinate rung below.
+            self._check_cancelled()
             if method in ("click_input",
                           "double_click_input"):
-                # Takeover/cancel landing during a slow
-                # earlier rung wins over the coordinate rung:
-                # never seize the pointer the user just took.
-                self._check_cancelled()
                 if self._pointer_user_active():
                     rungs.append(
                         f"{method}:yielded-user-active")

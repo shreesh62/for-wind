@@ -1099,8 +1099,11 @@ class KokoroTTS:
         self.voices_path = voices_path if isinstance(voices_path, str) else None
         self._engine = engine
         self.voice = voice if isinstance(voice, str) else ""
-        self.speed = _finite_clamp(
-            speed if _strict_number(speed) else 0.95, 0.5, 2.0, 0.95)
+        # Same clamp as settings/preview (run71): speed 0
+        # clamped to 0.5 everywhere else but silently
+        # became the 0.95 default here; corrupt types and
+        # non-finite values still fall back to 0.95.
+        self.speed = _finite_clamp(speed, 0.5, 2.0, 0.95)
         self.volume = _finite_clamp(volume, 0.0, 1.0, 0.0)
         # One engine, one synthesis at a time: preview and
         # pipeline speech share this object, and concurrent

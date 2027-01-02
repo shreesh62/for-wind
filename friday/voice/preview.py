@@ -88,9 +88,14 @@ class VoicePreviewCoordinator:
                 # (that audio is not preview audio).
                 return False
             _generation, previous = self._fence_locked(None)
-        self._call_interrupt(previous)
-        if interrupt is not None and interrupt is not previous:
-            self._call_interrupt(interrupt)
+        # One interrupt only (prod28-d): previous and
+        # the supplied hook target the same preview
+        # lane, and calling both let the second call
+        # drop a newer preview enqueued between them
+        # (a racing begin) -- selectivity lost to a
+        # duplicate cancel.
+        self._call_interrupt(
+            previous if callable(previous) else interrupt)
         return was_active
 
     def is_current(self, token) -> bool:
@@ -173,6 +178,12 @@ def speaker_interrupt(panel, *, preview_only: bool = True):
             if callable(interrupt_tag):
                 return lambda: interrupt_tag("preview")
             return None
+        # Kill/stop-all lane is final (prod28-d):
+        # prefer the non-resumable cut so killed
+        # audio cannot resume after the kill.
+        final = getattr(speaker, "interrupt_final", None)
+        if callable(final):
+            return final
         interrupt = getattr(speaker, "interrupt", None)
         if callable(interrupt):
             return interrupt

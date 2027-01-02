@@ -160,7 +160,7 @@ def test_routines_duplicate_keys_drop_only_poisoned(tmp_path):
             + '}')
     folder = tmp_path / "dup-inner"
     folder.mkdir()
-    (folder / "routines.json").write_text(text)
+    (folder / "routines.json").write_text(text, encoding="utf-8")
     loaded = RoutineStore(folder)
     assert [r.goal_key for r in loaded.list()] == ["open news"]
     assert "1 corrupt routine entry was dropped" \
@@ -172,7 +172,7 @@ def test_routines_duplicate_keys_drop_only_poisoned(tmp_path):
             + '}')
     folder = tmp_path / "dup-top"
     folder.mkdir()
-    (folder / "routines.json").write_text(text)
+    (folder / "routines.json").write_text(text, encoding="utf-8")
     loaded = RoutineStore(folder)
     assert [r.goal_key for r in loaded.list()] == ["open news"]
     assert loaded.load_error
@@ -185,7 +185,8 @@ def test_routines_duplicate_keys_drop_only_poisoned(tmp_path):
     folder = tmp_path / "dup-step"
     folder.mkdir()
     (folder / "routines.json").write_text(
-        '{"open mail": ' + step_dup + '}')
+        '{"open mail": ' + step_dup + '}',
+        encoding="utf-8")
     loaded = RoutineStore(folder)
     assert loaded.list() == [] and loaded.load_error
 
@@ -309,7 +310,8 @@ def test_chain_anchor_duplicate_keys_refused(tmp_path):
     # while the first pair named a different chain.
     anchor.write_text(
         '{"count": 99, "head": "deadbeef", '
-        f'"count": 1, "head": "{head}"}}')
+        f'"count": 1, "head": "{head}"}}',
+        encoding="utf-8")
     assert read_chain_anchor(path) is False
     before = path.read_bytes()
     with pytest.raises(ValueError):

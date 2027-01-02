@@ -785,7 +785,21 @@ def animate_pointer(get, set_, target, *, fps: float = 60.0,
         globals()["LAST_POINTER_ERROR"] = (
             "animate start read failed: " + _exc_note(exc))
         log.warning("%s", LAST_POINTER_ERROR)
-    if callable(abort) and abort() is True:
+    def _aborted() -> bool:
+        # Unknown abort state is not "not aborted"
+        # (prod28-d): a raising abort check yields
+        # exactly like a raising takeover check.
+        if not callable(abort):
+            return False
+        try:
+            return abort() is True
+        except Exception as exc:
+            globals()["LAST_POINTER_ERROR"] = (
+                "animate abort check failed: "
+                + _exc_note(exc))
+            return True
+
+    if _aborted():
         return []
     if start is None or reduced_motion:
         set_(target)
@@ -795,6 +809,7 @@ def animate_pointer(get, set_, target, *, fps: float = 60.0,
     positions = []
     t0 = now()
     last_commanded = tuple(start)
+    _tracked = [False]
 
     def _user_grabbed() -> bool:
         # Static/non-tracking getters (simulated surfaces)
@@ -814,11 +829,23 @@ def animate_pointer(get, set_, target, *, fps: float = 60.0,
         def _near(a, b):
             return (abs(a[0] - b[0]) <= 6
                     and abs(a[1] - b[1]) <= 6)
-        return not _near(current, last_commanded) \
-            and not _near(current, start)
+        if _near(current, last_commanded) \
+                and not _near(last_commanded, start):
+            # The getter tracks commanded frames: it is
+            # a live pointer, so the static-getter start
+            # exemption ends here (prod28-d).  A later
+            # return to near the start is a hand pulling
+            # the pointer back, not a simulated surface.
+            _tracked[0] = True
+            return False
+        if _near(current, last_commanded):
+            return False
+        if _near(current, start) and not _tracked[0]:
+            return False
+        return True
 
     for frame in frames:
-        if callable(abort) and abort() is True:
+        if _aborted():
             return positions
         due = t0 + frame.t_ms / 1000.0
         delay = due - now()
@@ -826,7 +853,7 @@ def animate_pointer(get, set_, target, *, fps: float = 60.0,
             sleep(delay)
         elif delay < -0.024 and frame is not frames[-1]:
             continue  # late frame: skip, never queue a backlog
-        if callable(abort) and abort() is True:
+        if _aborted():
             return positions
         if _user_grabbed():
             return positions
@@ -837,7 +864,7 @@ def animate_pointer(get, set_, target, *, fps: float = 60.0,
     if not positions or positions[-1] != tuple(target):
         # The final forced set is still input: an abort or
         # grab landing during the last frame wins over it.
-        if callable(abort) and abort() is True:
+        if _aborted():
             return positions
         if _user_grabbed():
             return positions

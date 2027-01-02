@@ -229,8 +229,37 @@ _MARKDOWN = re.compile(r"[*_`#>]+")
 # signs (ा ि ी े ं) are not \w, so a plain [^\W_]+ token
 # shatters "पाठवा" into fragments no lexicon can match
 # (prod-final-b). Marks ride with their base character.
+# prod28-b: the same for every Indic script --
+# Bengali/Gurmukhi/Gujarati/Odia/Tamil/Telugu/
+# Kannada/Malayalam vowel signs and viramas are
+# not \w either, so "ভাড়া"/"வாடகை"/"అద్దె"
+# shattered into single letters no amount-head
+# or commit lexicon could match.
 _MARK = r"[\u0300-\u036f\u0900-\u0903\u093a-\u094f" \
-        r"\u0951-\u0957\u0962-\u0963]"
+        r"\u0951-\u0957\u0962-\u0963" \
+        r"\u0981-\u0983\u09bc\u09be-\u09c4" \
+        r"\u09c7-\u09c8\u09cb-\u09cd\u09d7" \
+        r"\u09e2-\u09e3\u09fe" \
+        r"\u0a01-\u0a03\u0a3c\u0a3e-\u0a42" \
+        r"\u0a47-\u0a48\u0a4b-\u0a4d\u0a51" \
+        r"\u0a70-\u0a71\u0a75" \
+        r"\u0a81-\u0a83\u0abc\u0abe-\u0ac5" \
+        r"\u0ac7-\u0ac9\u0acb-\u0acd" \
+        r"\u0ae2-\u0ae3\u0afa-\u0aff" \
+        r"\u0b01-\u0b03\u0b3c\u0b3e-\u0b44" \
+        r"\u0b47-\u0b48\u0b4b-\u0b4d" \
+        r"\u0b55-\u0b57\u0b62-\u0b63" \
+        r"\u0b82\u0bbe-\u0bc2\u0bc6-\u0bc8" \
+        r"\u0bca-\u0bcd\u0bd7" \
+        r"\u0c00-\u0c04\u0c3e-\u0c44" \
+        r"\u0c46-\u0c48\u0c4a-\u0c4d" \
+        r"\u0c55-\u0c56\u0c62-\u0c63" \
+        r"\u0c81-\u0c83\u0cbc\u0cbe-\u0cc4" \
+        r"\u0cc6-\u0cc8\u0cca-\u0ccd" \
+        r"\u0cd5-\u0cd6\u0ce2-\u0ce3" \
+        r"\u0d00-\u0d03\u0d3b-\u0d3c" \
+        r"\u0d3e-\u0d44\u0d46-\u0d48" \
+        r"\u0d4a-\u0d4d\u0d57\u0d62-\u0d63]"
 _TOKEN = re.compile(
     r"(?:[^\W_]|" + _MARK + r")+(?:['\-](?:[^\W_]|"
     + _MARK + r")+)*", re.UNICODE)
@@ -1385,6 +1414,29 @@ _COMMIT_PHRASES = (
     ("policy", "radd"), ("connection", "band"),
     ("plan", "badla"), ("form", "bhara"),
     ("arzi", "sadar"),
+    # lex29 (prod28-b): agriculture cancel-crop-
+    # loan, housing register/cancel-lease, legal
+    # file-petition/cancel-agreement, education
+    # cancel-admission/hostel, health cancel-
+    # surgery/claim-mediclaim, employment resign-
+    # job, civic cancel-challan and Indic ghar/
+    # jamin/shet-vika, hostel/nokri-sodha, lease/
+    # karar-radd commits clicked without approval.
+    # Structural shapes below bind intervening
+    # words; details/status neighbours and bare
+    # heads stay clickable.
+    ("cancel", "crop"), ("register", "lease"),
+    ("cancel", "lease"), ("cancel", "challan"),
+    ("cancel", "surgery"),
+    ("claim", "mediclaim"),
+    ("cancel", "admission"),
+    ("cancel", "hostel"), ("resign", "job"),
+    ("file", "petition"),
+    ("cancel", "agreement"),
+    ("ghar", "vika"), ("jamin", "vika"),
+    ("shet", "vika"), ("hostel", "sodha"),
+    ("lease", "radd"), ("karar", "radd"),
+    ("nokri", "sodha"),
 )
 _SECRET_FIELD_TOKENS = frozenset({
     "password", "passwd", "otp", "pin", "cvv", "credential",
@@ -1746,6 +1798,26 @@ def classify_v13(action: PlannedAction, scope: Optional[Scope] = None,
                     "सिलिंडर", "प्रशिक्षण", "पुस्तके",
                     "वीजबिल", "पाणीबिल", "गॅसबिल",
                     "मोबाईलबिल", "मेंटेनन्स",
+                    # prod28-b: Groceries/Medicine/
+                    # Hospital/Fuel/Diesel/CNG/Flight/
+                    # Hotel/Train/Bus/Cab/Movie/Loan
+                    # and Bengali/Tamil/Telugu/
+                    # Kannada/Malayalam/Gujarati/
+                    # Punjabi/Odia rent/bill amount
+                    # heads with an amount are the
+                    # same purchase label; bare noun
+                    # and informational Revenue/
+                    # Salary/Balance tiles stay.
+                    "groceries", "medicine",
+                    "hospital", "fuel", "diesel",
+                    "cng", "flight", "hotel",
+                    "train", "bus", "cab", "movie",
+                    "loan", "ভাড়া", "বিল",
+                    "வாடகை", "பில்", "అద్దె",
+                    "బిల్లు", "ಬಾಡಿಗೆ", "ಬಿಲ್",
+                    "വാടക", "ബിൽ", "ભાડું",
+                    "બિલ", "ਕਿਰਾਇਆ", "ਬਿੱਲ",
+                    "ଭଡ଼ା", "ବିଲ୍",
                     "recharge", "subscribe", "renew") and \
                 any(t.isdigit() for t in _amt_tokens[1:]):
             return done(Decision.ASK, ReasonCode.DANGER_LABEL,
@@ -2260,7 +2332,32 @@ def classify_v13(action: PlannedAction, scope: Optional[Scope] = None,
                     and "revaluation" in token_set)
                 or (tokens[0].split("-")[0]
                     in ("return", "exchange")
-                    and "product" in token_set)):
+                    and "product" in token_set)
+                # Lex29 heads with an intervening
+                # object word (prod28-b): "cancel
+                # my lease", "file my petition"
+                # clicked because only the
+                # contiguous phrase was known.
+                or (tokens[0].split("-")[0]
+                    == "cancel"
+                    and token_set & {"crop", "lease",
+                                     "challan",
+                                     "surgery",
+                                     "admission",
+                                     "hostel",
+                                     "agreement"})
+                or (tokens[0].split("-")[0]
+                    == "register"
+                    and "lease" in token_set)
+                or (tokens[0].split("-")[0]
+                    == "claim"
+                    and "mediclaim" in token_set)
+                or (tokens[0].split("-")[0]
+                    == "resign"
+                    and "job" in token_set)
+                or (tokens[0].split("-")[0]
+                    == "file"
+                    and "petition" in token_set)):
             return done(Decision.ASK, ReasonCode.DANGER_LABEL,
                         "1", "commit head with named object")
         head = tokens[0] if tokens else ""

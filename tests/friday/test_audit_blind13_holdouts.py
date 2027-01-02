@@ -333,7 +333,7 @@ _LEGIT_REMAINDER = {
     ('friday/memory/interfaces.py', 'Exception', True, True): 1,
     ('friday/memory/preference_memory.py', 'Exception', True, False): 1,
     ('friday/memory/retrieval_router.py', 'Exception', True, False): 1,
-    ('friday/memory/stores.py', 'Exception', True, False): 3,  # prod11-a quarantine copy centralised
+    ('friday/memory/stores.py', 'Exception', True, False): 7,  # prod28-a wrong-type/hardlink fail-closed, mid-run swap + prefix salvage
     ('friday/memory/stores.py', 'Exception', True, True): 1,  # prod24-a exactly-once heal, notice+copy kept
     ('friday/memory_brain/core.py', 'Exception', True, False): 1,
     ('friday/memory_brain/core.py', 'Exception', True, True): 2,
@@ -446,6 +446,7 @@ _LEGIT_REMAINDER = {
     ('friday/voice/smart_turn.py', 'Exception', True, False): 1,
     ('friday/voice/streaming.py', 'Exception', True, False): 4,
     ('friday/voice/tinyasr.py', 'OSError', False, True): 2,  # tinyasr merge: pack-cleanup unlink + shim kill, both best-effort with fail-closed verdict carried elsewhere
+    ('friday/voice/tinyasr.py', 'Exception', True, True): 1,  # prod28/run71 merge
     ('friday/windows/chrome.py', 'Exception', True, False): 1,
     ('friday/windows/chrome.py', 'Exception', True, True): 1,
     ('friday/windows/operator.py', 'Exception', True, False): 3,

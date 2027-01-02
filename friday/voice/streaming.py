@@ -242,7 +242,7 @@ class InterruptibleSpeaker:
         """Final. True only when the worker actually exited."""
         with self._lock:
             self._shutdown = True
-        self.interrupt()
+        self.interrupt(resumable=False)
         # Drain first so the sentinel always lands and the worker
         # actually exits (a full queue used to leak the thread).
         while True:
@@ -364,10 +364,14 @@ class InterruptibleSpeaker:
                 self.last_stream_truncated = True
         return count
 
-    def interrupt(self) -> List[str]:
+    def interrupt(self, *, resumable: bool = True) -> List[str]:
         """Barge-in: stop current chunk, drop queued sentences.
         Returns the unheard remainder (for false-interruption
-        resume); heard_text keeps only completed sentences."""
+        resume); heard_text keeps only completed sentences.
+        ``resumable=False`` is the kill/stop-all lane
+        (prod28-d): audio cut by a kill must never
+        resurrect through maybe_resume after the kill,
+        exactly like a deliberate preview cancel."""
         with self._lock:
             rest = ([self._current[1]] if self._current else []) \
                 + [item for _token, item, _tag in self._pending]
@@ -378,12 +382,15 @@ class InterruptibleSpeaker:
                 [self._current[2]] if self._current else []) \
                 + [tag for _token, _item, tag in self._pending]
             self._pending = []
-            self._interrupted_rest = list(rest)
+            if not resumable:
+                self._interrupted_tags = []
+            self._interrupted_rest = list(rest) \
+                if resumable else []
             try:
                 now = _strict_number(self._clock())
             except Exception:
                 now = None
-            self._interrupted_at = now
+            self._interrupted_at = now if resumable else None
             self._generation += 1
         self._stop_current.set()
         # Drain queue so the worker does not speak stale sentences.
@@ -400,6 +407,10 @@ class InterruptibleSpeaker:
                         "queue.Full: stop sentinel not re-queued")
                 break
         return rest
+
+    def interrupt_final(self) -> List[str]:
+        """Kill/stop-all cut: nothing resumable remains."""
+        return self.interrupt(resumable=False)
 
     def interrupt_tag(self, tag) -> List[str]:
         """Cut only one tagged lane (e.g. preview).

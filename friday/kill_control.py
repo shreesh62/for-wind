@@ -337,61 +337,14 @@ def finish_kill(panel, verdict: Optional[dict] = None) -> dict:
     verdict = dict(verdict or {})
     errors = list(verdict.get("errors") or [])
     progress = getattr(panel, "progress", None)
-    # Sweep passes: work created while cleanup runs (a
-    # racing executor, a progress listener) is still work
-    # the kill claims to stop.  Bounded; a remainder after
-    # the cap is reported, never silently left running
-    # under a killed verdict.
-    for _sweep in range(8):
-        # Snapshot first: a finishing executor mutating the
-        # dict during iteration must not crash cleanup, and
-        # no cap may leave the tail running while status
-        # says killed.
-        try:
-            with _task_lock(panel):
-                tasks = list(panel.tasks.values())
-        except Exception as exc:  # noqa: BLE001
-            _note(errors, "kill task snapshot", exc)
-            tasks = []
-        for task in tasks:
-            claimed = False
-            try:
-                # Same transition lock the panel claim uses:
-                # a task that reached a terminal state first
-                # keeps it; an active task becomes killed
-                # and no finishing executor overwrites it.
-                with _task_lock(panel):
-                    if getattr(task, "status", None) in \
-                            ACTIVE_TASK_STATUSES:
-                        task.status = "killed"
-                        task.result = "kill switch tripped"
-                        claimed = True
-            except Exception as exc:  # noqa: BLE001
-                _note(errors, "kill task", exc)
-                continue
-            if not claimed:
-                continue
-            try:
-                panel.task_ledger.record(task.id, "killed")
-            except Exception as exc:  # noqa: BLE001
-                _note(errors, "kill task ledger", exc)
-            try:
-                if progress is not None:
-                    progress.task_error(
-                        task.id, error="kill switch tripped",
-                        state="killed")
-            except Exception as exc:  # noqa: BLE001
-                _note(errors, "kill progress state", exc)
-        try:
-            # Progress-only cards (no panel task row) are
-            # active work too: left running, they resurrect
-            # as acting after a kill reset.
-            kill_all = getattr(progress, "kill_all_active",
-                               None)
-            if callable(kill_all):
-                kill_all()
-        except Exception as exc:  # noqa: BLE001
-            _note(errors, "kill progress cards", exc)
+
+    def _active_remaining():
+        """(remaining, unknown): active panel tasks plus
+        progress cards.  An unreadable count is unknown,
+        never zero (prod28-d): a counter/snapshot that
+        raises must not let cleanup claim complete
+        while work may still be running."""
+        unknown = False
         try:
             with _task_lock(panel):
                 remaining = sum(
@@ -399,32 +352,96 @@ def finish_kill(panel, verdict: Optional[dict] = None) -> dict:
                     if getattr(task, "status", None)
                     in ACTIVE_TASK_STATUSES)
         except Exception:  # noqa: BLE001
-            remaining = 0
-        active_cards = 0
+            remaining, unknown = 0, True
         counter = getattr(progress, "active_count", None)
         if callable(counter):
             try:
-                active_cards = counter()
+                cards = counter()
+                if isinstance(cards, bool) or \
+                        not isinstance(cards, int) \
+                        or cards < 0:
+                    unknown = True
+                else:
+                    remaining += cards
             except Exception:  # noqa: BLE001
-                active_cards = 0
-        if not remaining and not active_cards:
-            break
-    else:
-        _note(errors, "kill incomplete", RuntimeError(
-            "active work remained after kill sweeps"))
-    try:
-        # Killed tasks must stay killed across a restart:
-        # without persisting, the inbox reload resurrects
-        # them as queued work.
-        persist = getattr(panel, "persist_inbox", None)
-        if callable(persist) and persist() is not True:
-            errors.append((
-                "kill inbox persist",
-                "inbox persist: " + str(getattr(
-                    panel, "_inbox_persist_error", "") or
-                    "inbox persist refused")))
-    except Exception as exc:  # noqa: BLE001
-        _note(errors, "kill inbox persist", exc)
+                unknown = True
+        return remaining, unknown
+
+    def _sweep() -> bool:
+        """Kill every active task/card; True when none
+        remain and the remainder is provably known.
+        Sweep passes: work created while cleanup runs
+        (a racing executor, a progress listener) is
+        still work the kill claims to stop.  Bounded;
+        a remainder after the cap is reported by the
+        caller, never silently left running."""
+        for _pass in range(8):
+            try:
+                with _task_lock(panel):
+                    tasks = list(panel.tasks.values())
+            except Exception as exc:  # noqa: BLE001
+                _note(errors, "kill task snapshot", exc)
+                tasks = []
+            for task in tasks:
+                claimed = False
+                try:
+                    with _task_lock(panel):
+                        if getattr(task, "status", None) in \
+                                ACTIVE_TASK_STATUSES:
+                            task.status = "killed"
+                            task.result = \
+                                "kill switch tripped"
+                            claimed = True
+                except Exception as exc:  # noqa: BLE001
+                    _note(errors, "kill task", exc)
+                    continue
+                if not claimed:
+                    continue
+                try:
+                    panel.task_ledger.record(
+                        task.id, "killed")
+                except Exception as exc:  # noqa: BLE001
+                    _note(errors, "kill task ledger", exc)
+                try:
+                    if progress is not None:
+                        progress.task_error(
+                            task.id,
+                            error="kill switch tripped",
+                            state="killed")
+                except Exception as exc:  # noqa: BLE001
+                    _note(errors, "kill progress state",
+                          exc)
+            try:
+                kill_all = getattr(
+                    progress, "kill_all_active", None)
+                if callable(kill_all):
+                    kill_all()
+            except Exception as exc:  # noqa: BLE001
+                _note(errors, "kill progress cards", exc)
+            remaining, unknown = _active_remaining()
+            if not remaining and not unknown:
+                return True
+            if unknown and not remaining:
+                # Unprovable remainder: retrying the
+                # same unreadable count cannot prove
+                # completion; report incomplete.
+                return False
+        return False
+
+    def _persist() -> None:
+        try:
+            persist = getattr(panel, "persist_inbox", None)
+            if callable(persist) and persist() is not True:
+                errors.append((
+                    "kill inbox persist",
+                    "inbox persist: " + str(getattr(
+                        panel, "_inbox_persist_error", "")
+                        or "inbox persist refused")))
+        except Exception as exc:  # noqa: BLE001
+            _note(errors, "kill inbox persist", exc)
+
+    complete = _sweep()
+    _persist()
     try:
         cursor = getattr(panel, "cursor", None)
         hide = getattr(cursor, "hide", None)
@@ -433,6 +450,27 @@ def finish_kill(panel, verdict: Optional[dict] = None) -> dict:
     except Exception as exc:  # noqa: BLE001
         _note(errors, "kill cursor hide", exc)
     _stop_voice_bounded(panel, errors)
+    # Work created during persist/cursor/voice cleanup
+    # (prod28-d) escaped the first sweep and the first
+    # persist: sweep and persist again, bounded, so a
+    # racing executor cannot resurrect queued work
+    # under a killed verdict.
+    for _round in range(3):
+        remaining, unknown = _active_remaining()
+        if not remaining and not unknown:
+            complete = True
+            break
+        if unknown and not remaining:
+            complete = False
+            break
+        complete = _sweep()
+        _persist()
+    else:
+        remaining, unknown = _active_remaining()
+        complete = not remaining and not unknown
+    if not complete:
+        _note(errors, "kill incomplete", RuntimeError(
+            "active work remained after kill sweeps"))
     verdict["errors"] = errors
     cleanup_errors = [detail for _label, detail in errors]
     if verdict.get("detail"):

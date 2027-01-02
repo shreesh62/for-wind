@@ -85,6 +85,10 @@ class JSONFileStore(MemoryStore):
         # later mutation retries the load first, so fixing
         # storage (or a peer quarantining it) unwedges us.
         self._quarantine_failed = False
+        # Wrong-type/hardlink recovery note (prod28-a),
+        # surfaced by the panel like other stores'
+        # last_recovery fields.
+        self.last_recovery = ""
         self._load()
 
     def _prepare(self, entry: MemoryEntry) -> MemoryEntry:
@@ -690,6 +694,110 @@ class JSONFileStore(MemoryStore):
         return True
 
     def _load(self, _attempt: int = 0) -> None:
+        # Wrong-type/linked memory file (prod28-a): this
+        # was the one state store still reading through
+        # whatever stood at its path -- a FIFO hung boot
+        # in open() forever standalone, a symlink imported
+        # another profile's memories as this profile's own
+        # and then wedged every save against the link with
+        # no notice, a hardlink did the same against the
+        # lock. Recover exactly like routines/inbox/toast:
+        # quarantine the blocker (link target untouched),
+        # keep any in-memory rows a mid-run swap would
+        # otherwise erase, and record the quarantine so
+        # the panel surfaces it instead of a silent empty.
+        try:
+            from friday.atomic_io import (
+                recover_wrong_type_state_file)
+            _dest = recover_wrong_type_state_file(
+                self._path, recover_symlink_to_file=True)
+        except Exception:  # noqa: BLE001 - fail closed below
+            self.quarantined = "unmovable"
+            self.quarantine_kind = "unmovable"
+            self._quarantine_failed = True
+            self._signature = self._file_signature()
+            return
+        if _dest is not None:
+            self.quarantined = str(_dest)
+            self.quarantine_kind = "moved"
+            self._quarantine_failed = False
+            if self._entries:
+                # Mid-run swap: memory is the only copy.
+                try:
+                    with self._mutation_lock():
+                        if not self._path.exists():
+                            self._save()
+                        else:
+                            # A peer already recreated the
+                            # store; load what stands.
+                            self._load(_attempt + 1) \
+                                if _attempt < 2 else None
+                except Exception:  # noqa: BLE001
+                    # Rows stand in memory; the next save
+                    # retries against the absent path.
+                    self._signature = None
+            else:
+                self._entries = []
+                self._token_cache.clear()
+                self._signature = None
+            return
+        # Hardlinked regular file: the other name may be
+        # another profile's store, and every writer/lock
+        # refuses the alias, so loading it wedged the
+        # store permanently. Unlinking this name destroys
+        # nothing (the data lives on at its other name,
+        # the ensure_state_dir precedent); start/resave
+        # from memory instead of importing foreign rows.
+        try:
+            import stat as _stat
+            _st = self._path.lstat()
+            _hardlinked = _stat.S_ISREG(_st.st_mode) \
+                and _st.st_nlink > 1
+        except OSError:
+            _hardlinked = False
+        if _hardlinked:
+            try:
+                from friday.atomic_io import interprocess_lock
+                # Sibling lock key: the lock itself refuses
+                # a hardlinked leaf, one of the shapes
+                # being recovered here.
+                _lock_key = self._path.with_name(
+                    self._path.name + ".ensure-dir")
+                with interprocess_lock(_lock_key):
+                    _now = self._path.lstat()
+                    if (_now.st_dev, _now.st_ino) == \
+                            (_st.st_dev, _st.st_ino) \
+                            and _now.st_nlink > 1:
+                        self._path.unlink()
+                    else:
+                        raise OSError("memory file changed")
+            except Exception:  # noqa: BLE001 - fail closed
+                self.quarantined = "unmovable"
+                self.quarantine_kind = "unmovable"
+                self._quarantine_failed = True
+                self._signature = self._file_signature()
+                return
+            self.last_recovery = (
+                f"{self._path.name} was hardlinked to "
+                "another file; this name was unlinked "
+                "(the other name keeps the data) so this "
+                "profile's memory is not imported from or "
+                "wedged against another file")
+            self.quarantined = None
+            self.quarantine_kind = None
+            self._quarantine_failed = False
+            if self._entries:
+                try:
+                    with self._mutation_lock():
+                        if not self._path.exists():
+                            self._save()
+                except Exception:  # noqa: BLE001
+                    self._signature = None
+            else:
+                self._entries = []
+                self._token_cache.clear()
+                self._signature = None
+            return
         _sig = self._file_signature()
         self._signature = _sig
         try:
@@ -728,8 +836,22 @@ class JSONFileStore(MemoryStore):
                 return obj
             class _NonFinite:
                 pass
-            data = json.loads(
-                read_text_capped(self._path, 67108864),
+            def _parse_int(text):
+                # A >4300-digit int raised ValueError in
+                # json.loads and quarantined every good
+                # row with the poisoned one (prod28-a);
+                # mark absurd ints like NaN so salvage
+                # drops exactly that row. 19 digits covers
+                # every epoch/count this store writes.
+                if len(text.lstrip("-")) > 19:
+                    return _NonFinite()
+                return int(text)
+            def _parse_float(text):
+                value = float(text)
+                return value if value == value \
+                    and abs(value) != float("inf") \
+                    else _NonFinite()
+            _hooks = dict(
                 object_pairs_hook=_no_dupes,
                 # NaN/Infinity are not JSON: Python's
                 # default accepted them and finite_float
@@ -737,7 +859,31 @@ class JSONFileStore(MemoryStore):
                 # JSON live forever with no quarantine or
                 # heal (prod25-a). Mark them; salvage
                 # drops the row like a duplicate-key row.
-                parse_constant=lambda _c: _NonFinite())
+                parse_constant=lambda _c: _NonFinite(),
+                parse_int=_parse_int,
+                parse_float=_parse_float)
+            _text = read_text_capped(self._path, 67108864)
+            _prefix_salvaged = False
+            try:
+                data = json.loads(_text, **_hooks)
+            except Exception:
+                # Truncated array (restore/copy cut
+                # mid-row): the complete rows before the
+                # cut are readable memories, not corrupt
+                # ones -- salvage the prefix and let the
+                # dropped-row path preserve the original
+                # in a quarantine copy and heal the live
+                # file (prod28-a). A non-array shape is
+                # not salvageable here and re-raises into
+                # the whole-file quarantine below.
+                from friday.bounded_io import (
+                    salvage_json_array_prefix)
+                if not _text.lstrip(
+                        " \t\r\n\ufeff").startswith("["):
+                    raise
+                data, _complete = salvage_json_array_prefix(
+                    _text, **_hooks)
+                _prefix_salvaged = not _complete
         except Exception:
             # Corrupt store is quarantined, never silently
             # overwritten by the next save.
@@ -770,7 +916,7 @@ class JSONFileStore(MemoryStore):
         # it. Dropped/duplicate/over-cap rows are preserved in
         # a quarantine copy, never silently vanished.
         entries: List[MemoryEntry] = []
-        dropped = False
+        dropped = _prefix_salvaged
         def _has_dupes(obj, depth=0):
             if depth > 32:
                 return True
@@ -784,7 +930,27 @@ class JSONFileStore(MemoryStore):
             if isinstance(obj, list):
                 return any(_has_dupes(v, depth + 1) for v in obj)
             return False
-        for item in data:
+        # Walk newest-first and stop once the cap is full
+        # (prod28-a): preparing every row of a huge
+        # restored store before trimming to max_entries
+        # made boot O(file) in secret scans -- 20k rows
+        # took ~10s, the 64MiB read cap allows ~1M rows
+        # and minutes. Newest-first is exactly the old
+        # semantics (latest duplicate id wins, identical
+        # empty-id rows dedupe to the latest, the last
+        # max_entries valid rows stand); rows never
+        # reached are over-cap/dropped either way, which
+        # the quarantine copy + heal below already
+        # preserve and notice. An invalid newest row does
+        # not shadow an older valid row with the same id:
+        # the id is only claimed by a prepared row.
+        seen_ids = set()
+        seen_empty = set()
+        kept_reversed: List[MemoryEntry] = []
+        for item in reversed(data):
+            if len(kept_reversed) >= self._max_entries:
+                dropped = True
+                break
             if not isinstance(item, dict) or _has_dupes(item):
                 dropped = True
                 continue
@@ -812,7 +978,7 @@ class JSONFileStore(MemoryStore):
             # content) must not be resurrected into retrieval,
             # and oversized metadata must not bloat every save.
             try:
-                entries.append(self._prepare(MemoryEntry(
+                entry = self._prepare(MemoryEntry(
                     content=item.get("content", ""),
                     tier=tier,
                     timestamp=item.get("timestamp", 0),
@@ -821,14 +987,10 @@ class JSONFileStore(MemoryStore):
                     metadata=item.get("metadata", {}),
                     entry_id=item.get("entry_id", ""),
                     expires_at=item.get("expires_at"),
-                )))
+                ))
             except Exception:  # noqa: BLE001 - salvage other rows
                 dropped = True
                 continue
-        seen_ids = set()
-        seen_empty = set()
-        deduped: List[MemoryEntry] = []
-        for entry in reversed(entries):
             if entry.entry_id:
                 if entry.entry_id in seen_ids:
                     dropped = True
@@ -857,15 +1019,8 @@ class JSONFileStore(MemoryStore):
                     continue
                 if _row_sig is not None:
                     seen_empty.add(_row_sig)
-            deduped.append(entry)
-        entries = list(reversed(deduped))
-        if self._max_entries == 0:
-            if entries:
-                dropped = True
-            entries = []
-        elif len(entries) > self._max_entries:
-            entries = entries[-self._max_entries:]
-            dropped = True
+            kept_reversed.append(entry)
+        entries = list(reversed(kept_reversed))
         self._entries = entries
         self._token_cache.clear()
         if dropped:

@@ -466,8 +466,13 @@ class RoutineStore:
                 obj.dup_keys = frozenset(dups)
                 return obj
 
+            class _BadNumber:
+                pass
+
             def _has_dup(value, depth=0):
                 if depth > 32:
+                    return True
+                if isinstance(value, _BadNumber):
                     return True
                 if isinstance(value, _DupDict) \
                         and value.dup_keys:
@@ -481,12 +486,52 @@ class RoutineStore:
                         _has_dup(v, depth + 1) for v in value)
                 return False
 
-            data = json.loads(
-                read_text_capped(self.path, 4194304),
-                object_pairs_hook=_pairs)
-            self._dup_routine_keys = frozenset(
-                getattr(data, "dup_keys", ())) \
-                if isinstance(data, dict) else frozenset()
+            def _parse_int(text):
+                # A >4300-digit int raised in json.loads
+                # and quarantined every routine with the
+                # poisoned one (prod28-a); mark absurd
+                # numbers so per-routine salvage drops
+                # exactly that entry.
+                return int(text) \
+                    if len(text.lstrip("-")) <= 19 \
+                    else _BadNumber()
+
+            def _parse_float(text):
+                value = float(text)
+                return value if value == value \
+                    and abs(value) != float("inf") \
+                    else _BadNumber()
+
+            _hooks = dict(
+                object_pairs_hook=_pairs,
+                parse_constant=lambda _c: _BadNumber(),
+                parse_int=_parse_int,
+                parse_float=_parse_float)
+            _text = read_text_capped(self.path, 4194304)
+            self._prefix_salvaged = False
+            try:
+                data = json.loads(_text, **_hooks)
+                self._dup_routine_keys = frozenset(
+                    getattr(data, "dup_keys", ())) \
+                    if isinstance(data, dict) else frozenset()
+            except (ValueError, RecursionError):
+                # Truncated object (restore/copy cut
+                # mid-entry): complete routines before
+                # the cut survive, the torn tail is the
+                # only loss, and the original is preserved
+                # below before any heal/save (prod28-a).
+                # A non-object shape re-raises into the
+                # whole-file quarantine.
+                if not _text.lstrip(
+                        " \t\r\n\ufeff").startswith("{"):
+                    raise
+                from friday.bounded_io import (
+                    salvage_json_object_prefix)
+                data, _dups, _complete = \
+                    salvage_json_object_prefix(
+                        _text, **_hooks)
+                self._dup_routine_keys = frozenset(_dups)
+                self._prefix_salvaged = not _complete
             self._routine_has_dup = _has_dup
         except (ValueError, KeyError, TypeError, OSError) as exc:
             if not self._quarantine_corrupt(exc, sig) \
@@ -521,6 +566,8 @@ class RoutineStore:
             routines[routine.goal_key] = routine
         if len(data) > 1000:
             dropped += len(data) - 1000
+        if getattr(self, "_prefix_salvaged", False):
+            dropped += 1
         if dropped:
             # The next save rewrites the file without the
             # dropped entries: say so instead of letting
@@ -532,6 +579,36 @@ class RoutineStore:
                 f"{len(routines)} routine(s) were kept")
         self._routines = routines
         self._disk_sig = self._sig()
+        if getattr(self, "_prefix_salvaged", False):
+            # Preserve the truncated original before the
+            # heal rewrites the live file, exactly once:
+            # leaving it live re-salvaged and re-noticed
+            # on every boot, and the next record would
+            # have overwritten the torn tail's only copy.
+            self._prefix_salvaged = False
+            from friday.atomic_io import quarantine_copy
+            _kept = quarantine_copy(self.path, 4194304)
+            if _kept is None:
+                self._quarantine_failed = True
+                self.load_error += (
+                    "; the truncated routines.json could "
+                    "not be preserved, so routines will "
+                    "not overwrite it")
+            else:
+                self.quarantined = _kept.name
+                self.load_error += (
+                    "; routines.json was truncated, the "
+                    f"original was preserved as "
+                    f"{_kept.name}")
+                if self._sig() == sig:
+                    try:
+                        self._save()
+                    except Exception as exc:  # noqa: BLE001
+                        self.load_error += (
+                            "; salvaged routines kept in "
+                            "memory but could not be "
+                            f"re-saved ({type(exc).__name__})")
+                        self._disk_sig = self._sig()
 
     def _save(self) -> None:
         if self._quarantine_failed:

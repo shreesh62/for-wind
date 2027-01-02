@@ -371,20 +371,31 @@ def default_spec(root: Path, *, python: Optional[str] = None,
     root = Path(root).expanduser()
     if not root.is_absolute():
         root = (Path.cwd() / root).resolve()
+    def _usable_exe(path: Path) -> bool:
+        # A zero-byte/text placeholder or a symlink is not
+        # the frozen daemon (run71): it was chosen over the
+        # nested real exe and over python, so logon ran
+        # nothing (or whatever the link pointed at).
+        try:
+            return path.is_file() and not path.is_symlink() \
+                and path.stat().st_size > 0
+        except OSError:
+            return False
+
     frozen = root / "jarvis-daemon.exe"
-    if not frozen.is_file():
+    if not _usable_exe(frozen):
         # Installer layout: $INSTDIR\jarvis-daemon\jarvis-daemon.exe
         # A folder named jarvis-daemon.exe is not the daemon.
         nested = root / "jarvis-daemon" / "jarvis-daemon.exe"
-        if nested.is_file():
+        if _usable_exe(nested):
             frozen = nested
-    if frozen.is_file():
+    if _usable_exe(frozen):
         command, args = str(frozen), "run"
     else:
         exe = python or sys.executable
         if os.name == "nt" and exe.lower().endswith("python.exe"):
             pythonw = Path(exe).with_name("pythonw.exe")
-            if pythonw.exists():
+            if _usable_exe(pythonw):
                 exe = str(pythonw)
         command, args = exe, "-m friday.daemon run"
     if profile_dir is not None:

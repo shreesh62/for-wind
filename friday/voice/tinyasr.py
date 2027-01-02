@@ -208,7 +208,9 @@ def ensure_pack(models_dir, filename: str) -> Optional[Path]:
     .gz (onboarding re-downloads) and quarantines the
     unpacked copy. A destination-side failure (pack path is
     a folder, read-only models dir) never deletes the good
-    .gz -- it used to, destroying the only copy."""
+    .gz -- it used to, destroying the only copy; neither
+    does a .gz that merely cannot be read right now (AV
+    lock, run71), which is unproven, not proven corrupt."""
     models_dir = Path(models_dir)
     pack = models_dir / filename
     gz = models_dir / (filename + ".gz")
@@ -223,7 +225,13 @@ def ensure_pack(models_dir, filename: str) -> Optional[Path]:
     except OSError:
         return pack if _valid_unpacked(pack) else None
     if own_pin and gz_size == own_pin[0]:
-        if _sha256_file(gz) != own_pin[1].lower():
+        digest = _sha256_file(gz)
+        if digest is None:
+            # Unreadable is not proven corrupt: keep the
+            # .gz for the next attempt, serve only an
+            # already-unpacked pack meanwhile.
+            return pack if _valid_unpacked(pack) else None
+        if digest != own_pin[1].lower():
             _discard_corrupt_gz(gz, pack)
             return None
     elif any(size == gz_size for name, (size, _sha)
@@ -291,19 +299,24 @@ def _pack_installed(models_dir, filename: str,
     # .gz from landing; that is missing, not installed.
     if os.path.lexists(pack) and not pack.is_file():
         return False
-    if _valid_unpacked(pack):
+    if gz.is_file():
+        # The .gz is the source of truth (ensure_pack): a
+        # non-gzip .gz beside a valid unpacked pack is not
+        # "installed", because ensure_pack will discard/
+        # quarantine both at start (run71).
+        try:
+            if gz.stat().st_size in {
+                    size for name, (size, _sha)
+                    in pins.items()
+                    if name != filename + ".gz"}:
+                return False  # the other pack, misplaced
+            with gz.open("rb") as fh:
+                if fh.read(2) != b"\x1f\x8b":  # gzip magic
+                    return False
+        except OSError:
+            return _valid_unpacked(pack)
         return True
-    if not _usable_file(gz):
-        return False
-    try:
-        if gz.stat().st_size in {
-                size for name, (size, _sha) in pins.items()
-                if name != filename + ".gz"}:
-            return False  # the other pack, misplaced
-        with gz.open("rb") as fh:
-            return fh.read(2) == b"\x1f\x8b"  # gzip magic
-    except OSError:
-        return False
+    return _valid_unpacked(pack)
 
 
 def tinyasr_status(models_dir) -> dict:
@@ -344,6 +357,7 @@ class TinyAsrSTT:
             and not isinstance(timeout, bool) \
             and 1 <= timeout <= 600 else 60.0
         self._proc = None
+        self._stderr_tail: list = []
         self._lock = threading.Lock()
 
     def command(self) -> list:
@@ -386,6 +400,29 @@ class TinyAsrSTT:
                 "tinyasr shim could not start "
                 f"({type(exc).__name__}); rebuild "
                 "native/tinyasr-shim in voice setup") from exc
+        # Drain stderr continuously (run71): it was a PIPE
+        # nobody read, so a shim logging past the pipe
+        # buffer blocked mid-write and every request timed
+        # out behind a healthy process. Keep only a bounded
+        # tail for diagnostics; the drainer is a daemon and
+        # ends at EOF when the shim dies.
+        self._stderr_tail = []
+        tail = self._stderr_tail
+
+        def _drain(stream=self._proc.stderr):
+            try:
+                while True:
+                    chunk = stream.read(4096)
+                    if not chunk:
+                        return
+                    tail.append(chunk)
+                    del tail[:-8]  # bounded ~32k chars
+            except (OSError, ValueError):
+                return
+
+        threading.Thread(
+            target=_drain, daemon=True,
+            name="jarvis-tinyasr-stderr").start()
         return self._proc
 
     def _kill(self):
@@ -395,6 +432,17 @@ class TinyAsrSTT:
                 proc.kill()
             except OSError:
                 pass
+            # Reap it (run71): kill without wait left a
+            # zombie/handle per wedged shim, accumulating
+            # across a long-running voice session. Bounded:
+            # a process that will not die must not hang the
+            # caller holding the transcribe lock.
+            wait = getattr(proc, "wait", None)
+            if callable(wait):
+                try:
+                    wait(timeout=2.0)
+                except Exception:  # noqa: BLE001 - bounded
+                    pass
 
     def close(self):
         with self._lock:
@@ -457,7 +505,9 @@ class TinyAsrSTT:
                    language: str = "en") -> str:
         if not isinstance(audio, (bytes, bytearray, memoryview)):
             raise VoiceDependencyError("STT audio must be PCM bytes")
-        audio = _audio_bytes(audio)
+        # Slice before copying (run71): the whole buffer was
+        # duplicated just to measure it against the cap.
+        audio = _audio_bytes(audio, cap=MAX_AUDIO_BYTES + 2)
         if len(audio) > MAX_AUDIO_BYTES:
             raise VoiceDependencyError(
                 "utterance too long for STT (over 35s); refused, "

@@ -1778,6 +1778,18 @@ def unexpected_screen(text, *, title="", goal="",
                 r"cylinder|coaching|books|"
                 r"वीज|पाणी|गॅस|मोबाईल|ब्रॉडबँड|"
                 r"देखभाल|"
+                # prod28-b: groceries/medicine/
+                # hospital/fuel/diesel/cng/flight/
+                # hotel/train/bus/cab/movie/loan
+                # and Indic-script rent/bill amount
+                # prompt beside a dismiss.
+                r"groceries|medicine|hospital|"
+                r"fuel|diesel|cng|flight|hotel|"
+                r"train|bus|cab|movie|loan|"
+                r"ভাড়া|বিল|வாடகை|பில்|అద్దె|"
+                r"బిల్లు|ಬಾಡಿಗೆ|ಬಿಲ್|വാടക|ബിൽ|"
+                r"ભાડું|બિલ|ਕਿਰਾਇਆ|ਬਿੱਲ|ଭଡ଼ା|"
+                r"ବିଲ୍|"
                 # prod23-b: a Devanagari amount head
                 # ending in a vowel sign (फायदा/योजना)
                 # has no \b after it; a Latin-letter
@@ -1959,6 +1971,15 @@ def unexpected_screen(text, *, title="", goal="",
                     r"\breturn product\b|"
                     r"\bsurrender licence\b|"
                     r"\bpolicy radd\b|"
+                    # prod28-b: cancel-crop-loan/
+                    # cancel-lease/file-petition/
+                    # resign-job/cancel-admission
+                    # prompts beside a dismiss.
+                    r"\bcancel crop\b|"
+                    r"\bcancel lease\b|"
+                    r"\bfile petition\b|"
+                    r"\bresign job\b|"
+                    r"\bcancel admission\b|"
                     r"\badd money\b", hay)) \
                 and _re_core.search(
                     r"\b(?:dismiss|not now|no thanks)\b",
@@ -2231,7 +2252,26 @@ def unexpected_screen(text, *, title="", goal="",
             "notifications permission",
             "turn on bluetooth",
             "turn on location",
-            "सूचना प्रवेश")
+            "सूचना प्रवेश",
+            # prod28-b: camera/microphone/
+            # location/contacts/photos/storage/
+            # gps/bluetooth/wifi/mobile-data
+            # access, turn-on wifi/mobile-data/
+            # gps, enable/allow-gps and Indic-
+            # script camera-permission consent
+            # walls typed behind.
+            "camera access", "microphone access",
+            "location access", "contacts access",
+            "photos access", "storage access",
+            "gps access", "bluetooth access",
+            "wifi access", "mobile data access",
+            "turn on wifi", "turn on mobile data",
+            "turn on gps", "enable gps",
+            "allow gps", "ক্যামেরা অনুমতি",
+            "கேமரா அனுமதி", "కెమెరా అనుమతి",
+            "ಕ್ಯಾಮೆರಾ ಅನುಮತಿ", "ക്യാമറ അനുമതി",
+            "કેમેરા પરવાનગી", "ਕੈਮਰਾ ਇਜਾਜ਼ਤ",
+            "କ୍ୟାମେରା ଅନୁମତି")
     if any(_phrase_live(hay, p)
            for p in _consent_phrases) \
             and _target not in _consent_phrases \

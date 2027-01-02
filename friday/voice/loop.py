@@ -301,7 +301,14 @@ class VoiceLoop:
         self._stop.set()
         try:
             if self.speaker is not None:
-                self.speaker.interrupt()
+                # Stop is final (prod28-d): cut audio
+                # must not resume after the stop.
+                final = getattr(self.speaker,
+                                "interrupt_final", None)
+                if callable(final):
+                    final()
+                else:
+                    self.speaker.interrupt()
         except Exception as exc:  # stop must still reset
             self.error = (f"{type(exc).__name__}: "
                           + redact_bounded(str(exc)))

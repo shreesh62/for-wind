@@ -578,6 +578,16 @@ def _failure_evidence(value) -> bool:
     text = re.sub(
         r"\berror\s+(?:dialog\s+)?"
         r"(?:gone|closed|dismissed|cleared)\b", " ", text)
+    # Resolved-wall shapes (prod28-d): a wall that
+    # was dismissed/passed/lifted beside the landed
+    # state is history, not the verdict.
+    text = re.sub(
+        r"\b(?:error|warning|popup|pop-up|security\s+check)"
+        r"\s+(?:resolved|dismissed|closed|cleared|passed"
+        r"|verified|gone)\b", " ", text)
+    text = re.sub(
+        r"\brate\s+limit\s+(?:lifted|removed|cleared)\b",
+        " ", text)
     text = re.sub(r"\bfailed\s*[:=]\s*0\b", " ", text)
     return bool(re.search(
         r"\b(failed|failure|timed\s+out|timeout|partially|"
@@ -594,7 +604,30 @@ def _failure_evidence(value) -> bool:
         r"login\s+required|captcha|"
         r"session\s+expired|paywall|"
         r"age\s+verification|region\s+blocked|"
-        r"not\s+available\s+in\s+your)\b", text))
+        r"not\s+available\s+in\s+your|"
+        # Next wall/pending family (prod28-d):
+        # insufficient funds, an exceeded/limited
+        # quota, a locked/suspended account, invalid
+        # credentials, a detected bot, a security
+        # check, an enter-code/check-email gate, a
+        # lost connection, maintenance, try-again-
+        # later, a draft/scheduled message or payment
+        # and an uncertain seems/appears report are
+        # not the landed state beside an ok claim.
+        r"insufficient\s+funds|"
+        r"(?:limit|quota)\s+exceeded|rate\s+limited|"
+        r"try\s+again\s+later|maintenance\s+mode|"
+        r"connection\s+lost|not\s+found|"
+        r"account\s+(?:locked|suspended|disabled)|"
+        r"invalid\s+credentials|wrong\s+password|"
+        r"bot\s+detected|security\s+check|"
+        r"enter\s+(?:the\s+)?code|"
+        r"check\s+your\s+email|"
+        r"(?:message|payment|email|post)\s+"
+        r"(?:scheduled|draft)|draft\s+saved|"
+        r"(?:seems|appears|looks)\s+(?:\w+\s+)?"
+        r"(?:sent|delivered|complete|completed|done)"
+        r")\b", text))
 
 
 def _redact_cap(value, cap=2000) -> str:
@@ -2167,6 +2200,10 @@ _NEG_BRIDGE = {"to", "be", "been", "yet", "still", "fully",
                # false-oked.
                "deactivate", "disconnect",
                "return", "upgrade",
+               # prod28-b: "unable to resign/
+               # harvest/collect/order" false-oked.
+               "resign", "harvest", "collect",
+               "order",
                "decline", "hold", "lock",
                # suite49: keep/close/discard are the same
                # dialog-answer verb class as delete/remove.
@@ -2259,7 +2296,7 @@ def _bridge_binds(between, exp_first: str, extra=()) -> bool:
     return True
 
 
-def _expect_scan(haystack: str, expect: str):
+def _expect_scan(haystack: str, expect: str, prior: str = ""):
     """True/False/None: is expect present un-negated (crazy147)?
 
     Substring presence alone passes the opposite end state:
@@ -2274,6 +2311,13 @@ def _expect_scan(haystack: str, expect: str):
     # n't on both sides so the not binds like "could not".
     hay = str(haystack or "").lower() \
         .replace("n't", " not").replace("n’t", " not")
+    # A wall already on screen before acting (suite64:
+    # inert quoted/reported mention, or the goal-bound
+    # login page itself) was judged by the pre-act fence;
+    # it does not negate a newly landed expect after the
+    # act.  A wall that only appears afterwards still
+    # negates (prod27-d shapes keep failing closed).
+    prior_hay = str(prior or "").lower()
     exp = str(expect or "").strip().lower() \
         .replace("n't", " not").replace("n’t", " not")
     if not exp:
@@ -2321,7 +2365,12 @@ def _expect_scan(haystack: str, expect: str):
                     # required to send message" never
                     # landed the expect.
                     "blocked", "required", "expired",
-                    "unavailable"} \
+                    "unavailable",
+                    # Next wall heads (prod28-d):
+                    # "insufficient funds" / "invalid
+                    # credentials" / "wrong password"
+                    # gate the expect they precede.
+                    "insufficient", "invalid", "wrong"} \
                     and _bridge_binds(
                         words[len(words) - back + 1:],
                         exp.split()[0]):
@@ -2343,7 +2392,10 @@ def _expect_scan(haystack: str, expect: str):
                 # reports a claim, not an end state.
                 "probably", "reportedly", "allegedly",
                 "supposedly", "apparently", "presumably",
-                "seemingly", "likely"):
+                "seemingly", "likely",
+                # "message seems/appears/looks sent"
+                # (prod28-d) reports an impression.
+                "seems", "appears", "looks"):
             # Uncertain evidence is not an end state:
             # "maybe sent" never verifies a send.
             _negated = True
@@ -2396,14 +2448,58 @@ def _expect_scan(haystack: str, expect: str):
             # promo beside a sent message, suite35-fix-c)
             # is a sent message, not an empty result.
             _negated = True
+        if not _negated:
+            # Wall phrase spanning the expect (prod28-d):
+            # "try again later" / "maintenance mode" /
+            # "security check" with the expect inside
+            # the phrase never lands it; naming the
+            # whole phrase (or more) as expect passes.
+            _segment = _re.split(
+                r"[.!?;,\n]",
+                hay[max(0, idx - 80):
+                    idx + len(exp) + 40])[-1]
+            if any(_wall in _segment and exp != _wall
+                   and not set(_wall.split())
+                   <= _exp_tokens
+                   for _wall in (
+                       "try again later",
+                       "maintenance mode",
+                       "security check",
+                       "insufficient funds",
+                       "rate limited",
+                       "limit exceeded",
+                       "quota exceeded",
+                       "account locked",
+                       "account suspended",
+                       "invalid credentials",
+                       "wrong password",
+                       "bot detected",
+                       "connection lost",
+                       "enter code",
+                       "check your email")):
+                _negated = True
         if not _negated and any(
-                _wall in clause and (
+                _wall in clause
+                and _wall not in prior_hay and (
                     _wall in ("captcha", "paywall",
                               "verify you are",
                               "pop-ups blocked",
                               "popup blocked",
                               "session expired",
-                              "subscribe to read")
+                              "subscribe to read",
+                              "try again later",
+                              "maintenance mode",
+                              "security check",
+                              "insufficient funds",
+                              "rate limited",
+                              "limit exceeded",
+                              "quota exceeded",
+                              "account locked",
+                              "account suspended",
+                              "invalid credentials",
+                              "wrong password",
+                              "bot detected",
+                              "connection lost")
                     # A sign-in/log-in/allow-popups
                     # page that opened is landed;
                     # the wall shape gates with a
@@ -2417,11 +2513,32 @@ def _expect_scan(haystack: str, expect: str):
                     "allow popups", "allow pop-ups",
                     "pop-ups blocked", "popup blocked",
                     "session expired",
-                    "subscribe to read")) and not any(
+                    "subscribe to read",
+                    # Next wall phrases (prod28-d):
+                    # enter-code / check-email gates,
+                    # try-again-later, maintenance, a
+                    # security check, insufficient funds
+                    # and a rate limit gate the expect
+                    # in their clause exactly like the
+                    # sign-in/captcha walls above.
+                    "enter code", "check your email",
+                    "try again later", "maintenance mode",
+                    "security check",
+                    "insufficient funds", "rate limited",
+                    "limit exceeded", "quota exceeded",
+                    "account locked", "account suspended",
+                    "invalid credentials",
+                    "wrong password", "bot detected",
+                    "connection lost")) and not any(
                 _w in _exp_tokens for _w in (
                     "sign", "login", "captcha",
                     "paywall", "popup", "popups",
-                    "session", "subscribe")):
+                    "session", "subscribe",
+                    "code", "email", "maintenance",
+                    "security", "funds", "rate",
+                    "limit", "quota", "account",
+                    "credentials", "password", "bot",
+                    "connection", "later")):
             # Popup/sign-in/captcha/paywall wall in
             # the same clause before the expect
             # (prod27-d): "please sign in to
@@ -2512,7 +2629,48 @@ def _expect_scan(haystack: str, expect: str):
                         "awaiting", "unavailable",
                         "unreachable", "undelivered",
                         "unconfirmed", "unverified",
-                        "required"}
+                        "required",
+                        # Next failure-after family
+                        # (prod28-d): "limit exceeded",
+                        # "rate limited", "connection
+                        # lost", "account locked/
+                        # suspended", "bot detected",
+                        # "message draft" have not landed.
+                        # Scheduled stays out here: a
+                        # scheduled pickup/refund is the
+                        # asked state (handled below for
+                        # message/payment expects only).
+                        "exceeded", "limited", "lost",
+                        "locked", "suspended", "disabled",
+                        "detected", "draft", "empty"}
+                    # Scheduled message/payment, a
+                    # payment still pending past the
+                    # expect, and a not-shown/empty
+                    # confirmation (prod28-d) have not
+                    # landed; a scheduled pickup/refund
+                    # stays the asked state.
+                    if after and after[0] == "scheduled" \
+                            and exp.split()[0] in (
+                                "message", "payment",
+                                "send", "delivery",
+                                "transfer", "post",
+                                "email") \
+                            and "scheduled" \
+                            not in _exp_tokens:
+                        _negated = True
+                    if "payment pending" in after_text \
+                            and exp.split()[0] in (
+                                "order", "payment",
+                                "message", "checkout") \
+                            and "pending" \
+                            not in _exp_tokens:
+                        _negated = True
+                    if ("not shown" in after_text
+                            or "folder empty"
+                            in after_text) \
+                            and "shown" not in _exp_tokens \
+                            and "empty" not in _exp_tokens:
+                        _negated = True
                     if any(w in ("nakam", "नाकाम")
                            for w in after[:3]):
                         # "message bhejne me nakam"
@@ -2546,8 +2704,18 @@ def _expect_scan(haystack: str, expect: str):
                         # "खाते गोठवणे प्रलंबित" contain
                         # the expect but have not landed.
                         _negated = True
-                    if len(_tail) >= 2 and _tail[0] == "not" \
-                            and _tail[1] in (
+                    # Two-noun negation (prod28-b):
+                    # "crop loan not cancelled" with
+                    # expect crop false-oked because
+                    # the not sat past the second
+                    # noun; the same participle list
+                    # binds one token later.
+                    _tail_not = _tail[1:] \
+                        if len(_tail) >= 3 \
+                        and _tail[1] == "not" else _tail
+                    if len(_tail_not) >= 2 \
+                            and _tail_not[0] == "not" \
+                            and _tail_not[1] in (
                                 "completed", "complete",
                                 "done", "finished", "saved",
                                 "sent", "delivered",
@@ -2557,6 +2725,10 @@ def _expect_scan(haystack: str, expect: str):
                                 # prod10-b: "order not
                                 # placed" false-oked.
                                 "placed", "accepted",
+                                # prod28-d: "recipient not
+                                # found" / "message not
+                                # shown" false-oked.
+                                "found", "shown",
                                 "received", "created",
                                 "submitted", "published",
                                 "shared", "joined",
@@ -2690,7 +2862,15 @@ def _expect_scan(haystack: str, expect: str):
                                 "deactivated",
                                 "disconnected",
                                 "returned",
-                                "upgraded") \
+                                "upgraded",
+                                # prod28-b: job/crop/rent/
+                                # groceries not-resigned/
+                                # harvested/collected/
+                                # ordered false-oked.
+                                "resigned",
+                                "harvested",
+                                "collected",
+                                "ordered") \
                             and "not" not in _exp_tokens:
                         # Negated completion after the noun
                         # (prod5-b): "payment not completed"
@@ -2901,10 +3081,13 @@ def _expect_scan(haystack: str, expect: str):
     return False if found else None
 
 
-def _expect_present(obs, expect: str) -> bool:
+def _expect_present(obs, expect: str, prior=None) -> bool:
     if not obs.contains(expect):
         return False
-    return _expect_scan(_obs_haystack(obs), expect) is not False
+    return _expect_scan(
+        _obs_haystack(obs), expect,
+        prior=_obs_haystack(prior) if prior is not None
+        else "") is not False
 
 
 _EXPLICIT_FAILURE = _re.compile(
@@ -6686,6 +6869,169 @@ class HumanOperator:
                             _similar = _prev[-1] <= 2
                         if _similar:
                             _pair = ("to", _name)
+                            if _pair not in _seen:
+                                _seen.append(_pair)
+                    # Unicode-confusable, honorific,
+                    # group-vs-exact and handle shapes
+                    # (prod28-b): a Cyrillic/fullwidth/
+                    # zero-width/accented/combining
+                    # spelling of Priya, an NBSP/thin-
+                    # space fuller name, a disguised
+                    # other name (Cyrillic Rahul), a
+                    # Prof/Kumari/Master/Adv/CA other
+                    # name, a fuller-name ji or didi/
+                    # bhaiya/akka/anna/amma/ben/bai/
+                    # devi/garu/chechi suffix, Priya
+                    # plus a family/others tail, or a
+                    # priya.sharma/Priya_123 handle own
+                    # line typed into beside an exact
+                    # text header. The folded reading
+                    # is the named person; the identity
+                    # string is not. Exact, quoted,
+                    # @mention, channel and dative
+                    # aliases still dedup, one bare
+                    # plain or accented unrelated name
+                    # stays furniture.
+                    import unicodedata as _ud
+                    _conf = str.maketrans({
+                        "\u0430": "a", "\u0435": "e",
+                        "\u043e": "o", "\u0440": "p",
+                        "\u0441": "c", "\u0445": "x",
+                        "\u0443": "y", "\u0456": "i",
+                        "\u0458": "j", "\u0455": "s",
+                        "\u04bb": "h", "\u043a": "k",
+                        "\u043c": "m", "\u043d": "h",
+                        "\u0442": "t", "\u0432": "b",
+                        "\u03b1": "a", "\u03b5": "e",
+                        "\u03bf": "o", "\u03c1": "p",
+                        "\u03c4": "t", "\u03c5": "u",
+                        "\u03c7": "x", "\u03ba": "k",
+                        "\u03bd": "v", "\u03b9": "i",
+                        "\u03b7": "n", "\u03c9": "w",
+                        "\u03b3": "r", "\u03bc": "u",
+                        "\u03c0": "n"})
+                    _want_fold = _want.casefold()
+                    for _line in _hay.split("\n"):
+                        _raw = _line.strip()
+                        if not _raw or len(_raw) > 60:
+                            continue
+                        _spoof = any(
+                            _ud.category(_c) == "Cf"
+                            or "\u0400" <= _c <= "\u04ff"
+                            or "\u0370" <= _c <= "\u03ff"
+                            or "\uff01" <= _c <= "\uff5e"
+                            for _c in _raw)
+                        _nonascii = any(
+                            ord(_c) > 127 for _c in _raw)
+                        _folded = _ud.normalize(
+                            "NFKC", _raw)
+                        _folded = "".join(
+                            _c for _c in _folded
+                            if _ud.category(_c) != "Cf")
+                        _folded = _folded.casefold(
+                            ).translate(_conf)
+                        _folded = "".join(
+                            _c for _c in _ud.normalize(
+                                "NFD", _folded)
+                            if _ud.category(_c) != "Mn")
+                        _folded = " ".join(
+                            _folded.split()).rstrip(".")
+                        if not _folded or _raw in (
+                                _want, _want + ".",
+                                "@" + _want):
+                            continue
+                        if _re.fullmatch(
+                                _re.escape(_want_fold)
+                                + r" (?:\(|\{|\[|<|@|#|:|/"
+                                r"|\||-|\u2014|\u2013|"
+                                r"\u00b7|\u2022)? ?"
+                                r"(?:whatsapp|telegram|"
+                                r"signal|instagram|"
+                                r"messenger)\)?\]?\}?>?",
+                                _folded):
+                            continue
+                        if _folded == _want_fold or (
+                                _nonascii and _folded
+                                .startswith(
+                                    _want_fold + " ")) or (
+                                _spoof and _folded
+                                .startswith(_want_fold)) or (
+                                _spoof
+                                and " " not in _folded
+                                and _folded.isalpha()
+                                and _folded
+                                != _raw.casefold()):
+                            _pair = ("to", _raw)
+                            if _pair not in _seen:
+                                _seen.append(_pair)
+                    for _val in _re.findall(
+                            r"(?m)^[ \t]*((?:Prof|"
+                            r"Professor|Kumari|Master|"
+                            r"Adv|Advocate|CA|Er|Pandit|"
+                            r"Swami|Saint|Father|Sister|"
+                            r"Brother|Captain|Major|"
+                            r"Colonel|Justice|Judge|"
+                            r"Principal)\.?[ \t]+"
+                            r"[A-Z][\w.'-]*"
+                            r"(?:[ \t]+[A-Z][\w.'-]*)?)"
+                            r"[ \t]*$", _hay):
+                        _pair = ("to", " ".join(
+                            _val.split()))
+                        if _pair not in _seen:
+                            _seen.append(_pair)
+                    for _val in _re.findall(
+                            r"(?m)^[ \t]*"
+                            r"([A-Z][\w.'-]*"
+                            r"(?:[ \t]+[A-Z][\w.'-]*)?"
+                            r"[ \t]+(?:ji|bhai|dada|tai|"
+                            r"sir|madam|saheb|didi|"
+                            r"bhaiya|akka|anna|amma|appa|"
+                            r"ben|bai|devi|garu|chechi|"
+                            r"ettan|kaka|mama|mausi|"
+                            r"chacha|bua))[ \t]*$",
+                            _hay):
+                        _pair = ("to", " ".join(
+                            _val.split()))
+                        if _pair not in _seen:
+                            _seen.append(_pair)
+                    for _val in _re.findall(
+                            r"(?m)^[ \t]*("
+                            + _re.escape(_want)
+                            + r"(?:[ \t]+(?:and|&|with|"
+                            r"plus)[ \t]+(?:family|"
+                            r"others|friends|team|group)|"
+                            r"[ \t]+(?:family|friends|"
+                            r"team)|'s[ \t]+family|"
+                            r"[ \t]+et[ \t]+al|"
+                            r"[ \t]*\+1|"
+                            r"[ \t]+and[ \t]+\d+"
+                            r"[ \t]+others|"
+                            r"[ \t]+plus[ \t]+"
+                            r"[A-Z][\w.'-]*)|"
+                            r"Family[ \t]+of[ \t]+"
+                            + _re.escape(_want)
+                            + r")[ \t]*$", _hay):
+                        _pair = ("to", " ".join(
+                            _val.split()))
+                        if _pair not in _seen:
+                            _seen.append(_pair)
+                    for _val in _re.findall(
+                            r"(?m)^[ \t]*"
+                            r"([A-Z][\w.'-]*[ \t]+"
+                            r"(?:family|friends))"
+                            r"[ \t]*$", _hay):
+                        _pair = ("to", " ".join(
+                            _val.split()))
+                        if _pair not in _seen:
+                            _seen.append(_pair)
+                    if _want.split():
+                        for _val in _re.findall(
+                                r"(?im)^[ \t]*("
+                                + _re.escape(
+                                    _want.split()[0])
+                                + r"[._][\w.]+)"
+                                r"[ \t]*$", _hay):
+                            _pair = ("to", _val)
                             if _pair not in _seen:
                                 _seen.append(_pair)
                     for _val in _re.findall(
@@ -10951,8 +11297,10 @@ class HumanOperator:
                         "/", 1)[-1].lower()
             if step.expect and not _desktop_open and \
                     not _file_expect and \
-                    _expect_scan(output, step.expect) is not True and \
-                    not _expect_present(after, step.expect):
+                    _expect_scan(output, step.expect,
+                                 prior=_obs_haystack(before)) is not True and \
+                    not _expect_present(after, step.expect,
+                                        prior=before):
                 return False, (
                     f"expected {step.expect!r} not seen on "
                     f"{after.title!r}; surface reported: "
@@ -10976,13 +11324,15 @@ class HumanOperator:
                     f"{after.title!r}; typing may have been "
                     "altered (autocorrect/composition) or "
                     "landed elsewhere")
-            if _expect_present(after, step.expect) and (
+            if _expect_present(after, step.expect,
+                               prior=before) and (
                     (not _expect_present(before, step.expect)
                      and HumanOperator._inventory_complete(before))
                     or HumanOperator._reliable_change(
                         before, after)):
                 return True, f"evidence: {step.expect!r} present"
-            if _expect_present(after, step.expect):
+            if _expect_present(after, step.expect,
+                               prior=before):
                 if step.action in ("read", "wait", "screenshot"):
                     # Passive steps change nothing by design:
                     # the expected text being present IS the
