@@ -1,0 +1,51 @@
+name: temp-extract-run74
+on:
+  push:
+    branches: [temp-run74]
+    paths: [.github/workflows/temp-extract-run74.yml]
+permissions:
+  actions: read
+  contents: read
+jobs:
+  extract:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      RUN_ID: "53304998900"
+    steps:
+      - name: Download run77 artifacts and print totals + FAILED lines
+        run: |
+          set -uo pipefail
+          mkdir -p /tmp/art && cd /tmp/art
+          gh run download "$RUN_ID" --repo "$GITHUB_REPOSITORY" || true
+          echo "=== artifacts tree ==="
+          find . -type f | sort
+          python3 - <<'PY'
+          import os, re, glob
+          pat = re.compile(r"(\d+) passed(?:, (\d+) failed)?(?:, (\d+) skipped)?(?:, (\d+) xfailed)?(?:, (\d+) xpassed)?(?:, (\d+) warnings?)? in ([\d.]+)s")
+          totals = dict(passed=0, failed=0, skipped=0, xfailed=0, xpassed=0)
+          for shard in range(8):
+              files = glob.glob(f"windows-shard-{shard}/**", recursive=True)
+              txt = ""
+              for f in files:
+                  if os.path.isfile(f):
+                      try:
+                          txt += open(f, errors="ignore").read() + "\n"
+                      except Exception:
+                          pass
+              ms = list(pat.finditer(txt))
+              if ms:
+                  m = ms[-1]
+                  p, fl, sk, xf, xp = (int(m.group(i) or 0) for i in range(1, 6))
+                  print(f"SHARD {shard}: passed={p} failed={fl} skipped={sk} xfailed={xf} xpassed={xp} :: {m.group(0)}")
+                  totals["passed"] += p; totals["failed"] += fl; totals["skipped"] += sk; totals["xfailed"] += xf; totals["xpassed"] += xp
+              else:
+                  print(f"SHARD {shard}: NO_SUMMARY files={len([f for f in files if os.path.isfile(f)])}")
+              for line in txt.splitlines():
+                  if line.startswith("FAILED "):
+                      print(f"  {line.strip()}")
+          print("AGGREGATE " + " ".join(f"{k}={v}" for k, v in totals.items()))
+          PY
+          echo "=== probe json (head) ==="
+          find windows-probe -type f | head -n 50
+          for f in $(find windows-probe -type f \( -name '*.json' -o -name '*.txt' -o -name '*.log' \) | head -n 20); do echo "--- $f"; head -c 3000 "$f"; echo; done
