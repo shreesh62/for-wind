@@ -104,6 +104,16 @@ def write_control_request(state_dir: Path, action: str, *,
     if stamp is None or stamp <= 0:
         stamp = time.time()
     queue = Path(state_dir) / _CONTROL_QUEUE_DIR
+    if not queue.is_symlink():
+        # Wrong-type queue folder (prod31-a): a file/
+        # FIFO/hardlinked placeholder standing where
+        # control.d belongs raised raw FileExists and
+        # the command was lost forever. Quarantine-
+        # preserve the blocker exactly once. A symlink
+        # keeps the refusal below: it would redirect
+        # kill/pause commands outside the profile.
+        from friday.atomic_io import ensure_state_dir
+        ensure_state_dir(queue)
     if queue.is_symlink():
         # A planted symlink would redirect kill/pause commands
         # outside the profile daemon dir; refuse, never follow.
@@ -306,6 +316,13 @@ class JarvisDaemon:
         try:
             self.logger = setup_daemon_logging(
                 self.state_dir / "logs")
+            _log_recovery = getattr(
+                self.logger, "_jarvis_log_recovery", "")
+            if _log_recovery:
+                self._log_error = _safe_text(_log_recovery)
+                self._note_error(
+                    "daemon log recovery",
+                    OSError(_log_recovery))
         except Exception as exc:  # noqa: BLE001
             # An unwritable log dir must not brick the panel /
             # daemon: run with the module logger, surface the
@@ -818,12 +835,30 @@ class JarvisDaemon:
             if queue.is_symlink() or not queue.is_dir():
                 return []
             import heapq
-            names = heapq.nsmallest(limit, (
-                entry.name for entry in queue.iterdir()
-                if entry.name.endswith(".json")
-                and not entry.name.startswith(".")
-                and not entry.is_symlink()
-                and entry.is_file()))
+            _linked_names = []
+
+            def _queued_names():
+                for entry in queue.iterdir():
+                    if not entry.name.endswith(".json") \
+                            or entry.name.startswith("."):
+                        continue
+                    if entry.is_symlink() or (
+                            entry.is_file()
+                            and entry.stat().st_nlink > 1):
+                        _linked_names.append(entry.name)
+                        continue
+                    if entry.is_file():
+                        yield entry.name
+
+            names = heapq.nsmallest(limit, _queued_names())
+            if _linked_names:
+                self._note_error(
+                    "control queue list",
+                    OSError(
+                        "linked control command(s) "
+                        "refused, not executed: "
+                        + ", ".join(
+                            sorted(_linked_names)[:4])))
         except OSError as exc:
             self._note_error("control queue list", exc)
             return []
@@ -837,10 +872,44 @@ class JarvisDaemon:
         ever executing. Renaming first means we execute exactly
         the file we claimed; newer writes land at fresh names
         and are handled next tick."""
+        # Linked command file (prod31-a): a hardlink
+        # (queue or legacy slot) or a symlinked legacy
+        # control.json imported a foreign file's
+        # kill/pause command and executed it; only the
+        # queued symlink form was excluded. Refuse the
+        # alias -- never read or execute through it.
+        # Removing the claimed name afterwards touches
+        # neither a symlink's target nor a hardlink's
+        # other name.
+        def _linked(candidate) -> bool:
+            try:
+                return candidate.is_symlink() or (
+                    candidate.is_file()
+                    and candidate.stat().st_nlink > 1)
+            except OSError:
+                return True
+        if _linked(path):
+            self._note_error(
+                "control claim",
+                OSError(
+                    f"{path.name} is linked; refusing "
+                    "to execute a command through a "
+                    "link"))
+            return None
         claimed = path.parent / (
             f".control-claimed-{uuid.uuid4().hex}.json")
         try:
             os.replace(path, claimed)
+            if _linked(claimed):
+                # Swapped for a link between the check
+                # and the rename: drop this name only.
+                claimed.unlink(missing_ok=True)
+                self._note_error(
+                    "control claim",
+                    OSError(
+                        f"{path.name} became linked "
+                        "during claim; command refused"))
+                return None
         except FileNotFoundError:
             return None
         except OSError as exc:

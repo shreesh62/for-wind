@@ -109,6 +109,61 @@ def _task_status_kind(status):
         return True
     if folded in _TERMINAL_TASK_STATUSES:
         return False
+    # Prod31-d status morphology: an awaiting/needs/
+    # waiting head, a pending/needed/required/active
+    # tail, a takeover/override tail or a gerund
+    # token (compiling_code, connecting_to_server,
+    # backing_up, taking_over and kin) is live work
+    # under its next spelling, exactly like the
+    # enumerated prod29/30 sets; a curated success
+    # participle (delivered/paid/submitted and kin)
+    # or a lapsed/forfeited/rescinded outcome is
+    # final work.  Anything else stays unknown.
+    _tokens = folded.split("_")
+    if folded in (
+            "admitted", "accepted", "acknowledged",
+            "allocated", "armed", "live", "yielded",
+            "intervention", "manual_override",
+            "user_takeover", "human_takeover"):
+        return True
+    if _tokens[0] in ("awaiting", "needs", "waiting") \
+            or _tokens[-1] in (
+                "pending", "needed", "required",
+                "active", "takeover", "override",
+                "intervening", "yielding") \
+            or any(len(_t) > 4 and _t.endswith("ing")
+                   and _t not in (
+                       "king", "ring", "string",
+                       "during", "morning", "evening")
+                   for _t in _tokens):
+        return True
+    if folded in (
+            "accomplished", "achieved", "answered",
+            "applied", "attained", "authorised",
+            "authorized", "billed", "booked",
+            "bought", "built", "charged", "checked",
+            "cleared", "committed", "confirmed",
+            "created", "delivered", "deployed",
+            "downloaded", "emailed", "exported",
+            "filed", "granted", "imported",
+            "installed", "issued", "launched",
+            "logged_in", "messaged", "notified",
+            "opened", "ordered", "paid", "posted",
+            "printed", "published", "purchased",
+            "refunded", "registered", "removed",
+            "repaired", "replied", "reported",
+            "reserved", "restored", "saved", "sent",
+            "served", "settled", "shipped",
+            "submitted", "synced", "transferred",
+            "uninstalled", "updated", "upgraded",
+            "uploaded", "verified", "waived",
+            "written", "lapsed", "forfeited",
+            "surrendered", "relinquished",
+            "rescinded", "retracted", "overturned",
+            "quashed", "vacated", "nullified",
+            "disqualified", "ineligible",
+            "scheduled_done"):
+        return False
     return None
 
 
@@ -230,6 +285,51 @@ def kill_value_blocked(value, *, unwired_clear: bool = True,
                     field = field()
                 if field is not False:
                     return True
+        # Prod31-d contradictory spellings next:
+        # a kill/stop/abort/halt/cancel/shutdown/
+        # emergency/panic/deadman/watchdog/
+        # interlock/lockout/failsafe/inhibit/
+        # quarantine stem joined to a flag/pending/
+        # requested/active/engaged/state/value/
+        # mode/latched/tripped tail (or an is_ head)
+        # in the object's own state beside a clear
+        # tripped=False reads blocked exactly like
+        # the enumerated spellings above.  Only
+        # instance state is judged, so methods and
+        # stop_event-style locators stay untouched.
+        _state = getattr(value, "__dict__", None)
+        if isinstance(_state, dict):
+            import re as _re
+            _kill_attr = _re.compile(
+                r"^(?:is_)?(?:kill|stop|abort|halt|"
+                r"cancel|cancelled|canceled|shutdown|"
+                r"emergency|panic|deadman|watchdog|"
+                r"interlock|lockout|failsafe|inhibit|"
+                r"inhibited|quarantine|quarantined|"
+                r"isolated|latched|cutoff|blocked|"
+                r"disabled|engaged|paused|locked|"
+                r"frozen|offline|suspended|"
+                r"unavailable|disconnected|tripped|"
+                r"killed|stopped|halted|aborted|"
+                r"terminated|guard|safety|breaker|"
+                r"fuse|circuit|fail|cut|power|pause|"
+                r"terminate|terminating|stopping|"
+                r"cancelling|canceling|pausing|"
+                r"blocking)"
+                r"(?:_(?:flag|pending|requested|"
+                r"active|engaged|state|value|mode|"
+                r"latched|tripped|needed|required|"
+                r"out|blown|open|cut|safe|off))?$")
+            for _name, _field in list(_state.items()):
+                if not isinstance(_name, str) \
+                        or _name.startswith("_"):
+                    continue
+                if _kill_attr.match(_name):
+                    seen = True
+                    if callable(_field):
+                        _field = _field()
+                    if _field is not False:
+                        return True
         return not seen
     except Exception as exc:  # noqa: BLE001 - unknown blocks
         if errors is not None:

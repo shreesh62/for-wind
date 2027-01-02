@@ -112,6 +112,14 @@ def _flag(value, *, invalid: bool = False) -> bool:
     return value if isinstance(value, bool) else invalid
 
 
+def _is_hardlinked_file(path) -> bool:
+    try:
+        from friday.atomic_io import is_hardlinked_file
+        return is_hardlinked_file(path)
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def _is_link_like(path) -> bool:
     """Symlink OR Windows junction/reparse redirect.
 
@@ -2379,9 +2387,24 @@ class PanelState:
                 (profile_dir / "kill-switch.state",
                  "killed"),
                 (self._pause_state_path, "paused")):
-            if _marker.exists() \
-                    and not _marker.is_file() \
-                    and not _is_link_like(_marker):
+            if _is_link_like(_marker):
+                # Linked safety marker (prod31-a): fail
+                # closed like the wrong-type form, but
+                # boot was silent and an explicit
+                # resume/reset refuses to delete through
+                # a link, so the wedge needs a visible
+                # reason and the manual way out.
+                self.degraded_notices.append(
+                    f"{_marker.name} is a link, not a "
+                    f"regular file; staying {_held} "
+                    "(fail closed) and an explicit "
+                    + ("kill reset" if _held == "killed"
+                       else "resume")
+                    + " cannot clear a linked marker; "
+                    "remove the link manually to clear "
+                    "it")
+            elif _marker.exists() \
+                    and not _marker.is_file():
                 self.degraded_notices.append(
                     f"{_marker.name} is not a regular "
                     f"file; staying {_held} (fail "
@@ -3175,6 +3198,26 @@ class PanelState:
                 continue
             for entry in entries:
                 try:
+                    if entry.name.endswith(".lock") and (
+                            _is_link_like(entry)
+                            or _is_hardlinked_file(entry)):
+                        # Linked lock leaf (prod31-a):
+                        # acquisition refuses it forever
+                        # (it may alias a live lock inode,
+                        # so it is never healed aside),
+                        # yet boot and doctor were silent
+                        # while that store's every persist
+                        # failed. Fail closed, visibly.
+                        self._add_degraded_notice(
+                            f"{entry.name} is a link, not "
+                            "a regular lock file; locking "
+                            "through it is refused (it may "
+                            "alias a live lock), so that "
+                            "store cannot persist until "
+                            "the linked lock file is "
+                            "removed manually",
+                            key=("linked-lock", str(entry)))
+                        continue
                     if _is_link_like(entry):
                         continue
                     if folder == profile_dir and \
@@ -4622,6 +4665,18 @@ class PanelState:
         self.agents = AgentRuntime(
             self.profile_dir, planner=plan, executor=execute,
             curator=curate)
+        # Identity-token heal/failure (prod31-a) was
+        # recorded on the checkpoint store but boot was
+        # silent: a fresh identity strands stamped
+        # checkpoints, which must be a visible notice.
+        for _note in (
+                getattr(self.agents.store,
+                        "identity_recovery", ""),
+                getattr(self.agents.store,
+                        "identity_error", "")):
+            if _note:
+                self._add_degraded_notice(
+                    _note, key=("agent-identity", _note))
         self._asyncio = _asyncio
 
     def _wire_voice(self) -> None:

@@ -624,6 +624,13 @@ class ConversationEngine:
         self.pending_load_error: str = ""
         self.pending_quarantined: str = ""
         self._pending_quarantine_failed: bool = False
+        # Kind ("a directory..." / "a link" / ...) whose
+        # pre-save heal quarantine failed (suite67-b):
+        # lets a later save tell "that blocker is gone,
+        # judge what stands there now" apart from a
+        # corrupt regular file that must never be
+        # overwritten, instead of wedging forever.
+        self._pending_heal_failed_kind: str = ""
         # Fingerprint of pending-conversation.json as last
         # loaded/saved by this process (prod2-a): a file
         # corrupted or replaced after load must not be
@@ -971,6 +978,38 @@ class ConversationEngine:
                     IsADirectoryError)
         return ("not a regular file", OSError)
 
+    def _pending_heal_kind(self, path) -> str:
+        """Detail naming the entry the pre-save linked/
+        wrong-type heal would move aside, or "" when it
+        would move nothing (absent, or a single-link
+        regular file). The heal itself returns only the
+        quarantine dest, so its caller used to report
+        every shape as a bare "not a regular file" --
+        a directory that appeared after load lost its
+        kind in the notice (suite67-b) -- and a failed
+        quarantine bubbled up as a generic save failure
+        with no refusal recorded. Judging the dest
+        after a successful move names what was actually
+        preserved, never a pre-move guess a swap could
+        falsify; a junction lstats as a directory, so
+        link-like is judged before the foreign kind."""
+        try:
+            st = path.lstat()
+        except (OSError, ValueError):
+            return ""
+        from friday.atomic_io import is_link_like
+        if is_link_like(path, st):
+            return "a link"
+        import stat as _stat
+        if _stat.S_ISREG(st.st_mode):
+            return "a hard link" if st.st_nlink > 1 else ""
+        _foreign = self._pending_foreign_kind(path)
+        if _foreign is None:
+            return ""
+        return "a special file" \
+            if _foreign[0] == "not a regular file" \
+            else _foreign[0]
+
     def _quarantine_pending(self, path, exc,
                             keep_pending: bool = False,
                             expected_sig=None,
@@ -1179,18 +1218,82 @@ class ConversationEngine:
             from friday.atomic_io import (
                 interprocess_lock,
                 recover_linked_or_wrong_type_state_file)
-            _dest = recover_linked_or_wrong_type_state_file(
-                path)
-            if _dest is not None:
-                self._pending_quarantine_failed = False
-                self._pending_file_hash = None
-                self.pending_quarantined = _dest.name
+            _kind_before = self._pending_heal_kind(path)
+            try:
+                _dest = \
+                    recover_linked_or_wrong_type_state_file(
+                        path)
+            except Exception as heal_exc:  # noqa: BLE001
+                # The blocker (directory/link/special file
+                # that appeared after load) could not be
+                # quarantined whole: refuse this save
+                # instead of letting it die as a generic
+                # failure -- or worse, proceed and
+                # overwrite/destroy the only copy standing
+                # at our path (suite67-b). The next save
+                # retries the heal, so a released holder
+                # recovers without a restart. A failure
+                # with no blocker judged either side is
+                # not this lane and keeps its own error.
+                _kind = self._pending_heal_kind(path) \
+                    or _kind_before
+                if not _kind:
+                    raise
+                self._pending_quarantine_failed = True
+                self._pending_heal_failed_kind = _kind
                 self.pending_load_error = (
                     "pending-conversation.json was not "
-                    "a regular file; quarantined to "
-                    f"{_dest.name} (contents preserved; "
-                    "a link's target is untouched) and "
-                    "kept the in-memory pending clarify")
+                    f"a regular file ({_kind}) and could "
+                    "not be quarantined "
+                    f"({type(heal_exc).__name__}); kept "
+                    "the in-memory pending clarify and "
+                    "refusing to overwrite it")
+                self.last_error = self.pending_load_error
+                logger.warning(
+                    "conversation %s", self.last_error)
+                return
+            if _dest is not None:
+                self._pending_quarantine_failed = False
+                self._pending_heal_failed_kind = ""
+                self._pending_file_hash = None
+                self.pending_quarantined = _dest.name
+                # Name what was actually preserved (the
+                # dest), so a directory reads as a
+                # directory, not a bare wrong type.
+                _kind = self._pending_heal_kind(_dest) \
+                    or _kind_before
+                self.pending_load_error = (
+                    "pending-conversation.json was not "
+                    "a regular file"
+                    + (f" ({_kind})" if _kind else "")
+                    + f"; quarantined to {_dest.name} "
+                    "(contents preserved; a link's "
+                    "target is untouched) and kept the "
+                    "in-memory pending clarify")
+                self.last_error = self.pending_load_error
+                logger.warning(
+                    "conversation %s", self.last_error)
+            elif getattr(self,
+                         "_pending_heal_failed_kind", "") \
+                    and not self._pending_heal_kind(path):
+                # The blocker whose quarantine failed is
+                # gone (removed/replaced externally):
+                # clear the refusal and let the locked
+                # external-change check judge whatever
+                # regular/absent state stands there now
+                # (a corrupt regular file is quarantined
+                # there, never overwritten blind), instead
+                # of wedging every save until restart.
+                self._pending_quarantine_failed = False
+                _kind = self._pending_heal_failed_kind
+                self._pending_heal_failed_kind = ""
+                self.pending_load_error = (
+                    "pending-conversation.json was not "
+                    f"a regular file ({_kind}) and could "
+                    "not be quarantined; it has since "
+                    "been removed or replaced externally, "
+                    "so saving resumes and the in-memory "
+                    "pending clarify is kept")
                 self.last_error = self.pending_load_error
                 logger.warning(
                     "conversation %s", self.last_error)

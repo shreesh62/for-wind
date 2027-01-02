@@ -781,6 +781,12 @@ def _enforce_log_caps(log_dir: Path, max_bytes: int,
                 continue
             if not path.is_file():
                 continue
+            if path.stat().st_nlink > 1:
+                # Hardlinked log (prod31-a): truncating
+                # here rewrites the victim at its other
+                # name. Setup quarantines the alias
+                # before caps run; never truncate one.
+                continue
             size = path.stat().st_size
             if size <= max_bytes:
                 continue
@@ -859,7 +865,15 @@ def setup_daemon_logging(log_dir: Path, *, max_bytes: int = 2_000_000,
                          backups: int = 5,
                          level: int = logging.INFO) -> logging.Logger:
     log_dir = Path(log_dir)
-    log_dir.mkdir(parents=True, exist_ok=True)
+    # Wrong-type log folder (prod31-a): a file/FIFO/
+    # broken link standing where logs/ belongs raised
+    # raw from mkdir and the daemon ran logless;
+    # quarantine-preserve the blocker like every other
+    # state folder. A symlink to a real folder is the
+    # deliberate-relocation shape ensure_state_dir
+    # leaves alone.
+    from friday.atomic_io import ensure_state_dir
+    ensure_state_dir(log_dir)
     # maxBytes=0 means "never rotate" to RotatingFileHandler:
     # an unbounded daemon.log. Clamp every bound to a sane,
     # finite footprint instead of trusting the caller.
@@ -868,12 +882,26 @@ def setup_daemon_logging(log_dir: Path, *, max_bytes: int = 2_000_000,
     backups = _bounded_int(backups, default=5, low=0, high=20)
     level = _bounded_int(level, default=logging.INFO,
                          low=logging.DEBUG, high=logging.CRITICAL)
-    # A symlinked daemon.log must not redirect log writes
-    # (truncating appends) into an unrelated file: replace
-    # the link itself, never follow it.
-    log_file = log_dir / "daemon.log"
-    if log_file.is_symlink():
-        log_file.unlink()
+    # A linked daemon.log must not redirect log writes
+    # into an unrelated file (prod31-a): the symlink
+    # form was unlinked, but a hardlink -- the invisible
+    # alias -- was appended through, and the oversized
+    # cap truncation below rewrote the victim file at
+    # its other name; a folder/FIFO/socket raised or
+    # hung the handler open forever. Quarantine the
+    # entry itself aside exactly once (target/other
+    # name untouched, contents preserved), backups
+    # included, before caps or the handler touch it.
+    from friday.atomic_io import (
+        recover_linked_or_wrong_type_state_file)
+    _recovered = []
+    for _name in ["daemon.log"] + [
+            f"daemon.log.{i}"
+            for i in range(1, backups + 1)]:
+        _dest = recover_linked_or_wrong_type_state_file(
+            log_dir / _name)
+        if _dest is not None:
+            _recovered.append((_name, _dest.name))
     _enforce_log_caps(log_dir, max_bytes, backups)
     logger = logging.getLogger("jarvis.daemon")
     logger.setLevel(level)
@@ -881,6 +909,11 @@ def setup_daemon_logging(log_dir: Path, *, max_bytes: int = 2_000_000,
     target = str((log_dir / "daemon.log").resolve())
     parent = logging.getLogger("jarvis")
     handler = None
+    if _recovered:
+        # A reused handler's stream still points at the
+        # quarantined inode; close ours so the fresh
+        # log file is the one written.
+        close_daemon_logging()
     for existing in list(logger.handlers):
         if isinstance(existing, _CappedRotatingFileHandler) \
                 and existing.baseFilename == target and \
@@ -920,6 +953,11 @@ def setup_daemon_logging(log_dir: Path, *, max_bytes: int = 2_000_000,
         handler.setFormatter(logging.Formatter(
             "%(asctime)s %(levelname)s %(name)s %(message)s"))
     handler._jarvis_daemon_log = True  # type: ignore[attr-defined]
+    logger._jarvis_log_recovery = "; ".join(  # type: ignore[attr-defined]
+        f"{name} was not a regular file; quarantined "
+        f"to {dest} (contents preserved; a link's "
+        "target is untouched)"
+        for name, dest in _recovered)
     if not any(isinstance(f, RedactingFilter)
                for f in handler.filters):
         handler.addFilter(RedactingFilter())

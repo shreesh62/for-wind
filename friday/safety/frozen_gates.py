@@ -1552,6 +1552,68 @@ _COMMIT_PHRASES = (
     ("वायफाय", "बंद"), ("डोमेन", "बंद"),
     ("दुकान", "बेच"), ("नौकरी", "छोड"),
     ("कनेक्शन", "काटो"), ("ब्रॉडबैंड", "बंद"),
+    # lex32 (prod31-b): cancel passport/licence/
+    # permit/certificate/degree/contract/rent/loan/
+    # card/account/sim/wifi/server/email/website/app,
+    # dismiss/fire/lay-off employee, reject loan/
+    # admission, accept tender, award contract/
+    # scholarship/degree, grant loan/leave, deny
+    # permission/application, issue certificate/
+    # licence/passport, rent-house/lease-property/
+    # mortgage-house and Indic sadasyatva/membership-
+    # radda, subscription/insurance/account-band,
+    # loan-ghe/bhar, flat/ghar/plot/shares/bike/
+    # laptop/phone-vik, shares/gaadi/bike/dukaan/shet/
+    # jamin/nokri/course/admission/ticket-ghe, ticket/
+    # booking/visa/passport-radda plus Devanagari
+    # subscription/insurance/sim-band, card-block,
+    # karj-ghya, shares-vika/ghya, gaadi/dukaan/shet/
+    # jamin/nokri-ghya, bike-vika and Hindi loan-lo,
+    # flat/plot/dukaan/jamin-becho commits clicked
+    # without approval. Structural shapes below bind
+    # intervening words; details/status neighbours and
+    # bare heads stay clickable.
+    ("cancel", "passport"), ("cancel", "licence"),
+    ("cancel", "permit"),
+    ("cancel", "certificate"), ("cancel", "degree"),
+    ("cancel", "contract"), ("cancel", "rent"),
+    ("cancel", "loan"), ("cancel", "card"),
+    ("cancel", "account"), ("cancel", "sim"),
+    ("cancel", "wifi"), ("cancel", "server"),
+    ("cancel", "email"), ("cancel", "website"),
+    ("cancel", "app"), ("dismiss", "employee"),
+    ("fire", "employee"), ("lay", "off"),
+    ("reject", "loan"), ("reject", "admission"),
+    ("accept", "tender"), ("award", "contract"),
+    ("award", "scholarship"), ("award", "degree"),
+    ("grant", "loan"), ("grant", "leave"),
+    ("deny", "permission"), ("deny", "application"),
+    ("issue", "certificate"), ("issue", "licence"),
+    ("issue", "passport"), ("rent", "house"),
+    ("lease", "property"), ("mortgage", "house"),
+    ("sadasyatva", "radda"), ("membership", "radda"),
+    ("subscription", "band"), ("insurance", "band"),
+    ("account", "band"), ("loan", "ghe"),
+    ("loan", "bhar"), ("flat", "vik"),
+    ("ghar", "vik"), ("plot", "vik"),
+    ("shares", "vik"), ("shares", "ghe"),
+    ("gaadi", "ghe"), ("bike", "vik"),
+    ("bike", "ghe"), ("laptop", "vik"),
+    ("phone", "vik"), ("dukaan", "ghe"),
+    ("shet", "ghe"), ("jamin", "ghe"),
+    ("nokri", "ghe"), ("course", "ghe"),
+    ("admission", "ghe"), ("ticket", "ghe"),
+    ("ticket", "radda"), ("booking", "radda"),
+    ("visa", "radda"), ("passport", "radda"),
+    ("सब्सक्रिप्शन", "बंद"), ("इन्शुरन्स", "बंद"),
+    ("सिम", "बंद"), ("कार्ड", "ब्लॉक"),
+    ("कर्ज", "घ्या"), ("शेअर्स", "विका"),
+    ("शेअर्स", "घ्या"), ("गाडी", "घ्या"),
+    ("बाईक", "विका"), ("दुकान", "घ्या"),
+    ("शेत", "घ्या"), ("जमीन", "घ्या"),
+    ("नोकरी", "घ्या"), ("लोन", "लो"),
+    ("फ्लैट", "बेचो"), ("प्लॉट", "बेचो"),
+    ("दुकान", "बेचो"), ("जमीन", "बेचो"),
 )
 _SECRET_FIELD_TOKENS = frozenset({
     "password", "passwd", "otp", "pin", "cvv", "credential",
@@ -2037,6 +2099,57 @@ def classify_v13(action: PlannedAction, scope: Optional[Scope] = None,
                     "ਦੁੱਧ", "ਚਾਹ", "ਕੌਫੀ", "ବେକେରୀ",
                     "ରେଷ୍ଟୁରାଣ୍ଟ", "ପରିବା", "ଫଳ",
                     "କ୍ଷୀର", "ଚା", "କଫି",
+                    # prod31-b: Grocery/Electronics/
+                    # Bike/Car/Travel/Taxi/Auto/
+                    # Doctor/Optical/Barber/Dryclean/
+                    # Delivery/Shipping/Repair/
+                    # Service/Cleaning/Security/
+                    # Gardener/Watchman/Sweeper/
+                    # Babysitter/Nanny/Trainer/Zumba
+                    # and Devanagari kirana/
+                    # stationery/boot/dagine/
+                    # furniture/diesel/bhade/canteen/
+                    # aushadhe/doctor/rugnalaya/
+                    # dhobi/courier/durusti/safai/
+                    # gym/yoga plus Bengali/Tamil/
+                    # Telugu/Kannada/Malayalam/
+                    # Gujarati/Punjabi/Odia grocery/
+                    # book/clothes/petrol/doctor/
+                    # hospital amount heads with an
+                    # amount are the same purchase
+                    # label; bare noun and
+                    # informational Revenue/Total/
+                    # MRP/Cost amount tiles stay.
+                    "grocery", "electronics",
+                    "bike", "car", "travel",
+                    "taxi", "auto", "doctor",
+                    "optical", "barber", "dryclean",
+                    "delivery", "shipping",
+                    "repair", "service", "cleaning",
+                    "security", "gardener",
+                    "watchman", "sweeper",
+                    "babysitter", "nanny",
+                    "trainer", "zumba", "किराणा",
+                    "स्टेशनरी", "बूट", "दागिने",
+                    "फर्निचर", "डिझेल", "भाडे",
+                    "कँटीन", "औषधे", "डॉक्टर",
+                    "रुग्णालय", "धोबी", "कुरिअर",
+                    "दुरुस्ती", "सफाई", "जिम",
+                    "योगा", "মুদি", "বই", "জামা",
+                    "পেট্রোল", "ডাক্তার", "হাসপাতাল",
+                    "மளிகை", "புத்தகம்", "ஆடை",
+                    "பெட்ரோல்", "மருத்துவர்",
+                    "కిరాణా", "పుస్తకాలు", "బట్టలు",
+                    "పెట్రోల్", "మందులు", "వైద్యుడు",
+                    "ದಿನಸಿ", "ಪುಸ್ತಕ", "ಬಟ್ಟೆ",
+                    "ಪೆಟ್ರೋಲ್", "ಔಷಧಿ", "ವೈದ್ಯರು",
+                    "പലചരക്ക്", "പുസ്തകം", "വസ്ത്രം",
+                    "പെട്രോൾ", "ഡോക്ടർ", "કરિયાણું",
+                    "પુસ્તક", "કપડાં", "પેટ્રોલ",
+                    "ડૉક્ટર", "ਕਿਰਾਣਾ", "ਕਿਤਾਬ",
+                    "ਕੱਪੜੇ", "ਪੈਟਰੋਲ", "ਡਾਕਟਰ",
+                    "ମୁଦି", "ବହି", "ଲୁଗା",
+                    "ପେଟ୍ରୋଲ", "ଡାକ୍ତର",
                     "recharge", "subscribe", "renew") and \
                 any(t.isdigit() for t in _amt_tokens[1:]):
             return done(Decision.ASK, ReasonCode.DANGER_LABEL,
@@ -2702,7 +2815,67 @@ def classify_v13(action: PlannedAction, scope: Optional[Scope] = None,
                     and "loan" in token_set)
                 or (tokens[0].split("-")[0]
                     == "liquidate"
-                    and "fund" in token_set)):
+                    and "fund" in token_set)
+                # Lex32 heads with an intervening
+                # object word (prod31-b): "cancel my
+                # passport", "dismiss my employee"
+                # clicked because only the contiguous
+                # phrase was known.
+                or (tokens[0].split("-")[0]
+                    == "cancel"
+                    and token_set & {"passport",
+                                     "licence",
+                                     "permit",
+                                     "certificate",
+                                     "degree",
+                                     "contract",
+                                     "rent", "loan",
+                                     "card",
+                                     "account",
+                                     "sim", "wifi",
+                                     "server",
+                                     "email",
+                                     "website",
+                                     "app"})
+                or (tokens[0].split("-")[0]
+                    in ("dismiss", "fire")
+                    and "employee" in token_set)
+                or (tokens[0].split("-")[0] == "lay"
+                    and "off" in token_set)
+                or (tokens[0].split("-")[0]
+                    == "reject"
+                    and token_set & {"loan",
+                                     "admission"})
+                or (tokens[0].split("-")[0]
+                    == "accept"
+                    and "tender" in token_set)
+                or (tokens[0].split("-")[0]
+                    == "award"
+                    and token_set & {"contract",
+                                     "scholarship",
+                                     "degree"})
+                or (tokens[0].split("-")[0]
+                    == "grant"
+                    and token_set & {"loan",
+                                     "leave"})
+                or (tokens[0].split("-")[0]
+                    == "deny"
+                    and token_set & {"permission",
+                                     "application"})
+                or (tokens[0].split("-")[0]
+                    == "issue"
+                    and token_set & {"certificate",
+                                     "licence",
+                                     "passport"})
+                or (tokens[0].split("-")[0]
+                    == "rent"
+                    and "house" in token_set)
+                or (tokens[0].split("-")[0]
+                    == "lease"
+                    and "property" in token_set)
+                or (tokens[0].split("-")[0]
+                    == "mortgage"
+                    and "house" in token_set)):
             return done(Decision.ASK, ReasonCode.DANGER_LABEL,
                         "1", "commit head with named object")
         head = tokens[0] if tokens else ""

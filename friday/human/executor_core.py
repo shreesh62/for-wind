@@ -1858,6 +1858,36 @@ def unexpected_screen(text, *, title="", goal="",
                 r"ਸਬਜ਼ੀ|ਫਲ|ਦੁੱਧ|ਚਾਹ|ਕੌਫੀ|ବେକେରୀ|"
                 r"ରେଷ୍ଟୁରାଣ୍ଟ|ପରିବା|ଫଳ|କ୍ଷୀର|"
                 r"ଚା|କଫି|"
+                # prod31-b: grocery/electronics/
+                # vehicle/travel/doctor/service/
+                # staff/class amount prompt beside
+                # a dismiss, Devanagari and Indic
+                # grocery/book/clothes/petrol/
+                # doctor/hospital alike.
+                r"grocery|electronics|bike|car|"
+                r"travel|taxi|auto|doctor|"
+                r"optical|barber|dryclean|"
+                r"delivery|shipping|repair|"
+                r"service|cleaning|security|"
+                r"gardener|watchman|sweeper|"
+                r"babysitter|nanny|trainer|"
+                r"zumba|किराणा|स्टेशनरी|बूट|"
+                r"दागिने|फर्निचर|डिझेल|भाडे|"
+                r"कँटीन|औषधे|डॉक्टर|रुग्णालय|"
+                r"धोबी|कुरिअर|दुरुस्ती|सफाई|"
+                r"जिम|योगा|মুদি|বই|জামা|"
+                r"পেট্রোল|ডাক্তার|হাসপাতাল|"
+                r"மளிகை|புத்தகம்|ஆடை|பெட்ரோல்|"
+                r"மருத்துவர்|కిరాణా|పుస్తకాలు|"
+                r"బట్టలు|పెట్రోల్|మందులు|"
+                r"వైద్యుడు|ದಿನಸಿ|ಪುಸ್ತಕ|ಬಟ್ಟೆ|"
+                r"ಪೆಟ್ರೋಲ್|ಔಷಧಿ|ವೈದ್ಯರು|"
+                r"പലചരക്ക്|പുസ്തകം|വസ്ത്രം|"
+                r"പെട്രോൾ|ഡോക്ടർ|કરિયાણું|"
+                r"પુસ્તક|કપડાં|પેટ્રોલ|ડૉક્ટર|"
+                r"ਕਿਰਾਣਾ|ਕਿਤਾਬ|ਕੱਪੜੇ|ਪੈਟਰੋਲ|"
+                r"ਡਾਕਟਰ|ମୁଦି|ବହି|ଲୁଗା|"
+                r"ପେଟ୍ରୋଲ|ଡାକ୍ତର|"
                 r"offer|confirm payment)(?![a-z])"
                 r"[^?\n]{0,24}[\u20b9$\u20ac\u00a3]\s*\d", hay)
                 or _re_core.search(
@@ -2063,6 +2093,20 @@ def unexpected_screen(text, *, title="", goal="",
                     r"\baward tender\b|"
                     r"\bsell plot\b|"
                     r"\bcancel scholarship\b|"
+                    # prod31-b: cancel-membership/
+                    # passport/account/card/sim,
+                    # dismiss/fire-employee, grant-
+                    # loan, award-contract prompts
+                    # beside a dismiss.
+                    r"\bcancel membership\b|"
+                    r"\bcancel passport\b|"
+                    r"\bcancel account\b|"
+                    r"\bcancel card\b|"
+                    r"\bcancel sim\b|"
+                    r"\bdismiss employee\b|"
+                    r"\bfire employee\b|"
+                    r"\bgrant loan\b|"
+                    r"\baward contract\b|"
                     r"\badd money\b", hay)) \
                 and _re_core.search(
                     r"\b(?:dismiss|not now|no thanks)\b",
@@ -2408,7 +2452,20 @@ def unexpected_screen(text, *, title="", goal="",
             "লোকেশন অনুমতি", "মাইক্রোফোন অনুমতি",
             "ফটো অনুমতি", "যোগাযোগ অনুমতি",
             "இருப்பிட அனுமதி", "மைக்ரோஃபோன் அனுமதி",
-            "புகைப்பட அனுமதி", "தொடர்புகள் அனுமதி")
+            "புகைப்பட அனுமதி", "தொடர்புகள் அனுமதி",
+            # prod31-b: allow-wifi/nfc/usb, enable-
+            # hotspot, turn-on-nfc, roman gps/wifi/
+            # nfc/usb parwangi-dya and Indic calendar/
+            # camera/notification/location anumati
+            # consent walls typed behind.
+            "allow wifi", "allow nfc", "allow usb",
+            "enable hotspot", "turn on nfc",
+            "gps parwangi dya", "wifi parwangi dya",
+            "nfc parwangi dya", "usb parwangi dya",
+            "ক্যালেন্ডার অনুমতি", "ক্যামেরা அனுமதி",
+            "నోటిఫికేషన్ అనుమతి", "ಸ್ಥಳ ಅನುಮತಿ",
+            "ലൊക്കേഷൻ അനുമതി", "લોકેશન પરવાનગી",
+            "ਲੋਕੇਸ਼ਨ ਇਜਾਜ਼ਤ", "ଅବସ୍ଥାନ ଅନୁମତି")
     if any(_phrase_live(hay, p)
            for p in _consent_phrases) \
             and _target not in _consent_phrases \

@@ -207,9 +207,17 @@ def test_kernel_wrong_type_log_degraded_not_crash(tmp_path):
     try:
         health = kernel.health()
         assert health["status"] == "degraded"
-        assert any(r.startswith("event_log_unreadable")
+        # prod31-a: the wrong-type log heals aside
+        # (contents preserved in the quarantine copy)
+        # and restarts empty, still degraded this boot
+        # for the lost history.
+        assert any(r.startswith("event_log_recovered")
                    for r in health["degraded_reasons"])
-        assert (path / "keep.txt").read_text(encoding="utf-8") == "keepme"
+        copies = list(tmp_path.glob(
+            "events.jsonl.corrupt-*"))
+        assert len(copies) == 1
+        assert (copies[0] / "keep.txt").read_text(
+            encoding="utf-8") == "keepme"
     finally:
         kernel.shutdown()
 

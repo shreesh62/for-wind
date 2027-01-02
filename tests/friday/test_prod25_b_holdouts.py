@@ -67,8 +67,10 @@ fuller names, Devanagari and element labels) typed
 into beside an exact text header. Benign neighbours
 (details/status neighbours, bare amount heads,
 informational Balance/Salary/Limit/Income/Expense
-amount tiles, download/verify certificate, shortlist,
-mute channel, mark attendance) must still complete;
+amount tiles, download/verify certificate,
+mute channel, mark attendance) must still complete
+(shortlist-candidate was benign here; lex31/prod30-b
+superseded it as a governance commit, suite67-a);
 exact short labels beside longer commit kin still
 click, only-longer kin stay fail-closed, and an exact
 recipient beside one bare name, a repeated same name,
@@ -190,6 +192,9 @@ def test_benign_neighbours_still_plan(command):
     "Instant payout", "Clear dues",
     "Evict tenant", "Evict my tenant",
     "Hire candidate", "Hire the candidate",
+    # lex31 (prod30-b) governance commit; was in the
+    # benign list below until suite67-a.
+    "Shortlist candidate",
     "Accept job", "Resign now",
     "Encash leave", "Encash my leave",
     "Refill prescription", "Admit patient",
@@ -260,7 +265,7 @@ def test_commit_label_needs_approval(label):
     "Candidate details", "Consent details",
     "Payout details",
     "Download certificate", "Verify certificate",
-    "Upload document", "Shortlist candidate",
+    "Upload document",
     "Mute channel",
     "Mark attendance", "Rate seller",
     "Write review", "Close ticket",

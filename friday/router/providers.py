@@ -279,21 +279,45 @@ def _validate_base_url(url: Any, *, field_name: str = "base_url"):
     # into logs exactly like a query string.  Plain
     # endpoint segments (/v1, /auth/v1, an account
     # id segment) stay usable.
+    # Prod31-d: hyphen/camel credential labels
+    # (session-token, access-key, private-key)
+    # and the next credential nouns (pwd,
+    # passcode, pin, otp, totp, mfa, session,
+    # cookie, authorization, webhook, signature,
+    # hmac, private, key) name the same key in
+    # the path; judge the compact spelling so
+    # separator variants cannot slip past.
     _cred_labels = {
-        "api_key", "apikey", "api-key", "access_token",
-        "auth_token", "refresh_token", "id_token",
-        "token", "secret", "password", "passwd",
-        "credential", "credentials", "bearer", "jwt",
-        "private_key", "client_secret", "session_token"}
+        "apikey", "accesstoken", "authtoken",
+        "refreshtoken", "idtoken", "token",
+        "secret", "password", "passwd", "pwd",
+        "passcode", "pin", "otp", "totp", "mfa",
+        "credential", "credentials", "bearer",
+        "jwt", "privatekey", "clientsecret",
+        "sessiontoken", "session", "cookie",
+        "authorization", "webhook", "signature",
+        "hmac", "private", "key", "accesskey",
+        "secretkey", "signingkey", "encryptionkey",
+        "masterkey", "licensekey", "activationkey",
+        "webhooksecret", "sharedsecret", "appsecret",
+        "consumersecret", "subscriptionkey",
+        "csrf", "xsrf", "nonce", "salt", "seed",
+        "mnemonic", "recoverycode", "backupcode",
+        "verificationcode", "otpcode"}
+    _cred_labels = {
+        _label.replace("_", "").replace("-", "")
+        for _label in _cred_labels}
     _segments = [seg for seg in path.split("/") if seg]
     for _i, _seg in enumerate(_segments):
-        _low = _seg.lower()
+        _low = _seg.lower().replace(
+            "_", "").replace("-", "")
         if _low in _cred_labels and _i + 1 < len(
                 _segments):
             raise ValueError(
                 f"{field_name} path carries a credential")
         if ";" in _seg and any(
                 part.split("=", 1)[0].lower()
+                .replace("_", "").replace("-", "")
                 in _cred_labels
                 for part in _seg.split(";")[1:]):
             raise ValueError(
@@ -306,6 +330,7 @@ def _validate_base_url(url: Any, *, field_name: str = "base_url"):
     # path into .params, so judge it too.
     if parsed.params and any(
             part.split("=", 1)[0].lower()
+            .replace("_", "").replace("-", "")
             in _cred_labels
             for part in parsed.params.split(";")):
         raise ValueError(
@@ -313,7 +338,9 @@ def _validate_base_url(url: Any, *, field_name: str = "base_url"):
     _decoded = lowered.replace("%3f", "?").replace(
         "%3d", "=").replace("%26", "&")
     if "?" in _decoded and any(
-            part.split("=", 1)[0] in _cred_labels
+            part.split("=", 1)[0].replace(
+                "_", "").replace("-", "")
+            in _cred_labels
             for part in _decoded.split("?", 1)[1]
             .split("&")):
         raise ValueError(

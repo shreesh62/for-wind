@@ -226,7 +226,7 @@ _LEGIT_REMAINDER = {
     ('friday/actions/url_resolve.py', 'ValueError', False, True): 2,
     ('friday/api/app.py', 'Exception', True, False): 1,
     ('friday/api/dependencies.py', 'Exception', True, False): 2,
-    ('friday/api/routes/panel.py', 'Exception', True, False): 21,  # prod15-a peer-recovery reload degraded fallback
+    ('friday/api/routes/panel.py', 'Exception', True, False): 22,  # prod31-a linked-state sweep guard  # prod15-a peer-recovery reload degraded fallback
     ('friday/api/routes/panel.py', 'AttributeError', False, True): 1,  # run50-b2 unset slot probe
     ('friday/api/routes/panel.py', 'TypeError', False, True): 1,  # run50-b2 slots-only vars probe
     ('friday/api/routes/panel.py', 'OSError', False, True): 1,  # prod23-a notice collect probe
@@ -237,7 +237,7 @@ _LEGIT_REMAINDER = {
     ('friday/api/routes/websocket.py', 'WebSocketDisconnect', False, True): 1,
     ('friday/api/schemas/memory.py', 'Exception', True, False): 1,
     ('friday/api/server.py', 'Exception', True, False): 1,
-    ('friday/api/server.py', 'Exception', True, True): 3,  # prod23-a kernel attach degraded notices
+    ('friday/api/server.py', 'Exception', True, True): 4,  # prod31-a event-recovery notice best-effort  # prod23-a kernel attach degraded notices
     ('friday/api/singular.py', 'Exception', True, False): 2,
     ('friday/api/singular.py', 'Exception', True, True): 1,
     ('friday/atomic_io.py', 'OSError', False, True): 10,  # prod6 lock + run49-c cached-fd + run50-b2 idle-cache close + prod20-a wrong-type/lock-leaf recovery refusals, fail-closed
@@ -247,9 +247,8 @@ _LEGIT_REMAINDER = {
     ('friday/benchmarks/recovery.py', 'Exception', True, False): 2,
     ('friday/benchmarks/reflection.py', 'Exception', True, False): 1,
     ('friday/benchmarks/retrieval.py', 'Exception', True, False): 1,
-    ('friday/brain/agents.py', '(OSError, UnicodeDecodeError)', False, True): 1,
-    ('friday/brain/agents.py', 'Exception', True, True): 2,
-    ('friday/brain/agents.py', 'OSError', False, True): 1,
+    ('friday/brain/agents.py', 'Exception', True, False): 1,  # prod31-a identity error-noting
+    ('friday/brain/agents.py', 'Exception', True, True): 3,  # prod31-a identity heal/mint guards
     ('friday/brain/memory.py', 'Exception', True, False): 3,
     ('friday/brain/memory.py', 'Exception', True, True): 2,
     ('friday/brain/memory.py', 'OSError', False, True): 1,
@@ -302,8 +301,9 @@ _LEGIT_REMAINDER = {
     ('friday/events/bus.py', 'Exception', True, False): 1,
     ('friday/events/event.py', 'Exception', True, False): 2,
     ('friday/events/store.py', '(OSError, AttributeError)', False, True): 2,  # prod25-a transcode fchmod best-effort
-    ('friday/events/store.py', 'Exception', True, False): 1,
-    ('friday/events/store.py', 'OSError', False, True): 4,  # prod25-a transcode temp cleanup + dir fsync best-effort
+    ('friday/events/store.py', 'Exception', True, False): 2,  # prod31-a event-log heal guard
+    ('friday/events/store.py', 'Exception', True, True): 1,  # prod31-a ensure-state-dir best-effort
+    ('friday/events/store.py', 'OSError', False, True): 3,  # prod25-a transcode temp cleanup + dir fsync best-effort
     ('friday/exc_note.py', 'Exception', True, False): 3,
     ('friday/executor.py', 'Exception', True, False): 6,
     ('friday/hardening/core.py', 'Exception', True, False): 2,

@@ -141,6 +141,8 @@ class CheckpointStore:
         # executing them under the wrong profile's toggles,
         # approvals and memory. Copying the whole profile keeps
         # the token, so a legitimate move still resumes.
+        self.identity_recovery = ""
+        self.identity_error = ""
         self._identity = self._load_identity(self.path.parent)
         self._lock = threading.RLock()
         from friday.sqlite_guard import quarantine_if_corrupt
@@ -169,45 +171,138 @@ class CheckpointStore:
         self.quarantined = getattr(self, 'quarantined', None) or _q
 
 
-    @staticmethod
-    def _load_identity(profile_dir: Path) -> str:
+    def _load_identity(self, profile_dir: Path) -> str:
+        """Per-profile identity token, healed (prod31-a).
+
+        The token file was the one state file the linked/
+        wrong-type ring never reached (a dotfile with no
+        state suffix, so neither the panel sweep nor
+        doctor saw it): a symlink/hardlink adopted a
+        foreign profile's identity wholesale, defeating
+        the checkpoint binding; a folder/FIFO/socket,
+        broken link, empty file (SIGKILL between the
+        O_EXCL create and the write) or corrupt text
+        minted a fresh per-process identity on every
+        boot, stranding every checkpoint forever with
+        boot silent -- and a FIFO hung the read forever.
+        Heal like the other stores: quarantine the entry
+        itself aside exactly once (a link's target/other
+        name untouched, contents preserved), then mint
+        under the interprocess lock so concurrent first
+        boots stamp one identity, not one per process.
+        Editor-encoded (BOM/UTF-16) tokens salvage. An
+        unwritable profile still degrades to a
+        per-process identity, now recorded honestly."""
         import hashlib
         import os
         token_path = Path(profile_dir) / ".agent-identity"
-        token = ""
-        try:
-            raw = token_path.read_text(
-                encoding="utf-8", errors="strict").strip()
+
+        def _valid(raw: str) -> str:
+            raw = raw.strip()
             if 32 <= len(raw) <= 64 and all(
                     c in "0123456789abcdef" for c in raw):
-                token = raw
-        except (OSError, UnicodeDecodeError):
+                return raw
+            return ""
+
+        def _read() -> str:
+            # Bounded, regular-file-only: never open a
+            # FIFO/device, never read a huge planted file.
+            from friday.bounded_io import (
+                decode_state_text, read_bytes_capped)
+            return _valid(decode_state_text(
+                read_bytes_capped(token_path, 4096)))
+
+        def _heal() -> None:
+            from friday.atomic_io import (
+                quarantine_move,
+                recover_linked_or_wrong_type_state_file)
+            dest = recover_linked_or_wrong_type_state_file(
+                token_path)
+            if dest is None and os.path.lexists(token_path):
+                # Regular but corrupt/empty/oversized: the
+                # bytes are preserved aside, a fresh token
+                # mints at the path. Checkpoints stamped
+                # under the lost token strand honestly
+                # (they already stranded per-process).
+                try:
+                    if _read():
+                        return
+                except Exception:  # noqa: BLE001
+                    pass
+                dest = quarantine_move(token_path)
+            if dest is not None:
+                self.identity_recovery = (
+                    ".agent-identity was not a usable "
+                    "regular file; quarantined to "
+                    f"{dest.name} (contents preserved; a "
+                    "link's target is untouched) and a "
+                    "fresh profile identity was minted, "
+                    "so checkpoints stamped under the old "
+                    "identity will not resume")
+
+        token = ""
+        try:
+            _heal()
+            if os.path.lexists(token_path):
+                token = _read()
+        except Exception as exc:  # noqa: BLE001
+            self.identity_error = (
+                "profile identity token could not be "
+                f"recovered ({type(exc).__name__}); "
+                "checkpoints use a per-process identity "
+                "and will not resume after a restart")
             token = ""
+        if not token and not self.identity_error:
+            minted = uuid.uuid4().hex
+            try:
+                from friday.atomic_io import interprocess_lock
+                with interprocess_lock(token_path.with_name(
+                        ".agent-identity.mint")):
+                    # Re-judge inside the lock: a peer may
+                    # have minted (or damage may have
+                    # landed) since the heal above.
+                    _heal()
+                    if os.path.lexists(token_path):
+                        token = _read()
+                    if not token:
+                        fd = os.open(
+                            token_path,
+                            os.O_WRONLY | os.O_CREAT
+                            | os.O_EXCL, 0o600)
+                        try:
+                            os.write(
+                                fd, minted.encode("utf-8"))
+                            os.fsync(fd)
+                        finally:
+                            os.close(fd)
+                        token = minted
+            except FileExistsError:
+                # A non-cooperating minter won the create:
+                # adopt theirs so both stamp one identity.
+                try:
+                    token = _read()
+                except Exception:  # noqa: BLE001
+                    token = ""
+            except Exception as exc:  # noqa: BLE001
+                self.identity_error = (
+                    "profile identity token could not be "
+                    f"minted ({type(exc).__name__}); "
+                    "checkpoints use a per-process "
+                    "identity and will not resume after "
+                    "a restart")
+                token = ""
+            if not token:
+                token = minted
+                if not self.identity_error:
+                    self.identity_error = (
+                        "profile identity token was not "
+                        "usable after minting; checkpoints "
+                        "use a per-process identity and "
+                        "will not resume after a restart")
         if not token:
             token = uuid.uuid4().hex
-            try:
-                fd = os.open(token_path,
-                             os.O_WRONLY | os.O_CREAT | os.O_EXCL,
-                             0o600)
-                with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                    fh.write(token)
-            except FileExistsError:
-                # Another process minted it first: adopt theirs
-                # so both stamp the same identity.
-                try:
-                    raw = token_path.read_text(
-                        encoding="utf-8").strip()
-                    if 32 <= len(raw) <= 64 and all(
-                            c in "0123456789abcdef" for c in raw):
-                        token = raw
-                except (OSError, UnicodeDecodeError):
-                    pass
-            except OSError:
-                # Unwritable profile dir: identity is per-process,
-                # so checkpoints strand on restart rather than
-                # resuming unverified. Honest, never silent-match.
-                pass
-        return hashlib.sha256(token.encode()).hexdigest()
+        return hashlib.sha256(
+            token.encode("utf-8")).hexdigest()
 
     def identity_matches(self, task) -> bool:
         return isinstance(task, dict) and \

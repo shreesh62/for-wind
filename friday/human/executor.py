@@ -620,6 +620,28 @@ def _failure_evidence(value) -> bool:
         r"\b(?:account|session|connection)\s+"
         r"(?:verified|activated|reactivated"
         r"|reinstated|unblocked)\b", " ", text)
+    # Resolved-wall shapes next (prod31-d): a
+    # recovered failure/incident, a lifted
+    # restriction/block/suspension/ban, a
+    # released hold or a passed challenge beside
+    # the landed state is history, not verdict.
+    text = re.sub(
+        r"\b(?:failure|incident|issue|problem|"
+        r"outage|downtime|error)\s+"
+        r"(?:recovered|resolved|cleared|over|ended)\b",
+        " ", text)
+    text = re.sub(
+        r"\b(?:restriction|block|suspension|ban|"
+        r"lock|flag|rate\s+limit)\s+"
+        r"(?:lifted|removed|cleared|released)\b",
+        " ", text)
+    text = re.sub(
+        r"\b(?:hold|queue)\s+"
+        r"(?:released|cleared)\b", " ", text)
+    text = re.sub(
+        r"\b(?:challenge|verification)\s+"
+        r"(?:passed|completed|verified)\b",
+        " ", text)
     text = re.sub(r"\bfailed\s*[:=]\s*0\b", " ", text)
     return bool(re.search(
         r"\b(failed|failure|timed\s+out|timeout|partially|"
@@ -717,7 +739,7 @@ def _failure_evidence(value) -> bool:
         # wording beside an ok claim is not
         # the landed state.
         r"robot\s+check|unusual\s+traffic|too\s+many\s+requests|please\s+wait|processing\s+payment|loading\s+payment|authorizing\s+payment|authenticating\s+user|verifying\s+account|checking\s+status|validating\s+input|confirming\s+order|submitting\s+form|uploading\s+file|downloading\s+file|installing\s+update|updating\s+app|syncing\s+data|connecting\s+server|reconnecting\s+server|refreshing\s+page|redirecting\s+page|opening\s+app|launching\s+app|starting\s+service|initializing\s+app|preparing\s+download|generating\s+report|rendering\s+page|compiling\s+code|building\s+app|deploying\s+app|publishing\s+post|saving\s+file|autosaving\s+draft|backing\s+up\s+data|restoring\s+backup|importing\s+data|exporting\s+data|converting\s+file|analyzing\s+data|scanning\s+file|searching\s+results|fetching\s+data|retrieving\s+data|in\s+queue|on\s+hold|no\s+answer|call\s+dropped|call\s+failed|network\s+error|server\s+error|gateway\s+timeout|bad\s+gateway|out\s+of\s+stock|sold\s+out|unavailable\s+item|coming\s+soon|cart\s+expired|token\s+expired|link\s+expired|code\s+expired|offer\s+expired|coupon\s+expired|coupon\s+invalid|invalid\s+coupon|price\s+changed|total\s+changed|address\s+invalid|phone\s+invalid|email\s+invalid|card\s+declined|exceeds\s+limit|maximum\s+limit|minimum\s+order|delivery\s+unavailable|not\s+deliverable|region\s+restricted|geo\s+blocked|content\s+blocked|age\s+restricted|age\s+verification|identity\s+verification|kyc\s+pending|kyc\s+required|account\s+verification|email\s+verification|phone\s+verification|two\s+factor|2fa\s+required|mfa\s+required|otp\s+required|pin\s+required|password\s+required|login\s+required|subscription\s+required|premium\s+required|upgrade\s+required|payment\s+required|action\s+required|attention\s+required|review\s+required|approval\s+required|confirmation\s+required|consent\s+required|permission\s+required|access\s+required|invite\s+only|members\s+only|private\s+account|private\s+profile|protected\s+account|suspended\s+account|banned\s+account|disabled\s+account|locked\s+account|frozen\s+account|closed\s+account|deleted\s+account|deactivated\s+account|restricted\s+account|limited\s+account|flagged\s+account|blocked\s+account|too\s+many\s+attempts|too\s+many\s+tries|attempts\s+exceeded|try\s+later|come\s+back\s+later|check\s+back\s+later|under\s+maintenance|scheduled\s+maintenance|planned\s+maintenance|system\s+maintenance|site\s+down|server\s+down|service\s+down|network\s+down|connection\s+failed|connection\s+error|connection\s+refused|connection\s+reset|dns\s+error|ssl\s+error|certificate\s+error|security\s+warning|security\s+alert|unusual\s+activity|unauthorized\s+access|forbidden\s+access|access\s+restricted|access\s+limited|access\s+revoked|permission\s+revoked|token\s+revoked|session\s+revoked|key\s+revoked|certificate\s+revoked|license\s+expired|license\s+invalid|activation\s+required|activation\s+failed|registration\s+required|registration\s+failed|signup\s+failed|login\s+failed|signin\s+failed|authentication\s+failed|authorization\s+failed|verification\s+failed|validation\s+failed|confirmation\s+failed|submission\s+failed|upload\s+failed|download\s+failed|install\s+failed|update\s+failed|sync\s+failed|backup\s+failed|restore\s+failed|import\s+failed|export\s+failed|conversion\s+failed|render\s+failed|build\s+failed|deploy\s+failed|publish\s+failed|save\s+failed|send\s+failed|delivery\s+failed|payment\s+failed|transaction\s+failed|order\s+failed|booking\s+failed|reservation\s+failed|appointment\s+failed|schedule\s+failed|reminder\s+failed|notification\s+failed|email\s+failed|sms\s+failed|message\s+failed|chat\s+failed|file\s+not\s+found|page\s+not\s+found|no\s+results|no\s+matches|nothing\s+found|empty\s+list|no\s+items"
-        r")\b", text))
+        r"|are\s+you\s+a\s+robot|automated\s+traffic|account\s+flagged|account\s+disabled|account\s+deleted|session\s+invalid|session\s+timeout|request\s+rejected|request\s+denied|forbidden|password\s+expired|document\s+verification|address\s+verification|payment\s+pending|payment\s+processing|payment\s+rejected|card\s+expired|card\s+invalid|card\s+blocked|bank\s+declined|transaction\s+pending|order\s+cancelled|order\s+canceled|order\s+rejected|order\s+pending|booking\s+cancelled|ticket\s+unavailable|seat\s+unavailable|room\s+unavailable|item\s+unavailable|product\s+unavailable|currently\s+unavailable|upload\s+pending|upload\s+rejected|unsupported\s+file|corrupted\s+file|virus\s+detected|malware\s+detected|spam\s+detected|message\s+blocked|message\s+rejected|message\s+undelivered|email\s+bounced|recipient\s+invalid|no\s+such\s+user|otp\s+expired|link\s+invalid|deal\s+expired|connection\s+interrupted|network\s+unavailable|dns\s+resolution\s+failed|certificate\s+expired|certificate\s+invalid|ssl\s+handshake\s+failed|tls\s+error|proxy\s+error|upstream\s+error|unexpected\s+error|unknown\s+error|please\s+retry|too\s+many\s+login\s+attempts|security\s+verification|challenge\s+required|scheduled\s+downtime|service\s+interruption|partial\s+outage|major\s+outage|system\s+down|app\s+crashed|page\s+crashed|form\s+error|validation\s+error|missing\s+field|waiting\s+for\s+approval|approval\s+pending|review\s+pending|confirmation\s+pending|payment\s+awaiting|in\s+progress|still\s+processing|still\s+loading|please\s+hold|window\s+closed|tab\s+closed|ad\s+blocker\s+detected|cookies\s+disabled|javascript\s+disabled|unsupported\s+browser|update\s+required|version\s+outdated|verify\s+you\s+are\s+human|suspicious\s+activity|not\s+authorized|not\s+authenticated|password\s+reset\s+required|verification\s+code\s+required|insufficient\s+balance|not\s+available|no\s+availability|file\s+type\s+not\s+supported|no\s+internet|temporarily\s+locked|website\s+down|required\s+field|already\s+cancelled|awaiting\s+confirmation|awaiting\s+payment|do\s+not\s+close|do\s+not\s+refresh|browser\s+not\s+supported|upgrade\s+required" r")\b", text))
 
 
 def _failure_evidence_beside_expect(evidence, expect) -> bool:
@@ -2352,6 +2374,10 @@ _NEG_BRIDGE = {"to", "be", "been", "yet", "still", "fully",
                # prod30-b: "unable to award tender"
                # / "unable to buy flat" false-oked.
                "award", "dissolve", "demote",
+               # prod31-b: "unable to dismiss/fire/
+               # deposit/rusticate/deny" false-oked.
+               "dismiss", "fire", "deposit",
+               "rusticate", "deny",
                "enroll", "suspend", "promote",
                "appoint", "elect", "nominate",
                "shortlist", "onboard", "offboard",
@@ -2395,7 +2421,11 @@ _IRREGULAR_PARTICIPLES = {
     "hidden": "hide", "forgotten": "forget",
     "broken": "break", "spoken": "speak",
     "drawn": "draw", "grown": "grow", "known": "know",
-    "thrown": "throw", "worn": "wear", "torn": "tear"}
+    "thrown": "throw", "worn": "wear", "torn": "tear",
+    # prod31-b: sold/frozen/withdrawn/bought bridge a
+    # postposed negation ("property sold nahi").
+    "sold": "sell", "frozen": "freeze",
+    "withdrawn": "withdraw", "bought": "buy"}
 
 
 def _verb_stem(word: str) -> str:
@@ -2931,7 +2961,118 @@ def _expect_scan(haystack: str, expect: str, prior: str = ""):
                        "no matches",
                        "nothing found",
                        "empty list",
-                       "no items")):
+                       "no items",
+                       "are you a robot",
+                       "automated traffic",
+                       "account flagged",
+                       "account disabled",
+                       "account deleted",
+                       "session invalid",
+                       "session timeout",
+                       "request rejected",
+                       "request denied",
+                       "forbidden",
+                       "password expired",
+                       "document verification",
+                       "address verification",
+                       "payment pending",
+                       "payment processing",
+                       "payment rejected",
+                       "card expired",
+                       "card invalid",
+                       "card blocked",
+                       "bank declined",
+                       "transaction pending",
+                       "order cancelled",
+                       "order canceled",
+                       "order rejected",
+                       "order pending",
+                       "booking cancelled",
+                       "ticket unavailable",
+                       "seat unavailable",
+                       "room unavailable",
+                       "item unavailable",
+                       "product unavailable",
+                       "currently unavailable",
+                       "upload pending",
+                       "upload rejected",
+                       "unsupported file",
+                       "corrupted file",
+                       "virus detected",
+                       "malware detected",
+                       "spam detected",
+                       "message blocked",
+                       "message rejected",
+                       "message undelivered",
+                       "email bounced",
+                       "recipient invalid",
+                       "no such user",
+                       "otp expired",
+                       "link invalid",
+                       "deal expired",
+                       "connection interrupted",
+                       "network unavailable",
+                       "dns resolution failed",
+                       "certificate expired",
+                       "certificate invalid",
+                       "ssl handshake failed",
+                       "tls error",
+                       "proxy error",
+                       "upstream error",
+                       "unexpected error",
+                       "unknown error",
+                       "please retry",
+                       "too many login attempts",
+                       "security verification",
+                       "challenge required",
+                       "scheduled downtime",
+                       "service interruption",
+                       "partial outage",
+                       "major outage",
+                       "system down",
+                       "app crashed",
+                       "page crashed",
+                       "form error",
+                       "validation error",
+                       "missing field",
+                       "waiting for approval",
+                       "approval pending",
+                       "review pending",
+                       "confirmation pending",
+                       "payment awaiting",
+                       "in progress",
+                       "still processing",
+                       "still loading",
+                       "please hold",
+                       "window closed",
+                       "tab closed",
+                       "ad blocker detected",
+                       "cookies disabled",
+                       "javascript disabled",
+                       "unsupported browser",
+                       "update required",
+                       "version outdated",
+                       "verify you are human",
+                       "suspicious activity",
+                       "not authorized",
+                       "not authenticated",
+                       "password reset required",
+                       "verification code required",
+                       "insufficient balance",
+                       "not available",
+                       "no availability",
+                       "file type not supported",
+                       "no internet",
+                       "temporarily locked",
+                       "website down",
+                       "required field",
+                       "already cancelled",
+                       "awaiting confirmation",
+                       "awaiting payment",
+                       "do not close",
+                       "do not refresh",
+                       "browser not supported",
+                       "upgrade required")):
                 _negated = True
         if not _negated and any(
                 _wall in clause
@@ -3200,9 +3341,23 @@ def _expect_scan(haystack: str, expect: str, prior: str = ""):
                     _tail_not = _tail[1:] \
                         if len(_tail) >= 3 \
                         and _tail[1] == "not" else _tail
+                    # "not yet <participle>" (prod31-b):
+                    # "licence not yet revoked" / "loan
+                    # not yet granted" false-oked; yet
+                    # between not and the participle is
+                    # the same negated completion. A
+                    # state participle generally (not
+                    # only the enumerated list) binds:
+                    # "employee not dismissed/fired".
+                    if len(_tail_not) >= 3 and \
+                            _tail_not[:2] == ["not", "yet"]:
+                        _tail_not = [_tail_not[0]] + \
+                            _tail_not[2:]
                     if len(_tail_not) >= 2 \
                             and _tail_not[0] == "not" \
-                            and _tail_not[1] in (
+                            and (_is_state_participle(
+                                _tail_not[1])
+                                or _tail_not[1] in (
                                 "completed", "complete",
                                 "done", "finished", "saved",
                                 "sent", "delivered",
@@ -3379,7 +3534,15 @@ def _expect_scan(haystack: str, expect: str, prior: str = ""):
                                 "sanctioned",
                                 "disbursed",
                                 "liquidated",
-                                "bought") \
+                                "bought",
+                                # prod31-b: employee/
+                                # money/student not-
+                                # dismissed/fired/
+                                # deposited/rusticated.
+                                "dismissed", "fired",
+                                "deposited",
+                                "rusticated",
+                                "denied")) \
                             and "not" not in _exp_tokens:
                         # Negated completion after the noun
                         # (prod5-b): "payment not completed"
@@ -3579,8 +3742,15 @@ def _expect_scan(haystack: str, expect: str, prior: str = ""):
                         "केला", "केली", "केले", "ठेवला",
                         "अजून"}
                     for _i, _w in enumerate(after[:4]):
+                        # A state participle generally
+                        # bridges the postposed negation
+                        # (prod31-b): "employee fired
+                        # nahi" / "licence revoked नाही"
+                        # false-oked because only the
+                        # enumerated auxiliaries bridged.
                         if _w in _NEG_POSTPOSED and all(
                                 a in _aux
+                                or _is_state_participle(a)
                                 for a in after[:_i]):
                             _negated = True
                             break
@@ -6522,7 +6692,13 @@ class HumanOperator:
                             r"house|club|society|"
                             r"department|division|unit|"
                             r"squad|crew|circle|"
-                            r"copy)"
+                            r"copy|"
+                            # prod31-b: contact/
+                            # instagram/messenger colon
+                            # headers are the same
+                            # recipient identity.
+                            r"contact|instagram|"
+                            r"messenger)"
                             r"\s*:\s*([^\n]{1,80})", _hay):
                         _lname = " ".join(
                             _name.lower().split())
@@ -6551,7 +6727,20 @@ class HumanOperator:
                                       "department",
                                       "division", "unit",
                                       "squad", "crew",
-                                      "circle")
+                                      "circle",
+                                      # prod31-b: a
+                                      # recipient/contact/
+                                      # channel colon header
+                                      # normalises to the
+                                      # To pair, so an
+                                      # exact repeat dedups
+                                      # ("Recipient: Priya"
+                                      # fenced beside an
+                                      # exact To header).
+                                      "recipient",
+                                      "contact",
+                                      "instagram",
+                                      "messenger")
                                   else "cc" if _lname
                                   in ("carbon copy", "copy")
                                   else "bcc" if _lname
@@ -6681,6 +6870,13 @@ class HumanOperator:
                             r"society|department|"
                             r"division|unit|squad|"
                             r"crew|circle|"
+                            # prod31-b: contact/
+                            # instagram/messenger
+                            # headers name the same
+                            # recipient.
+                            r"contact|instagram\s+to|"
+                            r"messenger\s+to|instagram|"
+                            r"messenger|"
                             r"copy)"
                             # prod20-b: same-line separator
                             # only; \s+ glued a "Send"
@@ -6749,7 +6945,16 @@ class HumanOperator:
                                 "division", "unit",
                                 "squad", "crew",
                                 "circle", "attn",
-                                "addressee", "for"):
+                                "addressee", "for",
+                                # prod31-b alias headers
+                                # normalise to the To
+                                # pair so an exact
+                                # repeat dedups.
+                                "recipient", "contact",
+                                "instagram to",
+                                "messenger to",
+                                "instagram",
+                                "messenger"):
                             _norm = "to"
                         if _norm in ("copy to",
                                      "copied to",
@@ -6918,6 +7123,12 @@ class HumanOperator:
                             r"Receiver|Tag|Tagged|"
                             r"Mention|Attn|Addressee|"
                             r"WhatsApp|Telegram|Signal|"
+                            # prod31-b: an Instagram/
+                            # Messenger/Contact colon
+                            # alias header is not a
+                            # colon-joined group list.
+                            r"Instagram|Messenger|"
+                            r"Contact|"
                             r"प्राप्तकर्ता|पाठवा|भेजो)\b)"
                             r"([A-Z][\w.'-]*"
                             r"(?:(?:[ \t]*,[ \t]*|"
@@ -7022,7 +7233,9 @@ class HumanOperator:
                                     "Department",
                                     "Division", "Unit",
                                     "Squad", "Crew",
-                                    "Circle"):
+                                    "Circle", "Contact",
+                                    "Instagram",
+                                    "Messenger"):
                             _pair = ("to", _val)
                             if _pair not in _seen:
                                 _seen.append(_pair)
@@ -7645,7 +7858,13 @@ class HumanOperator:
                                     ("\u300e", "\u300f"),
                                     ("\u3010", "\u3011"),
                                     ("\u3014", "\u3015"),
-                                    ("\u2039", "\u203a"))):
+                                    ("\u2039", "\u203a"),
+                                    # prod31-b: CJK
+                                    # angle-bracket pairs
+                                    # are the same quoted
+                                    # identity surface.
+                                    ("\u3008", "\u3009"),
+                                    ("\u300a", "\u300b"))):
                             _s = _s[1:-1].strip(" \t")
                         _inner_lines.append(_s)
                     _inner_hay = "\n".join(
@@ -7665,7 +7884,10 @@ class HumanOperator:
                             r"Chairman|President|"
                             r"Secretary|Hakim|Vaidya|"
                             r"Guruji|Maharaj|Maulana|"
-                            r"Pastor|Bishop)\.?[ \t]+"
+                            # prod31-b: Dean/Architect
+                            # other name.
+                            r"Pastor|Bishop|Dean|"
+                            r"Architect)\.?[ \t]+"
                             r"[A-Z][\w.'-]*"
                             r"(?:[ \t]+[A-Z][\w.'-]*)?)"
                             r"[ \t]*$", _inner_hay):
@@ -7683,7 +7905,10 @@ class HumanOperator:
                             # baba/aai suffix.
                             r"behen|sakhi|dost|mitra|"
                             r"vahini|bhau|mami|atya|"
-                            r"ajoba|nana|baba|aai))"
+                            # prod31-b: ajji/jijaji/
+                            # fufa suffix.
+                            r"ajoba|nana|baba|aai|"
+                            r"ajji|jijaji|fufa))"
                             r"[ \t]*$", _inner_hay):
                         _pair = ("to", " ".join(
                             _val.split()))
@@ -7721,11 +7946,20 @@ class HumanOperator:
                             r"[ \t]*\+[ \t]*family|"
                             r"[ \t]+(?:circle|squad|"
                             r"batch|class|society|club|"
-                            r"house|department))|"
+                            # prod31-b: Priya gang/
+                            # crew/hostel/school/
+                            # college/wing/floor/
+                            # building group shapes.
+                            r"house|department|gang|"
+                            r"crew|hostel|school|"
+                            r"college|wing|floor|"
+                            r"building))|"
                             r"(?:Group|Team|Friends|"
                             r"Class|Batch|Society|Club|"
                             r"Circle|Squad|House|"
-                            r"Department)[ \t]+"
+                            r"Department|Gang|Crew|"
+                            r"Hostel|School|College|"
+                            r"Wing|Floor|Building)[ \t]+"
                             + _re.escape(_want)
                             + r")[ \t]*$", _inner_hay):
                         _pair = ("to", " ".join(
@@ -7741,7 +7975,15 @@ class HumanOperator:
                                 # plus/hash handle
                                 # separators are the
                                 # same handle shape.
-                                + r"(?:[-_.~+#][\w.~+#-]+|"
+                                # prod31-b: percent/
+                                # equals/ampersand/
+                                # colon separators too
+                                # (a spaced channel
+                                # alias "Priya:
+                                # Instagram" carries a
+                                # space and stays the
+                                # exact identity).
+                                + r"(?:[-_.~+#%=&:][\w.~+#%=&-]+|"
                                 r"\d+))[ \t]*$",
                                 _inner_hay):
                             _pair = ("to", _val)
@@ -7774,6 +8016,29 @@ class HumanOperator:
                                 _pair = ("to", _val)
                                 if _pair not in _seen:
                                     _seen.append(_pair)
+                        # Truncated similar name
+                        # (prod31-b): "priy" own line
+                        # beside an exact header typed
+                        # into a different draft; a
+                        # proper prefix of the wanted
+                        # first name (four letters or
+                        # more, so furniture words stay)
+                        # is a similar-name line.
+                        _first_name = \
+                            _want.split()[0]
+                        for _cut in range(
+                                4, len(_first_name)):
+                            for _val in _re.findall(
+                                    r"(?im)^[ \t]*("
+                                    + _re.escape(
+                                        _first_name[:_cut])
+                                    + r")[ \t]*$",
+                                    _inner_hay):
+                                if _val.casefold() != \
+                                        _want_fold:
+                                    _pair = ("to", _val)
+                                    if _pair not in _seen:
+                                        _seen.append(_pair)
                     # Contact-label / handle / phone /
                     # glued shapes next (prod29-d):
                     # "Priya 2", "Priya #123",
@@ -7873,6 +8138,12 @@ class HumanOperator:
                                     r"house|club|society|"
                                     r"department|division|"
                                     r"unit|squad|crew|circle|"
+                                    # prod31-b: contact/
+                                    # instagram/messenger
+                                    # colon aliases are
+                                    # the exact identity.
+                                    r"contact|instagram|"
+                                    r"messenger|"
                                     r"प्राप्तकर्ता|पाठवा|"
                                     r"भेजो)"
                                     r"(?:[ \t]*[:\-][ \t]*|"

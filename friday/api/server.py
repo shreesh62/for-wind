@@ -442,6 +442,19 @@ def _build_kernel(panel, singular_memory):
     # and leaking goal history across profiles.
     kernel = CognitiveKernel(
         store_path=str(kernel_dir / "events.jsonl"))
+    # Event-log linked/wrong-type heal (prod31-a) must
+    # be a visible degraded notice, not a silent empty
+    # restart of kernel history.
+    _event_recovery = getattr(
+        getattr(kernel, "_store", None),
+        "last_recovery", "")
+    if _event_recovery:
+        try:
+            panel._add_degraded_notice(
+                _event_recovery,
+                key=("events-recovery", _event_recovery))
+        except Exception:  # noqa: BLE001
+            pass
     bounded = {}
 
     def _reactive():

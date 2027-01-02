@@ -1508,10 +1508,19 @@ def _profile_facts(profile_dir: Path) -> dict:
                            ".log")
         _linked = []
         for _entry in sorted(profile_dir.iterdir())[:512]:
+            # Lock leaves and the identity token were
+            # excluded/invisible here (prod31-a): a
+            # linked lock wedges that store's persist
+            # forever (fail closed, never healed), and
+            # a linked .agent-identity adopted a
+            # foreign checkpoint identity, both with
+            # doctor silent.
             if _entry.name == "profile.toml" \
-                    or _entry.name.endswith(".lock") \
-                    or not _entry.name.lower().endswith(
-                        _state_suffixes):
+                    or not (
+                        _entry.name == ".agent-identity"
+                        or _entry.name.lower().endswith(
+                            _state_suffixes)
+                        or _entry.name.endswith(".lock")):
                 continue
             if is_link_like(_entry) \
                     or is_hardlinked_file(_entry) \
@@ -1523,7 +1532,10 @@ def _profile_facts(profile_dir: Path) -> dict:
                 f"{_name} is not a regular file "
                 "(link or wrong type); that store "
                 "cannot trust or persist it until it "
-                "is quarantined aside at boot")
+                + ("is removed manually (a linked "
+                   "lock is never healed aside)"
+                   if _name.endswith(".lock") else
+                   "is quarantined aside at boot"))
         if len(_linked) > 16:
             degraded.append(
                 f"and {len(_linked) - 16} more linked/"

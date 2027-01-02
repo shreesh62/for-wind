@@ -78,7 +78,33 @@ _CREDENTIAL_QUERY_TOKENS = frozenset({
     "projectkey", "teamkey", "groupkey", "rolekey",
     "permissionkey", "policykey", "appkey",
     "appsecret", "consumerkey", "consumersecret",
-    "webhooksecret", "sharedsecret", "keyid"})
+    "webhooksecret", "sharedsecret", "keyid",
+    # Prod31-d credential query nouns next:
+    # passcode/cookie/webhook/nonce/salt/hmac/
+    # fingerprint/pem/keystore/truststore and
+    # magic-link spellings put a credential in
+    # the URL exactly like token above.
+    "passcode", "cookie", "webhook", "nonce",
+    "salt", "hmac", "fingerprint", "pem",
+    "keystore", "truststore", "magiclink",
+    "webhookurl", "2fa", "twofactor"})
+# Pagination continuation names are the one ``*token``
+# family that is not a credential (suite67-a): the
+# catalogue pager itself emits pageToken/page_token/
+# next_token (Google/AWS shapes), and provider next
+# links carry the same names, so the token-noun rule
+# above broke every token-paginated catalogue while
+# claiming pagination names stay usable. Exact
+# normalised names only -- access/csrf/session/auth/
+# refresh/id token and any decorated kin
+# (page_auth_token, my_token) still refuse, and a
+# credential param beside a page token still refuses
+# the whole query. The value only ever travels back
+# to the same catalogue endpoint that issued it.
+_PAGINATION_TOKEN_KEYS = frozenset({
+    "pagetoken", "nextpagetoken", "nexttoken",
+    "continuationtoken", "cursortoken",
+    "paginationtoken", "skiptoken"})
 
 
 def _credential_query_key(query_or_key) -> bool:
@@ -109,6 +135,8 @@ def _credential_query_key(query_or_key) -> bool:
         tokens = [tok for tok in re.split(
             r"[^A-Za-z0-9]+", spaced.lower()) if tok]
         compact = "".join(tokens)
+        if compact in _PAGINATION_TOKEN_KEYS:
+            continue
         if compact in _CREDENTIAL_QUERY_TOKENS \
                 or any(tok in _CREDENTIAL_QUERY_TOKENS
                        for tok in tokens):

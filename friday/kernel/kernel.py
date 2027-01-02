@@ -174,9 +174,22 @@ class CognitiveKernel:
         # Boot scan of the existing log (streaming, no
         # state applied): corrupt/duplicate/tampered lines
         # degrade health visibly instead of booting clean
-        # over lost history. An unreadable/linked log is
-        # degraded too, never a silent ok or a boot crash;
-        # appends still fail-degrade per event.
+        # over lost history. A linked/wrong-type log now
+        # heals aside and restarts empty (prod31-a, the
+        # ledger shape); that lost history still degrades
+        # health this boot, exactly once. A log that
+        # cannot heal stays unreadable-degraded, never a
+        # silent ok or a boot crash.
+        _recovery = getattr(
+            self._store, "last_recovery", "")
+        if isinstance(_recovery, str) and _recovery:
+            _reason = "event_log_recovered"
+            with self._lock:
+                _fresh = _reason not in \
+                    self._event_log_reported
+                self._event_log_reported.add(_reason)
+            if _fresh:
+                self._degrade(_reason)
         try:
             scan = getattr(self._store, "scan_corrupt", None)
             if callable(scan):

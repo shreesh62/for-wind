@@ -209,13 +209,58 @@ class EventStore:
 
     def __init__(self, path: str) -> None:
         self._path = Path(os.path.expanduser(path))
-        self._path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
         self._append_count = 0
         # Corrupt/torn/duplicate lines skipped by the most
         # recent replay: replay degradation is observable,
         # never read as a clean complete log.
         self.last_replay_skipped = 0
+        # Linked/wrong-type heal evidence (prod31-a):
+        # the kernel event log was the last append-only
+        # store still refusing a link forever (the task
+        # ledger heals; only the audit trail and toast
+        # queue fail closed). A symlink/hardlink/FIFO/
+        # folder standing where events.jsonl belongs
+        # degraded kernel health on every boot and every
+        # append failed, with no recovery short of
+        # manual removal. Quarantine the entry itself
+        # aside exactly once (target/other name
+        # untouched) and restart the log at its own
+        # path, like the ledger.
+        self.last_recovery = ""
+        self.quarantined = None
+        try:
+            from friday.atomic_io import ensure_state_dir
+            ensure_state_dir(self._path.parent)
+        except Exception:  # noqa: BLE001
+            # Parent unusable: append/replay refuse
+            # honestly below; construction must not
+            # brick kernel boot.
+            pass
+        self._heal_linked_or_wrong_type()
+
+    def _heal_linked_or_wrong_type(self) -> None:
+        """Quarantine a link/wrong-type entry at the log
+        path; record the recovery. Never raises: a heal
+        that cannot land leaves the refusal paths below
+        to fail closed visibly. Callers run this BEFORE
+        taking interprocess_lock(path), which itself
+        refuses a hardlinked leaf."""
+        try:
+            from friday.atomic_io import (
+                recover_linked_or_wrong_type_state_file)
+            dest = recover_linked_or_wrong_type_state_file(
+                self._path)
+        except Exception:  # noqa: BLE001
+            return
+        if dest is not None:
+            self.quarantined = str(dest)
+            self.last_recovery = (
+                f"{self._path.name} was not a regular "
+                f"file; quarantined to {dest.name} "
+                "(contents preserved; a link's target "
+                "is untouched) and the event log "
+                "restarted empty")
 
     @property
     def path(self) -> Path:
@@ -236,25 +281,9 @@ class EventStore:
             return self._append_count
 
     def append(self, event: Event) -> None:
-        self._refuse_non_file()
         if not isinstance(event, Event):
             raise TypeError(
                 f"event is {type(event).__name__}, not Event")
-        if self._path.is_symlink():
-            raise ValueError(
-                "event store path is a symlink; refusing to "
-                "append through a link")
-        try:
-            if self._path.exists() and \
-                    self._path.stat().st_nlink > 1:
-                # A hardlink aliases a file outside the store:
-                # appending (and the 0o600 fchmod) would write
-                # through to the other name's file.
-                raise ValueError(
-                    "event store path is hardlinked; refusing "
-                    "to append through an alias")
-        except OSError:
-            pass
         if event.signature and not event.verify():
             # Appending a tampered signed event reported
             # durability for a record replay would skip.
@@ -268,6 +297,18 @@ class EventStore:
                           separators=(",", ":"), allow_nan=False)
         if len(line.encode("utf-8")) > _MAX_LINE_BYTES:
             raise ValueError("event too large to append")
+        # Heal a mid-run link/wrong-type swap before the
+        # per-file lock (prod31-a), after validation so a
+        # refused event never mutates state.
+        self._heal_linked_or_wrong_type()
+        self._refuse_non_file()
+        if self._path.is_symlink() or (
+                self._path.exists()
+                and self._path.is_file()
+                and self._path.stat().st_nlink > 1):
+            raise ValueError(
+                "event store path is linked; refusing to "
+                "append through a link")
         # Cross-process (prod8-a): two kernels on one log
         # could interleave the torn-tail newline + line
         # writes and fuse/corrupt events; serialise append
@@ -400,6 +441,7 @@ class EventStore:
             raise ValueError(
                 "replay from_logical_time is not a valid int")
         threshold = from_logical_time
+        self._heal_linked_or_wrong_type()
         self._refuse_non_file()
         if self._path.is_symlink() or (
                 self._path.exists()
@@ -431,6 +473,7 @@ class EventStore:
         same typed refusal as replay for a linked /
         wrong-type log so the caller can degrade visibly.
         """
+        self._heal_linked_or_wrong_type()
         for _event in self._iter_events(-1):
             pass
         return self.last_replay_skipped
@@ -502,7 +545,6 @@ class EventStore:
 
     def checkpoint(self, state: Dict[str, Any], at_logical_time: int) -> str:
         """Persist a state snapshot; returns the checkpoint file path."""
-        self._refuse_non_file()
         if not isinstance(state, dict):
             raise ValueError("checkpoint state is not an object")
         # Canonical JSON only: int keys silently became
@@ -526,6 +568,8 @@ class EventStore:
             # load_checkpoint caps reads at 16MB; writing more
             # would create a checkpoint that can never restore.
             raise ValueError("checkpoint state too large")
+        self._heal_linked_or_wrong_type()
+        self._refuse_non_file()
         with self._lock:
             from friday.atomic_io import (
                 interprocess_lock, write_text_atomic)

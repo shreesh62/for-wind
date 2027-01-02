@@ -63,9 +63,15 @@ def break_inbox(panel):
 
 
 def hardlink_inbox(panel, tmp_path):
-    """A genuinely unpersistable inbox: hardlinked to a
-    victim file, so writing would alias the victim and
-    every persist must fail closed."""
+    """A hardlinked inbox aliasing a victim file.
+
+    Prod30-a linked-state heal (suite67-a: this helper
+    used to assert fail-closed forever): the alias is
+    quarantined aside preserved, the victim's other
+    name keeps its bytes untouched, and memory
+    re-persists to a fresh regular inbox -- the same
+    recovery as the directory form above, never a
+    write through the alias."""
     path = panel._inbox_path()
     victim = tmp_path / "victim.json"
     victim.write_text("victim-bytes", encoding="utf-8")
@@ -112,20 +118,29 @@ def test_persist_inbox_failure_is_visible(tmp_path):
     assert panel.persist_inbox() is True
     assert len(list(path.parent.glob(
         "approvals-tasks.json.corrupt-*"))) == 1
-    # Genuinely unpersistable (hardlink): failure stays
-    # visible and the victim is never written.
+    # Hardlink inbox heals the same way (prod30-a):
+    # alias quarantined preserved exactly once, victim
+    # never written, memory re-persisted, notice visible.
     panel = make_panel(tmp_path / "hard")
     victim = hardlink_inbox(panel, tmp_path)
-    assert panel.persist_inbox() is False
-    assert panel._inbox_persist_error.startswith("OSError:")
-    assert "hardlinked" in panel._inbox_persist_error
+    path = panel._inbox_path()
+    assert panel.persist_inbox() is True
+    assert panel._inbox_persist_error == ""
+    assert path.is_file() and not path.is_symlink()
+    assert path.stat().st_nlink == 1
+    kept = list(path.parent.glob(
+        "approvals-tasks.json.corrupt-*"))
+    assert len(kept) == 1
+    assert kept[0].read_text(encoding="utf-8") == "victim-bytes"
     notices = panel._degraded_notices_view()
-    assert len(notices) == 1
-    assert notices[0].startswith(
-        "approvals/tasks inbox could not be saved (OSError:")
-    assert notices[0].endswith(
-        "decisions and tasks are held in memory only and "
-        "would not survive a restart")
+    assert any(
+        "inbox was not a regular file" in n
+        and "quarantined" in n
+        and "re-persisted from memory" in n
+        for n in notices), notices
+    assert panel.persist_inbox() is True
+    assert len(list(path.parent.glob(
+        "approvals-tasks.json.corrupt-*"))) == 1
     assert victim.read_text(encoding="utf-8") == "victim-bytes"
 
 
@@ -160,24 +175,29 @@ def test_create_approval_reports_unpersisted(tmp_path):
         encoding="utf-8") == "keep"
     assert any("inbox was not a regular file" in n
                for n in panel._degraded_notices_view())
-    # Genuinely unpersistable (hardlink): reported
-    # unpersisted, victim untouched.
+    # Hardlink inbox heals before the create persists
+    # (prod30-a): approval on disk, alias quarantined
+    # preserved, victim untouched, notice visible.
     panel = make_panel(tmp_path / "hard")
     panel.profile.set_level("browser", AutonomyLevel.ASK)
     victim = hardlink_inbox(panel, tmp_path)
+    path = panel._inbox_path()
     with client_for(panel) as c:
         r = c.post("/api/panel/approvals", json={
             "toggle": "browser", "action": "open example"})
     assert r.status_code == 200
     body = r.json()
     assert body["approval"]["status"] == "pending"
-    assert body["persisted"] is False
-    assert body["ok"] is False
-    assert body["detail"].startswith(
-        "approval is held in memory only; saving it failed "
-        "(OSError:")
-    assert body["detail"].endswith(
-        "and it would be lost on restart")
+    assert body["persisted"] is True
+    disk = json.loads(path.read_text(encoding="utf-8"))
+    assert [a["id"] for a in disk["approvals"]] == [
+        body["approval"]["id"]]
+    kept = list(path.parent.glob(
+        "approvals-tasks.json.corrupt-*"))
+    assert len(kept) == 1
+    assert kept[0].read_text(encoding="utf-8") == "victim-bytes"
+    assert any("inbox was not a regular file" in n
+               for n in panel._degraded_notices_view())
     assert victim.read_text(encoding="utf-8") == "victim-bytes"
 
 
@@ -229,25 +249,35 @@ def test_approval_decision_not_executed_when_unpersistable(tmp_path):
             panel, SimpleNamespace(bridge=None), "ap1", "once")
     assert caught.value.status_code == 404
     assert len(ran) == 1  # exactly once
-    # Genuinely unpersistable (hardlink): fail closed,
-    # no execution, no resurrection, victim untouched.
+    # Hardlink inbox heals before the decision persists
+    # (prod30-a): exactly-once execution, decided state
+    # on disk (no resurrection), victim untouched.
     panel = make_panel(tmp_path / "hard")
     ran = []
     _terminal_stub(panel, ran)
     approval = _coding_approval(panel, "ap1")
     victim = hardlink_inbox(panel, tmp_path)
+    path = panel._inbox_path()
+    out = _decide_approval(
+        panel, SimpleNamespace(bridge=None), "ap1", "once")
+    assert out["terminal_result"] == {"ok": True}
+    assert len(ran) == 1
+    assert approval.status == "approved"
+    disk = json.loads(path.read_text(encoding="utf-8"))
+    assert [(a["id"], a["status"])
+            for a in disk["approvals"]] == [
+                ("ap1", "approved")]
+    kept = list(path.parent.glob(
+        "approvals-tasks.json.corrupt-*"))
+    assert len(kept) == 1
+    assert kept[0].read_text(encoding="utf-8") == "victim-bytes"
+    assert any("inbox was not a regular file" in n
+               for n in panel._degraded_notices_view())
     with pytest.raises(HTTPException) as caught:
-        _decide_approval(panel, SimpleNamespace(bridge=None),
-                         "ap1", "once")
-    assert caught.value.status_code == 503
-    assert caught.value.detail.startswith(
-        "approval decision could not be saved (OSError: ")
-    assert "; action not executed, ask again " in \
-        caught.value.detail
-    assert caught.value.detail.endswith(
-        "once storage is fixed")
-    assert ran == []  # fail closed: no execution
-    assert approval.status == "approved"  # no re-decide
+        _decide_approval(
+            panel, SimpleNamespace(bridge=None), "ap1", "once")
+    assert caught.value.status_code == 404
+    assert len(ran) == 1  # exactly once
     assert victim.read_text(encoding="utf-8") == "victim-bytes"
 
 

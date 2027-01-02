@@ -727,7 +727,36 @@ _POLLUTED_TEXT_RE = re.compile(
     r"ಮತ್ತೆ\s+ಬರೆಯಿರಿ|ಸರಿಯಾಗಿ\s+ಬರೆಯಿರಿ|"
     r"വീണ്ടും\s+എഴുതൂ|ശരിയായി\s+എഴുതൂ|"
     r"ફરીથી\s+લખો|ਦੁਬਾਰਾ\s+ਲਿਖੋ|ਠੀਕ\s+ਲਿਖੋ|"
-    r"ପୁଣି\s+ଲେଖ|ଠିକ୍\s+ଲେଖ)\s+"
+    r"ପୁଣି\s+ଲେଖ|ଠିକ୍\s+ଲେଖ|"
+    # prod31-b: final/updated/correct-version, new/
+    # fresh-draft, galat-ho-gaya, parath-liha/sang,
+    # punha-sang, he-sod, taka-kadhun, badalun-liha,
+    # durust/sahi/theek-karun, kadhun-tak, mita/kaat-
+    # kar-likho, kaat-do, badlo-isko, isko/ye/woh-
+    # badlo, phirse-likho, galat-hai-ye, woh-galat-tha
+    # and Devanagari final/updated-version, galti-
+    # zali, punha-sang, pusun/kadhun-tak, kaat-do,
+    # sahi/theek-likho, woh-galat-tha plus Indic
+    # again-say/mistake corrections typed beside the
+    # superseded reading.
+    r"(?:final|updated|correct)\s+version|"
+    r"(?:new|fresh)\s+draft|galat\s+ho\s+gaya|"
+    r"parath\s+(?:liha|sang)|punha\s+sang|"
+    r"he\s+sod|taka\s+kadhun|badalun\s+liha|"
+    r"(?:durust|sahi|theek)\s+karun\s+(?:liha|tak)|"
+    r"kadhun\s+tak|(?:mita|kaat)\s+kar\s+likho|"
+    r"kaat\s+do|badlo\s+isko|"
+    r"(?:isko|ye|woh)\s+badlo|phirse\s+likho|"
+    r"galat\s+hai\s+ye|woh\s+galat\s+tha|"
+    r"(?:फाइनल|अपडेटेड)\s+वर्शन|गलती\s+झाली|"
+    r"पुन्हा\s+सांग|(?:पुसून|काढून)\s+टाक|"
+    r"काट\s+दो|(?:सही|ठीक)\s+लिखो|वो\s+गलत\s+था|"
+    r"আবার\s+বলো|மீண்டும்\s+சொல்|"
+    r"தவறு\s+ஆகிவிட்டது|తప్పు\s+అయింది|"
+    r"ಮತ್ತೆ\s+ಹೇಳಿ|ತಪ್ಪಾಗಿದೆ|വീണ്ടും\s+പറയൂ|"
+    r"തെറ്റായി|ફરીથી\s+કહો|ભૂલ\s+થઈ|"
+    r"ਦੁਬਾਰਾ\s+ਦੱਸੋ|ਗਲਤੀ\s+ਹੋ\s+ਗਈ|"
+    r"ପୁଣି\s+କୁହ|ଭୁଲ\s+ହେଲା)\s+"
     r"(?:type|open|click|search|write|kholo|ughad)\b|"
     # Alternative imperatives (prod9-b): "open chrome or
     # search cats" decomposed into both branches and acted
@@ -1335,6 +1364,21 @@ _IDENTITY_CONTENT_RE = re.compile(
     r"પાસપોર્ટ\s+નંબર|ફોન\s+નંબર|"
     r"ਪਾਸਪੋਰਟ\s+ਨੰਬਰ|ਫੋਨ\s+ਨੰਬਰ|"
     r"ପାସପୋର୍ଟ\s+ନମ୍ବର|ଫୋନ୍\s+ନମ୍ବର|"
+    # prod31-b: dl/rc/train/pnr/room/flat/pin/card/
+    # bill number-kramank, Devanagari matdaan kramank
+    # and Indic aadhaar/card number referents typed
+    # literally; longer dictation carrying a value
+    # stays.
+    r"(?:dl|rc|train|pnr|room|flat|pin|card|bill)\s+"
+    r"(?:number|kramank)|"
+    r"मतदान\s+(?:नंबर|क्रमांक)|"
+    r"আধার\s+নম্বর|কার্ড\s+নম্বর|"
+    r"ஆதார்\s+எண்|அட்டை\s+எண்|"
+    r"ఆధార్\s+నంబర్|కార్డ్\s+నంబర్|"
+    r"ಆಧಾರ್\s+ಸಂಖ್ಯೆ|ಕಾರ್ಡ್\s+ಸಂಖ್ಯೆ|"
+    r"ആധാർ\s+നമ്പർ|കാർഡ്\s+നമ്പർ|"
+    r"આધાર\s+નંબર|ਆਧਾਰ\s+ਨੰਬਰ|"
+    r"ଆଧାର\s+ନମ୍ବର|"
     r"account(?:\s+number)?|details)$", re.IGNORECASE)
 # "write hello in notepad" / "notepad mein hello likho":
 # the locative names the surface. A plan that only types
@@ -2006,6 +2050,115 @@ _SEND_NON_RECIPIENTS = frozenset((
     "message", "messages", "the", "hi", "hello"))
 
 
+_DEV_VOWELS = {
+    "अ": "a", "आ": "aa", "इ": "i", "ई": "ee", "उ": "u",
+    "ऊ": "oo", "ऋ": "ri", "ए": "e", "ऐ": "ai", "ओ": "o",
+    "औ": "au", "ऑ": "o", "अॅ": "a", "ऍ": "a",
+}
+_DEV_MATRAS = {
+    "ा": "aa", "ि": "i", "ी": "ee", "ु": "u", "ू": "oo",
+    "ृ": "ri", "े": "e", "ै": "ai", "ो": "o", "ौ": "au",
+    "ॉ": "o", "ॅ": "a",
+}
+_DEV_CONSONANTS = {
+    "क": "k", "ख": "kh", "ग": "g", "घ": "gh", "ङ": "ng",
+    "च": "ch", "छ": "chh", "ज": "j", "झ": "jh", "ञ": "ny",
+    "ट": "t", "ठ": "th", "ड": "d", "ढ": "dh", "ण": "n",
+    "त": "t", "थ": "th", "द": "d", "ध": "dh", "न": "n",
+    "प": "p", "फ": "ph", "ब": "b", "भ": "bh", "म": "m",
+    "य": "y", "र": "r", "ल": "l", "व": "v", "श": "sh",
+    "ष": "sh", "स": "s", "ह": "h", "ळ": "l",
+    "क़": "q", "ख़": "kh", "ग़": "g", "ज़": "z",
+    "ड़": "d", "ढ़": "dh", "फ़": "f",
+}
+
+
+def _fold_roman_name(text: str) -> str:
+    folded = re.sub(r"[^a-z]", "", str(text or "").lower())
+    for old, new in (("ee", "i"), ("oo", "u"), ("aa", "a"),
+                     ("ph", "f"), ("v", "w"), ("z", "j"),
+                     ("chh", "ch"), ("sh", "s")):
+        folded = folded.replace(old, new)
+    return folded
+
+
+def _transliterate_devanagari(word: str) -> str:
+    """Rough roman form of a Devanagari name, for identity
+    comparison only (प्रियांका -> priyanka, रोहन -> rohan).
+    Not a general transliterator: spelling variants are
+    absorbed by _fold_roman_name on both sides."""
+    chars = list(str(word or ""))
+    out = []
+    i = 0
+    while i < len(chars):
+        ch = chars[i]
+        pair = ch + chars[i + 1] if i + 1 < len(chars) else ""
+        if pair in _DEV_CONSONANTS:
+            base, i = _DEV_CONSONANTS[pair], i + 2
+        elif ch in _DEV_CONSONANTS:
+            base, i = _DEV_CONSONANTS[ch], i + 1
+        elif ch in _DEV_VOWELS:
+            out.append(_DEV_VOWELS[ch])
+            i += 1
+            continue
+        elif ch in ("ं", "ँ"):
+            out.append("n")
+            i += 1
+            continue
+        elif ch == "ः":
+            out.append("h")
+            i += 1
+            continue
+        else:
+            i += 1
+            continue
+        if i < len(chars) and chars[i] == "्":
+            out.append(base)
+            i += 1
+        elif i < len(chars) and chars[i] in _DEV_MATRAS:
+            out.append(base + _DEV_MATRAS[chars[i]])
+            i += 1
+        elif i >= len(chars):
+            # Final inherent vowel is usually dropped in
+            # roman name spellings (रोहन -> Rohan).
+            out.append(base)
+        else:
+            out.append(base + "a")
+    return "".join(out)
+
+
+def _devanagari_recipient(goal_text: str) -> str:
+    """Recipient name in a Devanagari send goal, or "".
+
+    Hindi frames name the recipient before को, Marathi
+    fuses the dative ला/ना onto the name. Quoted message
+    text is stripped first so a place/time inside the
+    message (कॉलेजला, शाम को) is never the recipient."""
+    unquoted = re.sub(
+        r'"[^"\n]{0,500}"|\'[^\'\n]{0,500}\'', " ",
+        goal_text or "")
+    _not_names = {
+        "इन्स्टाग्राम", "इंस्टाग्राम", "व्हॉट्सअॅप",
+        "व्हाट्सएप", "यूट्यूब", "क्रोम", "ब्रेव", "ब्रेव्ह",
+        "स्पॉटिफ़ाई", "स्पॉटिफाई", "स्पॉटिफाय", "संदेश",
+        "मेसेज", "शाम", "सुबह", "रात", "आज", "कल",
+        "उद्या", "सकाळी", "संध्याकाळी", "रात्री",
+    }
+    candidates = []
+    for match in re.finditer(
+            r"([\u0900-\u097f]+)\s+को(?![\u0900-\u097f])",
+            unquoted):
+        candidates.append((match.start(), match.group(1)))
+    for match in re.finditer(
+            r"([\u0900-\u097f]+?)(?:ला|ना)"
+            r"(?![\u0900-\u097f])", unquoted):
+        candidates.append((match.start(), match.group(1)))
+    for _pos, name in sorted(candidates):
+        if len(name) >= 2 and name not in _not_names:
+            return name
+    return ""
+
+
 def _recipient_missing_reason(goal: str, steps) -> str:
     """Reason a send plan never locates its named
     recipient, or "".
@@ -2043,19 +2196,46 @@ def _recipient_missing_reason(goal: str, steps) -> str:
         # message into the search box, read "recipient
         # name", typed the message and sent -- no step
         # ever selected a chat. A send must select before
-        # typing the body: a non-generic click, a short
-        # name search (not the message itself), or a
-        # to/recipient field.
+        # typing the body: a non-generic click or a
+        # to/recipient field. A short name search alone
+        # no longer counts (live prod31-c): a Hindi-Dev
+        # draw searched "Rohan", pressed enter and typed
+        # the message with no selection click -- enter in
+        # a search box shows results on some surfaces and
+        # opens a chat on others, so the thread the send
+        # lands in is unproven, exactly what the roman
+        # branch already refuses. The selection click
+        # must also be the named person when the
+        # Devanagari recipient can be extracted (live
+        # prod31-c): a प्रियांकाला draw searched and
+        # clicked "Pruthinkar profile" -- a different
+        # person entirely -- and the shape-only fence
+        # waved it through. Transliterate the goal name
+        # and fold spelling variants on both sides; a
+        # Devanagari click target matches by name/prefix.
         if not re.search(
                 r"\b(?:bhejo|bhej|pathav|pathva|send)\b"
                 r"|भेजो|पाठवा|पाठव", goal_text.lower()):
             return ""
-        _quoted = {
-            " ".join((m.group(1) or m.group(2) or "")
-                     .lower().split())
-            for m in re.finditer(
-                r'"([^"\n]{2,500})"|'
-                r"'([^'\n]{2,500})'", goal_text)}
+        _dev_recipient = _devanagari_recipient(goal_text)
+        _dev_roman = _fold_roman_name(
+            _transliterate_devanagari(_dev_recipient)) \
+            if _dev_recipient else ""
+
+        def _click_is_recipient(target: str) -> bool:
+            if not _dev_recipient:
+                return True
+            if _dev_recipient in target:
+                return True
+            for token in re.findall(
+                    r"[\u0900-\u097f]+", target):
+                if len(token) >= 3 and (
+                        _dev_recipient.startswith(token)
+                        or token.startswith(_dev_recipient)):
+                    return True
+            folded = _fold_roman_name(target)
+            return bool(_dev_roman) and _dev_roman in folded
+
         _generic_click = re.compile(
             r"^(?:the\s+)?(?:message|send|search|back|"
             r"direct messages?|chats?|inbox|new message|"
@@ -2065,19 +2245,13 @@ def _recipient_missing_reason(goal: str, steps) -> str:
                          or "")
             target = str(getattr(step, "target", "")
                          or "").strip().lower()
-            text = str(getattr(step, "text", "")
-                       or "").strip()
             if action == "type" and re.search(
                     r"message|compose|chat input|reply",
                     target):
                 break
             if action == "click" and not \
-                    _generic_click.match(target):
-                return ""
-            if action == "type" and "search" in target \
-                    and text and len(text) <= 40 and \
-                    " ".join(text.lower().split()) \
-                    not in _quoted:
+                    _generic_click.match(target) and \
+                    _click_is_recipient(target):
                 return ""
             if action == "type" and re.search(
                     r"\b(?:to|recipient|email)\b", target):
@@ -2146,7 +2320,14 @@ _NAMED_APPS = {
     "brave": "brave", "ब्रेव": "brave", "ब्रेव्ह": "brave",
     "edge": "edge", "एज": "edge",
     "firefox": "firefox", "फायरफॉक्स": "firefox",
-    "spotify": "spotify", "youtube": "youtube",
+    # Spotify was the one mapped app with no Devanagari
+    # alias (live prod31-c): a स्पॉटिफ़ाई खोलो order
+    # planned open youtube and passed, because the
+    # named-app gate never saw the order. Hindi
+    # (फ़ाई/फाई) and Marathi (फाय) spellings both occur.
+    "spotify": "spotify", "स्पॉटिफ़ाई": "spotify",
+    "स्पॉटिफाई": "spotify", "स्पॉटिफाय": "spotify",
+    "youtube": "youtube",
     "यूट्यूब": "youtube",
 }
 _OPEN_VERBS = (
@@ -2513,12 +2694,30 @@ def _search_unsubmitted_reason(goal: str, steps) -> str:
     repaired in _normalise_model_steps (submit + read
     inserted, suite65) and never reaches this gate;
     a search-then-read shape the repair does not cover
-    still declines here."""
+    still declines here.
+
+    Live prod31-c: a Marathi-roman send draw typed the
+    recipient name into the search box, read the live
+    suggestions, then clicked the recipient and sent --
+    declined twice by this gate, although reading
+    suggestions before selecting one is the ordinary
+    recipient/media search flow. A read is therefore
+    provisional: it is only an unsubmitted search when
+    no enter/click ever follows it before the plan
+    writes findings, types into another surface (the
+    search phase ended), or simply ends. Writing
+    before any submit still declines at once, so
+    findings can never be saved from results that
+    never loaded."""
     goal_text = " ".join(
         str(goal or "").strip().lower().split())
     if _explicit_no_submit(goal_text):
         return ""
     steps = list(steps or ())
+    _reason = ("plan types a search query but "
+               "never submits it before reading "
+               "or writing; not acting on an "
+               "incomplete search")
     for i, step in enumerate(steps):
         if str(getattr(step, "action", "") or "") != "type":
             continue
@@ -2527,16 +2726,34 @@ def _search_unsubmitted_reason(goal: str, steps) -> str:
         if "search" not in target and \
                 "address" not in target:
             continue
+        _read_pending = False
         for later in steps[i + 1:]:
             action = str(
                 getattr(later, "action", "") or "")
             if action in ("key", "click"):
+                _read_pending = False
                 break
-            if action in ("read", "write_file"):
-                return ("plan types a search query but "
-                        "never submits it before reading "
-                        "or writing; not acting on an "
-                        "incomplete search")
+            if action == "write_file":
+                return _reason
+            if action == "read":
+                _read_pending = True
+                continue
+            if action == "type":
+                _later_target = str(
+                    getattr(later, "target", "") or "") \
+                    .strip().lower()
+                if "search" in _later_target or \
+                        "address" in _later_target:
+                    # Query refined in the same surface;
+                    # the newer type step is judged on
+                    # its own submit.
+                    _read_pending = False
+                    break
+                if _read_pending:
+                    return _reason
+                break
+        if _read_pending:
+            return _reason
     return ""
 
 
@@ -2925,7 +3142,13 @@ def _polluted_step_reason(goal: str, steps,
                     r"hanchya|"
                     # prod30-b possessive ring.
                     r"swatacha|swatachi|swatachya|"
-                    r"khudka|khudki|khudke)\s+"
+                    r"khudka|khudki|khudke|"
+                    # prod31-b possessive ring.
+                    r"apla|apli|aple|maza|mazi|"
+                    r"hacha|hachi|hache|"
+                    r"tisryacha|tisryachi|pahilya|"
+                    r"own|mine|yours|hers|theirs|"
+                    r"ours)\s+"
                     # prod20-b: possessive + wala/wali +
                     # generic ("uska wala file", "tyacha
                     # wala file") is the same identityless
@@ -2997,7 +3220,13 @@ def _polluted_step_reason(goal: str, steps,
                     "hanchya",
                     # prod30-b bare possessives.
                     "swatacha", "swatachi", "swatachya",
-                    "khudka", "khudki", "khudke")
+                    "khudka", "khudki", "khudke",
+                    # prod31-b bare possessives.
+                    "apla", "apli", "aple", "mazi",
+                    "hacha", "hachi", "hache",
+                    "tisryacha", "tisryachi", "pahilya",
+                    "own", "mine", "yours", "hers",
+                    "theirs", "ours")
                 # Demonstrative wala/generic target
                 # (prod12-b): "open yehi wala file" /
                 # "open idhar wala" names no identity; a
@@ -3146,7 +3375,15 @@ def _polluted_step_reason(goal: str, steps,
                     r"aatla|aatli|aatle|"
                     r"bahercha|baherchi|baherche|"
                     r"khalli|hindmost|foremost|"
-                    r"rearmost)\s+"
+                    r"rearmost|"
+                    # prod31-b: khallcha/palikadcha/
+                    # alikadcha/ikadcha/tikadcha/rear
+                    # targets opened as apps.
+                    r"khallcha|khallchi|khallche|"
+                    r"palikadcha|palikadchi|"
+                    r"alikadcha|alikadchi|"
+                    r"ikadcha|ikadchi|tikadcha|"
+                    r"tikadchi|rear)\s+"
                     # prod15-b: wala/wali before the generic
                     # noun ("saamne wali file") is the same
                     # demonstrative shape.
@@ -4690,8 +4927,10 @@ class GoalPlanner:
             "names no file and asks for no save gets no "
             "write_file step at all; never invent a save "
             "file. A message goal must first locate the "
-            "exact named recipient (search or click their "
-            "name) before typing the message, never type "
+            "exact named recipient and click their name "
+            "or chat to select it (searching alone does "
+            "not select a chat) before typing the "
+            "message, never type "
             "into an unproven chat, and type any quoted "
             "message text exactly as written, word for "
             "word, never paraphrased, translated, or "
@@ -4944,8 +5183,10 @@ class GoalPlanner:
             "asks for them. Include every ordered clause, "
             + file_clause
             + "A message goal must first locate the exact "
-            "named recipient (search or click their name) "
-            "before typing the message, and must type any "
+            "named recipient and click their name or chat "
+            "to select it (searching alone does not select "
+            "a chat) before typing the message, and must "
+            "type any "
             "quoted message text exactly as written, word "
             "for word, never paraphrased, translated, or "
             "shortened, and must end with the send action "
