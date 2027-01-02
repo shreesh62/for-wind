@@ -1041,6 +1041,42 @@ def _search_fold(name: str) -> str:
     return out.translate(_UNICODE_SPACES).casefold()
 
 
+def _decode_search_text(raw: bytes):
+    """(text, skip_kind) for content search (run69).
+
+    Windows editors save text as UTF-16LE/BE or UTF-8
+    with a BOM, and legacy ANSI files are cp1252; strict
+    UTF-8 counted the first binary (NUL parity) and the
+    second undecodable, so content search silently
+    missed ordinary Windows notes. BOM/UTF-16/32 shapes
+    decode through the state-text decoder; a BOM that
+    lies about its payload stays undecodable, never
+    reinterpreted. Without a BOM, UTF-8 first, then
+    cp1252 only when every byte is printable text
+    (no controls beyond tab/CR/LF, no undefined cp1252
+    slots), so binary payloads stay binary/undecodable
+    exactly as before."""
+    from friday.bounded_io import decode_state_text
+    bom = raw.startswith((b"\xef\xbb\xbf", b"\xff\xfe",
+                          b"\xfe\xff", b"\x00\x00\xfe\xff"))
+    try:
+        text = decode_state_text(raw)
+    except (UnicodeDecodeError, ValueError):
+        if bom or b"\x00" in raw[:8192]:
+            return None, ("undecodable" if bom
+                          else "binary")
+        if any(byte < 0x20 and byte not in (9, 10, 13)
+               or byte == 0x7F for byte in raw):
+            return None, "undecodable"
+        try:
+            return raw.decode("cp1252"), None
+        except UnicodeDecodeError:
+            return None, "undecodable"
+    if "\x00" in text:
+        return None, "binary"
+    return text, None
+
+
 def search_files(root, query, *, home=None, mode="name",
                  limit=100,
                  max_content_bytes=MAX_CONTENT_BYTES,
@@ -1132,25 +1168,21 @@ def search_files(root, query, *, home=None, mode="name",
                         skipped["too_large"] += 1
                         raw = None
                     if raw is not None:
-                        if b"\x00" in raw[:8192]:
-                            skipped["binary"] += 1
-                        else:
-                            try:
-                                text = raw.decode("utf-8")
-                            except UnicodeDecodeError:
-                                skipped["undecodable"] += 1
-                                text = None
-                            if text is not None:
-                                all_lines = [
-                                    i + 1 for i, line in
-                                    enumerate(text.splitlines())
-                                    if needle in
-                                    _search_fold(line)]
-                                lines = all_lines[:20]
-                                # A capped line list is named,
-                                # never silently complete.
-                                lines_truncated = \
-                                    len(all_lines) > 20
+                        text, skip_kind = \
+                            _decode_search_text(raw)
+                        if skip_kind is not None:
+                            skipped[skip_kind] += 1
+                        if text is not None:
+                            all_lines = [
+                                i + 1 for i, line in
+                                enumerate(text.splitlines())
+                                if needle in
+                                _search_fold(line)]
+                            lines = all_lines[:20]
+                            # A capped line list is named,
+                            # never silently complete.
+                            lines_truncated = \
+                                len(all_lines) > 20
         if name_hit or lines:
             matched = "both" if name_hit and lines else (
                 "name" if name_hit else "content")

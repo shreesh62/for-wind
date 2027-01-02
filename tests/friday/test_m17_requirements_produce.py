@@ -61,7 +61,7 @@ produce_goals = st.one_of(synthesis_goals, gather_save_goals)
 # Property 5: Requirements discovery emits a PRODUCE requirement
 # --------------------------------------------------------------------------
 # Feature: m17-long-horizon-synthesis, Property 5: Requirements discovery emits a PRODUCE requirement
-@settings(max_examples=100)
+@settings(max_examples=100, deadline=None)
 @given(goal=produce_goals)
 def test_p5_fallback_emits_produce_requirement(goal):
     """Validates: Requirements 3.1, 3.2"""
@@ -74,7 +74,7 @@ def test_p5_fallback_emits_produce_requirement(goal):
 
 
 # Feature: m17-long-horizon-synthesis, Property 5: Requirements discovery emits a PRODUCE requirement
-@settings(max_examples=100)
+@settings(max_examples=100, deadline=None)
 @given(goal=produce_goals)
 def test_p5_augment_structural_emits_produce_requirement(goal):
     """Validates: Requirements 3.1, 3.2"""

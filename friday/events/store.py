@@ -114,6 +114,10 @@ def _sniff_log_encoding(head: bytes):
         return "utf-32"
     if head.startswith((b"\xff\xfe", b"\xfe\xff")):
         return "utf-16"
+    from friday.bounded_io import sniff_utf32_nobom
+    utf32 = sniff_utf32_nobom(head)
+    if utf32 is not None:
+        return utf32
     if len(head) >= 4:
         sample = head[:4096]
         if len(sample) % 2:

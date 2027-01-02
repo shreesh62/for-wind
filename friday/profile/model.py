@@ -17,6 +17,16 @@ from enum import IntEnum
 from typing import Any, Dict, List, Optional
 
 
+def _has_lone_surrogate(value: Any) -> bool:
+    # A lone surrogate (JSON \ud800 escape from the panel
+    # API) has no UTF-8/TOML form: validate() passed it
+    # and save() then crashed raw mid-write with
+    # UnicodeEncodeError instead of a typed problem
+    # (prod26-a).
+    return isinstance(value, str) and any(
+        0xD800 <= ord(c) <= 0xDFFF for c in value)
+
+
 def _strict_int(value: Any, what: str) -> int:
     """Profile numbers must already be numbers: a float 2.9 must
     not truncate to a toggle level, "2"/True must not coerce."""
@@ -317,7 +327,8 @@ def _settings_value_problem(value: Any, *, depth: int) -> str:
         if len(value) > 512:
             return "settings has too many keys"
         for k, v in value.items():
-            if not isinstance(k, str) or len(k) > 200:
+            if not isinstance(k, str) or len(k) > 200 \
+                    or _has_lone_surrogate(k):
                 return "settings keys must be short strings"
             bad = _settings_value_problem(v, depth=depth + 1)
             if bad:
@@ -334,6 +345,8 @@ def _settings_value_problem(value: Any, *, depth: int) -> str:
     if isinstance(value, bool):
         return ""
     if isinstance(value, str):
+        if _has_lone_surrogate(value):
+            return "settings string contains a lone surrogate"
         return "" if len(value) <= 20000 else \
             "settings string too long"
     if isinstance(value, int):
@@ -680,6 +693,12 @@ class Profile:
                 problems.append(f"{field_name} must be a string")
         if problems:
             return problems
+        for field_name in ("user_name", "assistant_name",
+                           "wake_phrase", "language",
+                           "autonomy_preset"):
+            if _has_lone_surrogate(getattr(self, field_name)):
+                problems.append(
+                    f"{field_name} contains a lone surrogate")
         if not self.user_name.strip():
             problems.append("user_name must not be empty")
         if self.user_name != self.user_name.strip() or \
@@ -766,10 +785,16 @@ class Profile:
                 problems.append(
                     "standing rule action_pattern must be "
                     "1..2000 chars")
+            if _has_lone_surrogate(rule.action_pattern) \
+                    or _has_lone_surrogate(
+                        getattr(rule, "target", "")):
+                problems.append(
+                    "standing rule contains a lone surrogate")
             for text in (rule.id, rule.note, rule.expires_at):
                 if text is not None and (
                         not isinstance(text, str)
-                        or len(text) > 500):
+                        or len(text) > 500
+                        or _has_lone_surrogate(text)):
                     problems.append(
                         "standing rule text field too long")
                     break

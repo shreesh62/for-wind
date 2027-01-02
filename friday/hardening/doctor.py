@@ -883,7 +883,14 @@ def _install_check(install: dict) -> dict:
             # cannot cut a secret label off its value.
             text = _redact(entry[:4000])
             if len(text) > 110:
-                text = text[:109].rstrip() + "\u2026"
+                # Middle-truncate (run69): head-only
+                # truncation dropped the predicate of
+                # any notice that starts with a long
+                # Windows path ("profile folder C:\..."
+                # never reached "does not exist").
+                # Keep both ends inside the same cap.
+                text = (text[:54].rstrip() + "\u2026"
+                        + text[-54:].lstrip())
             reserve = 90  # room for the not-shown tail
             if shown and used + 2 + len(text) + reserve \
                     > budget:
@@ -1398,9 +1405,14 @@ def _profile_facts(profile_dir: Path) -> dict:
         # and the corrupt-DB scan has nothing to scan.
         facts["install"] = {
             "kind": "source",
+            # Predicate first (run69): a Windows profile
+            # path is long enough that the notice summary
+            # truncated "does not exist" clean off the
+            # end, leaving a bare path with no verdict.
             "degraded_notices": [
-                f"profile folder {profile_dir} does not "
-                "exist yet; first-run onboarding creates it"],
+                "profile folder does not exist yet "
+                f"({profile_dir}); first-run onboarding "
+                "creates it"],
             "profile_writable": None}
         return facts
     if not profile_dir.is_dir():

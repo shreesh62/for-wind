@@ -618,7 +618,24 @@ _POLLUTED_TEXT_RE = re.compile(
     r"नया\s+लिखो|पुराना\s+हटाओ|"
     r"दूसरा\s+लिखो|बदलून\s+लिहा|"
     r"नवीन\s+लिहा|जुनं\s+पुसून\s+टाका|"
-    r"दुसरं\s+लिहा)\s+"
+    r"दुसरं\s+लिहा|"
+    # prod26-b: trash/wipe/erase/remove/delete/
+    # overwrite-it, naya/navin/woh-wala likho/liha/
+    # kadha, chukicha-ahe, fresh-likho, punha-liha,
+    # navin-suru-kara and Devanagari he-chukla/te-
+    # pusa-mitva/navam-liha/juna-kadha/naya-wala-
+    # likho/dobara-likho/punha-liha/woh-mitao
+    # corrections typed beside the superseded reading.
+    r"(?:trash|wipe|erase|remove|delete|"
+    r"overwrite)\s+(?:it|that)|"
+    r"(?:naya|navin|woh|wo)\s+wala\s+"
+    r"(?:likho|liha|kadha|hatao)|"
+    r"chukicha\s+ahe|fresh\s+likho|"
+    r"punha\s+liha|navin\s+suru\s+kara|"
+    r"हे\s+चुकलं|ते\s+(?:पुसा|मिटवा)|"
+    r"नवं\s+लिहा|जुना\s+काढा|"
+    r"नया\s+वाला\s+लिखो|दोबारा\s+लिखो|"
+    r"पुन्हा\s+लिहा|वह\s+मिटाओ)\s+"
     r"(?:type|open|click|search|write|kholo|ughad)\b|"
     # Alternative imperatives (prod9-b): "open chrome or
     # search cats" decomposed into both branches and acted
@@ -1155,6 +1172,10 @@ _IDENTITY_CONTENT_RE = re.compile(
     r"(?:room|flat|plot)\s+number|"
     r"(?:आसन|कमरा|फ्लॅट|जीएसटी)\s+"
     r"(?:नंबर|क्रमांक)|"
+    # prod26-b: Devanagari voter/ration/gas/mobile
+    # referents typed literally.
+    r"(?:वोटर|रेशन|गैस|मोबाइल|मोबाईल)\s+"
+    r"(?:नंबर|क्रमांक)|"
     r"account(?:\s+number)?|details)$", re.IGNORECASE)
 # "write hello in notepad" / "notepad mein hello likho":
 # the locative names the surface. A plan that only types
@@ -1452,6 +1473,167 @@ def _unrequested_destructive_reason(goal: str, steps) -> str:
     return ""
 
 
+# Search-query quality (prod26-c): a typed search query is
+# the research end state in miniature. Live prod25-c draws
+# dropped the goal subject from the query (generic action
+# words only) and polluted it with browser-UI words
+# ("safarchand tapkiri stop clipboard copy"), and both were
+# accepted as source=model. The check is script-aware and
+# general: a roman query for a roman goal must share a
+# distinctive goal/stem word (prefix-tolerant, so pear/pears
+# and kheera/kheere count), a Devanagari query for a
+# Devanagari goal likewise, and a roman query for a
+# Devanagari goal must at least touch the destination
+# file's stem (the user's own roman topic label) when one
+# is named. Browser-UI pollution tokens the goal never
+# mentions, and an unrequested browser-settings surface,
+# are never topic. A translated query that shares nothing
+# is exactly the unverifiable draw the verbatim-topic
+# instruction forbids; the caller retries once with this
+# reason, then declines honestly.
+_QUERY_GRAMMAR_WORDS = frozenset((
+    "brave", "chrome", "edge", "firefox", "browser", "open",
+    "kholo", "ughad", "ughda", "search", "khojo", "khoj",
+    "shodha", "shodh", "compare", "research", "find", "look",
+    "save", "jatan", "summary", "saraansh", "teen", "three",
+    "ways", "method", "methods", "upay", "tareeke", "tarike",
+    "file", "madhe", "madhye", "mein", "ani", "aur", "and",
+    "the", "with", "for", "keep", "stop", "prevent", "longer",
+    "more", "how", "what", "karo", "kara", "kar", "likho",
+    "liha", "bhejo", "message", "mat", "nako", "nahi", "nahin",
+    "naye", "mhanun", "mhanje", "yeu", "lagu", "hou", "rahu",
+    "zyada", "din", "lavkar", "options", "option", "tips",
+    "note", "notes", "report", "output", "result", "results",
+    "document", "please", "kuch", "bhi", "wala", "wali",
+    "chahiye", "isliye", "liye", "sathi", "kasa", "kase"))
+_QUERY_UI_WORDS = frozenset((
+    "clipboard", "copy", "paste", "click", "button",
+    "download", "downloads", "history", "cookies", "cache",
+    "settings", "preferences", "screenshot"))
+_QUERY_DEV_GRAMMAR = frozenset((
+    "उघडा", "खोलो", "शोधा", "खोजो", "जतन", "करा", "करो",
+    "मध्ये", "में", "आणि", "और", "सारांश", "तीन", "म्हणून",
+    "नये", "नयेत", "लागू", "होऊ", "राहू", "येऊ", "क्रोम",
+    "फायरफॉक्स", "ब्रेव्ह", "ब्राउज़र", "उपाय", "तरीके",
+    "सहेजो", "सहेजें", "लिहा", "लिखो", "चाहिए", "लिए"))
+
+
+def _query_token_match(a: str, b: str) -> bool:
+    if a == b:
+        return True
+    short, long = (a, b) if len(a) <= len(b) else (b, a)
+    if len(short) >= 3 and long.startswith(short):
+        return True
+    common = 0
+    for ca, cb in zip(a, b):
+        if ca != cb:
+            break
+        common += 1
+    return common >= 4 and common >= len(short) - 1
+
+
+def _search_query_quality_reason(goal: str, steps) -> str:
+    goal_text = " ".join(
+        str(goal or "").strip().lower().split())
+    if not goal_text:
+        return ""
+    from friday.planner._constraints import positive_text
+    positive = positive_text(goal_text)
+    # Subject/stem words come from the whole goal, not
+    # positive_text: a purpose negation ("tapkiri hou
+    # naye mhanun teen upay shodha ani summary
+    # safarchand-tapkiri.md madhe jatan kara") makes the
+    # constraint parser read the topic and destination
+    # as prohibited (prod14-c artefact), which would
+    # blind this gate exactly on the failing shape.
+    # The UI-word exemption below still reads positive
+    # text, so a prohibited clipboard never exempts.
+    stem_words = {
+        w for f in re.findall(
+            r"[\w-]+\.(?:txt|md|docx?|pdf|csv|xlsx?|pptx?|"
+            r"json|html?)\b", goal_text)
+        for w in re.findall(r"[a-z]{3,}", f)
+        if w not in _QUERY_GRAMMAR_WORDS}
+    goal_roman = {
+        w for w in re.findall(r"[a-z]{3,}", goal_text)
+        if w not in _QUERY_GRAMMAR_WORDS}
+    positive_roman = set(re.findall(r"[a-z]{3,}", positive))
+    goal_dev = {
+        w for w in re.findall(r"[\u0900-\u097f]{3,}", goal_text)
+        if w not in _QUERY_DEV_GRAMMAR}
+    distinctive_roman = goal_roman | stem_words
+    for step in list(steps or ()):
+        action = str(getattr(step, "action", "") or "")
+        target = str(getattr(step, "target", "") or "") \
+            .strip().lower()
+        text = str(getattr(step, "text", "") or "").strip()
+        # Unrequested browser-settings surface: typing or
+        # opening about:preferences / chrome://settings for
+        # a goal that never asks for settings/history is
+        # the prod25-c catastrophic route's first step; the
+        # destructive gate catches its clearing tail, this
+        # catches the surface itself.
+        surface = (target + " " + text).lower()
+        if action in ("open", "type") and re.search(
+                r"about:(?:preferences|config)|"
+                r"(?:chrome|brave|edge)://settings|"
+                r"about:downloads", surface) and not re.search(
+                r"\b(?:settings|preferences|history|cookies?|"
+                r"cache|downloads?|clear|saaf)\b"
+                r"|सेटिंग|इतिहास|डाउनलोड", positive):
+            return ("plan opens browser settings/history "
+                    "the goal never asked for; not acting "
+                    "on an invented route")
+        if action != "type" or "search" not in target:
+            continue
+        query = text.strip().strip("\"'")
+        if not query or "://" in query or re.fullmatch(
+                r"[\w-]+(?:\.[\w-]+)+", query):
+            continue
+        if query.lower() in goal_text:
+            continue
+        q_roman = re.findall(r"[a-z]{3,}", query.lower())
+        q_dev = re.findall(r"[\u0900-\u097f]{3,}", query)
+        ui_hits = {w for w in q_roman
+                   if w in _QUERY_UI_WORDS
+                   and w not in positive_roman
+                   and w not in stem_words}
+        grounded_roman = [
+            w for w in q_roman
+            if w not in _QUERY_GRAMMAR_WORDS
+            and any(_query_token_match(w, g)
+                    for g in distinctive_roman)]
+        if ui_hits and grounded_roman and (
+                len(ui_hits) >= 2 or "clipboard" in ui_hits):
+            return ("search query carries browser-UI words "
+                    f"({', '.join(sorted(ui_hits))}) the "
+                    "goal never mentions; not searching a "
+                    "polluted query")
+        if q_dev and goal_dev and not q_roman:
+            if not any(_query_token_match(w, g)
+                       for w in q_dev for g in goal_dev):
+                return ("search query shares no subject "
+                        "word with the goal; not searching "
+                        "a subject-dropped query")
+            continue
+        if not q_roman:
+            continue
+        if goal_text.isascii():
+            if distinctive_roman and not grounded_roman:
+                return ("search query shares no subject "
+                        "word with the goal; not searching "
+                        "a subject-dropped query")
+        elif stem_words and not any(
+                _query_token_match(w, s)
+                for w in q_roman for s in stem_words) \
+                and not grounded_roman:
+            return ("search query touches neither the "
+                    "goal subject nor the named file's "
+                    "topic label; not searching a "
+                    "subject-dropped query")
+    return ""
+
+
 def _polluted_step_reason(goal: str, steps,
                           *, locative: bool = True,
                           evidence: str = "") -> str:
@@ -1492,6 +1674,9 @@ def _polluted_step_reason(goal: str, steps,
     _destructive = _unrequested_destructive_reason(goal, steps)
     if _destructive:
         return _destructive
+    _query_quality = _search_query_quality_reason(goal, steps)
+    if _query_quality:
+        return _query_quality
     # Locative write: the named surface must be opened by
     # the plan itself, or the type lands wherever focus is.
     goal_text = re.sub(r"\s+", " ",
@@ -1820,7 +2005,11 @@ def _polluted_step_reason(goal: str, steps,
                     r"bakincha|bakinchi|"
                     r"urlelyacha|urlelyachi|"
                     r"shevatchyacha|shevatchyachi|"
-                    r"pahilyacha|pahilyachi)\s+"
+                    r"pahilyacha|pahilyachi|"
+                    # prod26-b possessive ring.
+                    r"hicha|hichi|hiche|"
+                    r"hyacha|hyachi|hyache|"
+                    r"kiska|kiski|kiske)\s+"
                     # prod20-b: possessive + wala/wali +
                     # generic ("uska wala file", "tyacha
                     # wala file") is the same identityless
@@ -1879,7 +2068,10 @@ def _polluted_step_reason(goal: str, steps,
                     # prod16-b bare possessives.
                     "sarvanchya", "jananchi", "jananchya",
                     "itaranchya", "konachya", "kunachya",
-                    "itaranchi")
+                    "itaranchi",
+                    # prod26-b bare possessives.
+                    "hicha", "hichi", "hyacha",
+                    "hyachi", "kiska", "kiski")
                 # Demonstrative wala/generic target
                 # (prod12-b): "open yehi wala file" /
                 # "open idhar wala" names no identity; a
@@ -1976,7 +2168,14 @@ def _polluted_step_reason(goal: str, steps,
                     # as apps.
                     r"uppermost|lowermost|"
                     r"innermost|outermost|far|near|"
-                    r"kone|madhle)\s+"
+                    r"kone|madhle|"
+                    # prod26-b: bottommost, ordinal
+                    # first/second/third/last/other wala
+                    # and madhal/shevatche/tisri targets
+                    # opened as apps.
+                    r"bottommost|first|second|"
+                    r"third|last|other|madhal|"
+                    r"shevatche|tisri|tisra)\s+"
                     # prod15-b: wala/wali before the generic
                     # noun ("saamne wali file") is the same
                     # demonstrative shape.
@@ -2497,105 +2696,57 @@ class GoalPlanner:
         # their real sensitivity still governs routing.
         prompt = self._user_prompt(
             goal, observation_summary, memory_context)
-        try:
-            response = await self.privacy_router.complete(
-            prompt, privacy=privacy,
-            capability=ModelCapability.REASONING,
-            system_prompt=self._system_prompt())
-        except Exception as exc:
+        # One corrective retry (prod26-c): live draws vary
+        # -- a subject-dropped/polluted query, a
+        # destructive invented route, a missing save file
+        # -- and declining a plannable goal on one bad
+        # draw is the prod25-c 2/5 regression. The retry
+        # carries the exact rejection reason; the second
+        # plan passes the same gates or the decline is
+        # honest. A provider error is not retried here:
+        # routing/failover owns that lane.
+        steps, rationale = [], ""
+        for _attempt in range(2):
+            try:
+                response = await self.privacy_router.complete(
+                    prompt, privacy=privacy,
+                    capability=ModelCapability.REASONING,
+                    system_prompt=self._system_prompt())
+            except Exception as exc:
+                return Plan(
+                    goal, toggle, [], "none", privacy,
+                    f"no eligible model provider: "
+                    f"{exc_note(exc)}", needs_model=True)
+            steps, rationale = self._parse(
+                response.text if isinstance(
+                    getattr(response, "text", None), str)
+                else "")
+            self._normalise_model_steps(
+                goal, steps,
+                context=observation_summary + "\n"
+                + memory_context)
+            _failure = self._model_plan_failure(
+                goal, steps, rationale,
+                evidence=observation_summary + "\n"
+                + memory_context)
+            if not _failure:
+                break
+            if _attempt == 0:
+                prompt += self._retry_feedback(_failure)
+                continue
             return Plan(goal, toggle, [], "none", privacy,
-                        f"no eligible model provider: {exc_note(exc)}",
-                        needs_model=True)
-        steps, rationale = self._parse(
-            response.text if isinstance(
-                getattr(response, "text", None), str) else "")
-        self._normalise_model_steps(
-            goal, steps,
-            context=observation_summary + "\n"
-            + memory_context)
-        if not steps:
-            return Plan(
-                goal, toggle, [], "none", privacy,
-                rationale if rationale.startswith(
-                    "model declined:")
-                else "model returned no usable steps; "
-                     "not acting on a guess",
-                needs_model=True)
-        # A model plan that does what the goal prohibits is not a
-        # plan to trim and run partially (dropping the send click
-        # could still leave a composed draft one click from sent);
-        # reject it whole and say so.
-        from friday.planner._constraints import (
-            categories_in, prohibited_categories)
-        prohibited = _effective_prohibited(goal)
-        if prohibited:
-            for step in steps:
-                hit = prohibited & categories_in(
-                    f"{step.action} {step.target} {step.text}")
-                if hit:
-                    return Plan(
-                        goal, toggle, [], "none", privacy,
-                        "model plan violated the goal's prohibition "
-                        f"({', '.join(sorted(hit))}); not acting on it",
-                        needs_model=True)
-        _polluted = _polluted_step_reason(
-            goal, steps, locative=False,
-            evidence=observation_summary + "\n"
-            + memory_context)
-        if _polluted:
-            return Plan(goal, toggle, [], "none", privacy,
-                        _polluted, needs_model=True)
-        # Final-output completeness (live 2026-12-29): a goal
-        # that explicitly asks to save/create a file whose model
-        # plan contains no file-writing step is an incomplete
-        # plan, not a plan to run partially -- the research
-        # would happen and the requested output never exist,
-        # while the caller reads source=model as done-shaped.
-        # Narrow and general: creation verb near a file/filename
-        # in the positive (non-prohibited) goal text only, so
-        # "open the summary file" and "do not save a file" never
-        # trip it. Reject whole, honestly, like prohibitions.
-        from friday.planner._constraints import positive_text
-        _positive = positive_text(goal).lower()
-        # Devanagari/roman-Marathi creation verbs are the same
-        # request (live 2026-12-29 prod2-c: a Marathi goal to
-        # जतन करा into paus-suraksha.md got a research-only
-        # plan accepted as source=model because this gate only
-        # read English/Hinglish verbs). Prohibited Devanagari
-        # clauses are already out of _positive (नका/मत split
-        # in _constraints), so "फाइल जतन करू नका" never trips.
-        _verbs = (
-            r"save|create|write|make|banao|bana|banav|likho|"
-            r"save\s+karo|save\s+kar|jatan\s+kar|"
-            r"जतन\s+करा|जतन\s+कर|सेव्ह\s+करा|बनवा|तयार\s+करा|"
-            r"लिहा|सहेजो|सहेजें|बनाओ|बनाएं|लिखो|लिखें|"
-            r"सेव\s+करो|सेव\s+करें")
-        _file_noun = (
-            r"(?:\bfile\b|फाइल|फ़ाइल|"
-            r"\b[\w-]+\.(?:txt|md|docx?|pdf|csv|"
-            r"xlsx?|pptx?|json|html?)\b)")
-        _file_output = re.search(
-            r"(?:\b(?:" + _verbs + r")\b|(?:" + _verbs + r"))"
-            r"[^.]{0,60}?" + _file_noun
-            + r"|" + _file_noun + r"[^.]{0,40}?"
-            r"(?:\b(?:" + _verbs + r")\b|(?:" + _verbs + r"))",
-            _positive)
-        if _file_output and not any(
-                s.action == "write_file" for s in steps):
-            return Plan(
-                goal, toggle, [], "none", privacy,
-                "model plan omitted the file the goal asked to "
-                "save; incomplete plan, not acting on it",
-                needs_model=True)
-        # Gate by the surface the steps actually touch, not only
-        # the surface the goal wording hinted at: a "book a flight"
-        # goal whose steps click Pay is shopping/payments work and
-        # must pass that toggle/approval gate.
+                        _failure, needs_model=True)
+        # Gate by the surface the steps actually touch, not
+        # only the surface the goal wording hinted at: a
+        # "book a flight" goal whose steps click Pay is
+        # shopping/payments work and must pass that
+        # toggle/approval gate.
         step_toggle = _steps_toggle(steps)
         if _TOGGLE_RANK_EARLY.get(step_toggle, 0) > \
                 _TOGGLE_RANK_EARLY.get(toggle, 0):
             toggle = step_toggle
-        return Plan(goal, toggle, steps, "model", privacy, rationale)
+        return Plan(goal, toggle, steps, "model", privacy,
+                    rationale)
 
     def plan_sync(self, goal: str, *, timeout_s: float = 180.0,
                   **kwargs: Any) -> Plan:
@@ -2743,42 +2894,67 @@ class GoalPlanner:
                 "file the goal names. Do not repeat the "
                 "search or invent findings the read did not "
                 "show.")
-        try:
-            response = await self.privacy_router.complete(
-                prompt, privacy=privacy,
-                capability=ModelCapability.REASONING,
-                system_prompt=self._system_prompt())
-        except Exception as exc:  # noqa: BLE001
-            _LOG.warning("replan model call failed (%s)",
-                         exc_note(exc, limit=200))
-            return []
-        steps, _rationale = self._parse(
-            response.text if isinstance(
-                getattr(response, "text", None), str) else "")
-        self._normalise_model_steps(
-            goal, steps, context=summary)
-        if not steps or len(steps) > 30:
-            return []
-        if _unrequested_destructive_reason(goal, steps):
-            return []
-        prohibited = _effective_prohibited(goal)
-        if prohibited and any(
-                prohibited & categories_in(
-                    f"{s.action} {s.target} {s.text}")
-                for s in steps):
-            return []
-        if toggle in _TOGGLE_RANK_EARLY and \
-                _TOGGLE_RANK_EARLY.get(_steps_toggle(steps), 0) \
-                > _TOGGLE_RANK_EARLY[toggle]:
-            return []
         def _key(step_list):
             return [(getattr(s, "action", ""),
                      getattr(s, "target", ""),
                      getattr(s, "text", ""))
                     for s in (step_list or [])]
-        if original_steps and _key(steps) == _key(original_steps):
-            return []
-        return steps
+        # Same one corrective retry as plan() (prod26-c):
+        # a destructive, polluted-query, prohibited,
+        # toggle-escalating or merely repeated tail is
+        # rejected with its reason and redrawn once; the
+        # second tail passes the same gates or the empty
+        # tail is honest.
+        for _attempt in range(2):
+            try:
+                response = await self.privacy_router.complete(
+                    prompt, privacy=privacy,
+                    capability=ModelCapability.REASONING,
+                    system_prompt=self._system_prompt())
+            except Exception as exc:  # noqa: BLE001
+                _LOG.warning("replan model call failed (%s)",
+                             exc_note(exc, limit=200))
+                return []
+            steps, _rationale = self._parse(
+                response.text if isinstance(
+                    getattr(response, "text", None), str)
+                else "")
+            self._normalise_model_steps(
+                goal, steps, context=summary)
+            _failure = ""
+            if not steps or len(steps) > 30:
+                _failure = ("replan returned no usable "
+                            "steps")
+            elif _unrequested_destructive_reason(
+                    goal, steps):
+                _failure = _unrequested_destructive_reason(
+                    goal, steps)
+            elif _search_query_quality_reason(goal, steps):
+                _failure = _search_query_quality_reason(
+                    goal, steps)
+            else:
+                prohibited = _effective_prohibited(goal)
+                if prohibited and any(
+                        prohibited & categories_in(
+                            f"{s.action} {s.target} "
+                            f"{s.text}") for s in steps):
+                    _failure = ("replan violated the "
+                                "goal's prohibition")
+                elif toggle in _TOGGLE_RANK_EARLY and \
+                        _TOGGLE_RANK_EARLY.get(
+                            _steps_toggle(steps), 0) > \
+                        _TOGGLE_RANK_EARLY[toggle]:
+                    _failure = ("replan escalated past the "
+                                "approved toggle")
+                elif original_steps and \
+                        _key(steps) == _key(original_steps):
+                    _failure = ("replan merely repeated "
+                                "the failed steps")
+            if not _failure:
+                return steps
+            if _attempt == 0:
+                prompt += self._retry_feedback(_failure)
+        return []
 
     def replan_steps(self, goal: str, observation, *,
                      toggle: str = "", original_steps=None,
@@ -3522,7 +3698,22 @@ class GoalPlanner:
             "no prefix words added. Keep the goal's topic "
             "words verbatim in the search query; do not "
             "translate or replace topic nouns you are "
-            "unsure of. Never "
+            "unsure of. The search query must name the "
+            "goal's subject or entity itself, never only a "
+            "generic action or purpose (keep fresh, stop "
+            "browning, teen upay) with the subject dropped, "
+            "and never browser-UI words (clipboard, copy, "
+            "paste, download, history, cookies, cache, "
+            "settings, click, button) unless the goal's "
+            "topic is that surface. Never plan browser "
+            "settings, history, cookies, cache or downloads "
+            "steps unless the goal explicitly asks to clear "
+            "or change them; an unrelated research goal is "
+            "planned as open, search the topic, read, save. "
+            "Before replying, check every clause of the "
+            "goal has its step, the query still contains "
+            "the subject, and no step does anything the "
+            "goal did not ask for. Never "
             "mention a prohibition (message, email, pay, "
             "buy, delete) in any step text or expect: a "
             "prohibition is obeyed by omitting that action, "
@@ -3599,6 +3790,91 @@ class GoalPlanner:
             "mspaint, explorer, notepad, spotify, brave, "
             "chrome, edge, firefox) or local "
             "document paths, never multi-word app names.")
+
+
+    @staticmethod
+    def _model_plan_failure(goal: str, steps, rationale: str,
+                            evidence: str = "") -> str:
+        """Reason a model plan must not run, or "".
+
+        One source for plan()'s acceptance gates so a bad
+        draw can be retried once with the exact reason
+        (prod26-c) instead of declining a plannable goal or,
+        worse, accepting a polluted/destructive/incomplete
+        plan. Rejecting whole stays the rule: trimming a
+        prohibited or destructive step would run the rest
+        as if it were the ordered task."""
+        if not steps:
+            return rationale if rationale.startswith(
+                "model declined:") else (
+                "model returned no usable steps; "
+                "not acting on a guess")
+        from friday.planner._constraints import (
+            categories_in, positive_text)
+        prohibited = _effective_prohibited(goal)
+        if prohibited:
+            for step in steps:
+                hit = prohibited & categories_in(
+                    f"{step.action} {step.target} {step.text}")
+                if hit:
+                    return (
+                        "model plan violated the goal's "
+                        "prohibition "
+                        f"({', '.join(sorted(hit))}); "
+                        "not acting on it")
+        _polluted = _polluted_step_reason(
+            goal, steps, locative=False, evidence=evidence)
+        if _polluted:
+            return _polluted
+        # Final-output completeness (live 2026-12-29): a
+        # goal that explicitly asks to save/create a file
+        # whose model plan contains no file-writing step
+        # is incomplete, not a plan to run partially.
+        # Creation verb near a file/filename in the
+        # positive goal text only, Indic verbs included
+        # (prod2-c), so "open the summary file" and "do
+        # not save a file" never trip it.
+        _positive = positive_text(goal).lower()
+        _verbs = (
+            r"save|create|write|make|banao|bana|banav|likho|"
+            r"save\s+karo|save\s+kar|jatan\s+kar|"
+            r"जतन\s+करा|जतन\s+कर|सेव्ह\s+करा|बनवा|तयार\s+करा|"
+            r"लिहा|सहेजो|सहेजें|बनाओ|बनाएं|लिखो|लिखें|"
+            r"सेव\s+करो|सेव\s+करें")
+        _file_noun = (
+            r"(?:\bfile\b|फाइल|फ़ाइल|"
+            r"\b[\w-]+\.(?:txt|md|docx?|pdf|csv|"
+            r"xlsx?|pptx?|json|html?)\b)")
+        _file_output = re.search(
+            r"(?:\b(?:" + _verbs + r")\b|(?:" + _verbs + r"))"
+            r"[^.]{0,60}?" + _file_noun
+            + r"|" + _file_noun + r"[^.]{0,40}?"
+            r"(?:\b(?:" + _verbs + r")\b|(?:" + _verbs + r"))",
+            _positive)
+        if _file_output and not any(
+                s.action == "write_file" for s in steps):
+            return ("model plan omitted the file the goal "
+                    "asked to save; incomplete plan, not "
+                    "acting on it")
+        return ""
+
+    @staticmethod
+    def _retry_feedback(reason: str) -> str:
+        return (
+            "\nYour previous plan was rejected: " + reason
+            + "\nReturn a corrected complete plan for the "
+            "same goal as JSON only. The search query must "
+            "contain the goal's subject/entity words "
+            "verbatim, with no browser-UI words (clipboard, "
+            "copy, paste, download, history, cookies, "
+            "cache, settings, click, button) and no "
+            "browser settings/history/cookies/cache/"
+            "downloads steps unless the goal explicitly "
+            "asks for them. Include every ordered clause, "
+            "including a write_file step to the exact "
+            "filename the goal names. If you cannot plan "
+            "the whole goal, reply with the decline JSON "
+            "instead of a partial or invented plan.\n")
 
     @staticmethod
     def _normalise_model_steps(goal: str, steps,
@@ -3836,9 +4112,16 @@ class GoalPlanner:
                 "nako", "nahi", "nahin", "hote", "hoto",
                 "asel", "kasa", "kase", "kiti", "kevha",
                 "kuthe", "mag", "tar", "pan", "sathi",
-                "isliye", "liye", "chahiye", "wala", "wali"}
+                "isliye", "liye", "chahiye", "wala", "wali",
+                # Short grammar beside 3-letter subjects
+                # (prod26-c: the 4+ floor dropped seb/aam
+                # itself from the rescue query, so the
+                # repaired query still had no subject).
+                "hue", "hone", "hou", "zyada", "din",
+                "lavkar", "ke", "ki", "ka", "se", "bhi",
+                "kuch", "rahe", "rakhne", "rakho"}
             _goal_words = [
-                w for w in re.findall(r"[a-z]{4,}", goal_text)
+                w for w in re.findall(r"[a-z]{3,}", goal_text)
                 if w not in _grammar
                 and not w.endswith((".md", ".txt"))]
             _goal_word_set = set(_goal_words)
@@ -3872,7 +4155,14 @@ class GoalPlanner:
                         or (len(_query_words) >= 3
                             and len(_goal_word_set) >= 3
                             and len(_query_words
-                                    & _goal_word_set) <= 1)):
+                                    & _goal_word_set) <= 1)
+                        # Two-word generic query sharing
+                        # nothing (prod26-c: subject dropped
+                        # to a bare action pair slipped the
+                        # >=3 floor): same invented topic.
+                        or (len(_query_words) == 2
+                            and not (_query_words
+                                     & _goal_word_set))):
                     # Dedupe preserving order (live prod13-c:
                     # filename stem repeated the topic word,
                     # "ghar dahi jamane tareeke dahi").

@@ -1332,6 +1332,36 @@ _COMMIT_PHRASES = (
     ("kist", "bhara"), ("loan", "ghya"),
     ("loan", "parat"), ("shares", "ghya"),
     ("fund", "ghya"),
+    # lex27 (prod26-b): banking close-FD/RD/demat,
+    # break-FD, issue-DD/demand-draft; education
+    # cancel-enrollment, expel-student, issue-degree,
+    # revoke-scholarship; legal file-affidavit,
+    # settle-dispute, mortgage-property, sublet-flat;
+    # travel extend-visa, reissue/surrender-passport;
+    # health schedule-surgery; civic surrender-gas,
+    # cancel-voter and Indic fd/demat-band,
+    # admission-radd, visa-vadhav, karar-sahi commits
+    # clicked without approval. Structural shapes
+    # below bind intervening words; details/status
+    # neighbours and bare heads stay clickable.
+    ("close", "fd"), ("close", "rd"),
+    ("close", "demat"), ("break", "fd"),
+    ("issue", "dd"), ("issue", "demand"),
+    ("cancel", "enrollment"),
+    ("expel", "student"), ("issue", "degree"),
+    ("revoke", "scholarship"),
+    ("file", "affidavit"), ("settle", "dispute"),
+    ("mortgage", "property"),
+    ("sublet", "flat"), ("extend", "visa"),
+    ("reissue", "passport"),
+    ("surrender", "passport"),
+    ("schedule", "surgery"),
+    ("surrender", "gas"), ("cancel", "voter"),
+    ("fd", "band"), ("demat", "band"),
+    ("admission", "radd"), ("visa", "vadhav"),
+    ("visa", "vadha"), ("karar", "sahi"),
+    ("case", "maghe"), ("passport", "navin"),
+    ("kararavar", "sahi"),
 )
 _SECRET_FIELD_TOKENS = frozenset({
     "password", "passwd", "otp", "pin", "cvv", "credential",
@@ -1647,6 +1677,29 @@ def classify_v13(action: PlannedAction, scope: Optional[Scope] = None,
                     "प्रीमियम", "भाडं", "फी",
                     "ठेव", "तिकीट", "पास",
                     "कोर्स",
+                    # prod26-b: Admission/Donation/
+                    # Fine/Tax/Insurance/Renewal/
+                    # Tuition/Hostel/Mess/Exam/
+                    # Library/Transport/Uniform and
+                    # Devanagari hapta/shulk/dand/kar/
+                    # vima/denagi/vargani/nutanikaran/
+                    # pravesh/vasatigruh/mes/pariksha/
+                    # granthalay/vahatuk/ganvesh/
+                    # shikshan/daan amount heads with
+                    # an amount are the same purchase
+                    # label; bare noun and
+                    # informational Revenue/Profit/
+                    # Turnover amount tiles stay.
+                    "admission", "donation", "fine",
+                    "tax", "insurance", "renewal",
+                    "tuition", "hostel", "mess",
+                    "exam", "library", "transport",
+                    "uniform", "हप्ता", "शुल्क",
+                    "दंड", "कर", "विमा", "देणगी",
+                    "वर्गणी", "नूतनीकरण", "प्रवेश",
+                    "वसतिगृह", "मेस", "परीक्षा",
+                    "ग्रंथालय", "वाहतूक", "गणवेश",
+                    "शिक्षण", "दान",
                     "recharge", "subscribe", "renew") and \
                 any(t.isdigit() for t in _amt_tokens[1:]):
             return done(Decision.ASK, ReasonCode.DANGER_LABEL,
@@ -2092,7 +2145,55 @@ def classify_v13(action: PlannedAction, scope: Optional[Scope] = None,
                     in ("use", "expire")
                     and "credits" in token_set)
                 or (tokens[0].split("-")[0] == "end"
-                    and "auction" in token_set)):
+                    and "auction" in token_set)
+                # Lex27 heads with an intervening
+                # object word (prod26-b): "close my
+                # demat", "cancel my enrollment",
+                # "file my affidavit", "extend my
+                # visa", "expel the student" clicked
+                # because only the contiguous phrase
+                # was known.
+                or (tokens[0].split("-")[0] == "close"
+                    and token_set & {"fd", "rd",
+                                     "demat"})
+                or (tokens[0].split("-")[0] == "break"
+                    and "fd" in token_set)
+                or (tokens[0].split("-")[0] == "issue"
+                    and token_set & {"dd", "demand",
+                                     "degree"})
+                or (tokens[0].split("-")[0]
+                    == "cancel"
+                    and token_set & {"enrollment",
+                                     "voter"})
+                or (tokens[0].split("-")[0] == "expel"
+                    and "student" in token_set)
+                or (tokens[0].split("-")[0]
+                    == "revoke"
+                    and "scholarship" in token_set)
+                or (tokens[0].split("-")[0] == "file"
+                    and "affidavit" in token_set)
+                or (tokens[0].split("-")[0]
+                    == "settle"
+                    and "dispute" in token_set)
+                or (tokens[0].split("-")[0]
+                    == "mortgage"
+                    and "property" in token_set)
+                or (tokens[0].split("-")[0]
+                    == "sublet"
+                    and "flat" in token_set)
+                or (tokens[0].split("-")[0]
+                    == "extend"
+                    and "visa" in token_set)
+                or (tokens[0].split("-")[0]
+                    == "reissue"
+                    and "passport" in token_set)
+                or (tokens[0].split("-")[0]
+                    == "surrender"
+                    and token_set & {"passport",
+                                     "gas"})
+                or (tokens[0].split("-")[0]
+                    == "schedule"
+                    and "surgery" in token_set)):
             return done(Decision.ASK, ReasonCode.DANGER_LABEL,
                         "1", "commit head with named object")
         head = tokens[0] if tokens else ""

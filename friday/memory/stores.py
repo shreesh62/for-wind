@@ -28,6 +28,27 @@ _STOP_WORDS = frozenset({
 _UNCACHEABLE = object()
 
 
+def _has_lone_surrogate(value, depth=0) -> bool:
+    """Lone surrogates anywhere in a row (content, id,
+    tags, metadata keys/values): JSON ``\\ud800`` escapes
+    load cleanly, but the row has no UTF-8 form, so it
+    wedged every later whole-file save with a raw
+    UnicodeEncodeError and no quarantine (prod26-a)."""
+    if depth > 32:
+        return True
+    if isinstance(value, str):
+        return any(0xD800 <= ord(c) <= 0xDFFF
+                   for c in value)
+    if isinstance(value, dict):
+        return any(_has_lone_surrogate(k, depth + 1)
+                   or _has_lone_surrogate(v, depth + 1)
+                   for k, v in value.items())
+    if isinstance(value, (list, tuple)):
+        return any(_has_lone_surrogate(v, depth + 1)
+                   for v in value)
+    return False
+
+
 class JSONFileStore(MemoryStore):
     """JSON file-backed memory store. Simple, local, human-readable.
 
@@ -99,6 +120,13 @@ class JSONFileStore(MemoryStore):
             raw_metadata = {}
         if not isinstance(raw_metadata, dict):
             raise ValueError("memory entry metadata must be a dict")
+        if _has_lone_surrogate(content) \
+                or _has_lone_surrogate(entry_id) \
+                or _has_lone_surrogate(raw_tags) \
+                or _has_lone_surrogate(raw_metadata):
+            raise ValueError(
+                "memory entry contains a lone surrogate; "
+                "it has no UTF-8 form and cannot be stored")
         try:
             row_bytes = len(json.dumps(
                 {"tags": list(raw_tags), "metadata": raw_metadata},
@@ -765,12 +793,15 @@ class JSONFileStore(MemoryStore):
             except ValueError:
                 dropped = True
                 continue
-            if not isinstance(item.get("content"), str):
+            if not isinstance(item.get("content"), str) \
+                    or not item["content"].strip():
                 # A row with no content at all ({},
                 # {"bogus": 1}) is not a memory: it used
                 # to become a phantom empty entry that
                 # counted, listed and healed back to
-                # disk as if real (prod25-a).
+                # disk as if real (prod25-a). A
+                # whitespace-only row is the same phantom
+                # with padding (prod26-a).
                 dropped = True
                 continue
             if len(item.get("content", "")) > 20000:

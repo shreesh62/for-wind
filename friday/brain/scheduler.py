@@ -111,6 +111,14 @@ def _safe_text(value, cap: int) -> str:
     # lookups for 500 jobs); secrets_text stays off this
     # module's cold-import path until first use.
     redact = _redact_cached()
+    # Inert: a legacy/corrupt row's lone surrogate or
+    # ANSI/NUL must not crash or spoof the surface that
+    # reports the job (prod26-a).
+    text = "".join(
+        ch if not (ord(ch) < 0x20
+                   or 0x7F <= ord(ch) <= 0x9F
+                   or 0xD800 <= ord(ch) <= 0xDFFF)
+        else " " for ch in text)
     try:
         # Redact a wider window than shown: truncating first
         # splits a secret and leaks its first half.
@@ -125,6 +133,18 @@ def _validate_job_fields(job: "Job") -> None:
     are rejected: a NaN next_run never compares due and an inf
     one strands the job forever, both silently. Wrong types
     raise ValueError, never AttributeError/TypeError."""
+    # A lone surrogate goal (JSON \ud800 escape) has no
+    # UTF-8/SQLite form: create crashed raw with
+    # UnicodeEncodeError instead of a typed refusal
+    # (prod26-a). Same for every persisted text field.
+    for _text in (job.goal, job.id, job.daily_time,
+                  job.watch_path, job.watch_state,
+                  job.last_status,
+                  getattr(job, "tz_name", "")):
+        if isinstance(_text, str) and any(
+                0xD800 <= ord(c) <= 0xDFFF for c in _text):
+            raise ValueError(
+                "job text contains a lone surrogate")
     if not isinstance(job.goal, str) or not job.goal.strip():
         raise ValueError("job goal must not be empty")
     if len(job.goal) > 2000:

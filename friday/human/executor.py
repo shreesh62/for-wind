@@ -2146,6 +2146,12 @@ _NEG_BRIDGE = {"to", "be", "been", "yet", "still", "fully",
                "reject", "accept", "encash",
                "admit", "discharge", "gift",
                "use", "scrap",
+               # prod26-b: "unable to sign/extend/
+               # expel/mortgage/schedule/terminate/
+               # sublet" false-oked.
+               "sign", "extend", "expel",
+               "mortgage", "schedule",
+               "terminate", "sublet",
                "decline", "hold", "lock",
                # suite49: keep/close/discard are the same
                # dialog-answer verb class as delete/remove.
@@ -2589,7 +2595,18 @@ def _expect_scan(haystack: str, expect: str):
                                 "yanked", "evicted",
                                 "encashed", "admitted",
                                 "discharged", "gifted",
-                                "used", "scrapped") \
+                                "used", "scrapped",
+                                # prod26-b: agreement/
+                                # visa/student/property/
+                                # contract/flat not-
+                                # signed/extended/
+                                # expelled/mortgaged/
+                                # terminated/sublet
+                                # false-oked.
+                                "signed", "extended",
+                                "expelled", "mortgaged",
+                                "terminated",
+                                "sublet") \
                             and "not" not in _exp_tokens:
                         # Negated completion after the noun
                         # (prod5-b): "payment not completed"
@@ -5628,6 +5645,18 @@ class HumanOperator:
                                 getattr(before, "elements",
                                         ()) or ())]
                     )
+                    # Windows surfaces spell line ends
+                    # CRLF (and older editors lone CR):
+                    # every own-line header pattern below
+                    # anchors on [ \t]*$, so a trailing
+                    # \r made "Tag: Rahul\r\n" /
+                    # "Receiver: Rahul\r\n" invisible and
+                    # the fence typed into the wrong
+                    # draft (run69). Normalise line
+                    # endings once; identity text itself
+                    # is unchanged.
+                    _hay = _hay.replace(
+                        "\r\n", "\n").replace("\r", "\n")
                     # ; and | separate recipients in the
                     # header (prod14-b): excluding them
                     # truncated "Priya; Rahul" to the
@@ -5915,7 +5944,8 @@ class HumanOperator:
                                 "society", "department",
                                 "division", "unit",
                                 "squad", "crew",
-                                "circle"):
+                                "circle", "attn",
+                                "addressee", "for"):
                             _norm = "to"
                         if _norm in ("copy to",
                                      "copied to",
@@ -6075,7 +6105,16 @@ class HumanOperator:
                             r"Division|Unit|Squad|Crew|"
                             r"Circle|To|Cc|Bcc|From|For|"
                             r"Attention|Ping|Notify|DM|"
-                            r"Dear|Hi|Hello)\b)"
+                            r"Dear|Hi|Hello|"
+                            # suite62: a colon alias
+                            # header ("Tag: Priya",
+                            # "Receiver: Priya") is the
+                            # alias header above, not a
+                            # colon-joined group list.
+                            r"Receiver|Tag|Tagged|"
+                            r"Mention|Attn|Addressee|"
+                            r"WhatsApp|Telegram|Signal|"
+                            r"प्राप्तकर्ता|पाठवा|भेजो)\b)"
                             r"([A-Z][\w.'-]*"
                             r"(?:(?:[ \t]*,[ \t]*|"
                             r"[ \t]+and[ \t]+|"
@@ -6344,7 +6383,9 @@ class HumanOperator:
                             _seen.append(_pair)
                     for _val in _re.findall(
                             r"(?m)^[ \t]*"
-                            r"([A-Z][\w.'-]*[ \t]*"
+                            r"([A-Z][\w.'-]*"
+                            r"(?:[ \t]+[A-Z][\w.'-]*)?"
+                            r"[ \t]*"
                             r"\[(?!(?:whatsapp|telegram|"
                             r"signal|instagram|"
                             r"messenger)\])"
@@ -6362,6 +6403,64 @@ class HumanOperator:
                                     "back", "next",
                                     "cancel", "submit"):
                             continue
+                        _pair = ("to", " ".join(
+                            _val.split()))
+                        if _pair not in _seen:
+                            _seen.append(_pair)
+                    # Qualified-name and honorific
+                    # shapes (prod26-b): "Rahul
+                    # (office)"/"{office}"/"<office>"/
+                    # dash/slash/pipe/@/#/colon
+                    # qualifier, fuller-name variants,
+                    # "Rahul ji/bhai/sir" and "Mr/Dr
+                    # Rahul" typed into beside an
+                    # exact text header; the qualifier
+                    # or honorific is part of the
+                    # identity, never furniture. UI
+                    # furniture first tokens stay.
+                    for _val in _re.findall(
+                            r"(?m)^[ \t]*"
+                            r"([A-Z][\w.'-]*"
+                            r"(?:[ \t]+[A-Z][\w.'-]*)?"
+                            r"[ \t]*(?:\([^)]{1,30}\)|"
+                            r"\{[^}]{1,30}\}|"
+                            r"<[^>]{1,30}>|"
+                            r"[—–][ \t]*[a-z][a-z ]{0,30}|"
+                            r"/[ \t]*[a-z][a-z ]{0,30}|"
+                            r"\|[ \t]*[a-z][a-z ]{0,30}|"
+                            r"@[ \t]*[a-z][\w-]{0,30}|"
+                            r"#[a-z][\w-]{0,30}|"
+                            r":[ \t]+[a-z][a-z ]{0,30}|"
+                            r"-[ \t]+[a-z][a-z ]{0,30}))"
+                            r"[ \t]*$", _hay):
+                        if _val.split()[0].lower() \
+                                in ("search", "settings",
+                                    "filter", "sort",
+                                    "view", "edit",
+                                    "delete", "open",
+                                    "close", "save",
+                                    "download", "upload",
+                                    "share", "print",
+                                    "help", "home",
+                                    "back", "next",
+                                    "cancel", "submit",
+                                    "inbox", "archive",
+                                    "compose", "send",
+                                    "page", "welcome"):
+                            continue
+                        _pair = ("to", " ".join(
+                            _val.split()))
+                        if _pair not in _seen:
+                            _seen.append(_pair)
+                    for _val in _re.findall(
+                            r"(?m)^[ \t]*"
+                            r"((?:Mr|Mrs|Ms|Dr|Shri|Smt)"
+                            r"\.?[ \t]+[A-Z][\w.'-]*"
+                            r"(?:[ \t]+[A-Z][\w.'-]*)?|"
+                            r"[A-Z][\w.'-]*[ \t]+"
+                            r"(?:ji|bhai|dada|tai|sir|"
+                            r"madam|saheb))"
+                            r"[ \t]*$", _hay):
                         _pair = ("to", " ".join(
                             _val.split()))
                         if _pair not in _seen:

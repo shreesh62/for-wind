@@ -1203,6 +1203,12 @@ _UNEXPECTED_PHRASES = (
         "payment processing", "order processing",
         "refund processing", "kyc pending",
         "approval pending", "review pending",
+        # prod26-b: server-error, document/identity/
+        # KYC-verification and verification-required
+        # walls typed behind.
+        "server error", "document verification",
+        "identity verification", "kyc verification",
+        "verification required",
         "site is down", "temporarily unavailable",
         "payment failed", "transaction failed",
         "payment declined", "card declined",
@@ -1746,6 +1752,19 @@ def unexpected_screen(text, *, title="", goal="",
                 r"course|ebook|audiobook|game|dlc|"
                 r"skin|किस्त|प्रीमियम|भाडं|फी|"
                 r"ठेव|तिकीट|पास|कोर्स|"
+                # prod26-b: admission/donation/fine/
+                # tax/insurance/renewal/tuition/
+                # hostel/mess/exam/library/transport/
+                # uniform and Devanagari hapta/shulk/
+                # dand/kar/vima/denagi/vargani/
+                # nutanikaran/pravesh/vasatigruh amount
+                # prompt beside a dismiss.
+                r"admission|donation|fine|tax|"
+                r"insurance|renewal|tuition|hostel|"
+                r"mess|exam|library|transport|"
+                r"uniform|हप्ता|शुल्क|दंड|कर|"
+                r"विमा|देणगी|वर्गणी|नूतनीकरण|"
+                r"प्रवेश|वसतिगृह|"
                 # prod23-b: a Devanagari amount head
                 # ending in a vowel sign (फायदा/योजना)
                 # has no \b after it; a Latin-letter
@@ -1900,6 +1919,20 @@ def unexpected_screen(text, *, title="", goal="",
                     r"\bgrant consent\b|"
                     r"\bevict tenant\b|"
                     r"\bactivate sim\b|"
+                    # prod26-b: close-FD/freeze-card/
+                    # sign-agreement/extend-visa/
+                    # cancel-enrollment/file-affidavit/
+                    # settle-dispute/mortgage-property/
+                    # expel-student prompts beside a
+                    # dismiss.
+                    r"\bclose fd\b|"
+                    r"\bsign agreement\b|"
+                    r"\bextend visa\b|"
+                    r"\bcancel enrollment\b|"
+                    r"\bfile affidavit\b|"
+                    r"\bsettle dispute\b|"
+                    r"\bmortgage property\b|"
+                    r"\bexpel student\b|"
                     r"\badd money\b", hay)) \
                 and _re_core.search(
                     r"\b(?:dismiss|not now|no thanks)\b",
@@ -2157,7 +2190,14 @@ def unexpected_screen(text, *, title="", goal="",
             "nearby devices permission",
             "photo permission",
             "आरोग्य प्रवेश", "ब्लूटूथ प्रवेश",
-            "माइक प्रवेश")
+            "माइक प्रवेश",
+            # prod26-b: wifi enable, files/SMS/
+            # call-log permission and Devanagari
+            # file/message consent walls typed
+            # behind.
+            "enable wifi", "files permission",
+            "sms permission", "call log permission",
+            "फाइल प्रवेश", "संदेश प्रवेश")
     if any(_phrase_live(hay, p)
            for p in _consent_phrases) \
             and _target not in _consent_phrases \

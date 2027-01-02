@@ -328,7 +328,7 @@ def test_scheduler_hard_kill_never_refires(tmp_path):
         gate = ProfileGate(Profile(
             user_name="T", autonomy_preset="limitless"))
         def runner(job):
-            with open({str(marker)!r}, "a") as fh:
+            with open({str(marker)!r}, "a", encoding="utf-8") as fh:
                 fh.write(job.goal + "\\n")
             os._exit(137)
         sched = Scheduler({str(tmp_path)!r}, gate,
@@ -338,8 +338,8 @@ def test_scheduler_hard_kill_never_refires(tmp_path):
         sched.run_due({now + 61})
         """)
     proc = subprocess.run([sys.executable, "-c", code],
-                          capture_output=True, text=True,
-                          timeout=90)
+                          capture_output=True, text=True, encoding="utf-8",
+                          errors="replace", timeout=90)
     assert proc.returncode == 137, proc.stderr[-500:]
     assert marker.read_text(encoding="utf-8") == "once-job\n"
     ran = []

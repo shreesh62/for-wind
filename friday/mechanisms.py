@@ -643,6 +643,16 @@ def _redact_text(text: str) -> str:
     try:
         from friday.secrets_text import redact
         raw = text if isinstance(text, str) else str(text or "")
+        # Inert like the audit trail / toast / doctor
+        # (prod25-a): a lone surrogate persisted as a
+        # \ud800 escape in the chain and crashed every
+        # ensure_ascii=False JSON/CLI surface that read
+        # the entry back; raw ANSI/NUL spoofed lines.
+        raw = "".join(
+            ch if not (ord(ch) < 0x20
+                       or 0x7F <= ord(ch) <= 0x9F
+                       or 0xD800 <= ord(ch) <= 0xDFFF)
+            else " " for ch in raw)
         return redact(raw[:20000])
     except Exception as exc:  # noqa: BLE001 - never leak raw
         # Redactor failure is unknown, not clean: returning the

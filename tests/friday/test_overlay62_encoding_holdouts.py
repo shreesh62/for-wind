@@ -287,7 +287,14 @@ def _violations_in(tree, path=Path("<synthetic>")):
 def _violations(root=ROOT):
     bad = []
     for path in _py_files(root):
-        tree = ast.parse(path.read_text(encoding="utf-8"),
+        # Parse bytes, not locale/UTF-8 text (run69): a
+        # module saved by a Windows editor carries a
+        # UTF-8 BOM or a cp1252 coding cookie, and
+        # read_text(encoding="utf-8") + ast.parse(str)
+        # crashed the scanner on exactly the tree it
+        # exists to judge. The tokenizer honours BOMs
+        # and coding cookies, as the interpreter does.
+        tree = ast.parse(path.read_bytes(),
                          filename=str(path))
         bad.extend(_violations_in(tree, path))
     return bad

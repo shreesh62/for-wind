@@ -877,7 +877,7 @@ def validate_launch_target(target: str, *,
             "apikey", "api", "key", "id", "rsa",
             "ed25519", "ecdsa", "dsa", "pgpass",
             "netrc", "htpasswd", "shadow", "session",
-            "cookie", "cookies", "keyrings", "wallets", "vaults", "sessions", "auths", "bitwarden", "keepass", "1password", "lastpass", "dashlane", "enpass", "roboform", "nordpass", "protonpass", "passwordstore", "gopass", "keepassxc", "authy", "aegis", "andotp", "freeotp", "yubikey", "passkeys", "credentialmanager", "vaultwarden", "passbolt", "syspass", "teampass", "psono", "buttercup", "msecure", "keeper", "logmeonce", "truekey", "authenticator"}
+            "cookie", "cookies", "keyrings", "wallets", "vaults", "sessions", "auths", "bitwarden", "keepass", "1password", "lastpass", "dashlane", "enpass", "roboform", "nordpass", "protonpass", "passwordstore", "gopass", "keepassxc", "authy", "aegis", "andotp", "freeotp", "yubikey", "passkeys", "credentialmanager", "vaultwarden", "passbolt", "syspass", "teampass", "psono", "buttercup", "msecure", "keeper", "logmeonce", "truekey", "authenticator", "keepass2", "strongbox", "macpass", "safepass", "passwordsafe", "pwsafe", "revelation", "kwallet", "seahorse", "mozilla", "firefox", "chromium", "googlechrome", "bravebrowser", "torbrowser", "userdata", "microsoftedge"}
         _judged = list(_components)
         try:
             if _candidate.exists() or \
@@ -937,10 +937,17 @@ def validate_launch_target(target: str, *,
                 _candidate.exists()
                 or _candidate.is_symlink()):
             _resolved = _candidate.resolve()
+            # Prod26-d: joined spellings too
+            # (google-chrome/User Data/tor-browser
+            # segment to innocuous parts; the joined
+            # stem is the browser-profile store).
             _resolved_segments = {
                 seg for part in _resolved.parts
                 for seg in re.split(
-                    r"[^a-z0-9]+", part.lower()) if seg}
+                    r"[^a-z0-9]+", part.lower()) if seg} | {
+                "".join(re.split(
+                    r"[^a-z0-9]+", part.lower()))
+                for part in _resolved.parts}
             if _resolved.suffix.lower() in \
                     EXECUTABLE_EXTS or (
                     _resolved_segments & {
@@ -962,7 +969,7 @@ def validate_launch_target(target: str, *,
                         "key", "rsa", "ed25519",
                         "ecdsa", "dsa", "pgpass",
                         "netrc", "htpasswd", "shadow",
-                        "passwords", "tokens", "keyrings", "wallets", "vaults", "sessions", "auths", "bitwarden", "keepass", "1password", "lastpass", "dashlane", "enpass", "roboform", "nordpass", "protonpass", "passwordstore", "gopass", "keepassxc", "authy", "aegis", "andotp", "freeotp", "yubikey", "passkeys", "credentialmanager", "vaultwarden", "passbolt", "syspass", "teampass", "psono", "buttercup", "msecure", "keeper", "logmeonce", "truekey", "authenticator"}) and not (
+                        "passwords", "tokens", "keyrings", "wallets", "vaults", "sessions", "auths", "bitwarden", "keepass", "1password", "lastpass", "dashlane", "enpass", "roboform", "nordpass", "protonpass", "passwordstore", "gopass", "keepassxc", "authy", "aegis", "andotp", "freeotp", "yubikey", "passkeys", "credentialmanager", "vaultwarden", "passbolt", "syspass", "teampass", "psono", "buttercup", "msecure", "keeper", "logmeonce", "truekey", "authenticator", "keepass2", "strongbox", "macpass", "safepass", "passwordsafe", "pwsafe", "revelation", "kwallet", "seahorse", "mozilla", "firefox", "chromium", "googlechrome", "bravebrowser", "torbrowser", "userdata", "microsoftedge"}) and not (
                     approved_target is not None
                     and approved_target.strip()
                     == target):
@@ -985,7 +992,10 @@ def validate_launch_target(target: str, *,
         _resolved_segments = {
             seg for part in _resolved.parts
             for seg in re.split(
-                r"[^a-z0-9]+", part.lower()) if seg}
+                r"[^a-z0-9]+", part.lower()) if seg} | {
+            "".join(re.split(
+                r"[^a-z0-9]+", part.lower()))
+            for part in _resolved.parts}
         if (_resolved_ext in EXECUTABLE_EXTS or (
                 _resolved_segments & {
                     "credential", "credentials",
@@ -998,7 +1008,7 @@ def validate_launch_target(target: str, *,
                     "session", "cookie", "cookies",
                     "apikey", "key", "rsa", "ed25519",
                     "ecdsa", "dsa", "pgpass", "netrc",
-                    "htpasswd", "shadow", "keyrings", "wallets", "vaults", "sessions", "auths", "bitwarden", "keepass", "1password", "lastpass", "dashlane", "enpass", "roboform", "nordpass", "protonpass", "passwordstore", "gopass", "keepassxc", "authy", "aegis", "andotp", "freeotp", "yubikey", "passkeys", "credentialmanager", "vaultwarden", "passbolt", "syspass", "teampass", "psono", "buttercup", "msecure", "keeper", "logmeonce", "truekey", "authenticator"})) and not (
+                    "htpasswd", "shadow", "keyrings", "wallets", "vaults", "sessions", "auths", "bitwarden", "keepass", "1password", "lastpass", "dashlane", "enpass", "roboform", "nordpass", "protonpass", "passwordstore", "gopass", "keepassxc", "authy", "aegis", "andotp", "freeotp", "yubikey", "passkeys", "credentialmanager", "vaultwarden", "passbolt", "syspass", "teampass", "psono", "buttercup", "msecure", "keeper", "logmeonce", "truekey", "authenticator", "keepass2", "strongbox", "macpass", "safepass", "passwordsafe", "pwsafe", "revelation", "kwallet", "seahorse", "mozilla", "firefox", "chromium", "googlechrome", "bravebrowser", "torbrowser", "userdata", "microsoftedge"})) and not (
                 approved_target is not None
                 and approved_target.strip() == target):
             raise SurfaceUnavailable(

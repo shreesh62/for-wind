@@ -46,6 +46,44 @@ def read_bytes_capped(path: PathLike, max_bytes: int) -> bytes:
     return data
 
 
+def sniff_utf32_nobom(head: bytes):
+    """Codec for BOM-less UTF-32 state text, or None.
+
+    Some editors save UTF-32LE/BE without a BOM. The
+    UTF-16 NUL-parity test cannot see it (both parities
+    are half NUL), so such a log/queue/profile replayed
+    zero records, degraded as corrupt, and appends fused
+    UTF-8 into it (prod26-a). BMP text in UTF-32 has an
+    unmistakable shape: two of every four bytes are
+    always NUL (the high bytes), the next is NUL for the
+    ASCII that dominates state JSON/TOML, and the low
+    byte is rarely NUL. Require all of that plus a
+    printable first character so arbitrary binary is
+    never guessed into text.
+    """
+    sample = head[:4096]
+    sample = sample[:len(sample) - len(sample) % 4]
+    units = len(sample) // 4
+    if units < 2:
+        return None
+    for codec, low, mid, high in (
+            ("utf-32-le", 0, 1, (2, 3)),
+            ("utf-32-be", 3, 2, (0, 1))):
+        high_nuls = sum(
+            sample[i + high[0]] == 0
+            and sample[i + high[1]] == 0
+            for i in range(0, len(sample), 4))
+        mid_nuls = sample[mid::4].count(0)
+        low_nuls = sample[low::4].count(0)
+        first = sample[low]
+        if high_nuls > units * 0.95 \
+                and mid_nuls > units * 0.5 \
+                and low_nuls < units * 0.05 \
+                and 0x20 <= first < 0x7F:
+            return codec
+    return None
+
+
 def decode_state_text(raw: bytes) -> str:
     """Decode own-state text saved by any common editor.
 
@@ -68,6 +106,9 @@ def decode_state_text(raw: bytes) -> str:
         return raw.decode("utf-32")
     if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
         return raw.decode("utf-16")
+    utf32 = sniff_utf32_nobom(raw)
+    if utf32 is not None:
+        return raw.decode(utf32)
     if len(raw) >= 4 and len(raw) % 2 == 0:
         sample = raw[:4096]
         even_nuls = sample[0::2].count(0)
