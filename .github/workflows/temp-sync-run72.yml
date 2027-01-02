@@ -1,0 +1,36 @@
+name: temp-sync-run72
+on:
+  push:
+    branches: [temp-run72]
+    paths:
+      - 'jarvis-candidate-627a565c.zip'
+      - '.github/workflows/temp-sync-run72.yml'
+permissions:
+  contents: write
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: temp-run72
+          fetch-depth: 0
+      - name: Extract candidate zip
+        run: |
+          mkdir -p /tmp/candidate
+          unzip -q jarvis-candidate-627a565c.zip -d /tmp/candidate
+          test "$(find /tmp/candidate -type f | wc -l)" = "1980"
+      - name: Sync to jarvis-complete-v1 (exact)
+        run: |
+          git fetch origin jarvis-complete-v1
+          git checkout -B jarvis-complete-v1 origin/jarvis-complete-v1
+          rsync -a --delete --exclude='.git/' /tmp/candidate/ ./
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          echo "tracked=$(git ls-files | wc -l)"
+          git commit -m "JARVIS candidate 627a565c (windows proof run72)"
+          git push origin jarvis-complete-v1
+      - name: Verify exact match
+        run: |
+          diff -r --exclude='.git' /tmp/candidate . && echo "EXACT_MATCH tracked=$(git ls-files | wc -l)"
