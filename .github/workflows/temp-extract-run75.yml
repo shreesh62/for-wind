@@ -1,0 +1,55 @@
+name: temp-extract-run75
+on:
+  push:
+    branches: [temp-run75]
+    paths: [.github/workflows/temp-extract-run75.yml]
+permissions:
+  actions: read
+  contents: read
+jobs:
+  extract:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      RUN_ID: "53315912050"
+    steps:
+      - name: Refresh run78 shard totals ALL 8 aggregate FAILED verbatim verify exist
+        run: |
+          set -uo pipefail
+          mkdir -p /tmp/art && cd /tmp/art
+          gh run download "$RUN_ID" --repo "$GITHUB_REPOSITORY" || true
+          echo "=== artifacts exist ==="
+          ls -d windows-probe windows-shard-* 2>&1 || true
+          python3 - <<'PY'
+          import re, glob
+          import xml.etree.ElementTree as ET
+          agg=dict(tests=0,failures=0,errors=0,skipped=0)
+          for shard in range(8):
+              xmls=glob.glob(f"windows-shard-{shard}/**/*.xml",recursive=True)
+              logs=glob.glob(f"windows-shard-{shard}/**/*.log",recursive=True)
+              txt=""
+              for f in logs: txt+=open(f,errors="ignore").read()+"\n"
+              summ=[l.strip() for l in txt.splitlines() if re.search(r"\b(passed|failed)\b.* in [\d.]+s$",l)]
+              print(f"SHARD {shard} summaries={summ[-1:]}")
+              for x in xmls:
+                  r=ET.parse(x).getroot()
+                  suites=[r] if r.tag=="testsuite" else list(r.iter("testsuite"))
+                  for s in suites:
+                      vals={k:int(float(s.get(k,0) or 0)) for k in agg}
+                      print(f"SHARD {shard} junit {vals}")
+                      for k in agg: agg[k]+=vals[k]
+              if not xmls: print(f"SHARD {shard} NO_JUNIT")
+              if not logs: print(f"SHARD {shard} NO_LOG")
+              for line in txt.splitlines():
+                  if line.startswith("FAILED "): print(line.strip())
+          print("AGGREGATE_JUNIT " + " ".join(f"{k}={v}" for k,v in agg.items()) + f" passed_derived={agg['tests']-agg['failures']-agg['errors']-agg['skipped']}")
+          PY
+          echo "=== shard7 files ==="
+          find windows-shard-7 -type f -exec ls -l {} \; || true
+          head -n 5 windows-shard-7/shard-files.txt || true
+          echo "=== probe exist ==="
+          find windows-probe -type f | sort || true
+          ls -l windows-probe/probe.json windows-probe/collect-only.txt || true
+          head -c 2000 windows-probe/probe.json || true
+          echo
+          echo EXTRACT_DONE
