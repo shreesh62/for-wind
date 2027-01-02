@@ -14,7 +14,9 @@ thin quirk layer:
 - ``max_completion_tokens``: rename max_tokens.
 - ``input_type_embeddings``: embeddings need input_type
   query/passage.
-- auth styles: bearer, x-api-key, query, none-local.
+- auth styles: bearer, x-api-key, none-local (header only;
+  a key in a URL query leaks into logs, so query auth and
+  credential-shaped query params are refused).
 
 The transport is injectable. Tests use a fake transport: no real
 keys, no network. The real transport is the pinned fetcher
@@ -35,6 +37,33 @@ from friday.router.providers import (ProviderConfigError,
                                      ROLE_BUDGETS, is_free_model_id,
                                      model_id_is_groq, parse_bool,
                                      provider_identity_has)
+
+_CREDENTIAL_QUERY_KEYS = frozenset({
+    "api_key", "apikey", "api-key", "key", "token",
+    "access_token", "auth_token", "authorization", "auth",
+    "secret", "password", "credential", "credentials",
+    "session", "sig", "signature", "x-api-key"})
+
+
+def _credential_query_key(query_or_key) -> bool:
+    """True when a query string/key names a credential.
+
+    Provider next-links and caller pagination params are the
+    one place a query reaches a provider URL; a credential
+    param there would put a key in logs/history even though
+    auth itself is header-only."""
+    if not isinstance(query_or_key, str):
+        return True
+    from urllib.parse import parse_qsl, unquote_plus
+    text = query_or_key
+    names = [k for k, _v in parse_qsl(text, keep_blank_values=True)] \
+        if "=" in text or "&" in text else [text]
+    for name in names:
+        norm = unquote_plus(name).strip().lower()
+        if norm in _CREDENTIAL_QUERY_KEYS:
+            return True
+    return False
+
 
 _MAX_MESSAGES = 1000
 _MAX_MESSAGE_CHARS = 4_000_000
@@ -1227,6 +1256,14 @@ class OpenAIAdapter:
 
     def _url(self, path: str) -> str:
         self._revalidate_base_url()
+        if not isinstance(path, str) or "?" in path \
+                or "#" in path or "\\" in path:
+            raise ProviderConfigError(
+                "invalid_request_path",
+                f"{self.spec.name} is not ready: its request "
+                "path carries a query/fragment; keys travel "
+                "in headers only, no request was sent",
+                provider_id=self.spec.id)
         if "{" in path or "}" in path:
             raise ProviderConfigError(
                 "unresolved_url_template",
@@ -1420,7 +1457,8 @@ class OpenAIAdapter:
                     or got.hostname != base.hostname \
                     or got.port != base.port \
                     or got.username or got.password \
-                    or got.path != want.path:
+                    or got.path != want.path \
+                    or _credential_query_key(got.query):
                 raise ValueError(
                     "catalogue next link leaves the provider "
                     "catalogue endpoint; not followed")
@@ -1439,6 +1477,10 @@ class OpenAIAdapter:
                     or len(value) > 2048 or any(
                         c < " " or c == "\x7f" for c in value):
                 raise ValueError("invalid catalogue page query")
+            if _credential_query_key(key):
+                raise ValueError(
+                    "catalogue query must not carry credentials; "
+                    "keys travel in headers only")
             params[key] = value
         return urlunsplit((parts.scheme, parts.netloc, parts.path,
                            urlencode(params, quote_via=quote), ""))

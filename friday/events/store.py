@@ -96,6 +96,110 @@ def _canonical_state(state) -> None:
     walk(state)
 
 
+def _sniff_log_encoding(head: bytes):
+    """Codec for a log saved by a Windows editor, or None
+    for plain UTF-8 (prod25-a).
+
+    decode_state_text already salvages UTF-16/32 state
+    files (prod21-a: Notepad / PowerShell 5.1 restore),
+    but the event log streamed raw bytes as UTF-8, so a
+    UTF-16 log replayed zero events, degraded as
+    "corrupt", and appends then fused UTF-8 lines into
+    the UTF-16 file, mangling it further every boot.
+    BOMs are honoured; BOM-less UTF-16 only by its
+    unmistakable NUL parity, exactly as decode_state_text.
+    """
+    if head.startswith((b"\xff\xfe\x00\x00",
+                        b"\x00\x00\xfe\xff")):
+        return "utf-32"
+    if head.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return "utf-16"
+    if len(head) >= 4:
+        sample = head[:4096]
+        if len(sample) % 2:
+            sample = sample[:-1]
+        even_nuls = sample[0::2].count(0)
+        odd_nuls = sample[1::2].count(0)
+        pairs = len(sample) // 2
+        if odd_nuls > pairs * 0.3 and even_nuls < pairs * 0.05:
+            return "utf-16-le"
+        if even_nuls > pairs * 0.3 and odd_nuls < pairs * 0.05:
+            return "utf-16-be"
+    return None
+
+
+def _iter_encoded_lines(path, codec, max_chars):
+    """Stream lines from a UTF-16/32 log, bounded.
+
+    Yields str lines (capped prefix for an over-long
+    line, so the JSON parse counts it corrupt), or one
+    None for a tail that does not decode at all (torn
+    surrogate pair / truncated code unit): alignment
+    past that point is unknowable, so it counts once.
+    """
+    import codecs
+    decoder = codecs.getincrementaldecoder(codec)()
+    buf = []
+    buf_len = 0
+    overlong = False
+    pending_cr = False
+
+    def _take():
+        nonlocal buf, buf_len, overlong
+        line = "".join(buf)
+        buf, buf_len, overlong = [], 0, False
+        return line
+
+    with open(path, "rb") as fh:
+        while True:
+            chunk = fh.read(65536)
+            final = not chunk
+            try:
+                text = decoder.decode(chunk, final)
+            except UnicodeDecodeError:
+                yield None
+                return
+            if final and not text and not buf and not pending_cr:
+                return
+            i = 0
+            if pending_cr:
+                pending_cr = False
+                if text[:1] == "\n":
+                    i = 1
+                yield _take()
+            while i < len(text):
+                ch = text[i]
+                if ch == "\n":
+                    yield _take()
+                    i += 1
+                elif ch == "\r":
+                    if i + 1 < len(text):
+                        if text[i + 1] == "\n":
+                            i += 1
+                        yield _take()
+                    elif final:
+                        yield _take()
+                    else:
+                        pending_cr = True
+                    i += 1
+                else:
+                    j = i
+                    while j < len(text) and text[j] not in "\r\n":
+                        j += 1
+                    if not overlong:
+                        room = max_chars - buf_len
+                        piece = text[i:min(j, i + room)]
+                        buf.append(piece)
+                        buf_len += len(piece)
+                        if j - i > room:
+                            overlong = True
+                    i = j
+            if final:
+                if buf or overlong:
+                    yield _take()
+                return
+
+
 class EventStore:
     """Append-only durable event log."""
 
@@ -167,6 +271,19 @@ class EventStore:
         from friday.atomic_io import interprocess_lock
         with self._lock, interprocess_lock(self._path):
             existed = self._path.exists()
+            if existed and self._path.stat().st_size > 0:
+                with self._path.open("rb") as fh:
+                    codec = _sniff_log_encoding(fh.read(4096))
+                if codec is not None:
+                    # Appending UTF-8 into a UTF-16/32 log
+                    # fuses encodings and loses both the
+                    # salvaged history and the new event
+                    # (prod25-a). Transcode the whole log
+                    # to UTF-8 atomically first; a log that
+                    # does not decode refuses the append
+                    # with the original preserved, never a
+                    # half-converted file.
+                    self._transcode_to_utf8(codec)
             needs_newline = False
             if existed and self._path.stat().st_size > 0:
                 # A previous torn write left no trailing newline;
@@ -210,6 +327,57 @@ class EventStore:
                 except OSError:
                     pass
             self._append_count += 1
+
+    def _transcode_to_utf8(self, codec: str) -> None:
+        """Rewrite an encoded log as UTF-8, atomically.
+
+        Streaming (log size is unbounded), fsynced temp
+        beside the log, os.replace into place; any decode
+        failure deletes the temp and raises with the
+        original byte-identical. Caller holds the locks.
+        Corrupt lines transcode as text and still count
+        as skipped on replay; only the encoding changes.
+        """
+        import codecs
+        import tempfile
+        decoder = codecs.getincrementaldecoder(codec)()
+        fd, tmp_name = tempfile.mkstemp(
+            prefix=self._path.name + ".transcode-",
+            dir=str(self._path.parent))
+        tmp = Path(tmp_name)
+        try:
+            with os.fdopen(fd, "wb") as out:
+                try:
+                    os.fchmod(out.fileno(), 0o600)
+                except (OSError, AttributeError):
+                    pass
+                with self._path.open("rb") as fh:
+                    while True:
+                        chunk = fh.read(65536)
+                        text = decoder.decode(
+                            chunk, not chunk)
+                        if text:
+                            out.write(text.encode("utf-8"))
+                        if not chunk:
+                            break
+                out.flush()
+                os.fsync(out.fileno())
+            os.replace(tmp, self._path)
+        except BaseException:
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+            raise
+        try:
+            dir_fd = os.open(str(self._path.parent),
+                             os.O_RDONLY)
+            try:
+                os.fsync(dir_fd)
+            finally:
+                os.close(dir_fd)
+        except OSError:
+            pass
 
     def replay(self, from_logical_time: int = 0) -> Iterator[Event]:
         """Yield stored events with logical_time > from_logical_time, in order.
@@ -282,10 +450,25 @@ class EventStore:
                 stack.enter_context(
                     interprocess_lock(self._path))
             if self._path.exists():
-                from friday.bounded_io import iter_lines_capped
-                for raw in iter_lines_capped(
-                        self._path, _MAX_LINE_BYTES):
-                    raw = raw.strip()
+                with self._path.open("rb") as fh:
+                    codec = _sniff_log_encoding(fh.read(4096))
+                if codec is not None:
+                    lines = _iter_encoded_lines(
+                        self._path, codec, _MAX_LINE_BYTES)
+                else:
+                    from friday.bounded_io import (
+                        iter_lines_capped)
+                    # strict: undecodable bytes are a
+                    # corrupt line, never replacement-
+                    # mangled text replayed as genuine.
+                    lines = iter_lines_capped(
+                        self._path, _MAX_LINE_BYTES,
+                        errors="strict")
+                for raw in lines:
+                    if raw is None:
+                        skipped += 1
+                        continue
+                    raw = raw.strip().lstrip("\ufeff")
                     if not raw:
                         continue
                     try:

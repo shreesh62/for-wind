@@ -609,11 +609,19 @@ def resolve_voice(language: str = "en", selected: str = "",
     when its family matches the utterance; mismatched/unknown ids
     fall back to the normal default, never cross-paired."""
     fam = voice_family(language, text)
-    chosen = VOICE_BY_ID.get(selected.strip().lower()) \
-        if isinstance(selected, str) else None
+    requested = selected.strip().lower() \
+        if isinstance(selected, str) else ""
+    chosen = VOICE_BY_ID.get(requested)
+    substituted = bool(requested) and (
+        chosen is None or chosen["family"] != fam)
     if chosen is None or chosen["family"] != fam:
         chosen = VOICE_BY_ID[DEFAULT_VOICE[fam]]
-    return dict(chosen)
+    out = dict(chosen)
+    # Substitution is visible, never silent: callers/panel can
+    # say the selected voice was not the voice used.
+    out["requested"] = requested if requested in VOICE_BY_ID else ""
+    out["substituted"] = substituted
+    return out
 
 
 _ABBREV = [(r"\bpls\b", "please"), (r"\bplz\b", "please"),

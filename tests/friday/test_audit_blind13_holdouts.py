@@ -300,9 +300,9 @@ _LEGIT_REMAINDER = {
     ('friday/events/bus.py', 'Exception', True, True): 1,
     ('friday/events/bus.py', 'Exception', True, False): 1,
     ('friday/events/event.py', 'Exception', True, False): 2,
-    ('friday/events/store.py', '(OSError, AttributeError)', False, True): 1,
+    ('friday/events/store.py', '(OSError, AttributeError)', False, True): 2,  # prod25-a transcode fchmod best-effort
     ('friday/events/store.py', 'Exception', True, False): 1,
-    ('friday/events/store.py', 'OSError', False, True): 2,
+    ('friday/events/store.py', 'OSError', False, True): 4,  # prod25-a transcode temp cleanup + dir fsync best-effort
     ('friday/exc_note.py', 'Exception', True, False): 3,
     ('friday/executor.py', 'Exception', True, False): 6,
     ('friday/hardening/core.py', 'Exception', True, False): 2,

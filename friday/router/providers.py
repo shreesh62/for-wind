@@ -545,7 +545,8 @@ class ProviderSpec:
     id: str
     name: str
     base_url: str               # may contain {account_id} template
-    auth: str = "bearer"        # bearer | x-api-key | query | none-local
+    auth: str = "bearer"        # bearer | x-api-key | none-local
+    # API keys travel in headers only, never URL query (logs).
     key_hint: str = ""          # expected prefix, warning only
     privacy: PrivacyClass = PrivacyClass.PUBLIC_ONLY
     trains_on_data: bool = False
@@ -582,11 +583,14 @@ class ProviderSpec:
         else:
             url = ""
         setf(self, "base_url", url.rstrip("/"))
-        setf(self, "auth", self.auth.strip().lower()
-             if isinstance(self.auth, str)
-             and self.auth.strip().lower() in
-             ("bearer", "x-api-key", "query", "none-local")
-             else "bearer")
+        _auth = self.auth.strip().lower() \
+            if isinstance(self.auth, str) else ""
+        # Legacy "query" auth meant key-in-URL: never honoured.
+        # It maps to the x-api-key header form providers accept.
+        if _auth == "query":
+            _auth = "x-api-key"
+        setf(self, "auth", _auth if _auth in
+             ("bearer", "x-api-key", "none-local") else "bearer")
         setf(self, "key_hint", self.key_hint.strip()[:64]
              if isinstance(self.key_hint, str) else "")
         privacy = self.privacy
@@ -1398,8 +1402,11 @@ class ProviderRegistry:
                 if quirk not in quirks:
                     quirks.append(quirk)
         auth = str(cfg.get("auth", "bearer")).strip().lower()
-        if auth not in ("bearer", "x-api-key", "query",
-                        "none-local"):
+        if auth == "query":
+            raise ValueError(
+                "query auth refused: API keys go in the "
+                "Authorization/x-api-key header, never the URL")
+        if auth not in ("bearer", "x-api-key", "none-local"):
             raise ValueError(f"unsupported auth style: {auth!r}")
         if auth == "none-local" and host not in _LOOPBACK_HOSTS:
             raise ValueError(

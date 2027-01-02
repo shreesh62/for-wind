@@ -1192,6 +1192,17 @@ _UNEXPECTED_PHRASES = (
         "server is down", "site maintenance",
         "connection error", "network error",
         "request timeout",
+        # prod25-b: bad-gateway/rate-limit/token-
+        # expired, system-upgrade, network-
+        # unavailable/slow-connection, payment/order/
+        # refund-processing and KYC/approval/review-
+        # pending walls typed behind.
+        "bad gateway", "rate limit exceeded",
+        "token expired", "system upgrade",
+        "network unavailable", "slow connection",
+        "payment processing", "order processing",
+        "refund processing", "kyc pending",
+        "approval pending", "review pending",
         "site is down", "temporarily unavailable",
         "payment failed", "transaction failed",
         "payment declined", "card declined",
@@ -1725,6 +1736,16 @@ def unexpected_screen(text, *, title="", goal="",
                 # discount/offer/plan/recharge amount
                 # prompt beside a dismiss.
                 r"plan|छूट|ऑफर|प्लॅन|रिचार्ज|"
+                # prod25-b: fees/payout/credits/
+                # ticket/pass/course/ebook/audiobook/
+                # game/dlc/skin and Devanagari kist/
+                # premium/bhade/fee/thev/ticket/pass/
+                # course amount prompt beside a
+                # dismiss.
+                r"fees|payout|credits|ticket|pass|"
+                r"course|ebook|audiobook|game|dlc|"
+                r"skin|किस्त|प्रीमियम|भाडं|फी|"
+                r"ठेव|तिकीट|पास|कोर्स|"
                 # prod23-b: a Devanagari amount head
                 # ending in a vowel sign (फायदा/योजना)
                 # has no \b after it; a Latin-letter
@@ -1857,6 +1878,28 @@ def unexpected_screen(text, *, title="", goal="",
                     r"\bvoid invoice\b|"
                     r"\bapply ipo\b|"
                     r"\bdelete branch\b|"
+                    # prod25-b: close-PPF/apply-loan/
+                    # cash-out/register-domain/end-
+                    # auction/join-membership/yank-
+                    # release/void-cheque/claim-
+                    # gratuity/surrender-LIC/cancel-
+                    # slot/hire-candidate/grant-
+                    # consent/evict-tenant/activate-
+                    # SIM prompts beside a dismiss.
+                    r"\bclose ppf\b|\bapply loan\b|"
+                    r"\bcash out\b|"
+                    r"\bregister domain\b|"
+                    r"\bend auction\b|"
+                    r"\bjoin membership\b|"
+                    r"\byank release\b|"
+                    r"\bvoid cheque\b|"
+                    r"\bclaim gratuity\b|"
+                    r"\bsurrender lic\b|"
+                    r"\bcancel slot\b|"
+                    r"\bhire candidate\b|"
+                    r"\bgrant consent\b|"
+                    r"\bevict tenant\b|"
+                    r"\bactivate sim\b|"
                     r"\badd money\b", hay)) \
                 and _re_core.search(
                     r"\b(?:dismiss|not now|no thanks)\b",
@@ -2095,7 +2138,26 @@ def unexpected_screen(text, *, title="", goal="",
             "storage permission",
             "notification permission",
             "कॅमेरा प्रवेश", "फोटो प्रवेश",
-            "स्थान प्रवेश")
+            "स्थान प्रवेश",
+            # prod25-b: health-data/screen-recording
+            # access, camera/microphone enable,
+            # location/contacts-access grant,
+            # calendar/health/bluetooth/nearby-
+            # devices/photo permission walls and
+            # Devanagari health/bluetooth/mic consent
+            # walls typed behind.
+            "access health data",
+            "access screen recording",
+            "enable camera", "enable microphone",
+            "grant location access",
+            "grant contacts access",
+            "calendar permission",
+            "health permission",
+            "bluetooth permission",
+            "nearby devices permission",
+            "photo permission",
+            "आरोग्य प्रवेश", "ब्लूटूथ प्रवेश",
+            "माइक प्रवेश")
     if any(_phrase_live(hay, p)
            for p in _consent_phrases) \
             and _target not in _consent_phrases \

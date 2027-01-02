@@ -87,6 +87,16 @@ def _check(name: str, status: str, detail: str,
     from friday.secrets_text import redact
 
     def _bounded(text, limit):
+        # Doctor output is JSON-encoded for the panel
+        # and printed by the CLI: a notice carrying a
+        # lone surrogate crashed the UTF-8 encode, and
+        # raw ANSI/NUL/newlines spoofed extra lines
+        # (prod25-a). One inert space per bad char.
+        text = "".join(
+            ch if not (ord(ch) < 0x20
+                       or 0x7F <= ord(ch) <= 0x9F
+                       or 0xD800 <= ord(ch) <= 0xDFFF)
+            else " " for ch in str(text))
         text = redact(text)
         if len(text) <= limit:
             return text
@@ -839,7 +849,8 @@ def _install_check(install: dict) -> dict:
         # A single notice as a bare string is still a
         # degraded start, not a clean install.
         degraded = [degraded]
-    elif degraded is not None and not isinstance(degraded, list):
+    elif degraded is not None and not isinstance(
+            degraded, (list, tuple)):
         return _check(
             "install", "warn",
             "Install degraded-state facts are corrupt, so "
@@ -853,7 +864,7 @@ def _install_check(install: dict) -> dict:
     # exact not-shown count inside the detail cap.
     notices = []
     junk_notices = 0
-    if isinstance(degraded, list):
+    if isinstance(degraded, (list, tuple)):
         for entry in degraded:
             if isinstance(entry, str) and entry.strip():
                 notices.append(entry)

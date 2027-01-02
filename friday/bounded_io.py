@@ -160,28 +160,33 @@ def tail_lines(path: PathLike, max_lines: int,
 
 
 def iter_lines_capped(path: PathLike,
-                      max_line_bytes: int = 1024 * 1024
-                      ) -> Iterator[str]:
+                      max_line_bytes: int = 1024 * 1024,
+                      errors: str = "replace"
+                      ) -> Iterator:
     # Validate now, not on first next(): a generator body
     # defers the cap check, so a corrupt cap looked accepted
     # until iteration (or forever, if never iterated).
     _check_cap(max_line_bytes, "max_line_bytes", minimum=1)
+    if errors not in ("replace", "strict"):
+        raise ValueError("errors must be 'replace' or 'strict'")
     return _strip_leading_bom(
-        _iter_lines_capped(path, max_line_bytes))
+        _iter_lines_capped(path, max_line_bytes, errors))
 
 
 def _strip_leading_bom(lines):
     first = True
     for line in lines:
         if first:
-            line = line.lstrip("\ufeff")
+            if line is not None:
+                line = line.lstrip("\ufeff")
             first = False
         yield line
 
 
 def _iter_lines_capped(path: PathLike,
-                       max_line_bytes: int = 1024 * 1024
-                       ) -> Iterator[str]:
+                       max_line_bytes: int = 1024 * 1024,
+                       errors: str = "replace"
+                       ) -> Iterator:
     """Stream lines with bounded memory; an over-long line yields
     its capped prefix (callers parsing JSONL will treat it as
     corrupt, which is the honest outcome for a line that big).
@@ -189,6 +194,21 @@ def _iter_lines_capped(path: PathLike,
     tail_lines: a CR-only ledger must not read as one giant
     corrupt line here while tail_lines sees every entry."""
     _check_cap(max_line_bytes, "max_line_bytes", minimum=1)
+
+    def _decode(raw: bytes):
+        # strict: an undecodable line yields None so a
+        # JSONL caller counts it corrupt instead of
+        # replaying replacement-mangled text as genuine
+        # (prod25-a: latin-1/overlong bytes inside a
+        # string silently became U+FFFD and the event
+        # replayed as if untampered).
+        if errors == "strict":
+            try:
+                return raw.decode("utf-8")
+            except UnicodeDecodeError:
+                return None
+        return raw.decode("utf-8", errors="replace")
+
     buf = bytearray()
     overlong = False
     pending_cr = False  # CR at chunk end: CRLF or lone CR?
@@ -202,14 +222,13 @@ def _iter_lines_capped(path: PathLike,
                 pending_cr = False
                 if chunk[:1] == b"\n":
                     i = 1  # CRLF: LF belongs to the CR terminator
-                yield bytes(buf).decode("utf-8", errors="replace")
+                yield _decode(bytes(buf))
                 buf = bytearray()
                 overlong = False
             while i < len(chunk):
                 byte = chunk[i:i + 1]
                 if byte == b"\n":
-                    yield bytes(buf).decode(
-                        "utf-8", errors="replace")
+                    yield _decode(bytes(buf))
                     buf = bytearray()
                     overlong = False
                     i += 1
@@ -217,8 +236,7 @@ def _iter_lines_capped(path: PathLike,
                     if i + 1 < len(chunk):
                         if chunk[i + 1:i + 2] == b"\n":
                             i += 1
-                        yield bytes(buf).decode(
-                            "utf-8", errors="replace")
+                        yield _decode(bytes(buf))
                         buf = bytearray()
                         overlong = False
                         i += 1
@@ -238,4 +256,4 @@ def _iter_lines_capped(path: PathLike,
                             overlong = True
                     i = j
     if pending_cr or buf or overlong:
-        yield bytes(buf).decode("utf-8", errors="replace")
+        yield _decode(bytes(buf))

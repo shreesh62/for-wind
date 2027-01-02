@@ -597,7 +597,28 @@ _POLLUTED_TEXT_RE = re.compile(
     r"barobar\s+liha|"
     r"वह\s+वाला\s+हटाओ|सही\s+वाला\s+लिखो|"
     r"दूसरा\s+रखो|चुकलं\s+आहे|परत\s+लिहा|"
-    r"दुसरं\s+ठेवा|बरोबर\s+लिहा)\s+"
+    r"दुसरं\s+ठेवा|बरोबर\s+लिहा|"
+    # prod25-b: redo/fix/change/replace-it, sahi-karo,
+    # badal-do, purana-hatao, dusra-likho, woh-hatao,
+    # badlun/navin/dusra-liha, juna-pusun-taka,
+    # te-kadha and Devanagari galat-hai/sahi-karo/
+    # badal-do/naya-likho/purana-hatao/dusra-likho/
+    # badlun-liha/navin-liha/junam-pusun-taka/
+    # dusram-liha corrections typed beside the
+    # superseded reading.
+    r"(?:redo|fix|change|replace)\s+(?:it|that)|"
+    r"sahi\s+karo|badal\s+do|"
+    r"purana\s+hatao|dusra\s+likho|"
+    r"(?:woh|wo)\s+hatao|"
+    r"badlun\s+liha|navin\s+liha|"
+    r"(?:juna|juni|june)\s+pusun\s+taka|"
+    r"(?:dusra|dusri|dusre)\s+liha|"
+    r"te\s+kadha|"
+    r"गलत\s+है|सही\s+करो|बदल\s+दो|"
+    r"नया\s+लिखो|पुराना\s+हटाओ|"
+    r"दूसरा\s+लिखो|बदलून\s+लिहा|"
+    r"नवीन\s+लिहा|जुनं\s+पुसून\s+टाका|"
+    r"दुसरं\s+लिहा)\s+"
     r"(?:type|open|click|search|write|kholo|ughad)\b|"
     # Alternative imperatives (prod9-b): "open chrome or
     # search cats" decomposed into both branches and acted
@@ -1126,6 +1147,14 @@ _IDENTITY_CONTENT_RE = re.compile(
     r"(?:parcel|shipment|serial|batch)\s+number|"
     r"(?:zip|bank)\s+code|"
     r"(?:चालान|पावती|वाहन)\s+(?:नंबर|क्रमांक)|"
+    # prod25-b: courier id, room/flat/plot number and
+    # Devanagari aasan/kamra/flat/GST referents typed
+    # literally; longer dictation carrying a value
+    # stays.
+    r"courier\s+id|"
+    r"(?:room|flat|plot)\s+number|"
+    r"(?:आसन|कमरा|फ्लॅट|जीएसटी)\s+"
+    r"(?:नंबर|क्रमांक)|"
     r"account(?:\s+number)?|details)$", re.IGNORECASE)
 # "write hello in notepad" / "notepad mein hello likho":
 # the locative names the surface. A plan that only types
@@ -1381,6 +1410,48 @@ def _write_target_is_label(target: str) -> bool:
     return False
 
 
+
+def _unrequested_destructive_reason(goal: str, steps) -> str:
+    """Reason a plan carries destruction the goal never
+    asked for, or "".
+
+    Live prod25-c: a Marathi research goal came back from
+    the model as about:preferences + Clear Recent History
+    + Cookies + Clear Now + stop downloads, accepted as a
+    model plan. Clearing history/cookies/cache/downloads
+    is irreversible and identity-bearing; it may only run
+    when the goal itself names that surface or a clearing
+    verb (any of the goal languages), never as a model's
+    invented route to an unrelated end state. Rejecting
+    whole is honest; trimming the destructive steps would
+    run the rest as if it were the ordered task."""
+    from friday.planner._constraints import positive_text
+    positive = positive_text(
+        goal[:8000] if isinstance(goal, str) else "").lower()
+    if re.search(
+            r"\b(?:clear|erase|wipe|delete|remove|history|"
+            r"cookies?|cache|downloads?|browsing\s+data|"
+            r"saaf|mita\w*|hata\w*|itihas)\b"
+            r"|इतिहास|डाउनलोड|कुकी|कॅशे|साफ|मिटव|हटव|हटाओ",
+            positive):
+        return ""
+    for step in list(steps or ()):
+        surface = " ".join(
+            str(getattr(step, field, "") or "")
+            for field in ("action", "target", "text")).lower()
+        if re.search(
+                r"\b(?:clear|erase|wipe|delete|remove)\b"
+                r"[^.]{0,40}?\b(?:recent\s+)?"
+                r"(?:history|downloads?|cookies?|cache|"
+                r"browsing\s+data|data)\b"
+                r"|\bclear\s+now\b", surface):
+            return ("plan clears history/downloads/cookies/"
+                    "cache the goal never asked to clear; "
+                    "not acting on an invented destructive "
+                    "route")
+    return ""
+
+
 def _polluted_step_reason(goal: str, steps,
                           *, locative: bool = True,
                           evidence: str = "") -> str:
@@ -1418,6 +1489,9 @@ def _polluted_step_reason(goal: str, steps,
                         goal or "")
     quoted_texts = {a or b for a, b in quoted}
     steps = list(steps or ())
+    _destructive = _unrequested_destructive_reason(goal, steps)
+    if _destructive:
+        return _destructive
     # Locative write: the named surface must be opened by
     # the plan itself, or the type lands wherever focus is.
     goal_text = re.sub(r"\s+", " ",
@@ -1739,7 +1813,14 @@ def _polluted_step_reason(goal: str, steps,
                     r"itarachi|saglyacha|saglyachi|"
                     r"bakicha|bakichi|urlelyancha|"
                     r"shevatchyancha|pahilyancha|"
-                    r"lokacha|lokachi)\s+"
+                    r"lokacha|lokachi|"
+                    # prod25-b possessive ring.
+                    r"doosre\s+(?:ka|ki|ke)|"
+                    r"(?:baaki|baki)\s+(?:ka|ki|ke)|"
+                    r"bakincha|bakinchi|"
+                    r"urlelyacha|urlelyachi|"
+                    r"shevatchyacha|shevatchyachi|"
+                    r"pahilyacha|pahilyachi)\s+"
                     # prod20-b: possessive + wala/wali +
                     # generic ("uska wala file", "tyacha
                     # wala file") is the same identityless
@@ -1888,7 +1969,14 @@ def _polluted_step_reason(goal: str, steps,
                     r"nearest|farthest|closest|"
                     r"opposite|pichla|pichli|agla|"
                     r"agli|madhla|madhli|kopryatla|"
-                    r"kopryatli)\s+"
+                    r"kopryatli|"
+                    # prod25-b: uppermost/lowermost/
+                    # innermost/outermost/far/near and
+                    # kone/madhle wala targets opened
+                    # as apps.
+                    r"uppermost|lowermost|"
+                    r"innermost|outermost|far|near|"
+                    r"kone|madhle)\s+"
                     # prod15-b: wala/wali before the generic
                     # noun ("saamne wali file") is the same
                     # demonstrative shape.
@@ -2670,6 +2758,8 @@ class GoalPlanner:
         self._normalise_model_steps(
             goal, steps, context=summary)
         if not steps or len(steps) > 30:
+            return []
+        if _unrequested_destructive_reason(goal, steps):
             return []
         prohibited = _effective_prohibited(goal)
         if prohibited and any(

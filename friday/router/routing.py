@@ -1604,6 +1604,17 @@ class ModelRouter:
                     verified = check.verified is True
                     corrected = check.corrected is True
                 detail = ""
+                if index > 0:
+                    # Fallback success is never silent: detail
+                    # names the primary failure and who answered,
+                    # not only the used_fallback flag.
+                    detail = (
+                        f"primary {attempts[0].provider}/"
+                        f"{attempts[0].model} failed"
+                        + (f" ({primary_error_kind})"
+                           if primary_error_kind else "")
+                        + f"; answered via {candidate.provider}/"
+                          f"{candidate.model} fallback instead.")
                 if index > 0 and primary_error_kind == \
                         "privacy_policy_unavailable":
                     # Never silent: privacy was kept, provider

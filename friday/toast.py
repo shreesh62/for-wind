@@ -117,9 +117,15 @@ def _clean_text(value: Any, cap: int) -> str:
     # Redact a wider window than shown so truncation cannot
     # split a secret and leak its first half.
     text = _strip_spoof(redact(value[:20000]))
+    # Surrogates/C1 controls too: a queued lone
+    # surrogate survived cleaning and crashed the
+    # UTF-8 encode in the toast script builder, so
+    # the held notice could never surface (prod25-a).
     text = "".join(
-        ch if (ch >= " " and ch != "\x7f") else " "
-        for ch in text)
+        ch if (ch >= " " and ch != "\x7f"
+               and not 0x80 <= ord(ch) <= 0x9F
+               and not 0xD800 <= ord(ch) <= 0xDFFF)
+        else " " for ch in text)
     text = re.sub(r"\s+", " ", text).strip()
     return text[:cap]
 
@@ -134,8 +140,12 @@ def build_powershell_script(title: str, body: str,
     PowerShell or XML, whatever it contains.
     """
     def b64(text: str) -> str:
+        # Clean here too, not only at send/load: a lone
+        # surrogate from any caller crashed the encode
+        # and the notice never surfaced (prod25-a).
         return base64.b64encode(
-            text.encode("utf-8")).decode("ascii")
+            _clean_text(text, 20000).encode("utf-8")
+        ).decode("ascii")
 
     return (
         "$ErrorActionPreference='Stop';"

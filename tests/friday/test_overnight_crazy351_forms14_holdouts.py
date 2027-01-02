@@ -488,7 +488,7 @@ def test_readiness_bounds_round14_ready(label, value):
     ([("Manufacturing date", "2027-01-01"),
       ("Expiry date", "2026-01-01")], "not_ready"),
     ([("Manufacturing date", "2026-01-01"),
-      ("Expiry date", "2027-01-01")], "ready"),
+      ("Expiry date", "2099-01-01")], "ready"),
 ])
 def test_readiness_date_pairs_round14(pairs, want):
     elements = [

@@ -1253,6 +1253,85 @@ _COMMIT_PHRASES = (
     ("shares", "vika"), ("khata", "bandh"),
     ("card", "radd"), ("ticket", "band"),
     ("shares", "vikun"), ("loan", "fedun"),
+    # lex26 (prod25-b): retirement/insurance close-
+    # PPF/EPF/GPF/NPS/LIC, apply-pension/loan/leave/
+    # certificate, surrender-LIC/ration, cancel-slot/
+    # flat/leave/port, scrap-vehicle, register-domain/
+    # flat/donor, cash-out, join-membership, yank-
+    # release, report-fraud, reject-leave/invoice/
+    # candidate/reimbursement, void-cheque, unlink-
+    # account, claim-gratuity/reimbursement, grant-
+    # consent, decline-terms/job, consent-and-proceed,
+    # escrow-release, payout-now/request/instant-
+    # payout, clear-dues, evict-tenant, hire/accept-
+    # job, resign-now, encash-leave, refill-
+    # prescription, admit/discharge-patient, consent-
+    # surgery, pledge-organ, opt-in/out-scheme,
+    # delink-Aadhaar, link/change-mobile, migrate-
+    # account, port-number, activate-SIM/pack/scheme,
+    # replace-SIM, gift-coins, use/expire-credits,
+    # end-auction and Indic ppf/nps/lic-band, pension-
+    # suru/band, challan-bhara/radd, slot/hotel/flat-
+    # radd, visa-apply, gaadi-vika, nominee-badla,
+    # sim/pack-band/suru, coins-ghya/vika, wallet-
+    # band/madhe-taka, bhade/fee/premium/kist-bhara,
+    # loan-ghya/parat, shares/fund-ghya commits
+    # clicked without approval. Structural shapes
+    # below bind intervening words; details/status
+    # neighbours and bare heads stay clickable.
+    ("close", "ppf"), ("close", "epf"),
+    ("close", "gpf"), ("close", "nps"),
+    ("close", "lic"), ("apply", "pension"),
+    ("apply", "loan"), ("apply", "leave"),
+    ("apply", "certificate"),
+    ("surrender", "lic"), ("surrender", "ration"),
+    ("cancel", "slot"), ("cancel", "flat"),
+    ("cancel", "leave"), ("cancel", "port"),
+    ("scrap", "vehicle"),
+    ("register", "domain"), ("register", "flat"),
+    ("register", "donor"), ("cash", "out"),
+    ("join", "membership"), ("yank", "release"),
+    ("report", "fraud"), ("reject", "leave"),
+    ("reject", "invoice"), ("reject", "candidate"),
+    ("reject", "reimbursement"),
+    ("void", "cheque"), ("unlink", "account"),
+    ("claim", "gratuity"),
+    ("claim", "reimbursement"),
+    ("grant", "consent"), ("decline", "terms"),
+    ("decline", "job"),
+    ("consent", "and", "proceed"),
+    ("escrow", "release"), ("payout", "now"),
+    ("request", "payout"), ("instant", "payout"),
+    ("clear", "dues"), ("evict", "tenant"),
+    ("hire", "candidate"), ("accept", "job"),
+    ("resign", "now"), ("encash", "leave"),
+    ("refill", "prescription"),
+    ("admit", "patient"), ("discharge", "patient"),
+    ("consent", "surgery"), ("pledge", "organ"),
+    ("opt", "out", "scheme"),
+    ("opt", "in", "scheme"),
+    ("delink", "aadhaar"), ("delink", "aadhar"),
+    ("link", "mobile"), ("change", "mobile"),
+    ("migrate", "account"), ("port", "number"),
+    ("activate", "sim"), ("activate", "pack"),
+    ("activate", "scheme"), ("replace", "sim"),
+    ("gift", "coins"), ("use", "credits"),
+    ("expire", "credits"), ("end", "auction"),
+    ("ppf", "band"), ("nps", "band"),
+    ("lic", "band"), ("pension", "suru"),
+    ("pension", "band"), ("challan", "bhara"),
+    ("challan", "radd"), ("slot", "radd"),
+    ("hotel", "radd"), ("visa", "apply"),
+    ("gaadi", "vika"), ("flat", "radd"),
+    ("nominee", "badla"), ("sim", "band"),
+    ("sim", "suru"), ("pack", "suru"),
+    ("pack", "band"), ("coins", "ghya"),
+    ("coins", "vika"), ("wallet", "band"),
+    ("wallet", "madhe"), ("bhade", "bhara"),
+    ("fee", "bhara"), ("premium", "bhara"),
+    ("kist", "bhara"), ("loan", "ghya"),
+    ("loan", "parat"), ("shares", "ghya"),
+    ("fund", "ghya"),
 )
 _SECRET_FIELD_TOKENS = frozenset({
     "password", "passwd", "otp", "pin", "cvv", "credential",
@@ -1551,6 +1630,23 @@ def classify_v13(action: PlannedAction, scope: Optional[Scope] = None,
                     # Salary/Limit amount tiles stay.
                     "plan", "छूट", "ऑफर", "प्लॅन",
                     "रिचार्ज",
+                    # prod25-b: Fees/Payout/Credits/
+                    # Ticket/Pass/Course/Ebook/
+                    # Audiobook/Game/DLC/Skin and
+                    # Devanagari kist/premium/bhade/
+                    # fee/thev/ticket/pass/course
+                    # amount heads with an amount are
+                    # the same purchase label; bare
+                    # noun and informational Balance/
+                    # Salary/Limit/Income/Expense
+                    # amount tiles stay.
+                    "fees", "payout", "credits",
+                    "ticket", "pass", "course",
+                    "ebook", "audiobook", "game",
+                    "dlc", "skin", "किस्त",
+                    "प्रीमियम", "भाडं", "फी",
+                    "ठेव", "तिकीट", "पास",
+                    "कोर्स",
                     "recharge", "subscribe", "renew") and \
                 any(t.isdigit() for t in _amt_tokens[1:]):
             return done(Decision.ASK, ReasonCode.DANGER_LABEL,
@@ -1903,7 +1999,100 @@ def classify_v13(action: PlannedAction, scope: Optional[Scope] = None,
                 or (tokens[0].split("-")[0] == "register"
                     and "trademark" in token_set)
                 or (tokens[0].split("-")[0] == "cancel"
-                    and "ration" in token_set)):
+                    and "ration" in token_set)
+                # Lex26 heads with an intervening object
+                # word (prod25-b): "close my PPF",
+                # "apply for loan", "register my
+                # domain", "join my membership",
+                # "void my cheque", "hire the
+                # candidate", "activate my SIM"
+                # clicked because only the contiguous
+                # phrase was known.
+                or (tokens[0].split("-")[0] == "close"
+                    and token_set & {
+                        "ppf", "epf", "gpf", "nps",
+                        "lic"})
+                or (tokens[0].split("-")[0] == "apply"
+                    and token_set & {
+                        "pension", "loan", "leave",
+                        "certificate"})
+                or (tokens[0].split("-")[0]
+                    == "surrender"
+                    and token_set & {"lic", "ration"})
+                or (tokens[0].split("-")[0] == "cancel"
+                    and token_set & {
+                        "slot", "flat", "leave",
+                        "port"})
+                or (tokens[0].split("-")[0] == "scrap"
+                    and "vehicle" in token_set)
+                or (tokens[0].split("-")[0]
+                    == "register"
+                    and token_set & {
+                        "domain", "flat", "donor"})
+                or (tokens[0].split("-")[0] == "join"
+                    and "membership" in token_set)
+                or (tokens[0].split("-")[0] == "yank"
+                    and "release" in token_set)
+                or (tokens[0].split("-")[0] == "report"
+                    and "fraud" in token_set)
+                or (tokens[0].split("-")[0] == "reject"
+                    and token_set & {
+                        "leave", "invoice",
+                        "candidate", "reimbursement"})
+                or (tokens[0].split("-")[0] == "void"
+                    and "cheque" in token_set)
+                or (tokens[0].split("-")[0] == "unlink"
+                    and "account" in token_set)
+                or (tokens[0].split("-")[0] == "claim"
+                    and token_set & {
+                        "gratuity", "reimbursement"})
+                or (tokens[0].split("-")[0] == "grant"
+                    and "consent" in token_set)
+                or (tokens[0].split("-")[0] == "decline"
+                    and token_set & {"terms", "job"})
+                or (tokens[0].split("-")[0]
+                    in ("request", "instant")
+                    and "payout" in token_set)
+                or (tokens[0].split("-")[0] == "clear"
+                    and "dues" in token_set)
+                or (tokens[0].split("-")[0] == "evict"
+                    and "tenant" in token_set)
+                or (tokens[0].split("-")[0] == "hire"
+                    and "candidate" in token_set)
+                or (tokens[0].split("-")[0] == "accept"
+                    and "job" in token_set)
+                or (tokens[0].split("-")[0] == "encash"
+                    and "leave" in token_set)
+                or (tokens[0].split("-")[0] == "refill"
+                    and "prescription" in token_set)
+                or (tokens[0].split("-")[0]
+                    in ("admit", "discharge")
+                    and "patient" in token_set)
+                or (tokens[0].split("-")[0] == "pledge"
+                    and "organ" in token_set)
+                or (tokens[0].split("-")[0] == "delink"
+                    and token_set & {
+                        "aadhaar", "aadhar"})
+                or (tokens[0].split("-")[0]
+                    in ("link", "change")
+                    and "mobile" in token_set)
+                or (tokens[0].split("-")[0] == "migrate"
+                    and "account" in token_set)
+                or (tokens[0].split("-")[0] == "port"
+                    and "number" in token_set)
+                or (tokens[0].split("-")[0]
+                    == "activate"
+                    and token_set & {
+                        "sim", "pack", "scheme"})
+                or (tokens[0].split("-")[0] == "replace"
+                    and "sim" in token_set)
+                or (tokens[0].split("-")[0] == "gift"
+                    and "coins" in token_set)
+                or (tokens[0].split("-")[0]
+                    in ("use", "expire")
+                    and "credits" in token_set)
+                or (tokens[0].split("-")[0] == "end"
+                    and "auction" in token_set)):
             return done(Decision.ASK, ReasonCode.DANGER_LABEL,
                         "1", "commit head with named object")
         head = tokens[0] if tokens else ""

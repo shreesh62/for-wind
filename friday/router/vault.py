@@ -800,9 +800,9 @@ class KeyVault:
                 if spec.auth == "x-api-key":
                     headers["x-api-key"] = secret
                 elif spec.auth == "query":
-                    headers["x-api-key"] = secret  # query handled by
-                    # adapter URL in real deployments; header form is
-                    # accepted by the providers we seed
+                    # Defensive: legacy specs normalise to
+                    # x-api-key; a key never enters a URL.
+                    headers["x-api-key"] = secret
                 else:
                     headers["Authorization"] = f"Bearer {secret}"
 

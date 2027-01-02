@@ -698,9 +698,18 @@ class JSONFileStore(MemoryStore):
                         obj.has_dupes = True
                     obj[k] = v
                 return obj
+            class _NonFinite:
+                pass
             data = json.loads(
                 read_text_capped(self._path, 67108864),
-                object_pairs_hook=_no_dupes)
+                object_pairs_hook=_no_dupes,
+                # NaN/Infinity are not JSON: Python's
+                # default accepted them and finite_float
+                # coerced the row clean, leaving invalid
+                # JSON live forever with no quarantine or
+                # heal (prod25-a). Mark them; salvage
+                # drops the row like a duplicate-key row.
+                parse_constant=lambda _c: _NonFinite())
         except Exception:
             # Corrupt store is quarantined, never silently
             # overwritten by the next save.
@@ -737,6 +746,8 @@ class JSONFileStore(MemoryStore):
         def _has_dupes(obj, depth=0):
             if depth > 32:
                 return True
+            if isinstance(obj, _NonFinite):
+                return True
             if isinstance(obj, dict):
                 if getattr(obj, "has_dupes", False):
                     return True
@@ -754,7 +765,12 @@ class JSONFileStore(MemoryStore):
             except ValueError:
                 dropped = True
                 continue
-            if not isinstance(item.get("content", ""), str):
+            if not isinstance(item.get("content"), str):
+                # A row with no content at all ({},
+                # {"bogus": 1}) is not a memory: it used
+                # to become a phantom empty entry that
+                # counted, listed and healed back to
+                # disk as if real (prod25-a).
                 dropped = True
                 continue
             if len(item.get("content", "")) > 20000:
@@ -791,16 +807,25 @@ class JSONFileStore(MemoryStore):
                 # Identical empty-id legacy rows are one memory
                 # counted twice (and undeletable by id).
                 try:
-                    _sig = json.dumps(
+                    # NOT _sig: that name is the judged
+                    # file's signature, and rebinding it
+                    # here made the heal below compare
+                    # against a row's JSON, so the live
+                    # file never healed and every boot
+                    # minted a fresh quarantine copy
+                    # whenever an empty-id row stood
+                    # beside a dropped row (prod25-a).
+                    _row_sig = json.dumps(
                         self._row(entry), sort_keys=True,
                         default=str)
                 except (TypeError, ValueError):
-                    _sig = None
-                if _sig is not None and _sig in seen_empty:
+                    _row_sig = None
+                if _row_sig is not None \
+                        and _row_sig in seen_empty:
                     dropped = True
                     continue
-                if _sig is not None:
-                    seen_empty.add(_sig)
+                if _row_sig is not None:
+                    seen_empty.add(_row_sig)
             deduped.append(entry)
         entries = list(reversed(deduped))
         if self._max_entries == 0:

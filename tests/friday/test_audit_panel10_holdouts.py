@@ -462,7 +462,8 @@ def test_doctor_provider_failure_named(tmp_path, monkeypatch):
     install = {c["name"]: c for c in report["checks"]}["install"]
     assert install["status"] == "warn"
     assert install["detail"] == (
-        "Jarvis started in a degraded state: model provider "
+        "Jarvis started in a degraded state (1 notice(s)): "
+        "model provider "
         "discovery failed (KeyError); provider key states are "
         "unknown, not absent")
 

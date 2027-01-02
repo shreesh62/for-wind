@@ -502,7 +502,7 @@ def test_readiness_bounds_round12_ready(label, value):
     ([("Issue date", "2027-01-01"),
       ("Expiry date", "2026-01-01")], "not_ready"),
     ([("Issue date", "2026-01-01"),
-      ("Expiry date", "2027-01-01")], "ready"),
+      ("Expiry date", "2099-01-01")], "ready"),
     ([("Admission date", "2027-01-01"),
       ("Graduation date", "2026-01-01")], "not_ready"),
     ([("Admission date", "2026-01-01"),

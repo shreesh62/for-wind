@@ -2139,6 +2139,13 @@ _NEG_BRIDGE = {"to", "be", "been", "yet", "still", "fully",
                # prod24-b: "unable to void/leave/
                # restock" false-oked.
                "void", "leave", "restock",
+               # prod25-b: "unable to hire/grant/yank/
+               # evict/reject/accept/encash/admit/
+               # discharge/gift/use/scrap" false-oked.
+               "hire", "grant", "yank", "evict",
+               "reject", "accept", "encash",
+               "admit", "discharge", "gift",
+               "use", "scrap",
                "decline", "hold", "lock",
                # suite49: keep/close/discard are the same
                # dialog-answer verb class as delete/remove.
@@ -2568,7 +2575,21 @@ def _expect_scan(haystack: str, expect: str):
                                 # voided/left/restocked
                                 # false-oked.
                                 "voided", "void", "left",
-                                "restocked") \
+                                "restocked",
+                                # prod25-b: candidate/
+                                # consent/release/tenant/
+                                # leave/patient/coins/
+                                # credits/vehicle not-
+                                # hired/granted/yanked/
+                                # evicted/encashed/
+                                # admitted/discharged/
+                                # gifted/used/scrapped
+                                # false-oked.
+                                "hired", "granted",
+                                "yanked", "evicted",
+                                "encashed", "admitted",
+                                "discharged", "gifted",
+                                "used", "scrapped") \
                             and "not" not in _exp_tokens:
                         # Negated completion after the noun
                         # (prod5-b): "payment not completed"
@@ -5658,6 +5679,16 @@ class HumanOperator:
                             r"team|workspace|server|"
                             r"community|forum|list|"
                             r"contacts|people|friends|"
+                            # prod25-b: class/batch/
+                            # section/house/club/society/
+                            # department/division/unit/
+                            # squad/crew/circle list
+                            # headers are the same
+                            # identity.
+                            r"class|batch|section|"
+                            r"house|club|society|"
+                            r"department|division|unit|"
+                            r"squad|crew|circle|"
                             r"copy)"
                             r"\s*:\s*([^\n]{1,80})", _hay):
                         _lname = " ".join(
@@ -5680,7 +5711,14 @@ class HumanOperator:
                                       "server", "community",
                                       "forum", "list",
                                       "contacts", "people",
-                                      "friends")
+                                      "friends", "class",
+                                      "batch", "section",
+                                      "house", "club",
+                                      "society",
+                                      "department",
+                                      "division", "unit",
+                                      "squad", "crew",
+                                      "circle")
                                   else "cc" if _lname
                                   in ("carbon copy", "copy")
                                   else "bcc" if _lname
@@ -5799,6 +5837,17 @@ class HumanOperator:
                             r"team|workspace|server|"
                             r"community|forum|list|"
                             r"contacts|people|friends|"
+                            # prod25-b: thread and
+                            # class/batch/section/house/
+                            # club/society/department/
+                            # division/unit/squad/crew/
+                            # circle headers name the
+                            # same recipient.
+                            r"thread|class|batch|"
+                            r"section|house|club|"
+                            r"society|department|"
+                            r"division|unit|squad|"
+                            r"crew|circle|"
                             r"copy)"
                             # prod20-b: same-line separator
                             # only; \s+ glued a "Send"
@@ -5859,7 +5908,14 @@ class HumanOperator:
                                 "workspace", "server",
                                 "community", "forum",
                                 "list", "contacts",
-                                "people", "friends"):
+                                "people", "friends",
+                                "thread", "class",
+                                "batch", "section",
+                                "house", "club",
+                                "society", "department",
+                                "division", "unit",
+                                "squad", "crew",
+                                "circle"):
                             _norm = "to"
                         if _norm in ("copy to",
                                      "copied to",
@@ -5931,6 +5987,11 @@ class HumanOperator:
                             r"la\s+message\s+"
                             r"(?:pathva|pathav)|"
                             r"chya\s+navane|"
+                            # prod25-b: ke-naam-par/se
+                            # and Devanagari ke-naam-par/
+                            # se dative shapes.
+                            r"ke\s+naam\s+(?:par|se)|"
+                            r"के\s+नाम\s+(?:पर|से)|"
                             r"sathi|साठी|la|ko)"
                             r"[ \t]*$", _hay):
                         _pair = ("to", " ".join(
@@ -6008,7 +6069,13 @@ class HumanOperator:
                             r"Carbon|Blind|Subscribers|"
                             r"Team|Workspace|Server|"
                             r"Community|Forum|List|"
-                            r"Contacts|People|Friends)\b)"
+                            r"Contacts|People|Friends|"
+                            r"Class|Batch|Section|House|"
+                            r"Club|Society|Department|"
+                            r"Division|Unit|Squad|Crew|"
+                            r"Circle|To|Cc|Bcc|From|For|"
+                            r"Attention|Ping|Notify|DM|"
+                            r"Dear|Hi|Hello)\b)"
                             r"([A-Z][\w.'-]*"
                             r"(?:(?:[ \t]*,[ \t]*|"
                             r"[ \t]+and[ \t]+|"
@@ -6017,6 +6084,9 @@ class HumanOperator:
                             # dot/em-en-dash/tilde joined
                             # lists too.
                             r"[ \t]*[&+/|;•·~][ \t]*|"
+                            # prod25-b: backslash/colon
+                            # joined lists too.
+                            r"[ \t]*[\\:][ \t]*|"
                             r"[ \t]+[—–][ \t]+|"
                             r"[ \t]+-(?![ \t]*(?:WhatsApp|"
                             r"Telegram|Signal|Instagram|"
@@ -6073,7 +6143,14 @@ class HumanOperator:
                                     "Friends", "To", "Cc",
                                     "Bcc", "From", "For",
                                     "Attention", "Ping",
-                                    "Notify", "DM"):
+                                    "Notify", "DM",
+                                    "Class", "Batch",
+                                    "Section", "House",
+                                    "Club", "Society",
+                                    "Department",
+                                    "Division", "Unit",
+                                    "Squad", "Crew",
+                                    "Circle"):
                             _pair = ("to", _val)
                             if _pair not in _seen:
                                 _seen.append(_pair)
@@ -6167,7 +6244,12 @@ class HumanOperator:
                             r"(?im)^[ \t]*"
                             r"([A-Z][\w.'-]*)[ \t]+"
                             r"(?:channel|group|chat|room|"
-                            r"space)[ \t]*$", _hay):
+                            # prod25-b: thread/
+                            # conversation reversed
+                            # suffix too.
+                            r"space|thread|"
+                            r"conversation)[ \t]*$",
+                            _hay):
                         if _val.lower() not in (
                                 "direct", "group",
                                 "recipient", "mailing",
@@ -6230,6 +6312,184 @@ class HumanOperator:
                             _pair = ("to", _val)
                             if _pair not in _seen:
                                 _seen.append(_pair)
+                    # Bracketed bare name, square-
+                    # bracket qualifier, lowercase
+                    # fuller name and two bare own-line
+                    # names (prod25-b): "(Rahul)"/
+                    # "{Rahul}"/"<Rahul>"/"«Rahul»"/
+                    # "[Rahul]", "Rahul [office]"/
+                    # "Priya [office]", "priya sharma"
+                    # and a sidebar list of two bare
+                    # own-line names ("Rahul" over
+                    # "Priya", "Rahul" over "Amit",
+                    # Devanagari alike, as text lines
+                    # or element labels) typed into
+                    # beside an exact text header.
+                    # The prod24 residual: one bare
+                    # name alone is still page
+                    # furniture and stays, a repeated
+                    # same name is one identity, and
+                    # UI furniture lines (Home/Search/
+                    # Settings/Inbox/Archive and the
+                    # button vocabulary) never count
+                    # as names, so an exact recipient
+                    # beside furniture still types.
+                    for _val in _re.findall(
+                            r"(?m)^[ \t]*[\(\{\[<«]"
+                            r"([A-Z][\w.'-]*)"
+                            r"[\)\}\]>»][ \t]*$",
+                            _hay):
+                        _pair = ("to", _val)
+                        if _pair not in _seen:
+                            _seen.append(_pair)
+                    for _val in _re.findall(
+                            r"(?m)^[ \t]*"
+                            r"([A-Z][\w.'-]*[ \t]*"
+                            r"\[(?!(?:whatsapp|telegram|"
+                            r"signal|instagram|"
+                            r"messenger)\])"
+                            r"[a-z][a-z ]{0,30}\])"
+                            r"[ \t]*$", _hay):
+                        if _val.split()[0].lower() \
+                                in ("search", "settings",
+                                    "filter", "sort",
+                                    "view", "edit",
+                                    "delete", "open",
+                                    "close", "save",
+                                    "download", "upload",
+                                    "share", "print",
+                                    "help", "home",
+                                    "back", "next",
+                                    "cancel", "submit"):
+                            continue
+                        _pair = ("to", " ".join(
+                            _val.split()))
+                        if _pair not in _seen:
+                            _seen.append(_pair)
+                    for _val in _re.findall(
+                            r"(?m)^[ \t]*"
+                            r"([a-z][\w.'-]*"
+                            r"(?:[ \t]+[a-z][\w.'-]*)"
+                            r"{1,2})[ \t]*$", _hay):
+                        _val = " ".join(_val.split())
+                        if _want.split() and \
+                                _want.split()[0].lower() \
+                                in _val.split() and \
+                                _val.split()[0] not in (
+                                    "dear", "hi", "hello",
+                                    "chat",
+                                    "conversation",
+                                    "group", "thread",
+                                    "channel", "room",
+                                    "space", "inbox",
+                                    "team", "class",
+                                    "to", "from", "for"):
+                            _pair = ("to", _val)
+                            if _pair not in _seen:
+                                _seen.append(_pair)
+                    _bare_furniture = {
+                        "search", "compose", "send",
+                        "delete", "pay", "page",
+                        "home", "settings", "inbox",
+                        "archive", "open", "close",
+                        "save", "cancel", "submit",
+                        "dismiss", "allow", "deny",
+                        "enable", "disable", "update",
+                        "download", "upload", "share",
+                        "print", "help", "back",
+                        "next", "previous", "filter",
+                        "sort", "view", "edit",
+                        "create", "add", "remove",
+                        "join", "leave", "manage",
+                        "start", "stop", "play",
+                        "pause", "resume", "record",
+                        "call", "message", "email",
+                        "text", "chat", "group",
+                        "channel", "room", "space",
+                        "thread", "conversation",
+                        "direct", "recipient",
+                        "mailing", "broadcast",
+                        "audience", "members",
+                        "participants", "contacts",
+                        "people", "friends", "team",
+                        "workspace", "server",
+                        "community", "forum", "list",
+                        "copy", "copied", "also",
+                        "and", "from", "dear", "hi",
+                        "hello", "attention", "ping",
+                        "notify", "class", "batch",
+                        "section", "house", "club",
+                        "society", "department",
+                        "division", "unit", "squad",
+                        "crew", "circle", "general",
+                        "random", "announcements",
+                        "support", "billing", "sales",
+                        "marketing", "engineering",
+                        "design", "product",
+                        "finance", "legal", "admin",
+                        "operations",
+                        "notifications", "profile",
+                        "account", "security",
+                        "privacy", "language",
+                        "appearance",
+                        "accessibility", "about",
+                        "version", "logout", "login",
+                        "signup", "register",
+                        "forgot", "password",
+                        "username", "welcome",
+                        "monday", "tuesday",
+                        "wednesday", "thursday",
+                        "friday", "saturday",
+                        "sunday", "january",
+                        "february", "march", "april",
+                        "may", "june", "july",
+                        "august", "september",
+                        "october", "november",
+                        "december", "today",
+                        "yesterday", "tomorrow",
+                        "morning", "evening",
+                        "night", "new", "all",
+                        "unread", "starred",
+                        "important", "sent",
+                        "drafts", "spam", "trash",
+                        "junk", "snoozed",
+                        "scheduled", "labels",
+                        "folders", "categories",
+                        "primary", "social",
+                        "promotions", "updates",
+                        "forums", "shopping",
+                        "travel", "food", "music",
+                        "video", "photos", "files",
+                        "documents", "calendar",
+                        "notes", "tasks",
+                        "reminders", "weather",
+                        "news", "sports", "games",
+                        "books", "movies", "apps",
+                        "tools"}
+                    _bare_names = []
+                    for _val in _re.findall(
+                            r"(?m)^[ \t]*"
+                            r"([A-Z][a-z]+"
+                            r"(?:[ \t]+[A-Z][a-z]+)?|"
+                            r"[\u0900-\u097f]+"
+                            r"(?:[ \t]+"
+                            r"[\u0900-\u097f]+)?)"
+                            r"[ \t]*$", _hay):
+                        _val = " ".join(_val.split())
+                        if any(_tok.lower()
+                               in _bare_furniture
+                               for _tok
+                               in _val.split()):
+                            continue
+                        if _val not in _bare_names:
+                            _bare_names.append(_val)
+                    if len(_bare_names) >= 2 and \
+                            any(_n != _want
+                                for _n in _bare_names):
+                        _pair = ("to", " / ".join(
+                            _bare_names))
+                        if _pair not in _seen:
+                            _seen.append(_pair)
                     if _seen and _seen != [(
                             _hdr.group(1).lower(), _want)]:
                         return self._unexpected_human(
