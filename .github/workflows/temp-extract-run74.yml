@@ -13,39 +13,45 @@ jobs:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       RUN_ID: "53304998900"
     steps:
-      - name: Download run77 artifacts and print totals + FAILED lines
+      - name: Refresh run77 shard totals aggregate FAILED verbatim
         run: |
           set -uo pipefail
           mkdir -p /tmp/art && cd /tmp/art
           gh run download "$RUN_ID" --repo "$GITHUB_REPOSITORY" || true
-          echo "=== artifacts tree ==="
-          find . -type f | sort
+          echo "=== artifacts exist ==="
+          ls -d windows-probe windows-shard-* 2>&1
           python3 - <<'PY'
           import os, re, glob
-          pat = re.compile(r"(\d+) passed(?:, (\d+) failed)?(?:, (\d+) skipped)?(?:, (\d+) xfailed)?(?:, (\d+) xpassed)?(?:, (\d+) warnings?)? in ([\d.]+)s")
-          totals = dict(passed=0, failed=0, skipped=0, xfailed=0, xpassed=0)
+          import xml.etree.ElementTree as ET
+          agg=dict(tests=0,failures=0,errors=0,skipped=0)
           for shard in range(8):
-              files = glob.glob(f"windows-shard-{shard}/**", recursive=True)
-              txt = ""
-              for f in files:
-                  if os.path.isfile(f):
-                      try:
-                          txt += open(f, errors="ignore").read() + "\n"
-                      except Exception:
-                          pass
-              ms = list(pat.finditer(txt))
-              if ms:
-                  m = ms[-1]
-                  p, fl, sk, xf, xp = (int(m.group(i) or 0) for i in range(1, 6))
-                  print(f"SHARD {shard}: passed={p} failed={fl} skipped={sk} xfailed={xf} xpassed={xp} :: {m.group(0)}")
-                  totals["passed"] += p; totals["failed"] += fl; totals["skipped"] += sk; totals["xfailed"] += xf; totals["xpassed"] += xp
-              else:
-                  print(f"SHARD {shard}: NO_SUMMARY files={len([f for f in files if os.path.isfile(f)])}")
+              xmls=glob.glob(f"windows-shard-{shard}/**/*.xml",recursive=True)
+              logs=glob.glob(f"windows-shard-{shard}/**/*.log",recursive=True)
+              txt=""
+              for f in logs:
+                  txt+=open(f,errors="ignore").read()+"\n"
+              summ=[l.strip() for l in txt.splitlines() if re.search(r"\b(passed|failed)\b.* in [\d.]+s",l)]
+              print(f"SHARD {shard} summaries={summ[-3:]}")
+              for x in xmls:
+                  try:
+                      r=ET.parse(x).getroot()
+                      suites=[r] if r.tag=="testsuite" else list(r.iter("testsuite"))
+                      for s in suites:
+                          vals={k:int(float(s.get(k,0) or 0)) for k in agg}
+                          print(f"SHARD {shard} junit {x} {vals}")
+                          for k in agg: agg[k]+=vals[k]
+                  except Exception as e:
+                      print(f"SHARD {shard} junit_parse_error {x} {e}")
+              if not xmls: print(f"SHARD {shard} NO_JUNIT")
+              if not logs: print(f"SHARD {shard} NO_LOG files={glob.glob(f'windows-shard-{shard}/**',recursive=True)}")
               for line in txt.splitlines():
-                  if line.startswith("FAILED "):
-                      print(f"  {line.strip()}")
-          print("AGGREGATE " + " ".join(f"{k}={v}" for k, v in totals.items()))
+                  if line.startswith("FAILED ") or line.startswith("ERROR "):
+                      print(line.strip())
+          print("AGGREGATE_JUNIT " + " ".join(f"{k}={v}" for k,v in agg.items()) + f" passed_derived={agg['tests']-agg['failures']-agg['errors']-agg['skipped']}")
           PY
-          echo "=== probe json (head) ==="
-          find windows-probe -type f | head -n 50
-          for f in $(find windows-probe -type f \( -name '*.json' -o -name '*.txt' -o -name '*.log' \) | head -n 20); do echo "--- $f"; head -c 3000 "$f"; echo; done
+          echo "=== shard1 log tail ==="
+          tail -n 80 windows-shard-1/shard-1.log 2>&1 || true
+          echo "=== shard7 files ==="
+          find windows-shard-7 -type f -exec ls -l {} \; 2>&1; cat windows-shard-7/shard-7-files.txt 2>&1 | head -n 20
+          echo "=== probe exist ==="
+          find windows-probe -type f | sort; ls -l windows-probe/probe.json windows-probe/collect-only.txt 2>&1; head -c 2000 windows-probe/probe.json 2>&1; echo
