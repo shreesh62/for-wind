@@ -320,8 +320,45 @@ class UnknownUiHook:
         from friday.atomic_io import quarantine_copy
         return quarantine_copy(self._cache_path) is not None
 
+    def _heal_cache_file(self):
+        """Quarantine a linked/wrong-type cache aside
+        (prod30-a); dest or None. A symlink/hardlink
+        imported a foreign profile's learned screens
+        and wedged every save against the lock/writer
+        refusal, so newly learned screens were lost on
+        restart with boot silent; a FIFO/folder wedged
+        the same way. Target/other name keeps its
+        data; the in-memory cache stands. Must run
+        before interprocess_lock(cache_path).
+        """
+        if not self._cache_path:
+            return None
+        from friday.atomic_io import (
+            recover_linked_or_wrong_type_state_file)
+        dest = recover_linked_or_wrong_type_state_file(
+            self._cache_path)
+        if dest is not None:
+            self.last_load_error = (
+                "unknown-ui cache was not a regular "
+                f"file; quarantined to {dest.name} "
+                "(contents preserved; a link's target "
+                "is untouched)")
+            self._quarantine_failed = False
+            self._cache_signature = None
+        return dest
+
     def _load(self) -> None:
         if not self._cache_path:
+            return
+        try:
+            if self._heal_cache_file() is not None:
+                self._cache = {}
+                return
+        except Exception as exc:
+            self._cache = {}
+            self.last_load_error = type(exc).__name__
+            self._quarantine_failed = True
+            self._cache_signature = self._cache_sig()
             return
         try:
             entries, dropped = self._parse_cache()
@@ -346,6 +383,14 @@ class UnknownUiHook:
         if not self._cache_path:
             return
         if self._cache_sig() == self._cache_signature:
+            return
+        try:
+            if self._heal_cache_file() is not None:
+                return
+        except Exception as exc:  # noqa: BLE001
+            self.last_load_error = type(exc).__name__
+            self._quarantine_failed = True
+            self._cache_signature = self._cache_sig()
             return
         try:
             entries, dropped = self._parse_cache()
@@ -391,6 +436,7 @@ class UnknownUiHook:
         try:
             from friday.atomic_io import (
                 interprocess_lock, write_text_atomic)
+            self._heal_cache_file()
             with interprocess_lock(self._cache_path):
                 self._refresh_locked()
                 if self._quarantine_failed:

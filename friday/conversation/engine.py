@@ -988,9 +988,12 @@ class ConversationEngine:
         try:
             from friday.atomic_io import quarantine_move
             dest = quarantine_move(
-                path, expected_sig, allow_symlink=True) \
+                path, expected_sig, allow_symlink=True,
+                allow_hardlink=True) \
                 if expected_sig is not None else \
-                quarantine_move(path, allow_symlink=True)
+                quarantine_move(
+                    path, allow_symlink=True,
+                    allow_hardlink=True)
         except Exception as q_exc:  # noqa: BLE001
             if not keep_pending:
                 self._pending = {}
@@ -1044,9 +1047,11 @@ class ConversationEngine:
         _sig = file_signature(path)
         _foreign = None
         try:
-            if path.is_symlink():
+            from friday.atomic_io import is_hardlinked_file
+            if path.is_symlink() \
+                    or is_hardlinked_file(path):
                 raise OSError(
-                    "pending-conversation.json is a symlink")
+                    "pending-conversation.json is a link")
             _foreign = self._pending_foreign_kind(path)
             if _foreign is not None:
                 # Directory/special file appeared at the
@@ -1165,7 +1170,30 @@ class ConversationEngine:
         # merged from the same snapshot and the later write
         # erased the other's pending clarify session.
         try:
-            from friday.atomic_io import interprocess_lock
+            # Heal a linked/wrong-type swap before the
+            # per-file lock (prod30-a): the lock refuses
+            # a hardlinked leaf, so a hardlinked pending
+            # file imported foreign clarify state and
+            # then wedged every save forever. In-memory
+            # pending stands and re-persists at our path.
+            from friday.atomic_io import (
+                interprocess_lock,
+                recover_linked_or_wrong_type_state_file)
+            _dest = recover_linked_or_wrong_type_state_file(
+                path)
+            if _dest is not None:
+                self._pending_quarantine_failed = False
+                self._pending_file_hash = None
+                self.pending_quarantined = _dest.name
+                self.pending_load_error = (
+                    "pending-conversation.json was not "
+                    "a regular file; quarantined to "
+                    f"{_dest.name} (contents preserved; "
+                    "a link's target is untouched) and "
+                    "kept the in-memory pending clarify")
+                self.last_error = self.pending_load_error
+                logger.warning(
+                    "conversation %s", self.last_error)
             with interprocess_lock(path):
                 self._save_pending_locked(path)
         except Exception as exc:  # noqa: BLE001
@@ -1255,6 +1283,42 @@ class ConversationEngine:
     def _load_pending(self, _attempt: int = 0):
         path = self._pending_path()
         if path is None:
+            return
+        # Linked pending file (prod30-a): a hardlink
+        # imported another profile's clarify state and
+        # wedged every save; quarantine the link aside
+        # (target untouched) and start empty, visibly.
+        try:
+            from friday.atomic_io import (
+                recover_linked_state_file)
+            _dest = recover_linked_state_file(path)
+        except Exception as exc:  # noqa: BLE001
+            self._pending = {}
+            self._pending_quarantine_failed = True
+            self.pending_load_error = (
+                "pending-conversation.json is a link "
+                "and could not be quarantined "
+                f"({type(exc).__name__}); started with "
+                "no pending clarify and refusing to "
+                "overwrite it")
+            self.last_error = self.pending_load_error
+            logger.warning(
+                "conversation %s", self.last_error)
+            return
+        if _dest is not None:
+            self._pending = {}
+            self._pending_quarantine_failed = False
+            self._pending_file_hash = None
+            self.pending_quarantined = _dest.name
+            self.pending_load_error = (
+                "pending-conversation.json was not a "
+                f"regular file; quarantined to "
+                f"{_dest.name} (contents preserved; a "
+                "link's target is untouched) and "
+                "started with no pending clarify")
+            self.last_error = self.pending_load_error
+            logger.warning(
+                "conversation %s", self.last_error)
             return
         _foreign = self._pending_foreign_kind(path)
         if _foreign is not None:

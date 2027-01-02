@@ -341,6 +341,20 @@ class RoutineStore:
             return
         if self._sig() == self._disk_sig:
             return
+        # Mid-run link/wrong-type swap (prod30-a): the
+        # per-file lock refuses a hardlinked leaf and
+        # resolves through a symlink, so healing inside
+        # _load must run before that lock is taken; it
+        # re-saves the in-memory routines over the
+        # healed path instead of importing foreign ones.
+        from friday.atomic_io import (
+            is_hardlinked_file, is_link_like)
+        if is_link_like(self.path) \
+                or is_hardlinked_file(self.path) \
+                or (self.path.exists()
+                    and not self.path.is_file()):
+            self._load()
+            return
         from friday.atomic_io import interprocess_lock
         with interprocess_lock(self.path):
             if self._sig() != self._disk_sig:
@@ -398,9 +412,9 @@ class RoutineStore:
         # routines so they survive the recovery.
         try:
             from friday.atomic_io import (
-                recover_wrong_type_state_file)
-            dest = recover_wrong_type_state_file(
-                self.path, recover_symlink_to_file=True)
+                recover_linked_or_wrong_type_state_file)
+            dest = recover_linked_or_wrong_type_state_file(
+                self.path)
         except Exception as exc:  # noqa: BLE001
             self._quarantine_failed = True
             self.load_error = (
@@ -632,9 +646,10 @@ class RoutineStore:
         # save (prod20-a): recover the blocker instead
         # of failing the record raw against it.
         from friday.atomic_io import (
-            recover_wrong_type_state_file, write_text_atomic)
-        dest = recover_wrong_type_state_file(
-            self.path, recover_symlink_to_file=True)
+            recover_linked_or_wrong_type_state_file,
+            write_text_atomic)
+        dest = recover_linked_or_wrong_type_state_file(
+            self.path)
         if dest is not None:
             self.quarantined = dest.name
             self.load_error = (

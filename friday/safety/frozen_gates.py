@@ -1493,6 +1493,65 @@ _COMMIT_PHRASES = (
     ("केस", "मागे"), ("गाडी", "विका"),
     ("घर", "बेचो"), ("नौकरी", "छोडो"),
     ("केस", "वापस"), ("गाडी", "बेचो"),
+    # lex31 (prod30-b): education cancel-scholarship/
+    # rusticate-student, legal settle-case/file-
+    # divorce/register-dissolve-partnership/cancel-
+    # power, housing cancel-allotment, employment
+    # accept-resignation/reject-promotion/demote-
+    # promote-employee/cancel-offer, health cancel-
+    # dialysis/schedule-chemotherapy, civic surrender-
+    # voter/cancel-driving, telecom cancel-DTH/
+    # disconnect-landline, procurement award-reject-
+    # tender, governance appoint-director/elect-
+    # chairman/nominate-shortlist-candidate/onboard-
+    # vendor/offboard-employee, finance sanction-loan/
+    # liquidate-fund and Indic flat-ghar-ghe/nokri-
+    # course-sod/dukaan-gaadi-shet-jamin-vik/karar-
+    # lease-connection-tod/broadband-wifi-domain-
+    # hosting-band/tender-appeal-bhar plus Devanagari
+    # flat-ghar-ghya/nokri-sod/dukaan-gaadi-vik/shet-
+    # jamin-vika/karar-connection-toda/broadband-
+    # wifi-domain-band and Hindi dukaan-bech/naukri-
+    # chhod/connection-kaato/broadband-band commits
+    # clicked without approval. Structural shapes
+    # below bind intervening words; details/status
+    # neighbours and bare heads stay clickable.
+    ("cancel", "scholarship"),
+    ("rusticate", "student"), ("settle", "case"),
+    ("file", "divorce"),
+    ("register", "partnership"),
+    ("dissolve", "partnership"),
+    ("cancel", "power"), ("cancel", "allotment"),
+    ("accept", "resignation"),
+    ("reject", "promotion"), ("demote", "employee"),
+    ("promote", "employee"), ("cancel", "offer"),
+    ("cancel", "dialysis"),
+    ("schedule", "chemotherapy"),
+    ("surrender", "voter"), ("cancel", "driving"),
+    ("cancel", "dth"), ("disconnect", "landline"),
+    ("award", "tender"), ("reject", "tender"),
+    ("appoint", "director"), ("elect", "chairman"),
+    ("nominate", "candidate"),
+    ("shortlist", "candidate"),
+    ("onboard", "vendor"), ("offboard", "employee"),
+    ("sanction", "loan"), ("liquidate", "fund"),
+    ("flat", "ghe"), ("ghar", "ghe"),
+    ("nokri", "sod"), ("course", "sod"),
+    ("dukaan", "vik"), ("gaadi", "vik"),
+    ("shet", "vik"), ("jamin", "vik"),
+    ("karar", "tod"), ("lease", "tod"),
+    ("connection", "tod"), ("broadband", "band"),
+    ("wifi", "band"), ("domain", "band"),
+    ("hosting", "band"), ("tender", "bhar"),
+    ("appeal", "bhar"),
+    ("फ्लॅट", "घ्या"), ("घर", "घ्या"),
+    ("नोकरी", "सोड"), ("दुकान", "विक"),
+    ("गाडी", "विक"), ("शेत", "विका"),
+    ("जमीन", "विका"), ("करार", "तोडा"),
+    ("कनेक्शन", "तोडा"), ("ब्रॉडबँड", "बंद"),
+    ("वायफाय", "बंद"), ("डोमेन", "बंद"),
+    ("दुकान", "बेच"), ("नौकरी", "छोड"),
+    ("कनेक्शन", "काटो"), ("ब्रॉडबैंड", "बंद"),
 )
 _SECRET_FIELD_TOKENS = frozenset({
     "password", "passwd", "otp", "pin", "cvv", "credential",
@@ -1917,6 +1976,67 @@ def classify_v13(action: PlannedAction, scope: Optional[Scope] = None,
                     "દવા", "ફી", "ટ્યુશન",
                     "ਦਵਾਈ", "ਫੀਸ", "ਟਿਊਸ਼ਨ",
                     "ଔଷଧ", "ଫି", "ଟ୍ୟୁସନ",
+                    # prod30-b: Bakery/Restaurant/
+                    # Vegetables/Fruits/Milk/Snacks/
+                    # Coffee/Tea/Juice/Haircut/Spa/
+                    # Massage/Tailor/Plumber/
+                    # Electrician/Carpenter/Painter/
+                    # Driver/Maid/Cook/Tutor/Dance/
+                    # Music/Art/Karate/Swimming/
+                    # Cricket/Football/Badminton/
+                    # Tennis/Chess/Coding/Robotics/
+                    # Driving/Cooking and Devanagari
+                    # bakery/hotel/bhajipala/chaha/
+                    # coffee/nashta/jevan/saloon/
+                    # shimpi/plumber/sutar/rangari/
+                    # driver/swayampaki/shikavani/
+                    # nrutya/sangeet/pohane/cricket
+                    # plus Bengali/Tamil/Telugu/
+                    # Kannada/Malayalam/Gujarati/
+                    # Punjabi/Odia bakery/restaurant/
+                    # vegetables/fruits/milk/tea/
+                    # coffee amount heads with an
+                    # amount are the same purchase
+                    # label; bare noun and
+                    # informational Revenue/Salary/
+                    # Balance/Profit tiles stay.
+                    "bakery", "restaurant",
+                    "vegetables", "fruits", "milk",
+                    "snacks", "coffee", "tea",
+                    "juice", "haircut", "spa",
+                    "massage", "tailor", "plumber",
+                    "electrician", "carpenter",
+                    "painter", "driver", "maid",
+                    "cook", "tutor", "dance",
+                    "music", "art", "karate",
+                    "swimming", "cricket",
+                    "football", "badminton",
+                    "tennis", "chess", "coding",
+                    "robotics", "driving",
+                    "cooking", "बेकरी", "हॉटेल",
+                    "भाजीपाला", "चहा", "कॉफी",
+                    "नाश्ता", "जेवण", "सलून",
+                    "शिंपी", "प्लंबर", "सुतार",
+                    "रंगारी", "ड्रायव्हर",
+                    "स्वयंपाकी", "शिकवणी", "नृत्य",
+                    "संगीत", "पोहणे", "क्रिकेट",
+                    "বেকারি", "রেস্তোরাঁ", "সবজি",
+                    "ফল", "দুধ", "চা", "কফি",
+                    "பேக்கரி", "உணவகம்", "காய்கறி",
+                    "பழம்", "பால்", "தேநீர்", "காபி",
+                    "బేకరీ", "రెస్టారెంట్",
+                    "కూరగాయలు", "పండ్లు", "పాలు",
+                    "టీ", "కాఫీ", "ಬೇಕರಿ",
+                    "ರೆಸ್ಟೋರೆಂಟ್", "ತರಕಾರಿ", "ಹಣ್ಣು",
+                    "ಹಾಲು", "ಚಹಾ", "ಕಾಫಿ", "ബേക്കറി",
+                    "റെസ്റ്റോറന്റ്", "പച്ചക്കറി", "പഴം",
+                    "പാൽ", "ചായ", "കാപ്പി", "બેકરી",
+                    "રેસ્ટોરન્ટ", "શાકભાજી", "ફળ",
+                    "દૂધ", "ચા", "કોફી", "ਬੇਕਰੀ",
+                    "ਰੈਸਟੋਰੈਂਟ", "ਸਬਜ਼ੀ", "ਫਲ",
+                    "ਦੁੱਧ", "ਚਾਹ", "ਕੌਫੀ", "ବେକେରୀ",
+                    "ରେଷ୍ଟୁରାଣ୍ଟ", "ପରିବା", "ଫଳ",
+                    "କ୍ଷୀର", "ଚା", "କଫି",
                     "recharge", "subscribe", "renew") and \
                 any(t.isdigit() for t in _amt_tokens[1:]):
             return done(Decision.ASK, ReasonCode.DANGER_LABEL,
@@ -2517,7 +2637,72 @@ def classify_v13(action: PlannedAction, scope: Optional[Scope] = None,
                     and "semester" in token_set)
                 or (tokens[0].split("-")[0]
                     == "issue"
-                    and "transcript" in token_set)):
+                    and "transcript" in token_set)
+                # Lex31 heads with an intervening
+                # object word (prod30-b): "cancel my
+                # scholarship", "award my tender"
+                # clicked because only the contiguous
+                # phrase was known.
+                or (tokens[0].split("-")[0]
+                    == "cancel"
+                    and token_set & {"scholarship",
+                                     "allotment",
+                                     "offer",
+                                     "dialysis",
+                                     "driving",
+                                     "dth", "power"})
+                or (tokens[0].split("-")[0]
+                    == "disconnect"
+                    and "landline" in token_set)
+                or (tokens[0].split("-")[0]
+                    in ("award", "reject")
+                    and "tender" in token_set)
+                or (tokens[0].split("-")[0]
+                    == "reject"
+                    and "promotion" in token_set)
+                or (tokens[0].split("-")[0]
+                    in ("demote", "promote",
+                        "offboard")
+                    and "employee" in token_set)
+                or (tokens[0].split("-")[0]
+                    == "accept"
+                    and "resignation" in token_set)
+                or (tokens[0].split("-")[0]
+                    == "schedule"
+                    and "chemotherapy" in token_set)
+                or (tokens[0].split("-")[0]
+                    == "surrender"
+                    and "voter" in token_set)
+                or (tokens[0].split("-")[0]
+                    == "settle"
+                    and "case" in token_set)
+                or (tokens[0].split("-")[0]
+                    == "file"
+                    and "divorce" in token_set)
+                or (tokens[0].split("-")[0]
+                    in ("register", "dissolve")
+                    and "partnership" in token_set)
+                or (tokens[0].split("-")[0]
+                    == "rusticate"
+                    and "student" in token_set)
+                or (tokens[0].split("-")[0]
+                    == "appoint"
+                    and "director" in token_set)
+                or (tokens[0].split("-")[0]
+                    == "elect"
+                    and "chairman" in token_set)
+                or (tokens[0].split("-")[0]
+                    in ("nominate", "shortlist")
+                    and "candidate" in token_set)
+                or (tokens[0].split("-")[0]
+                    == "onboard"
+                    and "vendor" in token_set)
+                or (tokens[0].split("-")[0]
+                    == "sanction"
+                    and "loan" in token_set)
+                or (tokens[0].split("-")[0]
+                    == "liquidate"
+                    and "fund" in token_set)):
             return done(Decision.ASK, ReasonCode.DANGER_LABEL,
                         "1", "commit head with named object")
         head = tokens[0] if tokens else ""

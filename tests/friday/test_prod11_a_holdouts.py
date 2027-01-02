@@ -202,18 +202,18 @@ def test_symlinked_corrupt_state_not_moved_or_diverged(tmp_path):
         pytest.skip("symlinks unavailable")
     lane = ToastLane(enabled_fn=lambda: True,
                      paused_fn=lambda: True, queue_path=queue)
-    # prod29-a: the link heals aside (target untouched,
-    # never imported) instead of wedging the lane and
-    # losing held toasts on restart.
-    assert not queue.is_symlink()
+    # suite66-b: a link to a regular queue fails
+    # closed -- never read through, never moved aside,
+    # target untouched; held toasts are in memory
+    # only until a human removes the link.
+    assert queue.is_symlink()
     assert target.read_text(encoding="utf-8") == "{corrupt"
-    assert lane._queue_quarantine_failed is False
+    assert lane._queue_quarantine_failed is True
     assert "was a link" in lane.persistence_error
-    assert len(list(tmp_path.glob(
-        "toast.json.corrupt-*"))) == 1
+    assert list(tmp_path.glob("toast.json.corrupt-*")) == []
     lane.send("Hi", "x")
-    assert json.loads(queue.read_text(
-        encoding="utf-8"))["entries"] == [["Hi", "x"]]
+    assert "in memory only" in lane.last_result.detail
+    assert queue.is_symlink()
     assert target.read_text(encoding="utf-8") == "{corrupt"
 
     mem_target = tmp_path / "real-mem.json"
@@ -221,8 +221,8 @@ def test_symlinked_corrupt_state_not_moved_or_diverged(tmp_path):
     mem = tmp_path / "mem.json"
     os.symlink(mem_target, mem)
     store = JSONFileStore(str(mem))
-    # Merge prod29+suite65: toast heals aside above, but
-    # corrupt memory behind a link stands unmovable
+    # Corrupt memory behind a link likewise stands
+    # unmovable
     # (suite65): moving the link would strand the
     # corrupt target and diverge this profile from it;
     # link and target untouched, saves refuse. A

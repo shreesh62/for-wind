@@ -2096,7 +2096,12 @@ class DesktopSurface:
         if check is None:
             return
         try:
-            cancelled = bool(check())
+            # Only an exact False is clear
+            # (prod30-d): a corrupt None/0/"false"
+            # cancel verdict is unknown state,
+            # never "not cancelled", exactly like
+            # a raising check below.
+            cancelled = check() is not False
         except Exception as exc:
             if isinstance(exc, TaskCancelled):
                 raise

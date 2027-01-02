@@ -469,6 +469,47 @@ class ProfileStore:
         return len(slug) > 128 or re.fullmatch(
             r"[A-Za-z0-9][A-Za-z0-9 ._'-]*", value) is None
 
+    def _heal_linked_pointer(self) -> None:
+        """Quarantine a linked active pointer aside
+        (prod30-a). Boot already refused to trust a
+        symlink/hardlink pointer, but every save/switch
+        then raised against the lock/writer refusal
+        forever -- no recovery short of manual file
+        surgery, and the profile could never persist
+        as active again. Moving the link aside (target
+        /other name untouched) is the recovery the
+        corrupt-pointer quarantine already used; the
+        notice stands in active_pointer_error until a
+        pointer write lands. Genuine failures raise.
+        """
+        from friday.atomic_io import (
+            recover_linked_state_file)
+        dest = recover_linked_state_file(
+            self.root / ACTIVE_FILE)
+        if dest is not None:
+            self.active_pointer_error = (
+                "active profile pointer was a link to "
+                f"another file; quarantined to "
+                f"{dest.name} (target untouched) so "
+                "the active profile can persist again")
+
+    def _root_lock(self):
+        """Profiles-root lock, healing a linked pointer
+        first: interprocess_lock itself refuses a
+        hardlinked leaf and resolves through a symlink
+        to a foreign sidecar, so recovery inside the
+        lock never ran for the hardlink form."""
+        from contextlib import contextmanager
+        from friday.atomic_io import interprocess_lock
+
+        @contextmanager
+        def _locked():
+            self._heal_linked_pointer()
+            with interprocess_lock(
+                    self.root / ACTIVE_FILE):
+                yield
+        return _locked()
+
     def _read_active_pointer(self):
         """(slug, error): the recorded active reference.
 
@@ -535,17 +576,13 @@ class ProfileStore:
         from friday.atomic_io import (
             recover_wrong_type_state_file)
         recover_wrong_type_state_file(pointer)
-        if pointer.is_symlink():
-            raise OSError(
-                "active profile pointer is a symlink; "
-                "refusing to replace the link instead of "
-                "its target")
+        # Linked pointer swapped in after the root lock
+        # healed (prod30-a): quarantine the link aside
+        # (target untouched) instead of refusing every
+        # pointer write forever.
+        self._heal_linked_pointer()
         if not pointer.is_file():
             return
-        if pointer.stat().st_nlink > 1:
-            raise OSError(
-                "active profile pointer is hardlinked; "
-                "refusing to diverge its other names")
         # Judge by the same read boot uses, not decode
         # success alone: BOM'd garbage decodes cleanly
         # (prod21-a) yet is corrupt and must be preserved
@@ -567,7 +604,11 @@ class ProfileStore:
         write_text_atomic(
             self.root / ACTIVE_FILE,
             _POINTER_PREFIX + folder_name)
-        self.active_pointer_error = ""
+        # A healed linked pointer's notice stands for
+        # this boot (prod30-a): clearing it here made
+        # the recovery invisible to the panel/doctor.
+        if "quarantined" not in self.active_pointer_error:
+            self.active_pointer_error = ""
 
     def _migrate_legacy_pointer(self, raw: str,
                                 folder_name: str) -> bool:
@@ -578,7 +619,7 @@ class ProfileStore:
         must never be overwritten by the stale choice."""
         from friday.atomic_io import interprocess_lock
         try:
-            with interprocess_lock(self.root / ACTIVE_FILE):
+            with self._root_lock():
                 current, error = self._read_active_pointer()
                 if error or current != raw:
                     return False
@@ -688,7 +729,7 @@ class ProfileStore:
         # Serialised with claim_active: an explicit switch
         # and a stale save's claim must not interleave.
         folder = self._folder_for_identity(name)
-        with interprocess_lock(self.root / ACTIVE_FILE):
+        with self._root_lock():
             self._write_pointer_locked(folder.name)
 
     def _exact_folder(self, folder_name: str) -> Path:
@@ -721,7 +762,7 @@ class ProfileStore:
         folder name, never a display name)."""
         folder = self._exact_folder(folder_name)
         from friday.atomic_io import interprocess_lock
-        with interprocess_lock(self.root / ACTIVE_FILE):
+        with self._root_lock():
             self._write_pointer_locked(folder.name)
 
     def load_folder(self, folder_name: str) -> Profile:
@@ -768,7 +809,7 @@ class ProfileStore:
         except ValueError:
             return False
         from friday.atomic_io import interprocess_lock
-        with interprocess_lock(self.root / ACTIVE_FILE):
+        with self._root_lock():
             active = self.active_profile()
             if active is not None and active != folder_name:
                 return False
@@ -819,7 +860,7 @@ class ProfileStore:
         # on, and it is reentrant for the save/claim
         # calls inside.
         from friday.atomic_io import interprocess_lock
-        with interprocess_lock(self.root / ACTIVE_FILE):
+        with self._root_lock():
             return self._create_locked(
                 profile, overwrite=overwrite,
                 make_active=make_active)
@@ -937,7 +978,7 @@ class ProfileStore:
         # profiles-root lock create/set_active already
         # serialise on is reentrant for the calls inside.
         from friday.atomic_io import interprocess_lock
-        with interprocess_lock(self.root / ACTIVE_FILE):
+        with self._root_lock():
             path = self._folder_for_identity(
                 profile.user_name or "default", for_save=True)
             self._ensure_folder(path)
@@ -991,7 +1032,7 @@ class ProfileStore:
                 "save a profile outside the profiles root")
         from friday.atomic_io import (
             interprocess_lock, write_text_atomic)
-        with interprocess_lock(self.root / ACTIVE_FILE):
+        with self._root_lock():
             if folder.is_symlink():
                 raise ValueError(
                     "profile folder is a symlink; refusing "
@@ -1157,7 +1198,7 @@ class ProfileStore:
         # of boot recovery. Reentrant for callers already
         # inside a save.
         from friday.atomic_io import interprocess_lock
-        with interprocess_lock(self.root / ACTIVE_FILE):
+        with self._root_lock():
             if isinstance(reference, Path):
                 folder = self._exact_folder_path(reference)
                 if folder is None:

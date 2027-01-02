@@ -271,6 +271,53 @@ def _validate_base_url(url: Any, *, field_name: str = "base_url"):
     if "%2f" in lowered or "%5c" in lowered or any(
             seg in (".", "..") for seg in path.split("/")):
         raise ValueError(f"{field_name} path is not clean")
+    # A key in the path is still a key in the URL
+    # (prod30-d): a credential-label segment with a
+    # value after it (/api_key/<value>, /token/<v>),
+    # a semicolon param (;api_key=<value>) or an
+    # encoded query (%3Fapi_key%3D<value>) leaks
+    # into logs exactly like a query string.  Plain
+    # endpoint segments (/v1, /auth/v1, an account
+    # id segment) stay usable.
+    _cred_labels = {
+        "api_key", "apikey", "api-key", "access_token",
+        "auth_token", "refresh_token", "id_token",
+        "token", "secret", "password", "passwd",
+        "credential", "credentials", "bearer", "jwt",
+        "private_key", "client_secret", "session_token"}
+    _segments = [seg for seg in path.split("/") if seg]
+    for _i, _seg in enumerate(_segments):
+        _low = _seg.lower()
+        if _low in _cred_labels and _i + 1 < len(
+                _segments):
+            raise ValueError(
+                f"{field_name} path carries a credential")
+        if ";" in _seg and any(
+                part.split("=", 1)[0].lower()
+                in _cred_labels
+                for part in _seg.split(";")[1:]):
+            raise ValueError(
+                f"{field_name} path carries a credential")
+        if "=" in _seg and _low.split("=", 1)[0] \
+                in _cred_labels:
+            raise ValueError(
+                f"{field_name} path carries a credential")
+    # urlparse splits a trailing ;param off the
+    # path into .params, so judge it too.
+    if parsed.params and any(
+            part.split("=", 1)[0].lower()
+            in _cred_labels
+            for part in parsed.params.split(";")):
+        raise ValueError(
+            f"{field_name} path carries a credential")
+    _decoded = lowered.replace("%3f", "?").replace(
+        "%3d", "=").replace("%26", "&")
+    if "?" in _decoded and any(
+            part.split("=", 1)[0] in _cred_labels
+            for part in _decoded.split("?", 1)[1]
+            .split("&")):
+        raise ValueError(
+            f"{field_name} path carries a credential")
     return parsed, host
 
 

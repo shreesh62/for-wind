@@ -371,6 +371,55 @@ def _ascii_word_run(text: str) -> bool:
     return False
 
 
+def _labelled_unicode_word(body: bytes, plain: str,
+                           codecs) -> str:
+    """Labelled reading of an all-ASCII-byte body, or "".
+
+    A short non-ASCII word in UTF-16 can be all-ASCII
+    bytes (suite66-b: a two-character CJK display name
+    is 30 75 2D 4E, plain-reading as a punctuation-
+    broken token), so the plain-UTF-8 reading looked
+    like a lying BOM and the pointer quarantined.
+    Honour the label only when the plain reading is
+    not word-shaped text at all -- not spaced words,
+    not structured state syntax, not a slug/word
+    token (alphanumeric-led, slug charset, a 3+
+    letter run) -- with exact unit alignment, and
+    the labelled reading is entirely non-ASCII
+    letters/marks. Real plain text under a lying
+    BOM (spaces, words, slugs) and binary (controls,
+    unassigned/symbol soup) still fall through to
+    the mismatch refusal below.
+    """
+    if not plain or _structured_shape(plain):
+        return ""
+    if any(ch.isspace() for ch in plain):
+        if _ascii_word_run(plain):
+            return ""
+    elif plain[0].isascii() and plain[0].isalnum() \
+            and all(ch.isascii() and (ch.isalnum()
+                    or ch in "-_.:/") for ch in plain) \
+            and _ascii_word_run(plain):
+        return ""
+    import unicodedata as _ud
+    for codec in dict.fromkeys(codecs):
+        if codec == "utf-8":
+            continue
+        unit = 4 if codec.startswith("utf-32") else 2
+        if len(body) < unit or len(body) % unit:
+            continue
+        try:
+            text = body.decode(codec)
+        except (UnicodeDecodeError, ValueError):
+            continue
+        if text and all(
+                ord(ch) >= 0x80
+                and _ud.category(ch)[0] in "LM"
+                for ch in text):
+            return text
+    return ""
+
+
 def decode_state_text(raw: bytes, *,
                       salvage_truncated: bool = True) -> str:
     """Decode own-state text saved by any common editor.
@@ -482,6 +531,11 @@ def decode_state_text(raw: bytes, *,
                                  or _ascii_word_run(legacy)):
                         continue
                 return text.lstrip("\ufeff")
+        else:
+            word = _labelled_unicode_word(
+                body, plain, bom_codecs)
+            if word:
+                return word.lstrip("\ufeff")
     text, family = _decode_no_bom(body, salvage_truncated)
     if bom_kinds and family not in bom_kinds \
             and not _structured_shape(text):

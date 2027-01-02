@@ -4058,20 +4058,19 @@ class PanelState:
             # resurrected a denied approval to pending
             # (prod6-a, reproduced cross-process). The
             # inter-process lock serialises merge+write.
-            from friday.atomic_io import interprocess_lock
+            # Heal a mid-run link/wrong-type swap BEFORE
+            # the per-file lock (prod30-a): that lock
+            # refuses a hardlinked leaf and resolves
+            # through a symlink, so recovery inside it
+            # never ran for the hardlink form and every
+            # persist failed forever with boot silent.
+            from friday.atomic_io import (
+                interprocess_lock,
+                recover_linked_or_wrong_type_state_file)
+            _dest = recover_linked_or_wrong_type_state_file(
+                self._inbox_path())
             with _inbox_persist_lock(self._inbox_path()), \
                     interprocess_lock(self._inbox_path()):
-                # Mid-run wrong-type swap (prod20-a): a
-                # folder/link over the inbox read as absent
-                # in the merge and every persist failed
-                # against it, resurrecting decided
-                # approvals on restart. Quarantine the
-                # blocker (preserved) and persist memory.
-                from friday.atomic_io import (
-                    recover_wrong_type_state_file)
-                _dest = recover_wrong_type_state_file(
-                    self._inbox_path(),
-                    recover_symlink_to_file=True)
                 if _dest is not None:
                     _note = (
                         "approvals/tasks inbox was not a "
@@ -4116,9 +4115,9 @@ class PanelState:
         # sweep had not run; quarantine it visibly.
         try:
             from friday.atomic_io import (
-                recover_wrong_type_state_file)
-            _dest = recover_wrong_type_state_file(
-                path, recover_symlink_to_file=True)
+                recover_linked_or_wrong_type_state_file)
+            _dest = recover_linked_or_wrong_type_state_file(
+                path)
         except Exception as exc:  # noqa: BLE001
             self._inbox_quarantine_failed = True
             self.degraded_notices.append(

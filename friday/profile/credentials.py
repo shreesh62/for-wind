@@ -680,9 +680,9 @@ class CredentialBroker:
         re-persists its in-memory handles so a mid-run
         swap loses nothing. Raises on genuine failure."""
         from friday.atomic_io import (
-            recover_wrong_type_state_file)
-        dest = recover_wrong_type_state_file(
-            self._index_path, recover_symlink_to_file=True)
+            recover_linked_or_wrong_type_state_file)
+        dest = recover_linked_or_wrong_type_state_file(
+            self._index_path)
         if dest is not None:
             self.last_error = (
                 "credential index was not a regular file; "
@@ -702,9 +702,8 @@ class CredentialBroker:
             backup = self._index_path.with_suffix(
                 ".json.corrupt")
             from friday.atomic_io import (
-                recover_wrong_type_state_file)
-            recover_wrong_type_state_file(
-                backup, recover_symlink_to_file=True)
+                recover_linked_or_wrong_type_state_file)
+            recover_linked_or_wrong_type_state_file(backup)
             if backup.exists() or backup.is_symlink():
                 return  # an earlier preserved copy stands
             if self._index_path.stat().st_size \
@@ -743,7 +742,9 @@ class CredentialBroker:
             if self._handles:
                 self._save_index_safe()
             return
-        if self._index_path.is_symlink() or (
+        from friday.atomic_io import is_hardlinked_file
+        if self._index_path.is_symlink() \
+                or is_hardlinked_file(self._index_path) or (
                 self._index_path.exists()
                 and not self._index_path.is_file()):
             # Recovery moved nothing yet a wrong-type entry
@@ -804,6 +805,26 @@ class CredentialBroker:
                 return
             if self._index_snapshot() != self._index_baseline:
                 return
+            # Heal a linked/wrong-type swap before the
+            # per-file lock (prod30-a): the lock refuses
+            # a hardlinked leaf, so recovery inside it
+            # never ran and handles wedged in memory.
+            try:
+                _healed = self._recover_index_wrong_type()
+            except Exception as exc:  # noqa: BLE001
+                self.last_error = (
+                    "credential index is not a regular "
+                    "file and could not be quarantined "
+                    f"({type(exc).__name__}); handles "
+                    "kept in memory")
+                log.warning("%s", self.last_error)
+                self._index_sig = self._sig_of(path)
+                return
+            if _healed is not None:
+                self._index_baseline = ({}, {})
+                self._index_sig = None
+                self._save_index_safe()
+                return
             from friday.atomic_io import interprocess_lock
             with interprocess_lock(path):
                 if self._sig_of(path) == self._index_sig:
@@ -828,7 +849,10 @@ class CredentialBroker:
                     self._index_sig = None
                     self._save_index_safe()
                     return
-                if path.is_symlink() or (
+                from friday.atomic_io import (
+                    is_hardlinked_file)
+                if path.is_symlink() \
+                        or is_hardlinked_file(path) or (
                         path.exists() and not path.is_file()):
                     # Wrong-type entry still standing after
                     # recovery moved nothing (suite57):
@@ -880,6 +904,10 @@ class CredentialBroker:
         import json
         from friday.atomic_io import (
             interprocess_lock, write_text_atomic)
+        # Heal a linked/wrong-type swap before the
+        # per-file lock refuses the alias (prod30-a).
+        if self._recover_index_wrong_type() is not None:
+            self._index_baseline = ({}, {})
         # Serialised three-way merge (prod7-a): a stale
         # instance saving its boot snapshot whole resurrected
         # deleted credentials and reset lockout attempts the
@@ -897,8 +925,11 @@ class CredentialBroker:
                 self._index_baseline = ({}, {})
             disk_handles, disk_attempts = {}, {}
             disk_ok = True
+            from friday.atomic_io import is_hardlinked_file
             if self._index_path.is_file() \
-                    and not self._index_path.is_symlink():
+                    and not self._index_path.is_symlink() \
+                    and not is_hardlinked_file(
+                        self._index_path):
                 try:
                     disk_handles, disk_attempts = \
                         self._parse_index(self._index_path)

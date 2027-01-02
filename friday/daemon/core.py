@@ -75,10 +75,15 @@ def _atomic_write_json(path: Path, data: dict) -> None:
     # once, then write; a link to a regular file keeps
     # the atomic writer's refusal.
     from friday.atomic_io import (
-        ensure_state_dir, recover_wrong_type_state_file,
+        ensure_state_dir,
+        recover_linked_or_wrong_type_state_file,
         write_text_atomic)
     ensure_state_dir(Path(path).parent)
-    recover_wrong_type_state_file(path)
+    # Linked heartbeat/control file (prod30-a): the
+    # atomic writer refused the alias forever, so a
+    # live daemon read as dead/stale; quarantine the
+    # link aside (target untouched) and write ours.
+    recover_linked_or_wrong_type_state_file(path)
     write_text_atomic(path, json.dumps(data, indent=2))
 
 

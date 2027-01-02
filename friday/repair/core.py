@@ -3872,14 +3872,19 @@ class AuditTrail:
                 "fail until storage is repaired")
 
     def _recover_wrong_type(self) -> None:
-        """Quarantine a wrong-type/linked trail pair
+        """Quarantine a wrong-type trail pair
         (contents preserved, link target untouched,
         exactly once); a corrupt regular anchor still
         fails closed. A link to a regular trail/anchor
-        heals like the task ledger (prod29-a) instead
-        of wedging every append with no boot notice."""
+        is NOT healed aside (suite66-b, reversing
+        prod29-a for the audit trail): the trail is
+        integrity evidence, so verify()/entries()/
+        record() fail closed on the alias and removing
+        it restores the very same chain, instead of a
+        silent empty restart."""
         from friday.atomic_io import recover_chain_pair
-        notes = recover_chain_pair(self.path, "audit trail")
+        notes = recover_chain_pair(
+            self.path, "audit trail", heal_linked=False)
         if notes:
             # Accumulate, never overwrite (suite57-a): a
             # second mid-run recovery must not erase the

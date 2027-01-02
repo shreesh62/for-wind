@@ -46,11 +46,12 @@ def _quarantined(folder, name):
 
 # -- ledger / audit link boundaries -------------------------
 
-def test_link_to_regular_ledger_and_audit_heals(tmp_path):
-    # prod29-a: a link to a regular chain heals aside
-    # (target untouched, foreign chain not imported)
-    # with a boot notice, instead of wedging every
-    # append forever with no notice.
+def test_link_to_regular_audit_refused_ledger_heals(tmp_path):
+    # suite66-b: a link to a regular AUDIT chain fails
+    # closed (integrity evidence; removing the alias
+    # restores the same chain), while the task ledger
+    # still heals aside with a boot notice (prod29-a),
+    # target untouched either way.
     real = tmp_path / "real.jsonl"
     AuditTrail(real).record("one")
     before = real.read_bytes()
@@ -60,14 +61,14 @@ def test_link_to_regular_ledger_and_audit_heals(tmp_path):
     except (OSError, NotImplementedError):
         pytest.skip("symlinks unavailable")
     trail = AuditTrail(link)
-    assert "not a regular file" in trail.recovered
-    assert trail.verify() is True
-    assert trail.entries() == []
-    trail.record("two")
-    assert AuditTrail(link).verify() is True
+    assert trail.recovered == ""
+    assert trail.verify() is False
+    assert trail.entries() == [{"event": "corrupt_line"}]
+    with pytest.raises(ValueError):
+        trail.record("two")
     assert real.read_bytes() == before
-    assert not link.is_symlink()
-    assert len(_quarantined(tmp_path, "link.jsonl")) == 1
+    assert link.is_symlink()
+    assert _quarantined(tmp_path, "link.jsonl") == []
 
     led_real = tmp_path / "led.jsonl"
     TaskLedger(led_real).record("t", "done")

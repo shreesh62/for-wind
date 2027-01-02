@@ -1493,6 +1493,46 @@ def _profile_facts(profile_dir: Path) -> dict:
         degraded.append(
             "corrupt-database check could not run "
             f"({type(exc).__name__}); data loss unknown")
+    # Linked/wrong-type state files (prod30-a): a
+    # symlink/hardlink/FIFO where a state file belongs
+    # imports foreign rows or wedges that store's
+    # persist forever; doctor was silent unless it was
+    # profile.toml. Name each one (bounded, top level
+    # only; lock sidecars are not state). Boot heals
+    # these aside, so a standing one means doctor ran
+    # before boot or the heal could not land.
+    try:
+        from friday.atomic_io import is_link_like
+        _state_suffixes = (".json", ".jsonl", ".db",
+                           ".state", ".toml", ".txt",
+                           ".log")
+        _linked = []
+        for _entry in sorted(profile_dir.iterdir())[:512]:
+            if _entry.name == "profile.toml" \
+                    or _entry.name.endswith(".lock") \
+                    or not _entry.name.lower().endswith(
+                        _state_suffixes):
+                continue
+            if is_link_like(_entry) \
+                    or is_hardlinked_file(_entry) \
+                    or (_entry.exists()
+                        and not _entry.is_file()):
+                _linked.append(_entry.name)
+        for _name in _linked[:16]:
+            degraded.append(
+                f"{_name} is not a regular file "
+                "(link or wrong type); that store "
+                "cannot trust or persist it until it "
+                "is quarantined aside at boot")
+        if len(_linked) > 16:
+            degraded.append(
+                f"and {len(_linked) - 16} more linked/"
+                "wrong-type state files in the "
+                "profile folder")
+    except Exception as exc:
+        degraded.append(
+            "linked-state-file check could not run "
+            f"({type(exc).__name__}); state unknown")
     models_dir = profile_dir / "models"
     if models_dir.is_symlink() or (
             models_dir.exists() and not models_dir.is_dir()):

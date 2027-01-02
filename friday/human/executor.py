@@ -603,6 +603,23 @@ def _failure_evidence(value) -> bool:
     text = re.sub(
         r"\bretry\s+(?:succeeded|completed|passed)\b",
         " ", text)
+    # Resolved-wall shapes next (prod30-d): a
+    # dismissed warning/alert, a completed
+    # maintenance/outage or a verified/
+    # reactivated account beside the landed
+    # state is history, not the verdict.
+    text = re.sub(
+        r"\b(?:security\s+)?(?:warning|alert|check)"
+        r"\s+(?:resolved|dismissed|closed|cleared"
+        r"|passed|verified|gone)\b", " ", text)
+    text = re.sub(
+        r"\b(?:maintenance|outage|downtime)"
+        r"\s+(?:completed|finished|over|ended|done)\b",
+        " ", text)
+    text = re.sub(
+        r"\b(?:account|session|connection)\s+"
+        r"(?:verified|activated|reactivated"
+        r"|reinstated|unblocked)\b", " ", text)
     text = re.sub(r"\bfailed\s*[:=]\s*0\b", " ", text)
     return bool(re.search(
         r"\b(failed|failure|timed\s+out|timeout|partially|"
@@ -692,7 +709,14 @@ def _failure_evidence(value) -> bool:
         r"(?:sent|delivered|done)|"
         r"not\s+sure\s+if\s+"
         r"(?:sent|delivered|done)|"
-        r"cannot\s+confirm|unable\s+to\s+verify"
+        r"cannot\s+confirm|unable\s+to\s+verify|"
+        # Prod30-d wall/pending family next:
+        # robot-check, please-wait, progress
+        # gerunds, expired/invalid/required/
+        # revoked/failed/down/maintenance
+        # wording beside an ok claim is not
+        # the landed state.
+        r"robot\s+check|unusual\s+traffic|too\s+many\s+requests|please\s+wait|processing\s+payment|loading\s+payment|authorizing\s+payment|authenticating\s+user|verifying\s+account|checking\s+status|validating\s+input|confirming\s+order|submitting\s+form|uploading\s+file|downloading\s+file|installing\s+update|updating\s+app|syncing\s+data|connecting\s+server|reconnecting\s+server|refreshing\s+page|redirecting\s+page|opening\s+app|launching\s+app|starting\s+service|initializing\s+app|preparing\s+download|generating\s+report|rendering\s+page|compiling\s+code|building\s+app|deploying\s+app|publishing\s+post|saving\s+file|autosaving\s+draft|backing\s+up\s+data|restoring\s+backup|importing\s+data|exporting\s+data|converting\s+file|analyzing\s+data|scanning\s+file|searching\s+results|fetching\s+data|retrieving\s+data|in\s+queue|on\s+hold|no\s+answer|call\s+dropped|call\s+failed|network\s+error|server\s+error|gateway\s+timeout|bad\s+gateway|out\s+of\s+stock|sold\s+out|unavailable\s+item|coming\s+soon|cart\s+expired|token\s+expired|link\s+expired|code\s+expired|offer\s+expired|coupon\s+expired|coupon\s+invalid|invalid\s+coupon|price\s+changed|total\s+changed|address\s+invalid|phone\s+invalid|email\s+invalid|card\s+declined|exceeds\s+limit|maximum\s+limit|minimum\s+order|delivery\s+unavailable|not\s+deliverable|region\s+restricted|geo\s+blocked|content\s+blocked|age\s+restricted|age\s+verification|identity\s+verification|kyc\s+pending|kyc\s+required|account\s+verification|email\s+verification|phone\s+verification|two\s+factor|2fa\s+required|mfa\s+required|otp\s+required|pin\s+required|password\s+required|login\s+required|subscription\s+required|premium\s+required|upgrade\s+required|payment\s+required|action\s+required|attention\s+required|review\s+required|approval\s+required|confirmation\s+required|consent\s+required|permission\s+required|access\s+required|invite\s+only|members\s+only|private\s+account|private\s+profile|protected\s+account|suspended\s+account|banned\s+account|disabled\s+account|locked\s+account|frozen\s+account|closed\s+account|deleted\s+account|deactivated\s+account|restricted\s+account|limited\s+account|flagged\s+account|blocked\s+account|too\s+many\s+attempts|too\s+many\s+tries|attempts\s+exceeded|try\s+later|come\s+back\s+later|check\s+back\s+later|under\s+maintenance|scheduled\s+maintenance|planned\s+maintenance|system\s+maintenance|site\s+down|server\s+down|service\s+down|network\s+down|connection\s+failed|connection\s+error|connection\s+refused|connection\s+reset|dns\s+error|ssl\s+error|certificate\s+error|security\s+warning|security\s+alert|unusual\s+activity|unauthorized\s+access|forbidden\s+access|access\s+restricted|access\s+limited|access\s+revoked|permission\s+revoked|token\s+revoked|session\s+revoked|key\s+revoked|certificate\s+revoked|license\s+expired|license\s+invalid|activation\s+required|activation\s+failed|registration\s+required|registration\s+failed|signup\s+failed|login\s+failed|signin\s+failed|authentication\s+failed|authorization\s+failed|verification\s+failed|validation\s+failed|confirmation\s+failed|submission\s+failed|upload\s+failed|download\s+failed|install\s+failed|update\s+failed|sync\s+failed|backup\s+failed|restore\s+failed|import\s+failed|export\s+failed|conversion\s+failed|render\s+failed|build\s+failed|deploy\s+failed|publish\s+failed|save\s+failed|send\s+failed|delivery\s+failed|payment\s+failed|transaction\s+failed|order\s+failed|booking\s+failed|reservation\s+failed|appointment\s+failed|schedule\s+failed|reminder\s+failed|notification\s+failed|email\s+failed|sms\s+failed|message\s+failed|chat\s+failed|file\s+not\s+found|page\s+not\s+found|no\s+results|no\s+matches|nothing\s+found|empty\s+list|no\s+items"
         r")\b", text))
 
 
@@ -717,7 +741,19 @@ def _failure_evidence_beside_expect(evidence, expect) -> bool:
     if not _failure_evidence(evidence):
         return False
     exp = str(expect or "").strip()
-    if not exp or not _failure_evidence(exp):
+    # A bare in-flight state word ("pending") is not
+    # failure wording alone, so the check below used to
+    # overturn a step that named exactly that state
+    # beside "pending approval" evidence (suite66);
+    # it is the same named-state shape as "draft
+    # saved". The object word ("approval") is not.
+    if not exp or not (
+            _failure_evidence(exp)
+            or exp.lower() in (
+                "pending", "queued", "processing",
+                "sending", "uploading", "downloading",
+                "transferring", "posting", "publishing",
+                "submitting", "draft", "scheduled")):
         return True
     if _expect_scan(str(evidence or ""), exp) is not True:
         return True
@@ -2192,7 +2228,15 @@ def _obs_haystack(obs) -> str:
         parts += [getattr(e, "label", "") or "",
                   getattr(e, "text", "") or "",
                   getattr(e, "value", "") or ""]
-    return " ".join(parts).lower()
+    # Title, body and each element label/value are their
+    # own lines (suite66), never glued with a space: a
+    # "Later" button label sitting after the body text
+    # "update postponed" read as the trailing modifier
+    # "postponed later" and negated the landed expect,
+    # the same gluing the recipient fence already refuses
+    # for header values. Clause-bounded scans below treat
+    # the newline as the boundary it is.
+    return "\n".join(parts).lower()
 
 
 _NEG_WORDS = {"not", "no", "never", "without", "cannot",
@@ -2305,6 +2349,14 @@ _NEG_BRIDGE = {"to", "be", "been", "yet", "still", "fully",
                # / "unable to rent flat" false-oked.
                "execute", "rent", "lease",
                "decline", "hold", "lock",
+               # prod30-b: "unable to award tender"
+               # / "unable to buy flat" false-oked.
+               "award", "dissolve", "demote",
+               "enroll", "suspend", "promote",
+               "appoint", "elect", "nominate",
+               "shortlist", "onboard", "offboard",
+               "sanction", "disburse", "liquidate",
+               "buy",
                # suite49: keep/close/discard are the same
                # dialog-answer verb class as delete/remove.
                "keep", "close", "discard",
@@ -2571,6 +2623,14 @@ def _expect_scan(haystack: str, expect: str, prior: str = ""):
             # "security check" with the expect inside
             # the phrase never lands it; naming the
             # whole phrase (or more) as expect passes.
+            # Naming the in-flight state itself also
+            # passes (suite66, the prod3-b principle the
+            # pending-before check already applies):
+            # expect "pending" in "pending approval" /
+            # "sending" in "message sending" is the
+            # named end state, while expect "approval" /
+            # "message" naming the object inside the
+            # same phrase still fails closed.
             _segment = _re.split(
                 r"[.!?;,\n]",
                 hay[max(0, idx - 80):
@@ -2578,6 +2638,16 @@ def _expect_scan(haystack: str, expect: str, prior: str = ""):
             if any(_wall in _segment and exp != _wall
                    and not set(_wall.split())
                    <= _exp_tokens
+                   and not (
+                       exp in (
+                           "pending", "awaiting",
+                           "queued", "processing",
+                           "sending", "uploading",
+                           "downloading",
+                           "transferring", "posting",
+                           "publishing", "submitting",
+                           "draft", "scheduled")
+                       and exp in _wall.split())
                    for _wall in (
                        "try again later",
                        "maintenance mode",
@@ -2645,7 +2715,223 @@ def _expect_scan(haystack: str, expect: str, prior: str = ""):
                        "balance low",
                        "password incorrect",
                        "incorrect password",
-                       "code incorrect")):
+                       "code incorrect",
+                       # Prod30-d wall phrases next
+                       # (robot-check/please-wait/
+                       # progress-gerund/expired-
+                       # invalid-required-revoked-
+                       # failed/down-maintenance and
+                       # kin spanning the expect).
+                       "robot check",
+                       "unusual traffic",
+                       "too many requests",
+                       "please wait",
+                       "processing payment",
+                       "loading payment",
+                       "authorizing payment",
+                       "authenticating user",
+                       "verifying account",
+                       "checking status",
+                       "validating input",
+                       "confirming order",
+                       "submitting form",
+                       "uploading file",
+                       "downloading file",
+                       "installing update",
+                       "updating app",
+                       "syncing data",
+                       "connecting server",
+                       "reconnecting server",
+                       "refreshing page",
+                       "redirecting page",
+                       "opening app",
+                       "launching app",
+                       "starting service",
+                       "initializing app",
+                       "preparing download",
+                       "generating report",
+                       "rendering page",
+                       "compiling code",
+                       "building app",
+                       "deploying app",
+                       "publishing post",
+                       "saving file",
+                       "autosaving draft",
+                       "backing up data",
+                       "restoring backup",
+                       "importing data",
+                       "exporting data",
+                       "converting file",
+                       "analyzing data",
+                       "scanning file",
+                       "searching results",
+                       "fetching data",
+                       "retrieving data",
+                       "in queue",
+                       "on hold",
+                       "no answer",
+                       "call dropped",
+                       "call failed",
+                       "network error",
+                       "server error",
+                       "gateway timeout",
+                       "bad gateway",
+                       "out of stock",
+                       "sold out",
+                       "unavailable item",
+                       "coming soon",
+                       "cart expired",
+                       "token expired",
+                       "link expired",
+                       "code expired",
+                       "offer expired",
+                       "coupon expired",
+                       "coupon invalid",
+                       "invalid coupon",
+                       "price changed",
+                       "total changed",
+                       "address invalid",
+                       "phone invalid",
+                       "email invalid",
+                       "card declined",
+                       "exceeds limit",
+                       "maximum limit",
+                       "minimum order",
+                       "delivery unavailable",
+                       "not deliverable",
+                       "region restricted",
+                       "geo blocked",
+                       "content blocked",
+                       "age restricted",
+                       "age verification",
+                       "identity verification",
+                       "kyc pending",
+                       "kyc required",
+                       "account verification",
+                       "email verification",
+                       "phone verification",
+                       "two factor",
+                       "2fa required",
+                       "mfa required",
+                       "otp required",
+                       "pin required",
+                       "password required",
+                       "login required",
+                       "subscription required",
+                       "premium required",
+                       "upgrade required",
+                       "payment required",
+                       "action required",
+                       "attention required",
+                       "review required",
+                       "approval required",
+                       "confirmation required",
+                       "consent required",
+                       "permission required",
+                       "access required",
+                       "invite only",
+                       "members only",
+                       "private account",
+                       "private profile",
+                       "protected account",
+                       "suspended account",
+                       "banned account",
+                       "disabled account",
+                       "locked account",
+                       "frozen account",
+                       "closed account",
+                       "deleted account",
+                       "deactivated account",
+                       "restricted account",
+                       "limited account",
+                       "flagged account",
+                       "blocked account",
+                       "too many attempts",
+                       "too many tries",
+                       "attempts exceeded",
+                       "try later",
+                       "come back later",
+                       "check back later",
+                       "under maintenance",
+                       "scheduled maintenance",
+                       "planned maintenance",
+                       "system maintenance",
+                       "site down",
+                       "server down",
+                       "service down",
+                       "network down",
+                       "connection failed",
+                       "connection error",
+                       "connection refused",
+                       "connection reset",
+                       "dns error",
+                       "ssl error",
+                       "certificate error",
+                       "security warning",
+                       "security alert",
+                       "unusual activity",
+                       "unauthorized access",
+                       "forbidden access",
+                       "access restricted",
+                       "access limited",
+                       "access revoked",
+                       "permission revoked",
+                       "token revoked",
+                       "session revoked",
+                       "key revoked",
+                       "certificate revoked",
+                       "license expired",
+                       "license invalid",
+                       "activation required",
+                       "activation failed",
+                       "registration required",
+                       "registration failed",
+                       "signup failed",
+                       "login failed",
+                       "signin failed",
+                       "authentication failed",
+                       "authorization failed",
+                       "verification failed",
+                       "validation failed",
+                       "confirmation failed",
+                       "submission failed",
+                       "upload failed",
+                       "download failed",
+                       "install failed",
+                       "update failed",
+                       "sync failed",
+                       "backup failed",
+                       "restore failed",
+                       "import failed",
+                       "export failed",
+                       "conversion failed",
+                       "render failed",
+                       "build failed",
+                       "deploy failed",
+                       "publish failed",
+                       "save failed",
+                       "send failed",
+                       "delivery failed",
+                       "payment failed",
+                       "transaction failed",
+                       "order failed",
+                       "booking failed",
+                       "reservation failed",
+                       "appointment failed",
+                       "schedule failed",
+                       "reminder failed",
+                       "notification failed",
+                       "email failed",
+                       "sms failed",
+                       "message failed",
+                       "chat failed",
+                       "file not found",
+                       "page not found",
+                       "no results",
+                       "no matches",
+                       "nothing found",
+                       "empty list",
+                       "no items")):
                 _negated = True
         if not _negated and any(
                 _wall in clause
@@ -2744,6 +3030,16 @@ def _expect_scan(haystack: str, expect: str, prior: str = ""):
                 # asks, it does not report the end state.
                 _negated = True
             else:
+                # A trailing failure/pending marker binds
+                # only within its clause (suite66), like
+                # the negation-before check: "update
+                # postponed" in the body with a "Later"
+                # button label on its own line after it
+                # is the landed state beside furniture,
+                # while "sent later" in one clause is
+                # still the unlanded state.
+                after_text = _re.split(
+                    r"[.!?;,\n]", after_text)[0]
                 after = _re.findall(
                     r"[^\s.!?;:,|/()\[\]{}<>\"']+",
                     after_text)
@@ -3066,7 +3362,24 @@ def _expect_scan(haystack: str, expect: str, prior: str = ""):
                                 # not-executed/rented/
                                 # leased false-oked.
                                 "executed", "rented",
-                                "leased") \
+                                "leased",
+                                # prod30-b: tender/
+                                # partnership/employee/
+                                # flat not-awarded/
+                                # dissolved/demoted/
+                                # bought false-oked.
+                                "awarded", "dissolved",
+                                "demoted", "enrolled",
+                                "suspended", "promoted",
+                                "appointed", "elected",
+                                "nominated",
+                                "shortlisted",
+                                "onboarded",
+                                "offboarded",
+                                "sanctioned",
+                                "disbursed",
+                                "liquidated",
+                                "bought") \
                             and "not" not in _exp_tokens:
                         # Negated completion after the noun
                         # (prod5-b): "payment not completed"
@@ -6621,8 +6934,37 @@ class HumanOperator:
                             r"[ \t]+-(?![ \t]*(?:WhatsApp|"
                             r"Telegram|Signal|Instagram|"
                             r"Messenger)\b)[ \t]+)"
+                            # prod30-b: a channel name
+                            # after any separator ("Priya
+                            # — WhatsApp", "Priya |
+                            # WhatsApp", "Priya:
+                            # WhatsApp") is the channel
+                            # suffix, not a group member;
+                            # only the dash spelling was
+                            # exempt, so the exact
+                            # recipient was fenced.
+                            r"(?!(?:WhatsApp|Telegram|"
+                            r"Signal|Instagram|"
+                            r"Messenger)\b)"
                             r"[A-Z][\w.'-]*)+)"
                             r"[ \t]*$", _hay):
+                        # The exact wanted name with a
+                        # capitalised channel qualifier
+                        # ("Priya: Signal", "Priya /
+                        # WhatsApp") is the channel alias
+                        # (suite63/66), not a group list;
+                        # the qualifier's case is not
+                        # identity. A second person after
+                        # the same separators, and comma/
+                        # and/semicolon lists, still fence.
+                        if _re.fullmatch(
+                                _re.escape(_want)
+                                + r"[ \t]*[:/|][ \t]*"
+                                r"(?i:whatsapp|telegram|"
+                                r"signal|instagram|"
+                                r"messenger)",
+                                " ".join(_val.split())):
+                            continue
                         _pair = ("to", " ".join(
                             _val.split()).rstrip("."))
                         if _pair not in _seen:
@@ -7107,7 +7449,13 @@ class HumanOperator:
                         "\u03bd": "v", "\u03b9": "i",
                         "\u03b7": "n", "\u03c9": "w",
                         "\u03b3": "r", "\u03bc": "u",
-                        "\u03c0": "n"})
+                        "\u03c0": "n",
+                        # prod30-b: Latin alpha, Yi
+                        # syllable and small-capital P
+                        # spellings of the wanted name
+                        # typed beside an exact header.
+                        "\u0251": "a", "\ua4a2": "p",
+                        "\ua4a0": "p", "\u1d18": "p"})
                     _want_fold = _want.casefold()
                     for _line in _hay.split("\n"):
                         # prod29-b: strip only ASCII
@@ -7146,9 +7494,18 @@ class HumanOperator:
                             continue
                         if _re.fullmatch(
                                 _re.escape(_want_fold)
-                                + r" (?:\(|\{|\[|<|@|#|:|/"
-                                r"|\||-|\u2014|\u2013|"
-                                r"\u00b7|\u2022)? ?"
+                                # The separator may glue
+                                # to the name ("Priya:
+                                # whatsapp", suite66), not
+                                # only follow a space; a
+                                # separator or a space is
+                                # still required, so a
+                                # glued spelling stays
+                                # fenced.
+                                + r"(?:[ ]*(?:\(|\{|\[|<|"
+                                r"@|#|:|/|\||-|\u2014|"
+                                r"\u2013|\u00b7|\u2022)"
+                                r"[ ]*| )"
                                 r"(?:whatsapp|telegram|"
                                 r"signal|instagram|"
                                 r"messenger)\)?\]?\}?>?",
@@ -7276,7 +7633,19 @@ class HumanOperator:
                                     ("(", ")"),
                                     ("[", "]"),
                                     ("{", "}"),
-                                    ("<", ">"))):
+                                    ("<", ">"),
+                                    # prod30-b: German/
+                                    # CJK quote and
+                                    # bracket pairs are
+                                    # the same quoted
+                                    # identity surface.
+                                    ("\u201e", "\u201c"),
+                                    ("\u201a", "\u2018"),
+                                    ("\u300c", "\u300d"),
+                                    ("\u300e", "\u300f"),
+                                    ("\u3010", "\u3011"),
+                                    ("\u3014", "\u3015"),
+                                    ("\u2039", "\u203a"))):
                             _s = _s[1:-1].strip(" \t")
                         _inner_lines.append(_s)
                     _inner_hay = "\n".join(
@@ -7285,7 +7654,18 @@ class HumanOperator:
                             r"(?m)^[ \t]*((?:Doctor|"
                             r"Shrimati|Sri|Miss|Sir|"
                             r"Madam|Engineer|Teacher|"
-                            r"Coach|Nurse)\.?[ \t]+"
+                            # prod30-b: Inspector/
+                            # Officer/Manager/Director/
+                            # Chairman/President/
+                            # Secretary/Hakim/Vaidya/
+                            # Guruji/Maharaj/Maulana/
+                            # Pastor/Bishop other name.
+                            r"Coach|Nurse|Inspector|"
+                            r"Officer|Manager|Director|"
+                            r"Chairman|President|"
+                            r"Secretary|Hakim|Vaidya|"
+                            r"Guruji|Maharaj|Maulana|"
+                            r"Pastor|Bishop)\.?[ \t]+"
                             r"[A-Z][\w.'-]*"
                             r"(?:[ \t]+[A-Z][\w.'-]*)?)"
                             r"[ \t]*$", _inner_hay):
@@ -7298,7 +7678,12 @@ class HumanOperator:
                             r"([A-Z][\w.'-]*"
                             r"(?:[ \t]+[A-Z][\w.'-]*)?"
                             r"[ \t]+(?:aunty|uncle|"
-                            r"behen|sakhi|dost|mitra))"
+                            # prod30-b: vahini/bhau/
+                            # mami/atya/ajoba/nana/
+                            # baba/aai suffix.
+                            r"behen|sakhi|dost|mitra|"
+                            r"vahini|bhau|mami|atya|"
+                            r"ajoba|nana|baba|aai))"
                             r"[ \t]*$", _inner_hay):
                         _pair = ("to", " ".join(
                             _val.split()))
@@ -7323,8 +7708,24 @@ class HumanOperator:
                             r"[ \t]+and[ \t]+\d+"
                             r"[ \t]+others|"
                             r"[ \t]+plus[ \t]+"
-                            r"[A-Z][\w.'-]*)|"
-                            r"(?:Group|Team)[ \t]+"
+                            r"[A-Z][\w.'-]*|"
+                            # prod30-b: Priya +family
+                            # and Priya circle/squad/
+                            # batch/class/society/club/
+                            # house/department, and the
+                            # Friends/Class/Batch/
+                            # Society/Club/Circle/Squad/
+                            # House/Department Priya
+                            # group shapes (colon
+                            # header stays the alias).
+                            r"[ \t]*\+[ \t]*family|"
+                            r"[ \t]+(?:circle|squad|"
+                            r"batch|class|society|club|"
+                            r"house|department))|"
+                            r"(?:Group|Team|Friends|"
+                            r"Class|Batch|Society|Club|"
+                            r"Circle|Squad|House|"
+                            r"Department)[ \t]+"
                             + _re.escape(_want)
                             + r")[ \t]*$", _inner_hay):
                         _pair = ("to", " ".join(
@@ -7336,7 +7737,11 @@ class HumanOperator:
                                 r"(?im)^[ \t]*("
                                 + _re.escape(
                                     _want.split()[0])
-                                + r"(?:[-_.][\w.-]+|"
+                                # prod30-b: tilde/
+                                # plus/hash handle
+                                # separators are the
+                                # same handle shape.
+                                + r"(?:[-_.~+#][\w.~+#-]+|"
                                 r"\d+))[ \t]*$",
                                 _inner_hay):
                             _pair = ("to", _val)
@@ -7352,6 +7757,23 @@ class HumanOperator:
                             _pair = ("to", _val)
                             if _pair not in _seen:
                                 _seen.append(_pair)
+                        # Lowercase similar name
+                        # (prod30-b): "priyanka"/
+                        # "priyax" own line beside an
+                        # exact header typed into a
+                        # different draft; the similar-
+                        # name fence was capital-only.
+                        for _val in _re.findall(
+                                r"(?im)^[ \t]*("
+                                + _re.escape(
+                                    _want.split()[0])
+                                + r"[a-z]+)[ \t]*$",
+                                _inner_hay):
+                            if _val.casefold() != \
+                                    _want_fold:
+                                _pair = ("to", _val)
+                                if _pair not in _seen:
+                                    _seen.append(_pair)
                     # Contact-label / handle / phone /
                     # glued shapes next (prod29-d):
                     # "Priya 2", "Priya #123",
@@ -7399,6 +7821,73 @@ class HumanOperator:
                                         _want + ".",
                                         "@" + _want):
                                 continue
+                            # An exact colon/dash alias
+                            # header or channel qualifier
+                            # is the exact identity the
+                            # header shapes above already
+                            # dedup, never a disguised
+                            # spelling (suite66): the
+                            # ascii squash erased a
+                            # Devanagari recipient label
+                            # ("<label>: Priya" squashed
+                            # to the wanted name) and the
+                            # glued first token of
+                            # "Priya: whatsapp" read as a
+                            # similar-name line. Only a
+                            # known recipient-alias label
+                            # with the exact wanted value,
+                            # or the exact wanted name
+                            # with a channel qualifier,
+                            # is set aside; another name
+                            # on either side of the colon
+                            # ("Rahul: Priya", "Priya:
+                            # Rahul", "Priya: office")
+                            # still fences below.
+                            if _re.fullmatch(
+                                    r"(?i:to|recipient|"
+                                    r"receiver|attn|"
+                                    r"addressee|for|mention|"
+                                    r"tagged|tag|dm|message|"
+                                    r"send\s+to|message\s+to|"
+                                    r"chat\s+with|"
+                                    r"conversation\s+with|"
+                                    r"reply\s+to|replying\s+to|"
+                                    r"sending\s+to|messaging|"
+                                    r"dm\s+to|whatsapp\s+to|"
+                                    r"email\s+to|forward\s+to|"
+                                    r"share\s+with|group|chat|"
+                                    r"conversation|whatsapp|"
+                                    r"telegram\s+to|"
+                                    r"signal\s+to|telegram|"
+                                    r"signal|send|text|email|"
+                                    r"call|forwarded\s+to|"
+                                    r"in\s+reply\s+to|"
+                                    r"deliver\s+to|dear|hi|"
+                                    r"hello|attention|ping|"
+                                    r"notify|channel|room|"
+                                    r"space|inbox|thread|team|"
+                                    r"workspace|server|"
+                                    r"community|forum|list|"
+                                    r"contacts|people|friends|"
+                                    r"class|batch|section|"
+                                    r"house|club|society|"
+                                    r"department|division|"
+                                    r"unit|squad|crew|circle|"
+                                    r"प्राप्तकर्ता|पाठवा|"
+                                    r"भेजो)"
+                                    r"(?:[ \t]*[:\-][ \t]*|"
+                                    r"[ \t]+)"
+                                    + _re.escape(_want)
+                                    + r"\.?", _raw) or \
+                                    _re.fullmatch(
+                                        _re.escape(_want)
+                                        + r"[ \t]*[:\-]"
+                                        r"[ \t]*(?i:whatsapp|"
+                                        r"telegram|signal|"
+                                        r"instagram|"
+                                        r"messenger)\.?",
+                                        _raw):
+                                continue
                             _folded = " ".join(
                                 _raw.casefold().split())
                             _squashed = _re.sub(
@@ -7418,9 +7907,13 @@ class HumanOperator:
                                 if _pair not in _seen:
                                     _seen.append(_pair)
                             elif len(_tokens) >= 2 and \
-                                    _tokens[0].startswith(
+                                    _tokens[0].strip(
+                                        ".,:;|/\\-\u2014\u2013"
+                                    ).startswith(
                                         _first.casefold()) \
-                                    and _tokens[0] != \
+                                    and _tokens[0].strip(
+                                        ".,:;|/\\-\u2014\u2013"
+                                    ) != \
                                     _first.casefold() and \
                                     _tokens[1].isalpha():
                                 _pair = ("to", _raw)
@@ -7995,13 +8488,24 @@ class HumanOperator:
                             if isinstance(verdict, dict)
                             else "focus theft", 500),
                         attempt), ""
-            if ok and step.action in ("click", "type", "key",
-                                      "scroll"):
+            if step.action in ("click", "type", "key",
+                               "scroll"):
                 # A hard unexpected screen that appeared with
                 # the act voids the verified claim: the act
                 # may have landed, but a login/CAPTCHA/error
                 # wall now demands a human, so the effect is
-                # unconfirmed, never done (crazy153).
+                # unconfirmed, never done (crazy153). The
+                # same wall beside a FAILED verify is the
+                # same human lane, not a plain failure
+                # (suite66): the prod28/29 wall negation
+                # made "hi sent / something went wrong"
+                # and "hi sent / wrong account" fail
+                # verification first, so the ok-only check
+                # never ran and the step reported failed
+                # instead of pausing for the human the
+                # wall demands. A wall already present
+                # before the act (goal-bound screen) is
+                # unchanged and never triggers this.
                 _after_kind = self._unexpected_kind(
                     step, goal, after)
                 if _after_kind in HARD_UNEXPECTED_KINDS and \

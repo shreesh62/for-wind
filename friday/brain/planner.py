@@ -692,7 +692,42 @@ _POLLUTED_TEXT_RE = re.compile(
     r"पुसून\s+टाका|"
     r"दुरुस्त\s+(?:करा|करो)|"
     r"(?:चूक|गलती)\s+सुधार|"
-    r"हे\s+चूक|ये\s+गलत)\s+"
+    r"हे\s+चूक|ये\s+गलत|"
+    # prod30-b: new/revised-version, bhool-ho-gayi/
+    # zali, rahun-de, dusra-wala, nava-liha, juna-
+    # kadhun-tak, badlun/sudharun-tak, durust-karun-
+    # liha, sahi/theek-kar-ke-likho, badal/hata-kar-
+    # likho, kadhun/pusun-liha, Devanagari bhool-
+    # zali, woh/ye-nahi, dusra-wala, nava-liha, juna-
+    # kadhun-tak, badlun/sudharun-tak, durust-karun-
+    # liha, sahi/theek-kar-ke-likho, badal/hata-kar-
+    # likho, kadhun/pusun-liha and Indic again/write-
+    # correctly corrections typed beside the
+    # superseded reading.
+    r"(?:new|revised)\s+version|"
+    r"bhool\s+(?:ho\s+gayi|zali)|rahun\s+de|"
+    r"dusra\s+wala|nava\s+liha|"
+    r"juna\s+kadhun\s+tak|"
+    r"(?:badlun|sudharun)\s+tak|"
+    r"durust\s+karun\s+liha|"
+    r"(?:sahi|theek)\s+kar\s+ke\s+likho|"
+    r"(?:badal|hata)\s+kar\s+likho|"
+    r"(?:kadhun|pusun)\s+liha|"
+    r"भूल\s+झाली|(?:वो|ये)\s+नहीं|"
+    r"दूसरा\s+वाला|नवा\s+लिहा|"
+    r"जुना\s+काढून\s+टाक|"
+    r"(?:बदलून|सुधारून)\s+टाक|"
+    r"दुरुस्त\s+करून\s+लिहा|"
+    r"(?:सही|ठीक)\s+कर\s+के\s+लिखो|"
+    r"(?:बदल|हटा)\s+कर\s+लिखो|"
+    r"(?:काढून|पुसून)\s+लिहा|"
+    r"আবার\s+লেখো|ঠিক\s+করে\s+লেখো|"
+    r"மீண்டும்\s+எழுது|சரியாக\s+எழுது|"
+    r"మళ్ళీ\s+రాయి|సరిగా\s+రాయి|"
+    r"ಮತ್ತೆ\s+ಬರೆಯಿರಿ|ಸರಿಯಾಗಿ\s+ಬರೆಯಿರಿ|"
+    r"വീണ്ടും\s+എഴുതൂ|ശരിയായി\s+എഴുതൂ|"
+    r"ફરીથી\s+લખો|ਦੁਬਾਰਾ\s+ਲਿਖੋ|ਠੀਕ\s+ਲਿਖੋ|"
+    r"ପୁଣି\s+ଲେଖ|ଠିକ୍\s+ଲେଖ)\s+"
     r"(?:type|open|click|search|write|kholo|ughad)\b|"
     # Alternative imperatives (prod9-b): "open chrome or
     # search cats" decomposed into both branches and acted
@@ -908,15 +943,28 @@ _SEARCH_SURFACE_RE = re.compile(
     r"(?:[?&](?:q|search_query|query|search|k|keyword)=|"
     r"/(?:search|results)(?:[/?#]|$)|#search/|\bsearch\?)",
     re.IGNORECASE)
+# Devanagari goal shapes (live prod30-c): a Hindi/Marathi
+# play goal ("...खोजो और पहला वीडियो चलाओ", "...शोधा आणि
+# पहिला व्हिडिओ चालवा") orders the same search-then-first-
+# result click, but the goal-side recognition was roman/
+# English only, so the model's "first video" click
+# declined as a bare referent twice and the plannable
+# goal failed. The anchor logic is unchanged: search
+# ordered before the ordinal, search performed earlier
+# in the same plan.
 _GOAL_SEARCH_RE = re.compile(
-    r"\b(?:search|look\s+up|lookup|shodh\w*|khoj\w*)\b|"
+    r"\b(?:search|look\s+up|lookup|shodh\w*|khoj\w*|"
+    r"dhundh\w*)\b|खोज\w*|शोध\w*|ढूंढ\w*|"
     r"\bgoogle\s+(?!chrome\b|docs?\b|drive\b|maps?\b|"
     r"mail\b|gmail\b)\w",
     re.IGNORECASE)
 _GOAL_POSITIONAL_LIST_RE = re.compile(
     r"\b(?:" + _POSITIONAL_ORDINALS + r")"
     r"(?:\s+(?:\d+|one|two|three|four|five|six|seven|"
-    r"eight|nine|ten))?\s+(?:" + _LIST_NOUNS + r")\b",
+    r"eight|nine|ten))?\s+(?:" + _LIST_NOUNS + r")\b|"
+    r"(?:पहला|पहिली|पहिला|दूसरा|दुसरा|दुसरी|तीसरा|"
+    r"तिसरा|आखिरी|शेवटचा|शेवटची)\s+"
+    r"(?:वीडियो|व्हिडिओ|परिणाम|गाना|गाणे|लिंक)",
     re.IGNORECASE)
 _GOAL_CORRECTION_BETWEEN_RE = re.compile(
     r"(?:,|;|\bthen\b|\band\b)\s*"
@@ -1270,6 +1318,23 @@ _IDENTITY_CONTENT_RE = re.compile(
     r"roll|karmachari|vidyarthi)\s+kramank|"
     r"(?:बैंक|बँक|लोन|घर)\s+"
     r"(?:नंबर|क्रमांक)|"
+    # prod30-b: parvana/licence/veej/gas/mobile/
+    # phone/account/khata number-kramank, Devanagari
+    # phone/gas kramank and Indic-script passport/
+    # phone number referents typed literally; longer
+    # dictation carrying a value stays.
+    r"(?:parvana|licence|license|veej|gas|"
+    r"mobile|phone|account|khata)\s+"
+    r"(?:number|kramank)|"
+    r"(?:फोन|गॅस)\s+(?:नंबर|क्रमांक)|"
+    r"পাসপোর্ট\s+নম্বর|ফোন\s+নম্বর|"
+    r"பாஸ்போர்ட்\s+எண்|தொலைபேசி\s+எண்|"
+    r"పాస్‌పోర్ట్\s+నంబర్|ఫోన్\s+నంబర్|"
+    r"ಪಾಸ್‌ಪೋರ್ಟ್\s+ಸಂಖ್ಯೆ|ಫೋನ್\s+ಸಂಖ್ಯೆ|"
+    r"പാസ്‌പോർട്ട്\s+നമ്പർ|ഫോൺ\s+നമ്പർ|"
+    r"પાસપોર્ટ\s+નંબર|ફોન\s+નંબર|"
+    r"ਪਾਸਪੋਰਟ\s+ਨੰਬਰ|ਫੋਨ\s+ਨੰਬਰ|"
+    r"ପାସପୋର୍ଟ\s+ନମ୍ବର|ଫୋନ୍\s+ନମ୍ବର|"
     r"account(?:\s+number)?|details)$", re.IGNORECASE)
 # "write hello in notepad" / "notepad mein hello likho":
 # the locative names the surface. A plan that only types
@@ -1729,11 +1794,18 @@ def _search_query_quality_reason(goal: str, steps) -> str:
             return ("plan opens browser settings/history "
                     "the goal never asked for; not acting "
                     "on an invented route")
-        if action != "type" or "search" not in target:
+        # Address-bar typing is a search query too (live
+        # prod30-c: Hindi-Dev draws typed the topic into
+        # the address bar, bypassing every query check
+        # below); URLs/domains are skipped just under.
+        if action != "type" or (
+                "search" not in target
+                and "address" not in target):
             continue
         query = text.strip().strip("\"'")
         if not query or "://" in query or re.fullmatch(
-                r"[\w-]+(?:\.[\w-]+)+", query):
+                r"[\w-]+(?:\.[\w-]+)+", query) or re.match(
+                r"[a-z][a-z0-9+.-]*:", query.lower()):
             continue
         q_roman = re.findall(r"[a-z]{3,}", query.lower())
         q_dev = re.findall(r"[\u0900-\u097f]{3,}", query)
@@ -1746,12 +1818,17 @@ def _search_query_quality_reason(goal: str, steps) -> str:
         # goal clause leaking, never topic; a topic query
         # about opening/saving carries it mid-phrase with
         # its object. Retry redraws a clean topic query.
+        _quoted_topic = any(
+            query.lower() in (a or b).lower()
+            for a, b in re.findall(
+                r'"([^"\n]{1,500})"|\'([^\'\n]{1,500})\'',
+                goal or ""))
         _dev_tokens = re.findall(
             r"[\u0900-\u097f]+", query)
         _instruction_edge = {
             "उघड", "उघडा", "खोलो", "सहेजो", "सहेजें",
             "जतन", "शोधा", "खोजो", "पाठवा", "भेजो"}
-        if len(_dev_tokens) >= 3 and (
+        if not _quoted_topic and len(_dev_tokens) >= 3 and (
                 _dev_tokens[0] in _instruction_edge
                 or _dev_tokens[-1] in _instruction_edge
 ):
@@ -1770,7 +1847,7 @@ def _search_query_quality_reason(goal: str, steps) -> str:
         _roman_edge = {
             "ughad", "ughada", "kholo", "dhundho",
             "dhundo", "shodha", "pathav", "bhejo"}
-        if len(_roman_tokens) >= 3 and (
+        if not _quoted_topic and len(_roman_tokens) >= 3 and (
                 _roman_tokens[0] in _roman_edge
                 or _roman_tokens[-1] in _roman_edge
                 or _roman_tokens[-1] in (
@@ -1779,6 +1856,50 @@ def _search_query_quality_reason(goal: str, steps) -> str:
                     "instruction verb or conjunction at "
                     "its edge; not searching a "
                     "clause-leaked query")
+        # Mid-query leakage (live prod30-c): a Marathi-
+        # roman draw searched "upay shodha aani summary
+        # mirchi-taazi" -- a verbatim goal substring whose
+        # edges are clean, so the edge checks and the
+        # substring pass both waved it through. An
+        # imperative instruction verb from the goal
+        # anywhere in a multi-word query, or the save
+        # file's own name/stem riding in the query, is
+        # the goal clause leaking, never topic; a quoted
+        # topic is the user's verbatim search text and
+        # stays exempt.
+        if not _quoted_topic:
+            _goal_roman_tokens = set(re.findall(
+                r"[a-z]+", goal_text))
+            _goal_dev_tokens = set(re.findall(
+                r"[\u0900-\u097f]+", goal_text))
+            if len(_roman_tokens) >= 3 and any(
+                    t in _roman_edge
+                    and t in _goal_roman_tokens
+                    for t in _roman_tokens):
+                return ("search query carries the goal's "
+                        "own instruction verb inside it; "
+                        "not searching a clause-leaked "
+                        "query")
+            if len(_dev_tokens) >= 3 and any(
+                    t in _instruction_edge
+                    and t in _goal_dev_tokens
+                    for t in _dev_tokens):
+                return ("search query carries the goal's "
+                        "own instruction verb inside it; "
+                        "not searching a clause-leaked "
+                        "query")
+            for _fname in re.findall(
+                    r"[\w-]+\.(?:txt|md|docx?|pdf|csv|"
+                    r"xlsx?|pptx?|json|html?)\b",
+                    goal_text):
+                _stem = _fname.rsplit(".", 1)[0]
+                if _fname in query.lower() or (
+                        "-" in _stem
+                        and _stem in query.lower()):
+                    return ("search query carries the "
+                            "save file's own name; not "
+                            "searching a clause-leaked "
+                            "query")
         if query.lower() in goal_text:
             continue
         ui_hits = {w for w in q_roman
@@ -2047,13 +2168,22 @@ def _named_app_substituted_reason(goal: str, steps) -> str:
     goal_text = (goal if isinstance(goal, str) else "") \
         .lower()
     named = set()
+    # Word boundary after a Devanagari open verb ending
+    # in a vowel sign (खोलो, live prod30-c) never fires:
+    # the sign is not a \w character, so \b saw no
+    # boundary before the comma and a Hindi named-app
+    # order went undetected while the Marathi उघड shape
+    # (consonant-final) was caught. A lookahead over
+    # word + Devanagari characters is the real edge.
+    _edge = r"(?![\w\u0900-\u097f])"
     for alias, canon in _NAMED_APPS.items():
         if re.search(
                 r"(?:^|\W)" + re.escape(alias) +
-                r"\W{0,3}" + _OPEN_VERBS + r"\b", goal_text) \
+                r"\W{0,3}" + _OPEN_VERBS + _edge,
+                goal_text) \
                 or re.search(
                 _OPEN_VERBS + r"\s+(?:the\s+)?" +
-                re.escape(alias) + r"\b", goal_text):
+                re.escape(alias) + _edge, goal_text):
             named.add(canon)
     if not named:
         return ""
@@ -2171,16 +2301,16 @@ def _quoted_message_missing_reason(goal: str, steps) -> str:
                  r"message|compose|chat input|reply|body",
                  str(getattr(s, "target", "") or "")
                  .lower())]
-    if not _body:
-        # Live prod29-c round 5: a Marathi-Dev draw typed
-        # the exact quoted message into the search box,
-        # pressed enter, and stopped -- accepted, though
-        # nothing was ever typed into a message input
-        # and the recipient was never located. A quoted
-        # send with no message-body typing is not a send.
-        return ("plan never types into a message input; "
-                "not acting on an incomplete send")
-    typed = _body
+    # The dictation spans this gate exists for, with the
+    # same exemptions the equality check always applied
+    # (filename/app spans, spans governed by an
+    # open/search verb). No dictation, no fence
+    # (suite66): "summary group la pathva" orders an
+    # existing summary sent and quotes no message body,
+    # so a send-click plan is complete as drawn; the
+    # no-body fence below is for a quoted send whose
+    # dictation never reaches a message input.
+    _spans = []
     for match in re.finditer(
             r'"([^"\n]{2,500})"|\'([^\'\n]{2,500})\'',
             goal_text):
@@ -2198,6 +2328,20 @@ def _quoted_message_missing_reason(goal: str, steps) -> str:
                 r"\b(?:open|kholo|ughad|search|click|"
                 r"find|locate)\b[^,;]*$", before):
             continue
+        _spans.append((span, norm))
+    if not _spans:
+        return ""
+    if not _body:
+        # Live prod29-c round 5: a Marathi-Dev draw typed
+        # the exact quoted message into the search box,
+        # pressed enter, and stopped -- accepted, though
+        # nothing was ever typed into a message input
+        # and the recipient was never located. A quoted
+        # send with no message-body typing is not a send.
+        return ("plan never types into a message input; "
+                "not acting on an incomplete send")
+    typed = _body
+    for span, norm in _spans:
         if any(norm == text for text in typed):
             continue
         return ("plan does not type the quoted message "
@@ -2245,6 +2389,91 @@ def _send_incomplete_reason(goal: str, steps) -> str:
             return ""
     return ("plan types the message but never sends it; "
             "not acting on an incomplete send")
+
+
+def _play_incomplete_reason(goal: str, steps) -> str:
+    """Reason a play plan searches but never plays, or "".
+
+    Live prod30-c: EN/Hinglish/Hindi-Dev media draws
+    opened the app, typed the search, pressed enter and
+    stopped (or read the first result) -- nothing ever
+    plays. The prompt's never-click-a-generic-result
+    rule taught the stop; a play goal's end state is
+    playback, so after the search is submitted the plan
+    must click a result or issue a play/media action.
+    A plan that clicks a named playlist/video without
+    searching is already acting and stays exempt."""
+    goal_text = (goal if isinstance(goal, str) else "") \
+        .lower()
+    if not re.search(
+            r"\b(?:play|chalao|chala|chalva|bajao|baja)\b"
+            r"|चलाओ|चालवा|बजाओ|वाजवा", goal_text):
+        return ""
+    steps = list(steps or ())
+    searched_at = [
+        i for i, s in enumerate(steps)
+        if str(getattr(s, "action", "") or "") == "type"
+        and ("search" in str(
+            getattr(s, "target", "") or "").lower()
+             or "address" in str(
+                 getattr(s, "target", "") or "").lower())]
+    if not searched_at:
+        return ""
+    for step in steps[searched_at[-1] + 1:]:
+        action = str(getattr(step, "action", "") or "")
+        target = str(getattr(step, "target", "") or "") \
+            .strip().lower()
+        if action == "click":
+            return ""
+        if action == "media" and "play" in target:
+            return ""
+        if action == "key" and target in (
+                "space", "k", "media_play_pause",
+                "play_pause"):
+            return ""
+    return ("plan searches but never starts playback "
+            "the goal ordered; not acting on an "
+            "incomplete play")
+
+
+def _file_action_surface_reason(goal: str, steps) -> str:
+    """Reason a file-system action targets a non-folder.
+
+    Live prod30-c: a Marathi-Dev send draw located the
+    recipient with search_files target "direct messages"
+    -- a filesystem search over an app surface that
+    cannot run. Folder-scoped file actions need a
+    folder-shaped target (path, drive, home, or a known
+    user folder); an app/chat surface named there is an
+    invented route, retried like any other bad draw."""
+    for step in list(steps or ()):
+        action = str(getattr(step, "action", "") or "")
+        if action not in ("search_files",
+                          "list_recent_files",
+                          "find_duplicates"):
+            continue
+        target = str(getattr(step, "target", "") or "") \
+            .strip()
+        low = target.lower()
+        if re.search(
+                r"message|chat|inbox|instagram|whatsapp|"
+                r"telegram|youtube|spotify|gmail|mail",
+                low):
+            return ("plan runs a file-system search "
+                    "over an app/chat surface; not "
+                    "acting on an invented route")
+        if ("/" in target or "\\" in target
+                or target.startswith("~")
+                or re.match(r"[a-z]:", low)
+                or low in ("downloads", "documents",
+                           "desktop", "home", "pictures",
+                           "music", "videos", "onedrive")
+                or " " not in target):
+            continue
+        return ("plan runs a file-system search over "
+                "a target that is not a folder; not "
+                "acting on an invented route")
+    return ""
 
 
 def _explicit_no_submit(goal_text: str) -> bool:
@@ -2693,7 +2922,10 @@ def _polluted_step_reason(goal: str, steps,
                     r"aamchya|"
                     # prod29-b possessive ring.
                     r"hancha|hanchi|hanche|"
-                    r"hanchya)\s+"
+                    r"hanchya|"
+                    # prod30-b possessive ring.
+                    r"swatacha|swatachi|swatachya|"
+                    r"khudka|khudki|khudke)\s+"
                     # prod20-b: possessive + wala/wali +
                     # generic ("uska wala file", "tyacha
                     # wala file") is the same identityless
@@ -2762,7 +2994,10 @@ def _polluted_step_reason(goal: str, steps,
                     "aamchya",
                     # prod29-b bare possessives.
                     "hancha", "hanchi", "hanche",
-                    "hanchya")
+                    "hanchya",
+                    # prod30-b bare possessives.
+                    "swatacha", "swatachi", "swatachya",
+                    "khudka", "khudki", "khudke")
                 # Demonstrative wala/generic target
                 # (prod12-b): "open yehi wala file" /
                 # "open idhar wala" names no identity; a
@@ -2904,7 +3139,14 @@ def _polluted_step_reason(goal: str, steps,
                     # wahaan/aat-baher/upar-neeche
                     # targets opened as apps.
                     r"furthest|yahaan|wahaan|"
-                    r"aat|baher|upar|neeche)\s+"
+                    r"aat|baher|upar|neeche|"
+                    # prod30-b: aatla/bahercha/khalli
+                    # and hindmost/foremost/rearmost
+                    # targets opened as apps.
+                    r"aatla|aatli|aatle|"
+                    r"bahercha|baherchi|baherche|"
+                    r"khalli|hindmost|foremost|"
+                    r"rearmost)\s+"
                     # prod15-b: wala/wali before the generic
                     # noun ("saamne wali file") is the same
                     # demonstrative shape.
@@ -3684,6 +3926,12 @@ class GoalPlanner:
             elif _search_unsubmitted_reason(goal, steps):
                 _failure = _search_unsubmitted_reason(
                     goal, steps)
+            elif _play_incomplete_reason(goal, steps):
+                _failure = _play_incomplete_reason(
+                    goal, steps)
+            elif _file_action_surface_reason(goal, steps):
+                _failure = _file_action_surface_reason(
+                    goal, steps)
             else:
                 prohibited = _effective_prohibited(goal)
                 if prohibited and any(
@@ -4454,7 +4702,12 @@ class GoalPlanner:
             "as button, link, result, first result, option "
             "or click here, and when no named control is "
             "known from the goal, read the results instead "
-            "of clicking one. The write_file target is "
+            "of clicking one -- except a play goal: after "
+            "searching, click the first result (target "
+            "first video, first playlist or its visible "
+            "label) so playback actually starts; stopping "
+            "at search results never plays anything. "
+            "The write_file target is "
             "exactly the filename named in the goal, with "
             "no prefix words added. Keep the goal's topic "
             "words verbatim in the search query; do not "
@@ -4498,7 +4751,12 @@ class GoalPlanner:
             "count words (summary/saraansh, teen/three ways, "
             "naye/mhanun purpose clauses) are likewise never "
             "search-query content: the query is the topic "
-            "words only. Plan every "
+            "words only, never the save filename, never an "
+            "instruction verb (dhundho/shodha/kholo/ughad) "
+            "anywhere inside it, and never ending on a bare "
+            "postposition (ke/ki/che/la/mein/madhe) with "
+            "the head noun (tareeke/upay) dropped. "
+            "Plan every "
             "positive clause of a compound goal, a correction "
             "('no wait', 'instead', 'nahi ... kholo') replaces "
             "the corrected clause, and a prohibition clause is "
@@ -4619,6 +4877,13 @@ class GoalPlanner:
             goal, steps)
         if _unsubmitted:
             return _unsubmitted
+        _unplayed = _play_incomplete_reason(goal, steps)
+        if _unplayed:
+            return _unplayed
+        _file_surface = _file_action_surface_reason(
+            goal, steps)
+        if _file_surface:
+            return _file_surface
         # Final-output completeness (live 2026-12-29): a
         # goal that explicitly asks to save/create a file
         # whose model plan contains no file-writing step
@@ -4685,6 +4950,11 @@ class GoalPlanner:
             "for word, never paraphrased, translated, or "
             "shortened, and must end with the send action "
             "(enter key or send click) after typing it. "
+            "Open exactly the app or site the goal orders, "
+            "never a substitute browser or sibling app "
+            "unless a later step navigates to the ordered "
+            "site itself. A play goal must click the "
+            "result after searching so playback starts. "
             "If you cannot plan "
             "the whole goal, reply with the decline JSON "
             "instead of a partial or invented plan.\n")

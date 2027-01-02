@@ -371,6 +371,36 @@ class KeyVault:
             pid: dict(row) for pid, row in disk.items()}
         return merged
 
+    def _heal_state_file(self):
+        """Quarantine a linked/wrong-type status file
+        aside (prod30-a); dest or None. A symlink/
+        hardlink imported a foreign profile's green/red
+        rows and wedged every persist against the
+        lock/writer refusal, so a fresh test result was
+        lost on restart with boot silent; a FIFO/folder
+        wedged the same way. Target/other name keeps
+        its data; in-memory status stands. Must run
+        before interprocess_lock(state_path).
+        """
+        if not self.state_path:
+            return None
+        from friday.atomic_io import (
+            recover_linked_or_wrong_type_state_file)
+        dest = recover_linked_or_wrong_type_state_file(
+            self.state_path)
+        if dest is not None:
+            self.last_error = (
+                "key status state was not a regular "
+                f"file; quarantined to {dest.name} "
+                "(contents preserved; a link's target "
+                "is untouched) and restarted from "
+                "in-memory status")
+            logger.warning("%s", self.last_error)
+            self._status_baseline = {}
+            self._held_rows = {}
+            self._status_sig = None
+        return dest
+
     def _refresh_persisted(self) -> None:
         if not self.state_path:
             return
@@ -378,6 +408,17 @@ class KeyVault:
             return
         with self._lock:
             if self._sig() == self._status_sig:
+                return
+            try:
+                if self._heal_state_file() is not None:
+                    return
+            except Exception as exc:  # noqa: BLE001
+                self.last_error = (
+                    "key status state is not a regular "
+                    "file and could not be quarantined: "
+                    f"{type(exc).__name__}")
+                logger.warning("%s", self.last_error)
+                self._status_sig = self._sig()
                 return
             from friday.atomic_io import interprocess_lock
             with interprocess_lock(self.state_path):
@@ -399,6 +440,17 @@ class KeyVault:
         """Restore last test state (no secret) so setup stays
         green across restart; stale >7d or key gone is ignored."""
         if not self.state_path:
+            return
+        try:
+            if self._heal_state_file() is not None:
+                return
+        except Exception as exc:  # noqa: BLE001
+            self.last_error = (
+                "key status state is not a regular "
+                "file and could not be quarantined: "
+                f"{type(exc).__name__}")
+            logger.warning("%s", self.last_error)
+            self._status_sig = self._sig()
             return
         try:
             disk = self._parse_persisted()
@@ -432,12 +484,25 @@ class KeyVault:
                 self.state_dir_recovered = _recovered
             from friday.atomic_io import (
                 interprocess_lock, write_text_atomic)
+            _healed = self._heal_state_file()
             # Serialised merge, never a stale whole-file
             # write (prod7-a): testing one provider in the
             # second instance erased the owner's green for
             # another, and a stale persist resurrected green
             # onto a deleted/replaced key.
             with self._lock, interprocess_lock(self.state_path):
+                if _healed is not None:
+                    data = self._our_rows()
+                    write_text_atomic(
+                        self.state_path, json.dumps(data))
+                    self._status_baseline = {
+                        pid: dict(row)
+                        for pid, row in data.items()}
+                    self._status_sig = self._sig()
+                    self._cleared_pids = {
+                        pid for pid in self._cleared_pids
+                        if pid in data}
+                    return
                 try:
                     disk = self._parse_persisted()
                 except Exception as exc:  # noqa: BLE001

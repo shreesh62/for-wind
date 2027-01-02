@@ -782,13 +782,30 @@ def test_dist_inventory_next_shapes(tmp_path,
     planted = []
     for dirname in (".ssh", "memory", "CON", "vault",
                     "dir.", "dir "):
+        before = set(__import__("os").listdir(dist))
         try:
             (dist / dirname).mkdir()
         except OSError:
             assert bi._forbidden_shipped(
                 (dirname, "x")), dirname
         else:
-            planted.append(dirname)
+            # Win32 strips trailing dots/spaces (and may
+            # alias reserved names): mkdir("dir.") can
+            # succeed by creating plain "dir" (run73).
+            # That stripped entry is not the forbidden
+            # name planted; remove it and judge the
+            # intended name by the predicate instead.
+            after = set(__import__("os").listdir(dist))
+            if dirname not in after:
+                assert bi._forbidden_shipped(
+                    (dirname, "x")), dirname
+                for created in after - before:
+                    try:
+                        (dist / created).rmdir()
+                    except OSError:
+                        pass
+            else:
+                planted.append(dirname)
     monkeypatch.setattr(bi, "ROOT", tmp_path)
     hashes, forbidden, symlinks = bi._dist_inventory()
     for dirname in planted:

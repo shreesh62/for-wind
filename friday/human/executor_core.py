@@ -1826,6 +1826,38 @@ def unexpected_screen(text, *, title="", goal="",
                 r"ട്യൂഷൻ|દવા|ફી|ટ્યુશન|ਦਵਾਈ|"
                 r"ਫੀਸ|ਟਿਊਸ਼ਨ|ଔଷଧ|ଫି|"
                 r"ଟ୍ୟୁସନ|"
+                # prod30-b: bakery/restaurant/food/
+                # service/class amount prompt beside
+                # a dismiss, Devanagari and Indic
+                # bakery/restaurant/vegetables/
+                # fruits/milk/tea/coffee alike.
+                r"bakery|restaurant|vegetables|"
+                r"fruits|milk|snacks|coffee|tea|"
+                r"juice|haircut|spa|massage|"
+                r"tailor|plumber|electrician|"
+                r"carpenter|painter|driver|maid|"
+                r"cook|tutor|dance|music|art|"
+                r"karate|swimming|cricket|"
+                r"football|badminton|tennis|"
+                r"chess|coding|robotics|driving|"
+                r"cooking|बेकरी|हॉटेल|भाजीपाला|"
+                r"चहा|कॉफी|नाश्ता|जेवण|सलून|"
+                r"शिंपी|प्लंबर|सुतार|रंगारी|"
+                r"ड्रायव्हर|स्वयंपाकी|शिकवणी|"
+                r"नृत्य|संगीत|पोहणे|क्रिकेट|"
+                r"বেকারি|রেস্তোরাঁ|সবজি|ফল|দুধ|"
+                r"চা|কফি|பேக்கரி|உணவகம்|"
+                r"காய்கறி|பழம்|பால்|தேநீர்|காபி|"
+                r"బేకరీ|రెస్టారెంట్|కూరగాయలు|"
+                r"పండ్లు|పాలు|టీ|కాఫీ|ಬೇಕರಿ|"
+                r"ರೆಸ್ಟೋರೆಂಟ್|ತರಕಾರಿ|ಹಣ್ಣು|ಹಾಲು|"
+                r"ಚಹಾ|ಕಾಫಿ|ബേക്കറി|റെസ്റ്റോറന്റ്|"
+                r"പച്ചക്കറി|പഴം|പാൽ|ചായ|കാപ്പി|"
+                r"બેકરી|રેસ્ટોરન્ટ|શાકભાજી|ફળ|"
+                r"દૂધ|ચા|કોફી|ਬੇਕਰੀ|ਰੈਸਟੋਰੈਂਟ|"
+                r"ਸਬਜ਼ੀ|ਫਲ|ਦੁੱਧ|ਚਾਹ|ਕੌਫੀ|ବେକେରୀ|"
+                r"ରେଷ୍ଟୁରାଣ୍ଟ|ପରିବା|ଫଳ|କ୍ଷୀର|"
+                r"ଚା|କଫି|"
                 r"offer|confirm payment)(?![a-z])"
                 r"[^?\n]{0,24}[\u20b9$\u20ac\u00a3]\s*\d", hay)
                 or _re_core.search(
@@ -2023,6 +2055,14 @@ def unexpected_screen(text, *, title="", goal="",
                     r"\bcancel mediclaim\b|"
                     r"\bdisconnect wifi\b|"
                     r"\bcancel domain\b|"
+                    # prod30-b: withdraw-application/
+                    # award-tender/sell-plot/cancel-
+                    # scholarship prompts beside a
+                    # dismiss.
+                    r"\bwithdraw application\b|"
+                    r"\baward tender\b|"
+                    r"\bsell plot\b|"
+                    r"\bcancel scholarship\b|"
                     r"\badd money\b", hay)) \
                 and _re_core.search(
                     r"\b(?:dismiss|not now|no thanks)\b",
@@ -2335,7 +2375,40 @@ def unexpected_screen(text, *, title="", goal="",
             "கேமரா அனுமதி", "కెమెరా అనుమతి",
             "ಕ್ಯಾಮೆರಾ ಅನುಮತಿ", "ക്യാമറ അനുമതി",
             "કેમેરા પરવાનગી", "ਕੈਮਰਾ ਇਜਾਜ਼ਤ",
-            "କ୍ୟାମେରା ଅନୁମତି")
+            "କ୍ୟାମେରା ଅନୁମତି",
+            # prod30-b: allow-calendar/health/sms/
+            # calls/files/media, turn-on hotspot,
+            # Hindi Devanagari bluetooth/calendar/
+            # health/sms/call/file/media/location/
+            # notification/gps/wifi anumati,
+            # Marathi calendar/health/file/message
+            # parwangi, roman mic/photos/contacts/
+            # storage/bluetooth/notification
+            # parwangi-dya and Bengali/Tamil
+            # location/microphone/photo/contacts
+            # anumati consent walls typed behind.
+            "allow calendar", "allow health",
+            "allow sms", "allow calls",
+            "allow files", "allow media",
+            "turn on hotspot",
+            "ब्लूटूथ अनुमति", "कैलेंडर अनुमति",
+            "स्वास्थ्य अनुमति", "एसएमएस अनुमति",
+            "कॉल अनुमति", "फाइल अनुमति",
+            "मीडिया अनुमति", "लोकेशन अनुमति",
+            "नोटिफिकेशन अनुमति", "जीपीएस अनुमति",
+            "वाईफाय अनुमति",
+            "कॅलेंडर परवानगी", "आरोग्य परवानगी",
+            "फाइल परवानगी", "संदेश परवानगी",
+            "mic parwangi dya",
+            "photos parwangi dya",
+            "contacts parwangi dya",
+            "storage parwangi dya",
+            "bluetooth parwangi dya",
+            "notification parwangi dya",
+            "লোকেশন অনুমতি", "মাইক্রোফোন অনুমতি",
+            "ফটো অনুমতি", "যোগাযোগ অনুমতি",
+            "இருப்பிட அனுமதி", "மைக்ரோஃபோன் அனுமதி",
+            "புகைப்பட அனுமதி", "தொடர்புகள் அனுமதி")
     if any(_phrase_live(hay, p)
            for p in _consent_phrases) \
             and _target not in _consent_phrases \

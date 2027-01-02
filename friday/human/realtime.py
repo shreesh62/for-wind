@@ -739,7 +739,12 @@ class RealtimeLoop:
             # tripped kill / a user grab.
             try:
                 if self.killed is not None \
-                        and self.killed():
+                        and self.killed() is not False:
+                    # Only an exact False is clear
+                    # (prod30-d): a corrupt
+                    # None/0/""/[] kill verdict is
+                    # unknown state, never clear,
+                    # exactly like a raising check.
                     return ("kill switch tripped", False)
             except Exception as exc:
                 return ("kill state unknown ("
@@ -748,7 +753,11 @@ class RealtimeLoop:
                         "handed back", False)
             try:
                 if self.user_active is not None \
-                        and self.user_active():
+                        and self.user_active() is not False:
+                    # Only an exact False is clear
+                    # (prod30-d): a corrupt
+                    # None/0/""/[] takeover verdict
+                    # yields exactly like a grab.
                     return ("yielded to the user's own "
                             "input; realtime control "
                             "handed back", True)

@@ -1371,6 +1371,37 @@ class HealthStore:
             key: dict(row) for key, row in rows.items()}
         return merged
 
+    def _heal_state_file(self):
+        """Quarantine a linked/wrong-type breaker file
+        aside (prod30-a); dest or None. A symlink/
+        hardlink imported a foreign profile's breaker
+        quarantine and then wedged every persist
+        against the lock/writer refusal, so a fresh
+        disablement was lost on restart with boot
+        silent; a FIFO/folder wedged the same way.
+        The link target/other name keeps its data;
+        in-memory breakers stand and re-persist at
+        this store's own path. Must run before
+        interprocess_lock(state_path), which refuses
+        a hardlinked leaf. Raises on genuine failure.
+        """
+        if self._state_path is None:
+            return None
+        from friday.atomic_io import (
+            recover_linked_or_wrong_type_state_file)
+        dest = recover_linked_or_wrong_type_state_file(
+            self._state_path)
+        if dest is not None:
+            self.last_error = (
+                "breaker state was not a regular file; "
+                f"quarantined to {dest.name} (contents "
+                "preserved; a link's target is untouched) "
+                "and restarted from in-memory breakers")
+            logger.warning("%s", self.last_error)
+            self._breaker_baseline = {}
+            self._breaker_sig = None
+        return dest
+
     def _refresh_breakers(self) -> None:
         if self._state_path is None:
             return
@@ -1378,6 +1409,17 @@ class HealthStore:
             return
         with self._lock:
             if self._sig() == self._breaker_sig:
+                return
+            try:
+                if self._heal_state_file() is not None:
+                    return
+            except Exception as exc:  # noqa: BLE001
+                self.last_error = (
+                    "breaker state is not a regular file "
+                    "and could not be quarantined: "
+                    f"{type(exc).__name__}")
+                logger.warning("%s", self.last_error)
+                self._breaker_sig = self._sig()
                 return
             from friday.atomic_io import interprocess_lock
             with interprocess_lock(self._state_path):
@@ -1397,6 +1439,17 @@ class HealthStore:
 
     def _load_breakers(self) -> None:
         if self._state_path is None:
+            return
+        try:
+            if self._heal_state_file() is not None:
+                return
+        except Exception as exc:  # noqa: BLE001
+            self.last_error = (
+                "breaker state is not a regular file "
+                "and could not be quarantined: "
+                f"{type(exc).__name__}")
+            logger.warning("%s", self.last_error)
+            self._breaker_sig = self._sig()
             return
         try:
             rows = self._parse_breakers()
@@ -1419,11 +1472,24 @@ class HealthStore:
             import json as _json
             from friday.atomic_io import (
                 interprocess_lock, write_text_atomic)
+            _healed = self._heal_state_file()
             # Serialised merge, never a stale whole-file
             # write (prod7-a): the second instance observing
             # one route erased the owner's quarantine of
             # another, resurrecting a dead/key-invalid route.
             with self._lock, interprocess_lock(self._state_path):
+                if _healed is not None:
+                    # Foreign/linked file quarantined
+                    # above: persist in-memory breakers
+                    # whole, never merge the foreign rows.
+                    data = self._rows()
+                    write_text_atomic(
+                        self._state_path, _json.dumps(data))
+                    self._breaker_baseline = {
+                        key: dict(row)
+                        for key, row in data.items()}
+                    self._breaker_sig = self._sig()
+                    return
                 try:
                     rows = self._parse_breakers()
                 except Exception as exc:  # noqa: BLE001

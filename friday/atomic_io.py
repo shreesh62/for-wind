@@ -1737,14 +1737,14 @@ def recover_linked_state_file(path):
     """Quarantine a link standing where a state file
     belongs; return the dest or None (prod29-a).
 
-    For stores that refuse to read through a link at
-    all (deferred toast queue, task ledger/audit
-    chain): a symlink/hardlink to a regular file used
-    to wedge them forever -- quarantine refused to
-    move the link, every persist/append refused the
-    alias, held toasts were lost on restart and the
-    ledger never recorded again, with no boot notice
-    for the ledger. Moving the link itself aside is
+    For stores whose linked state heals (the task
+    ledger chain; the audit trail and toast queue
+    fail closed on a link to a regular file since
+    suite66-b): a symlink/hardlink to a regular file
+    used to wedge them forever -- quarantine refused
+    to move the link, every append refused the alias,
+    and the ledger never recorded again, with no boot
+    notice. Moving the link itself aside is
     the recovery: a symlink's target is untouched, a
     hardlink's other name keeps the data (the moved
     name is one more alias of it, preserved), and the
@@ -1777,7 +1777,40 @@ def recover_linked_state_file(path):
         return _quarantine_rename_no_clobber(path)
 
 
-def recover_chain_pair(path, label):
+def recover_linked_or_wrong_type_state_file(path):
+    """Quarantine a link or wrong-type entry standing
+    where a state file belongs; dest or None (prod30-a).
+
+    The union of the two recoveries above, for stores
+    that refuse to read through any link: the symlink
+    form was recovered store by store while the
+    hardlink form -- the invisible alias -- imported a
+    foreign file's rows and then wedged every persist
+    against the lock/writer refusal forever (routines,
+    approvals inbox, credentials index, pending
+    clarify), and stores with no recovery at all
+    (router health/provider status, unknown-UI cache)
+    wedged on both link forms and on a FIFO/folder.
+    Moving the entry itself aside is the recovery: a
+    link's target/other name keeps its data untouched,
+    a wrong-type entry's contents are preserved, and
+    the store restarts at its own path. Exactly once
+    via the shared recoveries (each re-judges under
+    its lock, so a peer's fresh regular file is never
+    moved). Absent and single-link regular files
+    return None; genuine failures raise. Callers must
+    run this BEFORE taking interprocess_lock(path):
+    that lock itself refuses a hardlinked leaf and
+    resolves through a symlink to a foreign sidecar.
+    """
+    dest = recover_linked_state_file(path)
+    if dest is None:
+        dest = recover_wrong_type_state_file(path)
+    return dest
+
+
+def recover_chain_pair(path, label, *,
+                       heal_linked=True):
     """Heal a JSONL hash chain + head anchor pair.
 
     Returns the recovery notes (possibly empty). A
@@ -1791,10 +1824,21 @@ def recover_chain_pair(path, label):
     append; the chain itself stands. A corrupt
     regular anchor still fails closed elsewhere.
     Exactly once via the shared recoveries.
+
+    heal_linked=False (suite66-b, the audit trail):
+    a link to a regular chain/anchor -- symlink or
+    hardlink alias -- is evidence, not a wedge to
+    heal past. Moving it aside and restarting empty
+    silently broke chain continuity and defeated
+    verify()/entries()/record()'s fail-closed link
+    refusal; removing the alias must restore the very
+    same chain. Only wrong-type entries (directory,
+    FIFO, broken or non-file-pointing link) heal.
     """
     path = Path(path)
     notes = []
-    dest = recover_linked_state_file(path)
+    dest = recover_linked_state_file(path) \
+        if heal_linked else None
     if dest is None:
         dest = recover_wrong_type_state_file(path)
     if dest is not None:
@@ -1809,12 +1853,17 @@ def recover_chain_pair(path, label):
                 # Linked/wrong-type anchor heals via the
                 # sibling-lock recovery, never a lock
                 # sidecar resolved into a foreign folder.
-                kept = recover_linked_state_file(anchor)
+                kept = recover_linked_state_file(anchor) \
+                    if heal_linked else None
                 if kept is None:
                     kept = recover_wrong_type_state_file(
                         anchor)
                 if kept is None:
-                    kept = quarantine_move(anchor)
+                    # The anchor names the lost chain and
+                    # moves with it, link included; a
+                    # hardlinked anchor still refuses.
+                    kept = quarantine_move(
+                        anchor, allow_symlink=True)
             except OSError as exc:
                 notes.append(
                     "its head anchor could not be "
@@ -1828,7 +1877,8 @@ def recover_chain_pair(path, label):
                     f"to {kept.name} with it")
         return notes
     anchor = chain_anchor_path(path)
-    adest = recover_linked_state_file(anchor)
+    adest = recover_linked_state_file(anchor) \
+        if heal_linked else None
     if adest is None:
         adest = recover_wrong_type_state_file(anchor)
     if adest is not None:

@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 """Prod29-c holdouts (planner exactness, live).
 
 Mocked/offline replay only; live evidence is recorded in

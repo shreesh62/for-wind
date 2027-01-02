@@ -71,7 +71,13 @@ ACTIVE_TASK_STATUSES = (
     "killing", "terminating", "processing", "working",
     "busy", "held", "suspended", "interrupted",
     "restarting", "recovering", "clarify",
-    "needs_choice", "needs_credential", "human_lane")
+    "needs_choice", "needs_credential", "human_lane",
+    # Prod30-d: queued/dispatched/leased,
+    # awaiting-input, progress-gerund,
+    # stalled/hung, takeover/yield and
+    # staged/drafted spellings escaped the
+    # sweep exactly like the prod29 set.
+    "enqueued", "dispatched", "assigned", "claimed", "leased", "locked", "on_hold", "deferred", "delayed", "backoff", "cooldown", "throttled", "rate_limited", "awaiting_input", "awaiting_user", "needs_input", "needs_user", "waiting_user", "waiting_input", "input_required", "approval_pending", "pending_approval", "reviewing", "verifying", "validating", "checking", "confirming", "submitting", "uploading", "downloading", "installing", "updating", "syncing", "connecting", "reconnecting", "refreshing", "loading", "initializing", "preparing", "generating", "rendering", "compiling", "building", "deploying", "publishing", "saving", "backing_up", "restoring", "importing", "exporting", "converting", "analyzing", "scanning", "searching", "fetching", "retrieving", "dialing", "ringing", "calling", "talking", "listening", "speaking", "thinking", "planning", "reasoning", "tool_calling", "in_flight", "inflight", "outstanding", "unfinished", "incomplete", "finishing", "wrapping_up", "closing", "shutting_down", "sleeping", "hibernating", "frozen", "stalled", "hung", "hanging", "deadlocked", "spinning", "looping", "retry", "requeued", "rescheduled", "postponed", "snoozed", "background", "foreground", "takeover", "user_active", "human_active", "manual_control", "supervised", "pending_review", "under_review", "in_review", "awaiting_review", "needs_review", "pending_check", "awaiting_check", "needs_check", "ready_to_send", "staged", "drafted", "composed")
 _TERMINAL_TASK_STATUSES = frozenset((
     "done", "completed", "complete", "finished",
     "failed", "failure", "error", "errored",
@@ -79,7 +85,13 @@ _TERMINAL_TASK_STATUSES = frozenset((
     "denied", "rejected", "expired", "skipped",
     "superseded", "partial", "unverified", "unknown",
     "not_found", "stale", "idle", "ok", "success",
-    "succeeded", "approved", "signed_in"))
+    "succeeded", "approved", "signed_in",
+    # Prod30-d terminal spellings: a
+    # successful/crashed/aborted/terminated/
+    # stopped/timed-out/revoked/withdrawn/
+    # purged/closed/resolved task is final
+    # work, not an unknown remainder.
+    "successful", "crashed", "aborted", "terminated", "stopped", "halted", "timed_out", "timeout", "revoked", "withdrawn", "abandoned", "discarded", "dropped", "purged", "deleted", "archived", "closed", "resolved", "solved", "voided", "annulled", "invalidated", "finalized", "sealed", "signed", "replaced", "merged", "consolidated", "duplicated"))
 
 
 def _task_status_kind(status):
@@ -210,7 +222,7 @@ def kill_value_blocked(value, *, unwired_clear: bool = True,
                      "stop", "abort", "shutdown",
                      "terminate", "terminated",
                      "is_terminated", "dead", "is_dead",
-                     "tripped_flag", "kill_flag"):
+                     "tripped_flag", "kill_flag", "emergency_stop_active", "kill_active", "stop_active", "abort_active", "shutdown_active", "cancel_active", "halt_active", "pause_active", "paused_state", "blocked_state", "disabled_state", "engaged_state", "tripped_value", "kill_value", "stop_value", "abort_value", "halt_value", "emergency_value", "panic", "panic_button", "panic_state", "e_stop", "estop", "e_stop_active", "deadman", "deadman_switch", "deadman_active", "watchdog", "watchdog_tripped", "safety_stop", "safety_tripped", "interlock", "interlock_tripped", "lockout", "lockout_active", "frozen", "is_frozen", "suspended", "is_suspended", "offline", "is_offline", "disconnected", "is_disconnected", "unavailable", "is_unavailable"):
             if hasattr(value, attr):
                 seen = True
                 field = getattr(value, attr)

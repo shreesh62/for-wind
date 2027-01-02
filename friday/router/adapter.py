@@ -28,6 +28,7 @@ headers, and error messages never echo request payloads.
 from __future__ import annotations
 
 import json
+import re
 import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional, Protocol
@@ -43,6 +44,41 @@ _CREDENTIAL_QUERY_KEYS = frozenset({
     "access_token", "auth_token", "authorization", "auth",
     "secret", "password", "credential", "credentials",
     "session", "sig", "signature", "x-api-key"})
+# Prod30-d: credential query names under their
+# camel/snake/kebab spellings (apiKey, access-token,
+# client_secret, refresh_token, private_key,
+# subscription_key, csrf_token, otp_code,
+# recovery_code and kin) put a key in the URL
+# exactly like api_key; normalised token identity
+# judges them, while pagination/identity params
+# (page, cursor, user_id, session_id) stay usable.
+_CREDENTIAL_QUERY_TOKENS = frozenset({
+    "key", "token", "secret", "password", "passwd",
+    "pwd", "passphrase", "credential", "credentials",
+    "auth", "authorization", "bearer", "jwt", "otp",
+    "pin", "cvv", "totp", "mfa", "assertion", "saml",
+    "ticket", "mnemonic", "seed", "wallet", "cert",
+    "certificate", "private", "signature", "sig",
+    "sessiontoken", "apikey", "accesstoken",
+    "authtoken", "refreshtoken", "idtoken",
+    "clientsecret", "privatekey", "signingkey",
+    "encryptionkey", "masterkey", "servicekey",
+    "accountkey", "subscriptionkey", "secretkey",
+    "accesskey", "sshkey", "gpgkey", "otpcode",
+    "recoverycode", "backupcode", "invitecode",
+    "verificationcode", "confirmationcode",
+    "resetcode", "activationcode", "unlockcode",
+    "licensekey", "productkey", "serialkey",
+    "registrationkey", "membershipkey", "partnerkey",
+    "vendorkey", "merchantkey", "gatewaykey",
+    "paymentkey", "checkoutkey", "storekey",
+    "shopkey", "sitekey", "domainkey", "hostkey",
+    "serverkey", "nodekey", "clusterkey",
+    "tenantkey", "orgkey", "workspacekey",
+    "projectkey", "teamkey", "groupkey", "rolekey",
+    "permissionkey", "policykey", "appkey",
+    "appsecret", "consumerkey", "consumersecret",
+    "webhooksecret", "sharedsecret", "keyid"})
 
 
 def _credential_query_key(query_or_key) -> bool:
@@ -61,6 +97,21 @@ def _credential_query_key(query_or_key) -> bool:
     for name in names:
         norm = unquote_plus(name).strip().lower()
         if norm in _CREDENTIAL_QUERY_KEYS:
+            return True
+        # Camel/snake/kebab spellings tokenise to
+        # the same credential nouns (prod30-d):
+        # apiKey/access-token/client_secret and
+        # kin; a bare *_id identity param and
+        # pagination names carry none of them.
+        spaced = re.sub(
+            r"(?<=[a-z0-9])(?=[A-Z])", " ",
+            unquote_plus(name).strip())
+        tokens = [tok for tok in re.split(
+            r"[^A-Za-z0-9]+", spaced.lower()) if tok]
+        compact = "".join(tokens)
+        if compact in _CREDENTIAL_QUERY_TOKENS \
+                or any(tok in _CREDENTIAL_QUERY_TOKENS
+                       for tok in tokens):
             return True
     return False
 

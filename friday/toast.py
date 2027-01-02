@@ -373,7 +373,7 @@ class ToastLane:
 
     _MAX_OVERFLOW_KEYS = 512
 
-    def _parse_queue(self, allow_linked=False):
+    def _parse_queue(self):
         """(entries, overflow, overflow_keys, saturated)
         from disk;
         raises on corrupt.
@@ -381,20 +381,19 @@ class ToastLane:
         first boot), never a reason to resurrect memory."""
         from pathlib import Path
         path = Path(self.queue_path)
-        # A linked queue aliases another file (prod29-a):
-        # every persist refuses the alias, so the normal
-        # path refuses here and _quarantine_queue heals
-        # the link aside. allow_linked is that heal's
-        # salvage read: held entries behind the link
-        # (a hardlink alias of our own queue after a
-        # restore, or a relocated queue) are cleaned/
-        # redacted exactly like a normal load and kept,
-        # never lost with the link.
-        from friday.atomic_io import (
-            is_hardlinked_file, is_link_like)
-        if (is_link_like(path)
-                or is_hardlinked_file(path)) \
-                and not allow_linked:
+        # A symlinked queue aliases another file: never
+        # read through it (foreign held toasts would be
+        # imported) and never heal it aside (suite66-b,
+        # reversing prod29-a for the toast queue -- the
+        # claim/drop exactly-once semantics bind to this
+        # path standing as judged). _quarantine_queue
+        # fails closed on a link to a regular file; a
+        # hardlinked queue is readable (its entries are
+        # the durable copy a claim must not resurrect)
+        # but every persist refuses the alias, so a
+        # claim that cannot land stays held.
+        from friday.atomic_io import is_link_like
+        if is_link_like(path):
             raise OSError("deferred toast queue is a "
                           "link; refusing to read it")
         if not path.is_file():
@@ -515,42 +514,36 @@ class ToastLane:
         (prod11-a). The caller reloads instead."""
         from pathlib import Path
         path = Path(self.queue_path)
-        # Wrong-type/linked queue (prod20-a/prod29-a):
-        # the disk held no readable entries of ours, so
-        # the in-memory held queue is the only copy --
-        # clearing it on a mid-run swap lost held toasts
-        # the notice claimed were kept. Any link (broken,
-        # folder-pointing, or to a regular file, hardlink
-        # included) is moved aside with its target
-        # untouched instead of wedging quarantine-failed
-        # forever and losing held toasts on restart.
-        # Parseable held entries behind the link are
-        # salvaged (cleaned, deduped against memory)
-        # before the heal and persisted at our own
-        # path, so healing never loses a held toast.
-        # Exactly once via the shared
-        # recovery: a peer's fresh regular queue is
-        # never moved (dest None -> caller reloads).
+        # Wrong-type queue (prod20-a): the disk held no
+        # readable entries of ours, so the in-memory
+        # held queue is the only copy -- clearing it on
+        # a mid-run swap lost held toasts the notice
+        # claimed were kept. A broken/folder-pointing
+        # link is moved aside (target untouched)
+        # instead of wedging quarantine-failed forever
+        # standalone; a link to a regular file (symlink
+        # or hardlink alias) fails closed (suite66-b):
+        # moving it would strand/diverge its target,
+        # reading it would import foreign held toasts,
+        # and healing it aside would let a claim land
+        # against a path that was judged an alias --
+        # exactly-once binds to the alias standing
+        # until a human removes it.
         from friday.atomic_io import (
-            is_hardlinked_file, is_link_like)
-        linked = is_link_like(path) \
-            or is_hardlinked_file(path)
-        wrong_type = linked or (
+            is_hardlinked_file, is_link_like,
+            quarantine_move)
+        link_like = is_link_like(path)
+        linked_regular = (
+            link_like and path.is_file()) or \
+            is_hardlinked_file(path)
+        wrong_type = link_like or linked_regular or (
             path.exists() and not path.is_file())
-        salvaged = None
-        if linked:
-            try:
-                salvaged = self._parse_queue(
-                    allow_linked=True)
-            except (OSError, ValueError):
-                salvaged = None
         try:
-            if linked:
-                from friday.atomic_io import (
-                    recover_linked_state_file)
-                dest = recover_linked_state_file(path)
+            if link_like and not path.is_file():
+                dest = quarantine_move(
+                    path, expected_sig,
+                    allow_symlink=True)
             else:
-                from friday.atomic_io import quarantine_move
                 dest = quarantine_move(path, expected_sig)
         except Exception as q_exc:  # noqa: BLE001
             if not wrong_type:
@@ -565,6 +558,13 @@ class ToastLane:
                     or self._deferred_overflow)
             self._queue_quarantine_failed = True
             self.persistence_error = (
+                "deferred toast queue was a link to "
+                "another file; refusing to read through "
+                "it or move it (target untouched); "
+                "held toasts are in memory only and "
+                "the linked file will not be "
+                "overwritten"
+                if linked_regular else
                 "deferred toast queue was corrupt "
                 f"({type(exc).__name__}) and could not "
                 f"be quarantined ({type(q_exc).__name__}); "
@@ -574,59 +574,12 @@ class ToastLane:
             return "failed"
         if dest is None:
             return "changed"
-        if linked and salvaged is not None:
-            entries, overflow, overflow_keys, \
-                saturated = salvaged
-            merged = list(entries)
-            for entry in self._deferred:
-                if entry not in merged:
-                    merged.append(entry)
-            excess = merged[self.max_deferred:]
-            merged = merged[:self.max_deferred]
-            keys = set(overflow_keys) | set(
-                self._deferred_overflow_keys)
-            extra = 0
-            for entry in excess:
-                key = self._entry_key(entry)
-                if key in keys:
-                    continue
-                if len(keys) < self._MAX_OVERFLOW_KEYS:
-                    extra += 1
-                    keys.add(key)
-                else:
-                    saturated = True
-            total = max(overflow,
-                        self._deferred_overflow) + extra
-            if total > self._MAX_OVERFLOW_KEYS:
-                total = self._MAX_OVERFLOW_KEYS
-                saturated = True
-            self._deferred = merged
-            self._deferred_overflow = total
-            self._deferred_overflow_keys = \
-                keys if total else set()
-            self._deferred_overflow_saturated = \
-                bool(saturated and total)
-            self._queue_dirty = True
-            self._persist_queue_locked()
-            notice = (
-                "deferred toast queue was a link to "
-                "another file; the link was quarantined "
-                f"to {dest.name} (target untouched) "
-                "and its held toasts were kept at the "
-                "queue's own path")
-            if not self._queue_dirty:
-                self.persistence_error = notice
-            else:
-                self.persistence_error += (
-                    f"; linked queue quarantined to "
-                    f"{dest.name}")
-            return "moved"
         notice = (
             "deferred toast queue was a link to "
             "another file; the link was quarantined "
             f"to {dest.name} (target untouched) and "
             "held toasts are kept in the panel inbox"
-            if linked else
+            if link_like else
             "deferred toast queue was corrupt "
             f"({type(exc).__name__}); quarantined to "
             f"{dest.name}, held toasts kept in panel "

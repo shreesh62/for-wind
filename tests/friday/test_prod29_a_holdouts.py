@@ -10,7 +10,11 @@ Reproduced on 627a565c first:
     symlink form refused.
 (3) Linked deferred-toast queue wedged
     quarantine-failed forever; held toasts were lost
-    on restart.
+    on restart. (suite66-b: the heal this shipped
+    broke exactly-once claim semantics and imported
+    foreign held toasts, so a link to a regular queue
+    fails closed again, honestly in-memory only; the
+    audit trail likewise. The ledger heal stands.)
 (4) Linked task ledger / head anchor wedged every
     append forever with no boot notice.
 (5) Emoji/astral-heavy BOM-less UTF-16/32 state text
@@ -25,7 +29,8 @@ Plus unseen neighbours: recovered sibling itself
 linked, mid-run toast link swap, audit-trail link,
 prefix anchor still passing, real panel+kernel
 offline boot twice over the combined damage, and a
-hard-killed child whose heal/job/toast/ledger land
+hard-killed child whose heal/job/ledger land and
+whose linked toast queue stays refused
 exactly once. Synthetic tmp data only; voice off
 (TinyASR-only, no whisper), no PC, no sends, no
 secrets.
@@ -237,7 +242,7 @@ def test_hardlinked_profile_refused_and_doctor_sees_it(
         "profile.toml.corrupt-*"))) == 1
 
 
-# -- (3) linked toast queue heals, held toasts survive --
+# -- (3) linked toast queue fails closed (suite66-b) --
 
 def _toast_lane(queue, paused=True, sent=None):
     from friday.toast import ToastLane
@@ -251,7 +256,7 @@ def _toast_lane(queue, paused=True, sent=None):
 
 
 @pytest.mark.parametrize("kind", ["symlink", "hardlink"])
-def test_linked_toast_queue_heals(tmp_path, kind):
+def test_linked_toast_queue_fails_closed(tmp_path, kind):
     queue = tmp_path / "deferred-toasts.json"
     outside = tmp_path / "outside.json"
     outside_text = json.dumps({
@@ -260,46 +265,64 @@ def test_linked_toast_queue_heals(tmp_path, kind):
     outside.write_text(outside_text, encoding="utf-8")
     _link(kind, outside, queue)
     lane = _toast_lane(queue)
-    # Held entries behind the link are kept (cleaned),
-    # not lost with the heal.
-    assert lane.deferred_count == 1
-    assert "was a link" in lane.persistence_error
-    assert lane._queue_quarantine_failed is False
+    if kind == "symlink":
+        # Never read through the link: the foreign held
+        # toast is not imported, the link is not moved,
+        # and the refusal is visible at boot.
+        assert lane.deferred_count == 0
+        assert "was a link" in lane.persistence_error
+        assert lane._queue_quarantine_failed is True
+    else:
+        # A hardlinked queue is readable (the durable
+        # copy a claim must not resurrect) but no
+        # persist/claim may land through the alias.
+        assert lane.deferred_count == 1
+        assert "in memory only" in lane.persistence_error
     assert outside.read_text(encoding="utf-8") \
         == outside_text
-    assert lane.send("new title", "new body").status \
-        == "deferred"
+    result = lane.send("new title", "new body")
+    assert result.status == "deferred"
+    assert "in memory only" in result.detail
+    # Restart: nothing new was persisted through the
+    # alias, nothing was quarantined aside, and the
+    # outside file stands byte-identical.
     again = _toast_lane(queue)
-    assert again.deferred_count == 2
-    assert again.persistence_error == ""
-    assert not queue.is_symlink()
-    assert len(list(tmp_path.glob(
-        "deferred-toasts.json.corrupt-*"))) == 1
+    assert again.deferred_count == (
+        0 if kind == "symlink" else 1)
+    assert not list(tmp_path.glob(
+        "deferred-toasts.json.corrupt-*"))
     assert outside.read_text(encoding="utf-8") \
         == outside_text
+    if kind == "symlink":
+        assert queue.is_symlink()
 
 
-def test_toast_midrun_link_swap_keeps_held(tmp_path):
+def test_toast_midrun_link_swap_keeps_held_in_memory(
+        tmp_path):
     queue = tmp_path / "deferred-toasts.json"
     lane = _toast_lane(queue)
     assert lane.send("held", "body").status == "deferred"
     assert lane.deferred_count == 1
     outside = tmp_path / "outside.json"
-    outside.write_text(json.dumps({
+    outside_text = json.dumps({
         "version": 1,
-        "entries": [["foreign", "x"]], "overflow": 0}),
-        encoding="utf-8")
+        "entries": [["foreign", "x"]], "overflow": 0})
+    outside.write_text(outside_text, encoding="utf-8")
     queue.unlink()
     _symlink(outside, queue)
-    assert lane.send("second", "body").status \
-        == "deferred"
+    # The swap is refused, not healed: held + second
+    # stay in memory (honestly reported), the foreign
+    # entry is never imported, target untouched.
+    result = lane.send("second", "body")
+    assert result.status == "deferred"
+    assert "in memory only" in result.detail
+    assert lane.deferred_count == 2
+    assert outside.read_text(encoding="utf-8") \
+        == outside_text
     again = _toast_lane(queue)
-    assert again.deferred_count == 3
-    entries = json.loads(queue.read_text(
-        encoding="utf-8"))["entries"]
-    assert entries == [["foreign", "x"],
-                       ["held", "body"],
-                       ["second", "body"]]
+    assert again.deferred_count == 0
+    assert "was a link" in again.persistence_error
+    assert queue.is_symlink()
 
 
 # -- (4) linked ledger/anchor heals exactly once --
@@ -354,17 +377,30 @@ def test_linked_ledger_anchor_heals(tmp_path, kind):
         "ledger.jsonl.head.json.corrupt-*"))) == 1
 
 
-def test_linked_audit_trail_heals(tmp_path):
+def test_linked_audit_trail_fails_closed(tmp_path):
+    # suite66-b: the audit trail is integrity
+    # evidence -- a link to a regular trail is never
+    # healed aside into a silent empty restart.
     from friday.repair.core import AuditTrail
     outside = tmp_path / "outside.jsonl"
     AuditTrail(outside).record("foreign")
+    before = outside.read_bytes()
     path = tmp_path / "audit.jsonl"
     _symlink(outside, path)
     trail = AuditTrail(path)
-    assert "not a regular file" in trail.recovered
-    trail.record("mine")
-    assert AuditTrail(path).verify() is True
+    assert trail.recovered == ""
+    assert trail.verify() is False
+    assert trail.entries() == [{"event": "corrupt_line"}]
+    with pytest.raises(ValueError):
+        trail.record("mine")
+    assert path.is_symlink()
+    assert outside.read_bytes() == before
     assert AuditTrail(outside).verify() is True
+    assert not list(tmp_path.glob("audit.jsonl.corrupt-*"))
+    # Removing the link restores a clean own path.
+    path.unlink()
+    AuditTrail(path).record("mine")
+    assert AuditTrail(path).verify() is True
 
 
 # -- (5) emoji/astral BOM-less UTF-16/32 salvage --
@@ -652,8 +688,11 @@ def test_panel_kernel_offline_boot_twice_combined_damage(
             panel.close()
     assert len(list(folder.glob(
         "profile.toml.corrupt-*"))) == 1
-    assert len(list(folder.glob(
-        "deferred-toasts.json.corrupt-*"))) == 1
+    # Linked toast queue stands refused, not healed
+    # aside (suite66-b); its notice asserted above.
+    assert list(folder.glob(
+        "deferred-toasts.json.corrupt-*")) == []
+    assert queue.is_symlink()
     assert len(list(folder.glob(
         "task-ledger.jsonl.corrupt-*"))) == 1
     assert (folder / "brain.recovered.db").exists()
@@ -661,7 +700,7 @@ def test_panel_kernel_offline_boot_twice_combined_damage(
     assert "whisper" not in sys.modules
 
 
-def test_hard_kill_heal_job_toast_ledger_exactly_once(
+def test_hard_kill_heal_job_ledger_once_toast_refused(
         tmp_path):
     if os.name != "posix":
         pytest.skip("hard-kill shape is POSIX")
@@ -727,28 +766,25 @@ def test_hard_kill_heal_job_toast_ledger_exactly_once(
         env=env, capture_output=True, text=True,
         encoding="utf-8", timeout=120)
     assert proc.returncode == -9, proc.stderr[-2000:]
-    assert len(list(folder.glob(
-        "deferred-toasts.json.corrupt-*"))) == 1
+    assert list(folder.glob(
+        "deferred-toasts.json.corrupt-*")) == []
     assert len(list(folder.glob(
         "task-ledger.jsonl.corrupt-*"))) == 1
     assert sorted(
         path.name for path in folder.glob("*.db")) \
         == ["brain.db", "brain.recovered.db"]
+    # The linked queue was refused in the child too:
+    # its in-memory held toast died with the kill
+    # (honestly reported there), the foreign entry
+    # was never imported, and nothing resurrects.
     sent = []
     lane = _toast_lane(
         folder / "deferred-toasts.json",
         paused=False, sent=sent)
-    assert lane.deferred_count == 2
-    results = lane.flush_deferred()
-    assert [result.status for result in results] \
-        == ["submitted", "submitted"]
-    assert sent == ["foreign", "held"]
-    lane = _toast_lane(
-        folder / "deferred-toasts.json",
-        paused=False, sent=sent)
     assert lane.deferred_count == 0
+    assert "was a link" in lane.persistence_error
     assert lane.flush_deferred() == []
-    assert sent == ["foreign", "held"]
+    assert sent == []
     from friday.mechanisms import TaskLedger
     ledger = TaskLedger(folder / "task-ledger.jsonl")
     assert ledger.verify() is True

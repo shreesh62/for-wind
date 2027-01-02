@@ -337,13 +337,16 @@ def _recover_wrong_type_db(path) -> Optional[str]:
     state SQLite would write through, so its link is
     quarantined like the inbox/toast contract."""
     from friday.atomic_io import (
+        recover_linked_or_wrong_type_state_file,
         recover_wrong_type_state_file)
     dest = recover_wrong_type_state_file(path)
     side_dest = None
     for suffix in ("-wal", "-shm", "-journal"):
-        kept = recover_wrong_type_state_file(
-            Path(str(path) + suffix),
-            recover_symlink_to_file=True)
+        # Hardlinked sidecar too (prod30-a): SQLite
+        # would write through the alias into another
+        # store's WAL, or refuse and wedge the DB.
+        kept = recover_linked_or_wrong_type_state_file(
+            Path(str(path) + suffix))
         if kept is not None and side_dest is None:
             side_dest = kept
     chosen = dest or side_dest
