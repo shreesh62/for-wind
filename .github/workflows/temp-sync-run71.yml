@@ -1,0 +1,38 @@
+name: temp-sync-run71
+on:
+  push:
+    branches: [temp-run71]
+    paths: ['jarvis-candidate-9c0718bf.zip']
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: temp-run71
+          fetch-depth: 0
+      - name: Sync candidate to jarvis-complete-v1
+        run: |
+          set -euo pipefail
+          test -f jarvis-candidate-9c0718bf.zip
+          mkdir -p /tmp/candidate
+          unzip -q jarvis-candidate-9c0718bf.zip -d /tmp/candidate
+          count=$(find /tmp/candidate -type f | wc -l)
+          echo "candidate files=$count"
+          test "$count" -eq 1973
+          git fetch origin jarvis-complete-v1
+          git checkout -B jarvis-complete-v1 origin/jarvis-complete-v1
+          rsync -a --delete --exclude='.git/' /tmp/candidate/ ./
+          git add -A
+          tracked=$(git ls-files | wc -l)
+          echo "tracked=$tracked"
+          test "$tracked" -eq 1973
+          if git diff --cached --quiet; then echo EXACT_MATCH; exit 0; fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "JARVIS candidate 9c0718bf (windows proof run71)"
+          git push origin jarvis-complete-v1
+          echo SYNCED $(git rev-parse --short HEAD)
