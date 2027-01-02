@@ -1,0 +1,33 @@
+name: temp-sync-run76
+on:
+  push:
+    branches: [temp-run76]
+    paths: [jarvis-candidate-0421b60d.zip]
+permissions:
+  contents: write
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: temp-run76
+          fetch-depth: 0
+      - name: Replace jarvis-complete-v1 with candidate zip
+        run: |
+          set -euxo pipefail
+          test -f jarvis-candidate-0421b60d.zip
+          rm -rf /tmp/candidate /tmp/work
+          mkdir -p /tmp/candidate /tmp/work
+          unzip -q jarvis-candidate-0421b60d.zip -d /tmp/candidate
+          test "$(find /tmp/candidate -type f | wc -l)" -eq 2012
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git worktree add /tmp/work jarvis-complete-v1
+          rsync -a --delete --exclude=.git /tmp/candidate/ /tmp/work/
+          cd /tmp/work
+          git add -A
+          test "$(git ls-files | wc -l)" -eq 2012
+          git commit -m "JARVIS candidate 0421b60d (windows proof run76)"
+          git push origin jarvis-complete-v1
+          echo EXACT_MATCH
