@@ -19,11 +19,11 @@ jobs:
           gh run download "$RUN_ID" --repo shreesh62/for-wind --dir artifacts || true
           echo "=== artifacts tree ==="
           find artifacts -type f | sort
-          echo "=== shard totals (junit xml) ==="
+          echo "=== shard totals (junit xml) ALL8 shards 0-7 ==="
           python3 - <<'PY'
           import glob, xml.etree.ElementTree as ET
           agg=dict(tests=0,failures=0,errors=0,skipped=0)
-          for i in range(1,9):
+          for i in range(0,8):
               fs=glob.glob(f'artifacts/windows-shard-{i}/shard-{i}.xml')
               if not fs:
                   print(f'shard-{i}: MISSING_XML')
